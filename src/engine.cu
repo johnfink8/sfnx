@@ -486,18 +486,17 @@ void Engine::arena_fill(int c, cudaStream_t st) {
                 epg[i] = w.ec_host_gu[i];
                 epd[i] = w.ec_host_dn[i];
             }
-    // the slots' experts in one kernel reading their host copies (a copy call each ran the cards one after another)
-    std::vector<int> list{n};
+    // per-expert DMA instead of the gather kernel: the kernel reads the host copies over PCIe at ~0.2 GB/s
+    // (1.64 s per refill in the 2026-12-03 profile); cudaMemcpyAsync uses the copy engines (~10 GB/s). Same
+    // stream, so the ordering with the table copies below is kept.
     for (int s = 0; s < ec.n[p]; ++s) {
         const int i = owner[(size_t) s];
         char* at = ec.pool[p] + (size_t) s * ec.slot_bytes[p];
         epg[(size_t) i] = at;
         epd[(size_t) i] = at + ec.dn_off[p];
-        list.push_back(i);
+        ck(cudaMemcpyAsync(at, w.ec_host_gu[i], ec.dn_off[p], cudaMemcpyHostToDevice, st), "arena: dma gu");
+        ck(cudaMemcpyAsync(at + ec.dn_off[p], w.ec_host_dn[i], ec.slot_bytes[p] - ec.dn_off[p], cudaMemcpyHostToDevice, st), "arena: dma dn");
     }
-    int* dlist = dalloc<int>(list.size());
-    ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
-    cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
     // come from pageable vectors, copied out before cudaMemcpyAsync returns)
