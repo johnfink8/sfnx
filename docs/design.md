@@ -94,7 +94,9 @@ Checkpoints at message boundaries and before late notes (`keep=N`), and every 4,
 A system prompt changed near its end — an edited `AGENTS.md` — is read again only from the last checkpoint before the
 change. Conversations that leave a lane, or would lose 2,048 tokens or more to the next prompt on it, are parked in
 host memory (128 GiB), least recently used out first. Parked conversations live in pageable memory: page-locked memory
-costs 2 MiB of every card's VRAM per GiB.
+costs 2 MiB of every card's VRAM per GiB. A batch request whose prompt shares nearly all of a sequence still live on
+another lane clones that committed state through a transient host copy instead of reading the prompt again; the donor
+resumes decoding after the copy, and short shared prefixes stay on the normal read path.
 
 ## Pictures
 

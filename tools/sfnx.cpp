@@ -368,6 +368,9 @@ constexpr int pages_for(int n_pos) { return n_pos / fnx::KVP_POS + 1; }
 constexpr int RESUME_ROOM = 16;
 // an admission waits until the prompt and this much of its reply (or all of max_new, if less) fit the pool
 constexpr int ADMIT_REPLY = 2048;
+// a second request for a sequence already live on another lane: copy it only when nearly all of it is reusable. A short
+// shared system prompt, or a long reply after the shared part, is cheaper to read normally than to copy in full.
+constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
@@ -872,10 +875,40 @@ struct Server {
             }
             decode_step();
         }
+        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
+        // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
+        // in flight and the donor can resume decoding as soon as the transient host copy has finished.
+        auto shared_prefix = [&](int lane) {
+            const std::vector<int>& h = e.lane_history(lane);
+            size_t k = 0;
+            while (k < h.size() && k < r.ids.size() && h[k] == r.ids[k]) ++k;
+            return k;
+        };
+        size_t clone_n = shared_prefix(sl.lane), donor_tokens = 0;
+        int donor = -1;
+        for (int j = 0; j < (int) slots.size(); ++j) {
+            const Slot& o = slots[(size_t) j];
+            if (!o.decoding || o.paused || o.lane < 0) continue;
+            const size_t k = shared_prefix(o.lane), h = e.lane_history(o.lane).size();
+            if (k >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && k > clone_n) {
+                donor = j;
+                clone_n = k;
+                donor_tokens = h;
+            }
+        }
+        double clone_ms = 0;
         fnx::GenStats st;
         try {
             reading = i;
+            if (donor >= 0) {
+                const auto t_clone = std::chrono::steady_clock::now();
+                s.clone_from(*slots[(size_t) donor].sess);
+                clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
+                std::fprintf(stderr, "sfnx: slot %d cloned %zu tokens from slot %d for a %zu-token shared prefix in %.0f ms\n",
+                             i, donor_tokens, donor, clone_n, clone_ms);
+            }
             s.read(r.ids, st, progress(i, r.seq), r.hints);
+            st.prompt_ms += clone_ms;
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
