@@ -907,7 +907,11 @@ struct MtpFiles {
         constexpr size_t ROW_GU = H / 4, ROW_D = F / 4, SC_GU = H / 64, SC_D = F / 64;
         constexpr size_t O_D = 2ull * F * ROW_GU, O_GS = O_D + (size_t) H * ROW_D, O_DS = O_GS + 2ull * F * SC_GU * 2;
         constexpr size_t BLOB = O_DS + (size_t) H * SC_D * 2;
-#if !FNX_27B
+#if FNX_27B
+        // the 27B's draft layer is the GGUF's own nextn block: there is no Strata blob to size
+#elif FNX_Q4A3B
+        static_assert(BLOB == 884736, "q4a3b's Q2_0 expert blob (H 2048, F 512)");
+#else
         static_assert(BLOB == 1382400, "Strata's Q2_0 expert blob");
 #endif
         std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -1570,7 +1574,12 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
+#if FNX_Q4A3B
+// q4a3b's ExpertCache carries pool_of[NL] for its 40 layers, not 48: the struct is 32 bytes the smaller
+static_assert(sizeof(CardW) == 864, "CardW changed: put what load_card stores in card_fields, then update this size");
+#else
 static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+#endif
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>
