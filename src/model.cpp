@@ -225,6 +225,18 @@ struct Up {
     // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
     // the whole tensor must match, so extra rows fail too (the window never reads them)
     float* f32(const Tensor& t, size_t n) {
+        if (t.type == T_BF16) {   // Qwen4 ships ple_conv1d in BF16
+            if (t.nbytes != n * 2)
+                throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 2) + " bf16 values, not the " +
+                                         std::to_string(n) + " the window reads it at");
+            std::vector<float> h(n);
+            const uint16_t* v = (const uint16_t*) t.data;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t u = (uint32_t) v[i] << 16;
+                std::memcpy(&h[i], &u, 4);
+            }
+            return put<float>(h.data(), h.size() * 4);
+        }
         if (t.type != T_F32) throw std::runtime_error(t.name + " is not F32");
         if (t.nbytes != n * 4)
             throw std::runtime_error(t.name + " holds " + std::to_string(t.nbytes / 4) + " floats, not the " + std::to_string(n) +
@@ -422,9 +434,13 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // a whole Q8_0 tensor as int8 values and f16 scales
+    // a whole Q8_0 tensor as int8 values and f16 scales. The official Qwen4 file ships the FFN-side
+    // hyper-connections and the head's in BF16: requantize those to the same split layout (32-value
+    // blocks, d = amax / 127) — the kernels read Q8 either way
     Q8S q8split(const Tensor& t) {
-        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
+        if (t.type == T_BF16)
+            return q8split_bf16((const uint16_t*) t.data, (size_t)(t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]));
+        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0 or BF16");
         const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
         std::vector<int8_t> q(n);
         std::vector<uint16_t> d(n / 32);
@@ -502,10 +518,18 @@ struct Up {
                         uint16_t dh;
                         std::memcpy(&dh, row + b * 34, 2);
                         const float d = f16_to_f32(dh);
-                        for (int j = 0; j < 32; ++j) h.push_back(d * (float) (int8_t) row[b * 34 + 2 + j]);
+                        for (int j = 0; j < 32; ++j) h.push_back(d * (float)(int8_t) row[b * 34 + 2 + j]);
+                    }
+                } else if (t->type == T_BF16) {   // Qwen4 ships ssm_beta_alpha in BF16
+                    const uint16_t* row = (const uint16_t*) row_of(*t, r, n * 2);
+                    for (size_t j = 0; j < n; ++j) {
+                        const uint32_t u = (uint32_t) row[j] << 16;
+                        float x;
+                        std::memcpy(&x, &u, 4);
+                        h.push_back(x);
                     }
                 } else {
-                    throw std::runtime_error(t->name + " is neither F32 nor Q8_0");
+                    throw std::runtime_error(t->name + " is neither F32, Q8_0 nor BF16");
                 }
             }
         }
