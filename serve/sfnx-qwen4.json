@@ -2,13 +2,13 @@
   "exe": "bin/sfnx",
   "args": [
     "--native",
-    "models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+    "models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-trunk40.gguf",
     "--max-context",
     "262144",
     "--conversation-cache-mib",
-    "8192",
+    "32768",
     "--batch",
-    "2"
+    "4"
   ],
   "cwd": ".",
   "env": {
