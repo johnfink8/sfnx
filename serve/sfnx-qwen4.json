@@ -1,0 +1,41 @@
+{
+  "exe": "bin/sfnx",
+  "args": [
+    "--native",
+    "models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+    "--max-context",
+    "262144",
+    "--conversation-cache-mib",
+    "8192",
+    "--batch",
+    "2"
+  ],
+  "cwd": ".",
+  "env": {
+    "FNX_EXPERT_RAM_GIB": "off",
+    "FNX_ARENA": "0",
+    "FNX_KV8": "1",
+    "FNX_BATCH_DRAFTS": "lookup"
+  },
+  "tokenizer": "data/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "log": "serve/sfnx-qwen4.log",
+  "lib_dirs": [
+    "/opt/cuda-12.9/bin",
+    "/opt/cuda-12.9/lib64"
+  ],
+  "port": 8098,
+  "gpu": [
+    0,
+    1,
+    2,
+    3
+  ],
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20
+  },
+  "reasoning_close_retry": true,
+  "host": "0.0.0.0"
+}

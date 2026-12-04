@@ -575,9 +575,10 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         std::vector<int> pen_seq;   // the penalty window before the next token: the context's last pen_last_n
         if (pen_drafts) pen_seq.assign(ctx.size() > (size_t) s.pen_last_n ? ctx.end() - s.pen_last_n : ctx.begin(), ctx.end());
         Dist q1;
-        const int d1 = draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1);
+        // no draft layer attached (a run without --mtp): no d1, so no lookups behind it and no chains — plain decode
+        const int d1 = e_.has_draft() ? draft_one(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p, pen_seq, q1) : -1;
         mtp_round = false;
-        if (!speculate) {
+        if (!speculate || !e_.has_draft()) {
             drafts.clear(), qs.clear();
             continue;
         }

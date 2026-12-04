@@ -1,7 +1,7 @@
 // sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
-//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
+//   sfnx --serve --native MODEL.gguf [--mtp RT_DIR --draft-vocab VOCAB.bin] [--max-context N] [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--batch SLOTS]
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
@@ -98,7 +98,10 @@ Args parse_args(int argc, char** argv) {
         else throw std::runtime_error("unknown argument " + k);
     }
     if (!serve) throw std::runtime_error("sfnx runs as --serve");
-    if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
+    if (a.gguf.empty()) throw std::runtime_error("--native is required");
+    // no --mtp: the model has no draft layer yet (Qwen4-35B-A3B's sidecar is a GGUF, not an rt dir). Batch decode
+    // falls back to lookup drafts unless FNX_BATCH_DRAFTS says otherwise (batch_drafts() reads the env on first use)
+    if (a.mtp_dir.empty() && !std::getenv("FNX_BATCH_DRAFTS")) ::setenv("FNX_BATCH_DRAFTS", "lookup", 1);
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
     return a;
@@ -1060,9 +1063,11 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         m.emplace(a.gguf.c_str());
-        mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
+        // the Mtp before the Engine (it sizes its arena from the VRAM the draft layer's weights leave); without one,
+        // the Engine simply has no draft layer and Session/BatchDecoder skip the drafts
+        if (!a.mtp_dir.empty()) mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         e.emplace(*m, a.max_ctx, a.batch);
-        e->mtp_attach(*mtp);
+        if (mtp) e->mtp_attach(*mtp);
     } catch (const std::exception& ex) {
         fail(ex);
     }
@@ -1081,6 +1086,9 @@ int main(int argc, char** argv) {
 #else
                      fnx::kv_q8() ? "int8" : "f16", e->free_pages() * fnx::KVP_POS, vfree.c_str());
 #endif
+        if (!mtp)
+            std::fprintf(stderr, "sfnx: no draft layer (--mtp absent): solo requests decode plain, batch ones draft by "
+                                 "n-gram lookup unless FNX_BATCH_DRAFTS says otherwise\n");
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);

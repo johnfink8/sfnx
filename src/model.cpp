@@ -1217,7 +1217,11 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         g.i(p + "attention.indexer.head_count") != QSA_HEADS || g.i(p + "attention.indexer.key_length") != QSA_KEY ||
         g.i(p + "attention.indexer.top_k") != QSA_TOP_K || g.i(p + "expert_used_count") != TOPK ||
         g.i(p + "rope.dimension_count") != NROT)
+#if FNX_Q4A3B
+        throw std::runtime_error("q4a3b: this GGUF's geometry is not Qwen4-35B-A3B's");
+#else
         throw std::runtime_error("fnx: this GGUF's geometry is not Flash-Next's");
+#endif
     // the shared expert is split by the routed experts' ff ranges (CardW ff0, ff1)
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";

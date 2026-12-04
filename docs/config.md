@@ -81,6 +81,15 @@ each brings); the 27B's layers and prompt path are `src/s27_engine.cu` and `src/
 in other shared files sit in `#if FNX_27B` blocks. So `bin/sfnx`, the front end, `bin/batch_test`, `bin/sample_test`
 and `bin/fnx_run` serve and check it unchanged; the lab holds Flash-Next only (the 27B loads plain, ~30 s).
 
+`make FNX_MODEL=q4a3b` builds for Qwen4-35B-A3B (ggml-org's official GGUF: 40 layers, 256 experts with top-8, FF 512,
+width 2048, 16 query / 2 KV heads of 256, 16 key / 32 value recurrent heads of 128, PLE 16 x 128). It is Flash-Next's
+engine at another geometry (`#if FNX_Q4A3B` blocks in `src/model.hpp` and `src/card_split.hpp`), so `bin/sfnx`, the
+front end and the CPU checks serve it unchanged; its supported counts are two, four and eight cards (its 16 query and
+32 value heads split evenly for those; the Makefile refuses another), and the written-out splits are the ones its
+`static_assert`s hold. It has no draft layer yet (the GGUF repo's MTP sidecar is not an `mtp-rt` dir): run it without
+`--mtp`, which decodes solo requests plain and gives batch requests `FNX_BATCH_DRAFTS=lookup` unless set otherwise.
+`serve/sfnx-qwen4.json` is a four-card config for it (port 8098, every expert in VRAM, no expert cache).
+
 How the 27B splits, on two, three or four cards (`FNX_NCARD`; the Makefile refuses another count for it, as a card's
 query heads would read unequal numbers of KV heads). Two and three are measured, four builds and has never run:
 
