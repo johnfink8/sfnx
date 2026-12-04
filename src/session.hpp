@@ -114,6 +114,9 @@ public:
     // conversation again, exactly as it was
     std::shared_ptr<Engine::SeqState> unload();
     void reload(const Engine::SeqState& s);
+    // another live lane's sequence into this one through a transient host copy. The target's previous conversation is
+    // parked first; the donor stays live and untouched, and both share its read-only checkpoints.
+    void clone_from(const Session& donor);
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last

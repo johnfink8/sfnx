@@ -346,6 +346,25 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
+void Session::clone_from(const Session& donor) {
+    if (this == &donor || lane_ == donor.lane_) return;
+    if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
+    const int was = e_.lane();
+    try {
+        park();   // the target's old conversation goes to the shared cache before its lane is replaced
+        e_.use_lane(donor.lane_);
+        std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
+        e_.use_lane(lane_);
+        e_.load_state(*state);
+        live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too
+        live_.kv.reset();
+        e_.use_lane(was);
+    } catch (...) {
+        e_.use_lane(was);
+        throw;
+    }
+}
+
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {
