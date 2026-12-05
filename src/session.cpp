@@ -347,7 +347,8 @@ void Session::reload(const Engine::SeqState& s) {
 }
 
 void Session::clone_from(const Session& donor) {
-    if (this == &donor || lane_ == donor.lane_) return;
+    if (this == &donor || lane_ == donor.lane_)
+        throw std::runtime_error("session: clone_from onto its own lane");
     if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
     const int was = e_.lane();
     try {
