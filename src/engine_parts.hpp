@@ -60,6 +60,9 @@ template <typename T> T* dalloc(size_t n) {
                                  cudaGetErrorString(e) + " (" + std::to_string(free_b >> 20) + " MiB free)");
     }
     ck(cudaMemset(p, 0, n * sizeof(T)), "cudaMemset");
+    // cudaMemset runs on the legacy default stream, which the engine's non-blocking streams do not wait for: the zeros
+    // must land before a kernel on b->st writes the buffer, or they land over what it wrote
+    ck(cudaStreamSynchronize(0), "cudaMemset sync");
     own_dev(p);
     return (T*) p;
 }
