@@ -315,6 +315,9 @@ of VRAM left at 262k context with the arena). GPUs 90–94% busy.
 | Prompt: 8,192 / 32,768 / 62,794 tokens | 5,994 / 5,941 / 5,695 | 6,400 / 6,336 / 6,064 |
 | Through the front end: new code, greedy, 1,024 tokens | 236–240 | 244–255 |
 
+On prod since 2026-12-04 (release e7cf2b8, `serve/sfnx.json`, `serve/solo_decode.sh`, three runs each, prose five):
+code edit 491–497 tok/s, new code 239–242, prose at prod's sampling 184–191, the first token after 0.25–0.40 s.
+
 **UD-Q6_K_XL** (the same runs, three cards, every expert in VRAM; its experts Q6_K throughout, the rest Q8_0; 16–18 GB
 of VRAM left a card at 262k context with the arena). GPUs 88–93% busy.
 
