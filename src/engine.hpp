@@ -331,7 +331,8 @@ private:
                    const Penalties::Row* pen = nullptr, bool cands = false);
     std::vector<int> draft_index_;   // token -> its index in the draft vocabulary, -1 if not in it (mtp_attach)
     // pieces of a layer, for the main layers and the draft layer
-    void dense(const DW& W, const void* y, float* out, CardBuf& b, int T);
+    // xf: the f32 rows xq was quantized from, which an F16 matrix reads (null where only Q8_0 is loaded)
+    void dense(const DW& W, const float* xf, const void* xq, float* out, CardBuf& b, int T);
     void ple_dense(const CardW& w, CardBuf& b, int T);
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);

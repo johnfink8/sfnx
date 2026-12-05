@@ -49,6 +49,8 @@ void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int o
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 // y[t][r] = W[r] . x[t], W bf16 [rows][n], x f32 [T][n] (n a multiple of 8), y [T][rows]
 void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);
+// the same for f16 W (a 16-bit GGUF's dense matrices)
+void gemv_f16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);
 
 // the hyper-connection read (build_hc_mix) with the previous half's write folded in when bo_prev is not null:
 // R' = R + bo_prev * 2 sigmoid(inj_prev / HC); R <- R'; mixed = mean_c xn_c * sigmoid(up . silu(down . xn / HC));
@@ -106,11 +108,11 @@ struct GdnLanes {
 };
 // gdn_core over those rows at once (qkvz, ab and yq rows by window row; no cut-back snapshots: one row per lane)
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st);
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32 = nullptr);
 // gdn_core over nseg segments of T rows each (gl with row0, snap and hsnap): each segment's rows chain through its lane's
 // state as a window of T rows on that lane alone, its snapshots written for a cut-back
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st);
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32 = nullptr);
 // the same over a prompt chunk of C rows (y32 only, no snapshots): ctl is the chunk's (position, tag) list, its ng groups
 // of MAXT rows from ctl[2]; xc (C rows of ch), sq (C x nv x 4) and chw (gdn_prompt_work_floats: the sub-chunk path's
 // state-free parts, FNX_PF_GDN_CHUNK) are scratch
@@ -309,6 +311,8 @@ void arena_slots(const ExpertCache& ec, int from, int to, void* st);
 void moe_down(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const float* gu, float* part, void* st);
 // T rows of [gate (ffs) | up (ffs)] -> silu(gate) * up as q8_1 rows of ffs (the shared expert)
 void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st);
+// the same values as f32 rows of ffs (a 16-bit shared expert's down)
+void swiglu_stacked_f32(const float* gu, float* h, int ffs, int T, void* st);
 // the weighted sum of the expert rows, read by the ring in place of x when part is not null
 struct RingMoe {
     const float* part = nullptr;
