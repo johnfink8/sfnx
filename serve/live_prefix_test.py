@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Regression: a prompt already live on one batch lane must not prefill again on another.
 
-Run against a dedicated two-slot server:
-  SFNX_API_KEY=... python3 serve/live_prefix_test.py http://127.0.0.1:8097 serve/sfnx-q8-test.log
-The independent-conversation phase guards the normal cold-read and own-lane reuse paths.
+Run against a dedicated two-slot server (serve/sfnx-live-prefix.json, port 8097):
+  python3 serve/live_prefix_test.py [BASE_URL] [ENGINE_LOG]
+SFNX_API_KEY (or STRATA_API_KEY) when the server has one. The independent-conversation phase guards the normal
+cold-read and own-lane reuse paths.
 """
 import concurrent.futures
 import json
@@ -13,12 +14,13 @@ import re
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8097"
 if not URL.endswith("/v1/chat/completions"):
     URL = URL.rstrip("/") + "/v1/chat/completions"
-LOG = sys.argv[2] if len(sys.argv) > 2 else "serve/sfnx-q8-test.log"
-KEY = os.environ.get("SFNX_API_KEY", "")
+LOG = Path(sys.argv[2] if len(sys.argv) > 2 else Path(__file__).with_name("sfnx-live-prefix.log"))
+KEY = os.environ.get('SFNX_API_KEY') or os.environ.get('STRATA_API_KEY', '')
 with open(LOG) as f:
     log_start = sum(1 for _ in f)
 WORDS = ("analytic cobalt vector mosaic kernel oracle copper packet meadow cipher lattice flux binary neuron willow quartz "
@@ -32,7 +34,7 @@ def text(tag, sentences=300):
 
 def post(prompt, max_tokens):
     body = json.dumps({
-        "model": "sfnx-flash-next-q8",
+        "model": "x",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,
