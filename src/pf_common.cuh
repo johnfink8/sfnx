@@ -53,6 +53,7 @@ template <typename T> T* palloc(size_t n) {
     }
     pf_card_bytes += n * sizeof(T);
     ckc(cudaMemset(p, 0, n * sizeof(T)), "cudaMemset");
+    ckc(cudaStreamSynchronize(0), "cudaMemset sync");   // as dalloc: the zeros land before any stream's work
     own_dev(p);
     return (T*) p;
 }

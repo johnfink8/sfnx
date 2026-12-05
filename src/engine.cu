@@ -497,6 +497,9 @@ void Engine::arena_fill(int c, cudaStream_t st) {
     }
     int* dlist = dalloc<int>(list.size());
     ck(cudaMemcpy(dlist, list.data(), list.size() * sizeof(int), cudaMemcpyHostToDevice), "arena: fill list");
+    // the list (and the tables above) came by cudaMemcpy from pageable memory, which may return before its DMA lands, on
+    // the legacy stream, which st (non-blocking) does not wait for
+    ck(cudaStreamSynchronize(0), "arena: fill list");
     cache_copy(ec, p, dlist, st);
     ck(cudaMemcpyAsync(ec.ep_gu, epg.data(), epg.size() * sizeof(char*), cudaMemcpyHostToDevice, st), "arena: tables");
     // no wait here: the cards fill at once, and the constructor syncs every card before the engine is used (the tables
@@ -589,6 +592,9 @@ void Engine::arena_set(int w) {
     } else {
         free_pages_.erase(std::remove_if(free_pages_.begin(), free_pages_.end(), [&](int pg) { return pg >= w; }), free_pages_.end());
     }
+    // the zeroed pages and arena_refill's tables went on the legacy stream (pageable copies may return before their DMA
+    // lands): done before the next window's kernels on the cards' non-blocking streams write K/V there or read them
+    for (CardBuf* b : cb_) { ck(cudaSetDevice(b->dev), "set"); ck(cudaDeviceSynchronize(), "arena: settled"); }
     std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
     const int old = arena_w_;
     arena_w_ = w;
