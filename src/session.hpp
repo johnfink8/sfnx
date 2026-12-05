@@ -2,6 +2,7 @@
 // with the draft layer's chain and n-gram lookup drafts, verified a window at a time.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -117,14 +118,18 @@ public:
     // another live lane's sequence into this one through a transient host copy. The target's previous conversation
     // goes to host memory first when the cache has room and the conversation is at least PARK_MIN tokens long (its
     // pages are freed either way); the donor stays live and untouched, and both share its read-only checkpoints.
-    void clone_from(const Session& donor);
-    // whether this conversation carries a checkpoint at or inside `tokens`, a state read() can continue a prompt
-    // from. A donor without one would be copied and then thrown away: read() finds nothing to continue from and
-    // re-reads the whole prompt, so the clone scan asks first.
-    bool has_checkpoint_within(size_t tokens) const {
+    // The copy is left at the donor's last checkpoint at or inside `upto` (the prompt's reusable part, at most its
+    // length - 1 as read() counts it), where read() continues it: a lane left past it would have read() park a second
+    // copy of a conversation still live on the donor's lane. No such checkpoint: an error (the clone scan asks first).
+    void clone_from(const Session& donor, size_t upto);
+    // the length of this conversation's last checkpoint at or inside `tokens` (0: none), where a clone of it lands
+    // and read() continues. A donor without one would be copied and then thrown away: read() finds nothing to
+    // continue from and re-reads the whole prompt, so the clone scan asks first.
+    size_t checkpoint_within(size_t tokens) const {
+        size_t best = 0;
         for (const State& s : live_.ckpts)
-            if (s->tokens.size() <= tokens) return true;
-        return false;
+            if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
+        return best;
     }
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked

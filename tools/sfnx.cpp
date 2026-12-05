@@ -889,19 +889,23 @@ struct Server {
         // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
         // in flight and the donor can resume decoding as soon as the transient host copy has finished.
         auto shared_prefix = [&](int lane) { return common_prefix(e.lane_history(lane), r.ids); };
-        size_t clone_n = shared_prefix(sl.lane), donor_tokens = 0;
+        // clone_n: what the lane would hold to continue from, the target's own shared prefix (at most) or a donor's
+        // checkpoint, where a clone lands
+        size_t clone_n = shared_prefix(sl.lane), donor_tokens = 0, donor_shared = 0;
         int donor = -1;
         for (int j = 0; j < (int) slots.size(); ++j) {
             const Slot& o = slots[(size_t) j];
-            if (!o.decoding || o.paused || o.lane < 0) continue;
-            const size_t k = shared_prefix(o.lane), h = e.lane_history(o.lane).size();
-            // the donor must carry a checkpoint inside the shared prefix: without one read() throws the cloned state
-            // away and re-reads the whole prompt, the copy paid for and the log still saying "cloned"
-            if (k >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && k > clone_n &&
-                o.sess && o.sess->has_checkpoint_within(k)) {
+            if (!o.decoding || o.paused || o.lane < 0 || !o.sess) continue;
+            // read() continues a prompt from at most its length - 1 tokens, so that caps the reusable prefix
+            const size_t k = std::min(shared_prefix(o.lane), r.ids.size() - 1), h = e.lane_history(o.lane).size();
+            // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
+            // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
+            const size_t c = o.sess->checkpoint_within(k);
+            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
                 donor = j;
-                clone_n = k;
+                clone_n = c;
                 donor_tokens = h;
+                donor_shared = k;
             }
         }
         double clone_ms = 0;
@@ -911,16 +915,16 @@ struct Server {
             if (donor >= 0) {
                 const auto t_clone = std::chrono::steady_clock::now();
                 try {
-                    s.clone_from(*slots[(size_t) donor].sess);
+                    s.clone_from(*slots[(size_t) donor].sess, clone_n);
                     clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
-                    std::fprintf(stderr, "sfnx: slot %d cloned %zu tokens from slot %d for a %zu-token shared prefix in %.0f ms\n",
-                                 i, donor_tokens, donor, clone_n, clone_ms);
+                    std::fprintf(stderr, "sfnx: slot %d cloned %zu tokens from slot %d for a %zu-token shared prefix, kept to its checkpoint at %zu, in %.0f ms\n",
+                                 i, donor_tokens, donor, donor_shared, clone_n, clone_ms);
                 } catch (const fnx::Refused&) {
                     // The pages reserved for this request cannot hold the donor's whole history at once, and this
-                    // path has no eviction callback. ensure_pages takes all the pages or none and clone_from's own
-                    // catch restores the lane, so the target is as it was: fall through to the normal read, which
-                    // grows pages incrementally and adapts to pressure. The host copy was still paid: clone_ms
-                    // stays accounted below.
+                    // path has no eviction callback. ensure_pages takes all the pages or none, so the target lane is
+                    // left empty (clone_from parked or dropped its old conversation first) with no pages half
+                    // taken: fall through to the normal read, which grows pages incrementally and adapts to
+                    // pressure. The host copy was still paid: clone_ms stays accounted below.
                     clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
                     std::fprintf(stderr, "sfnx: slot %d: the donor's %zu tokens do not fit the %d free pages; reading normally\n",
                                  i, donor_tokens, e.free_pages());
