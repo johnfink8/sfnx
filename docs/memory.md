@@ -6,7 +6,7 @@ solved by letting weights and K/V trade places, one expert slot at a time.
 
 ## The arena
 
-The arena is on unless something turns it off: `serve/sfnx.json` sets nothing for it, and `serve/sfnx-q8.json` sets
+The arena is on unless something turns it off: `serve/sfnx-fnx.json` (Flash-Next's) sets nothing for it, and `serve/sfnx-q8.json` sets
 `FNX_ARENA=0`. Rather than park or pause conversations when they outgrow the pool, the pool borrows expert memory.
 
 - The 43 layers whose experts share the largest size keep their VRAM slots — 22,016 a card, 22.0 / 22.0 / 18.9 GiB — in
@@ -90,7 +90,7 @@ at random, so the reads go around it. The bytes are the same: the rows gathered 
 the logits are RAM mode's byte for byte.
 
 **What it frees.** With experts in RAM every expert has a pinned host copy (`FNX_EXPERT_RAM_GIB` or not), so the table
-comes on top of them. Measured, the engine process at idle after load (`serve/sfnx.json` and `serve/sfnx-q8.json` as
+comes on top of them. Measured, the engine process at idle after load (`serve/sfnx-fnx.json` and `serve/sfnx-q8.json` as
 they are, plus `FNX_NGRAM=disk`):
 
 | | Locked | Resident | Of it pinned (the expert copies, the prompt path's buffers) |
@@ -128,7 +128,7 @@ before finds 40–50% of its new rows in the cache. So the reads are hidden, not
 | Decode: edit1 / code1 greedy, prose2 sampled (`lab.sh decode`) | 378.8 / 203.5 / 139.4 tok/s | 373.8 / 200.4 / 138.2 (−1.3 / −1.5 / −0.9%) |
 | Batched, 6 lanes with drafts (`lab.sh batch`) | 284.0 tok/s | 285.1 |
 
-| Served (`serve/sfnx.json`, `serve/sfnx-q8.json`) | main | RAM | `FNX_NGRAM=disk` |
+| Served (`serve/sfnx-fnx.json`, `serve/sfnx-q8.json`) | main | RAM | `FNX_NGRAM=disk` |
 | --- | --- | --- | --- |
 | Q4_K_XL: a cold 32,045-token prompt (`serve/prompt_read.py 1 30000`) | | 3,640 tok/s | 3,289 (−10%) |
 | Q8_0: the same prompt | 1,556 tok/s | 1,562 | 1,364 (−12%) |

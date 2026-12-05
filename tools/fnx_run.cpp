@@ -40,8 +40,8 @@
 #include "ref_tokens.hpp"
 #include "../src/env.hpp"
 
-// the draft layer's runtime: Flash-Next's files, or the 27B's own layer in its GGUF (Mtp's "nextn")
-#if FNX_27B
+// the draft layer's runtime: Flash-Next's files, or the 27B's and the 35B's own layer in their GGUF (Mtp's "nextn")
+#if FNX_27B || FNX_35B
 #define MTP_RT "nextn"
 #else
 #define MTP_RT FNX_DIR "/data/mtp-rt"
@@ -323,6 +323,30 @@ constexpr Bar BARS[] = {
     {"picture", 99.50, 8.91e-4, 1.25},
     {"long64", 99.50, 2.08e-4, 1.0},
 };
+#elif FNX_35B
+// the 35B's (make FNX_MODEL=35b), one set a quant (docs/verification.md, "The 35B"), measured as the 27B's against
+// llama.cpp a274a3948, each teacher-forced on its CUDA run's tokens: its CPU backend (llama_cpu_*), its cuBLAS-only
+// CUDA (ref/llama_cublas_only_qwen4.patch, llama_cublas_*) and long64's q8_0 K/V. Each prompt's bar is the widest of
+// them, top-1 and KL alike: this model's backends part far more than Flash-Next's (code1 16x its KL at UD-Q4_K_XL).
+// UD-Q4_K_XL: CPU code1 96.00% / 9.23e-3, edit1 100% / 9.91e-6, the picture 88.50% / 5.57e-2; cuBLAS code1 98.33% /
+// 7.85e-3, edit1 100% / 1.77e-5, the picture 88.50% / 5.05e-2, long64 98.00% / 7.96e-3; q8_0 K/V long64 98.50% / 6.06e-3
+// Q8_0: CPU code1 96.67% / 9.93e-3, edit1 100% / 9.92e-6, the picture 94.00% / 5.61e-2; cuBLAS code1 96.00% / 1.33e-2, edit1
+// 100% / 1.18e-5, the picture 94.50% / 7.72e-2, long64 97.00% / 6.90e-3; q8_0 K/V long64 97.00% / 6.96e-3
+// UD-Q6_K_XL: CPU code1 96.67% /
+// 9.96e-3, edit1 100% / 6.58e-6, the picture 97.50% / 1.00e-2; cuBLAS code1 96.67% / 1.30e-2, edit1 100% / 2.40e-5, the
+// picture 98.50% / 1.41e-2, long64 98.00% / 7.66e-3; q8_0 K/V long64 97.50% / 8.18e-3
+struct QuantBars {
+    const char* quant;   // the GGUF's name ends "-<quant>" (before the shard suffix)
+    Bar bars[4];
+};
+constexpr QuantBars QUANT_BARS[] = {
+    {"UD-Q4_K_XL", {{"code1", 96.00, 9.23e-3, 1.25}, {"edit1", 100.00, 1.77e-5, 1.25}, {"picture", 88.50, 5.57e-2, 1.25},
+                    {"long64", 98.00, 7.96e-3, 1.0}}},
+    {"Q8_0", {{"code1", 96.00, 1.33e-2, 1.25}, {"edit1", 100.00, 1.18e-5, 1.25}, {"picture", 94.00, 7.72e-2, 1.25},
+              {"long64", 97.00, 6.96e-3, 1.0}}},
+    {"UD-Q6_K_XL", {{"code1", 96.67, 1.30e-2, 1.25}, {"edit1", 100.00, 2.40e-5, 1.25}, {"picture", 97.50, 1.41e-2, 1.25},
+                    {"long64", 97.50, 8.18e-3, 1.0}}},
+};
 #else
 constexpr Bar BARS[] = {
     {"code1", 98.33, 4.85e-4, 1.25},
@@ -331,9 +355,28 @@ constexpr Bar BARS[] = {
     {"long64", 97.50, 4.98e-3, 1.0},
 };
 #endif
+// the bars a model's exact run is held to: none (n 0) for a model without documented ones
+struct BarSet {
+    const Bar* b = nullptr;
+    size_t n = 0;
+    const Bar* begin() const { return b; }
+    const Bar* end() const { return b + n; }
+};
+static BarSet bars_for(const std::string& stem) {
+#if FNX_35B
+    for (const QuantBars& q : QUANT_BARS) {
+        const std::string tail = std::string("-") + q.quant;
+        if (stem.size() > tail.size() && stem.compare(stem.size() - tail.size(), tail.size(), tail) == 0) return {q.bars, 4};
+    }
+    return {};
+#else
+    (void) stem;
+    return {BARS, sizeof BARS / sizeof BARS[0]};
+#endif
+}
 // empty when c is within prompt's bar, else what is outside it
-static std::string breach(const std::string& prompt, const LgrCmp& c) {
-    for (const Bar& b : BARS) {
+static std::string breach(const BarSet& bars, const std::string& prompt, const LgrCmp& c) {
+    for (const Bar& b : bars) {
         if (prompt != b.prompt) continue;
         std::string why;
         char buf[160];
@@ -756,12 +799,13 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
     // only). code1 and edit1 also run in windows of 1, 2, 3, 11 and 16 rows, which must give the 5-row windows' logits
     // byte for byte: decode verifies windows of 1..MAXT rows, so a kernel whose sums depend on the row count (or one
     // that takes another path for small windows, as FNX_HC1) would move served output while every 5-row check passed.
-#if FNX_27B   // the 27B's references are its own, named by the model (Flash-Next's Q4 and Q8 files are not its)
+#if FNX_27B || FNX_35B   // the 27B's and the 35B's references are their own, named by the model (Flash-Next's Q4 and Q8 files are not theirs)
     const bool q4 = false, q8 = false;
     const std::string pic_stem = "ref/img/sphinx_" + stem;
 #else
     const bool q4 = stem.find("UD-Q4_K_XL") != std::string::npos, q8 = stem.find("Q8_0") != std::string::npos;
 #endif
+    const BarSet bars = bars_for(stem);
     const std::string name = argc > 3 ? argv[3] : "try", dir = lab_dir();
     const bool base_run = name == "base";
     // a base is written only from a run within the bar: its files go to MODEL-base-new*.lgr first and replace the
@@ -811,7 +855,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
     };
     for (const char* p : {"long64", "code1", "edit1", "picture"}) {
         const bool pic = std::string(p) == "picture", long64 = std::string(p) == "long64";
-#if !FNX_27B   // the 27B has its own picture reference
+#if !FNX_27B && !FNX_35B   // the 27B and the 35B have their own picture reference
         if (pic && !q4) {
             std::printf("exact %s picture: not run (llama.cpp's picture reference is Q4's only)\n", name.c_str());
             continue;
@@ -822,7 +866,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
                         name.c_str());
             continue;
         }
-#if FNX_27B
+#if FNX_27B || FNX_35B
         const std::string prompt = pic ? pic_stem + ".bin" : std::string("ref/") + p + ".bin",
 #else
         const std::string prompt = pic ? "ref/img/sphinx.bin" : std::string("ref/") + p + ".bin",
@@ -846,7 +890,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         }
         std::string llama_s = long64 && std::getenv("FNX_EXACT_REF") ? std::getenv("FNX_EXACT_REF")
                               : scale                                ? "ref/lgr/" + yarn_tag + "_" + p + ".lgr"
-#if FNX_27B
+#if FNX_27B || FNX_35B
                               : pic                                  ? pic_stem + ".lgr"
 #else
                               : pic                                  ? "ref/img/sphinx.lgr"
@@ -860,7 +904,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
                 std::fprintf(stderr, "exact: no llama.cpp reference %s for %s; make it with\n  %sref/img_logref %s MMPROJ.gguf "
                              "ref/img/sphinx.png 'What does this picture show? Answer in two sentences.' 200 %s\n",
                              llama_s.c_str(), stem.c_str(), scaled_env.c_str(), argv[1],
-#if FNX_27B
+#if FNX_27B || FNX_35B
                              scale ? llama_s.substr(0, llama_s.size() - 4).c_str() : pic_stem.c_str());
 #else
                              scale ? llama_s.substr(0, llama_s.size() - 4).c_str() : "ref/img/sphinx");
@@ -877,7 +921,7 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         // the logits of the prompt and the reference's steps in windows of T rows, on a fresh engine
         auto logits = [&](int T, const std::string& out) {
             fnx::Engine e(m, env_ctx(n_prompt + 1024), 1);
-#if FNX_27B
+#if FNX_27B || FNX_35B
             if (pic) setenv("FNX_IMAGES", (pic_stem + ".sve").c_str(), 1);
 #else
             if (pic) setenv("FNX_IMAGES", "ref/img/sphinx.sve", 1);
@@ -899,7 +943,9 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
         const LgrCmp vs_llama = lgr_compare(ref, mine);
         std::printf("  vs llama.cpp %s: %s\n", q8 ? "CPU" : "CUDA", vs_llama.str().c_str());
         if (!std::isfinite(vs_llama.kl_mean)) fail("KL is not a number: one side's logits are broken");
-#if !FNX_27B
+#if FNX_35B   // its bars are per quant: one without its own is not judged by another's
+        else if (!bars.n) fail("no documented bar for " + stem + " (the 35B's are per quant, QUANT_BARS): the numbers above are not judged");
+#elif !FNX_27B
         else if (!q4 && !q8) fail("no documented bar for " + stem + ": the numbers above are not judged");
 #endif
         else if (scale) {
@@ -907,10 +953,10 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
             // differently under it, so the bar is not held here: only a port that is plainly broken fails, at 10x the
             // bar's KL or 5 points of top-1 under it. The byte-for-byte base comparison below still judges
             std::printf("  scaled: measured against a scaled llama.cpp, not held to the bar\n");
-            for (const Bar& b : BARS)
+            for (const Bar& b : bars)
                 if (p == std::string(b.prompt) && (vs_llama.kl_mean > 10 * b.kl_mean || vs_llama.top1_pct() < b.top1_pct - 5))
                     fail("far outside the bar for a scaled build (10x its KL or 5 points of top-1): a broken port, not YaRN's shift");
-        } else if (const std::string why = breach(p, vs_llama); !why.empty()) fail("outside the exactness bar: " + why);
+        } else if (const std::string why = breach(bars, p, vs_llama); !why.empty()) fail("outside the exactness bar: " + why);
         verdicts += std::string("llama.cpp ") + p + " " + vs_llama.str() + "\n";
         if (std::string(p) == "code1" || std::string(p) == "edit1")
             for (int T : {1, 2, 3, 11, 16}) {

@@ -41,6 +41,9 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
         case T_Q5_K: mma_launch<GGML_TYPE_Q5_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q5_1: mma_launch<GGML_TYPE_Q5_1>(w, jobs, njobs, njobs_cap, x, out, s); break;
         case T_Q8_0: mma_launch<GGML_TYPE_Q8_0>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q6_K: mma_launch<GGML_TYPE_Q6_K>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q5_KS: mma_launch<T_Q5_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
+        case T_Q6_KS: mma_launch<T_Q6_KS>(w, jobs, njobs, njobs_cap, x, out, s); break;
         default: throw std::runtime_error("moe_mma: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch("moe_mma");

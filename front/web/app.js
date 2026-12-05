@@ -94,7 +94,7 @@ function headers(json = false) {
 $("api-key").value = store.get("apikey", "");
 $("api-key").onchange = () => { store.set("apikey", $("api-key").value.trim()); toast("success", "API key saved", "Kept in this browser only."); };
 
-let health = {model: "qwen3.8-flash-next", images: false, max_context: 0};
+let health = {model: "sfnx", images: false, max_context: 0};
 async function loadHealth() {
   try {
     health = await (await fetch("health")).json();

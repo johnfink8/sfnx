@@ -47,10 +47,12 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
+// y[t][r] = W[r] . x[t], W bf16 [rows][n], x f32 [T][n] (n a multiple of 8), y [T][rows]
+void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st);
 
 // the hyper-connection read (build_hc_mix) with the previous half's write folded in when bo_prev is not null:
 // R' = R + bo_prev * 2 sigmoid(inj_prev / HC); R <- R'; mixed = mean_c xn_c * sigmoid(up . silu(down . xn / HC));
-// inject = w_inj . xn (when w_inj); mixed also as q8_1 rows into q8 when not null. scratch: hc_scratch_floats(MAXT)
+// inject = w_inj . xn (when w_inj), or w_down rows LR .. LR + HC - 1 . xn (inj_q8: w_down holds them); mixed also as q8_1 rows into q8 when not null. scratch: hc_scratch_floats(MAXT)
 // floats, zeroed once (its last float is the read's grid barrier counter). One launch of a block per SM (up to
 // hc_blocks()) that needs every one of them resident: nothing else may run beside it. err: bit 4 set when its barrier
 // timed out.
@@ -62,7 +64,7 @@ int hc_blocks();    // the read's blocks of work; a card with fewer SMs runs the
 int hc_prepare(float* scratch, int cap = 0);
 int hc1_rows();   // FNX_HC1: windows of up to this many rows take the read's one-barrier form (read once; throws if bad)
 void hc_read(float* R, const float* bo_prev, const float* inj_prev, const float* w_norm, const Q8S& w_down,
-             const Q8S& w_up, const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
+             const Q8S& w_up, const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err,
              int T, void* st, void* q8 = nullptr);
 // sets the barrier counter in an hc scratch so that it wraps after barriers_left more barriers (2 per read): a test
 // of the wrap (FNX_HC_BAR_WRAP)
@@ -141,7 +143,9 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
 #else
-constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = 13;   // slots: 12 attention layers + the draft layer
+// slots: the attention layers (every fourth, is_attn) + the draft layer: Flash-Next's 13, the 35B's 11
+constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;
+static_assert(NL % 4 == 0, "every fourth layer is attention: NL / 4 of them");
 #endif
 static_assert(KVP_BLOCKS % NCARD == 0, "a page holds whole rounds of the cards");
 constexpr float RING_MAX = 65504.0f;   // fp16's largest finite value: past it a sum between cards is out of range
@@ -226,7 +230,7 @@ int attn_rows();   // the most rows one attn call takes
 // attention over this card's positions (the K/V cache split by position: block j on card j % NCARD, local index
 // (j / NCARD) * 4 + p % 4), every head (qg: [T][NQH][q | gate]); cells/n_cells: QSA's selection as this card's local
 // indices (n_cells[t] = -1: every owned position up to the row's). The cards' partials are merged on the ring: out
-// gets this card's NQH / NCARD heads (heads card * NQH / NCARD ..), gated
+// gets this card's query heads (CardW::q0, nq: card_split.hpp's qhead_lo / qhead_hi), gated, [T][nq][HD]
 void attn(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, float* out, const AttRing& ar, const unsigned* tag, int call,
           const int* pos0, int T, float* scratch, void* st, const int* cells = nullptr, const int* n_cells = nullptr);
 // attn in two parts, for a window of several sequences: attn_part_lanes the partials of its T rows, each at its lane's
@@ -237,9 +241,9 @@ void attn_finish(const float* qg, float* out, const AttRing& ar, const unsigned*
 // the indexer's projection alone (qsa with wq set does it first)
 void qsa_proj(const uint16_t* wq, const uint16_t* wk, const float* x, float* y, int T, void* st);
 // the same over a prompt chunk of C rows at positions *pos0 + t, in two parts around an exchange the caller makes:
-// attn_prompt leaves every head's partial in part, in blocks per owner card ([NCARD][C][NQH / NCARD heads][HD + 2]: block k for card
-// k); attn_prompt_merge merges this card's block with the others' (recv: [NCARD - 1][C][NQH / NCARD][HD + 2], from card + 1,
-// card + 2, ...) and gates them into out ([C][NQH / NCARD][HD])
+// attn_prompt leaves every head's partial in part, in blocks per owner card ([NCARD][C][ATT_OWN heads][HD + 2]: block k for card
+// k, its first nq(k) heads used); attn_prompt_merge merges this card's block with the others' (recv: [NCARD - 1][C][ATT_OWN][HD + 2],
+// from card + 1, card + 2, ...) and gates them into out ([C][nq][HD]). ATT_OWN: the most query heads a card owns
 size_t attn_prompt_block_floats(int C);   // one block of part (one slot of recv)
 void attn_prompt(const float* qg, const uint16_t* kc, const uint16_t* vc, const KvPages& g, const int* pos0, const int* cells, const int* n_cells,
                  int card, int C, int r0, int T, float* part, void* st);   // rows r0 .. r0 + T - 1 of the C
@@ -357,6 +361,8 @@ void hc_write(float* R, const float* bo, const float* inj, int T, void* st);
 
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w for rows of n
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st);
+// each of T rows' HC streams (N wide) normalized on its own, stream c by w's row c ([HC][N])
+void rms_norm_streams(const float* x, const float* w, float* y, int T, float eps, void* st);
 // the draft layer's input: R[t][c] = h[t][c] + e[t] for each of the HC streams (h rows of D, e rows of N)
 void add_streams(const float* h, const float* e, float* R, int T, void* st);
 

@@ -4,7 +4,9 @@
 #   FNX  the checkout       M   the models' directory (models, a link)        G   the Q4 model's first shard (UD-Q4_K_XL)
 #   Q8   the Q8_0 model's first shard                        P   tools/trace (the cupti tracer and its readers)
 #   PY   a python with numpy for ref/*.py: .venv's, or in a worktree (no venv of its own) the main checkout's
-# G, Q8 and PY can be set by the caller. Functions:
+# G, Q8 and PY can be set by the caller. The scripts that source it are Flash-Next's: its references (ref/lgr's files
+# not named by model), its routing profile, bars and draft files. On another build they would measure that model
+# against Flash-Next's, so a checkout built for any other model is refused here (make FNX_MODEL=fnx). Functions:
 #   unit ENVS... -- COMMAND...   one GPU program as a transient unit: memlock unlimited (the engine pins host memory),
 #                                this user, in fnx/; its exit status is the program's. UNIT_TIMEOUT (seconds, default
 #                                2400: the longest run here, a 62k prompt read and its decode on Q8_0, takes ~15
@@ -22,6 +24,9 @@
 FNX=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 cd "$FNX" || exit 1
 M=$FNX/models
+. "$FNX/tools/model_path.sh"
+_l_model=$(build_model "$FNX") || exit 1
+[ "$_l_model" = fnx ] || { echo "labenv: $(basename "$0") is Flash-Next's (its references, profile and bars); $FNX is built for $_l_model: make FNX_MODEL=fnx"; exit 1; }
 G=${G:-$M/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
 Q8=${Q8:-$M/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}
 # shellcheck disable=SC2034   # used by the scripts that source this

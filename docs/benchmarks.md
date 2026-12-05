@@ -261,6 +261,91 @@ batch_test's 64-token lanes barely overlap. Its own published numbers, which thi
 cards 69–73 tok/s without drafts; 222–225 at six lanes with NVFP4 and DFlash2. 1Cat cannot split the 27B's 4 KV heads
 over three cards.
 
+## Qwen4-35B-A3B
+
+UD-Q4_K_XL (`make FNX_MODEL=35b`, [docs/config.md](config.md#model)), every expert in VRAM, int8 K/V, on the same
+box, 2026-12-04. The lab holds it, so these are `tools/lab.sh` runs as for Flash-Next (started with
+`-E FNX_ARENA=0 -E FNX_EXPERT_RAM_GIB=off`).
+
+**One request** (`tools/lab.sh decode`: edit1 and code1 greedy, prose2 at prod's sampling; `--spec 6 --lookup 15`).
+The range is the spread across runs that day. Flash-Next on main (9808733), measured the same day the same way, beside it:
+
+| Workload | 35B, three cards | 35B, two cards | Flash-Next, three cards |
+| --- | --- | --- | --- |
+| Code edit (`ref/edit1`), greedy | 540–557 | 540 | 378.8 |
+| New code (`ref/code1`), greedy | 240–264 | 252 | 203.8 |
+| Prose reasoning (`ref/prose2`), prod's sampling | 195–200 | 193 | 139.1 |
+
+**Draft depth** (code1, lookup off, `FNX_DRAFT_ADAPT=0` so every round drafts K):
+
+| K | tok/s | Tokens a round | ms a round |
+| --- | --- | --- | --- |
+| 1 | 234.0 | 1.86 | 7.95 |
+| 2 | 246.7 | 2.30 | 9.31 |
+| 3 | 224.0 | 2.40 | 10.71 |
+| 4 | 201.6 | 2.43 | 12.04 |
+| 5 | 180.0 | 2.43 | 13.48 |
+
+The adaptive depth (up to 6, the config's) gives 239.8 on the same run. A round costs ~6.6 ms plus ~1.4 ms a drafted token;
+the draft layer's acceptance falls fast with depth (86%, 50%, 27% and 8% at depths 1-4 on code1). llama.cpp's own draft
+of this model decays the same way: at depth 4 its mean accepted run is 2.59 tokens against sFNX's 2.43; at depth 1 it
+accepts 93.4% against sFNX's 86.3%. A head over the whole vocabulary instead of the 40,525-token draft vocabulary
+accepted 89.4% at depth 1 and decoded slower.
+
+**Where a code1 verify round goes** (card 2, ~8.7 ms of kernels): the sums between the cards 1.33 ms (80 a round),
+the hyper-connection mixes 1.6 ms (77 launches of ~20 µs), the router 0.66 ms, the dense products 0.95 ms, the
+experts ~1.3 ms, the output head 0.29 ms. Small kernels' latency, not bandwidth, sets the round.
+
+**Several conversations at once** (`tools/lab.sh batch`, six lanes): 464 tok/s combined with one row a lane, 408 with
+lookup and draft-layer drafts.
+
+**Through the front end** (`serve/sfnx.json` as shipped, one request): new code, greedy, thinking off, 1,024
+tokens: 244–255 tok/s, the request's whole time. Cold 21k-token prompts (`serve/prompt_read.py 3 20000`): first
+token after 3.7–3.9 s, 5,538–5,722 tok/s.
+
+**Q8_0** (the same runs on Unsloth's Q8_0 GGUF, three cards, every expert in VRAM: 13 GB of weights a card, ~13–15 GB
+of VRAM left at 262k context with the arena). GPUs 90–94% busy.
+
+| Workload | Q8_0 | UD-Q4_K_XL |
+| --- | --- | --- |
+| Code edit (`ref/edit1`), greedy | 493.7 tok/s, 10.3 tokens and 20.8 ms a round | 540–557 |
+| New code (`ref/code1`), greedy | 242.1, 2.5 tokens and 10.5 ms a round | 240–264 |
+| Prose reasoning (`ref/prose2`), prod's sampling | 187.4, 1.8 tokens and 9.4 ms a round | 195–200 |
+| Six lanes with drafts (`tools/lab.sh batch`) | 387.1 combined | 408 |
+| Prompt: 8,192 / 32,768 / 62,794 tokens | 5,994 / 5,941 / 5,695 | 6,400 / 6,336 / 6,064 |
+| Through the front end: new code, greedy, 1,024 tokens | 236–240 | 244–255 |
+
+On prod since 2026-12-04 (release e7cf2b8, `serve/sfnx.json`, `serve/solo_decode.sh`, three runs each, prose five):
+code edit 491–497 tok/s, new code 239–242, prose at prod's sampling 184–191, the first token after 0.25–0.40 s.
+
+**UD-Q6_K_XL** (the same runs, three cards, every expert in VRAM; its experts Q6_K throughout, the rest Q8_0; 16–18 GB
+of VRAM left a card at 262k context with the arena). GPUs 88–93% busy.
+
+| Workload | UD-Q6_K_XL |
+| --- | --- |
+| Code edit (`ref/edit1`), greedy | 534.5 tok/s, 10.3 tokens and 19.2 ms a round |
+| New code (`ref/code1`), greedy | 249.8, 2.6 tokens and 10.3 ms a round |
+| Prose reasoning (`ref/prose2`), prod's sampling | 190.6, 1.8 tokens and 9.5 ms a round |
+| Six lanes with drafts (`tools/lab.sh batch`) | 403.4 combined |
+| Prompt: 8,192 / 32,768 / 62,794 tokens | 6,074 / 5,922 / 5,684 |
+| The same prompts with `FNX_PF_MOE_Q8=1` (8,192 / 32,768) | 2,351 / 2,326 |
+| Through the front end: new code, greedy, 1,024 tokens | 245 |
+
+**llama.cpp** (a274a3948, `llama-bench -ngl 99`, its default layer split over the three cards, no drafts): 75.9 tok/s
+decode (tg128), 2,021 tok/s at pp512.
+
+**Prompts** (`tools/lab.sh read`: the first 8,192 and 32,768 tokens of `ref/long64`, then `ref/long64` whole):
+
+| Prompt | Three cards | Two cards |
+| --- | --- | --- |
+| 8,192 tokens | 6,400 tok/s | 5,483 |
+| 32,768 | 6,336 | 5,396 |
+| 62,794 | 6,064 | 5,185 |
+
+On two cards (`FNX_NCARD=2`) decode is the three cards' within noise: the round is latency-bound and
+two cards still hold the whole model. `FNX_RING_F32=1`, which the two-card build needs to hold the edit's exactness
+bar ([docs/verification.md](verification.md#the-35b)), takes code1 to 189 tok/s.
+
 ## The reference implementation on the same cards
 
 Upstream llama.cpp (a37cc46, same model, all layers on the three cards, `llama-bench`): 46.9 tok/s decode and 439 tok/s

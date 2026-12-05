@@ -1,0 +1,13 @@
+{
+ "model": "gpt2",
+ "pre": "qwen4",
+ "vocab_size": 248320,
+ "n_merges": 247587,
+ "special_ids": {
+  "tokenizer.ggml.eos_token_id": 248046,
+  "tokenizer.ggml.padding_token_id": 248044
+ },
+ "add_bos_token": false,
+ "pre_pattern": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+ "pre_pattern_source": "llama.cpp a274a3948 src/llama-vocab.cpp (\"qwen4\": LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges)"
+}

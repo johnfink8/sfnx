@@ -60,7 +60,7 @@ sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
 from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
-                            tool_choice_of, unmark_think_literals)
+                            template_profile, tool_choice_of, unmark_think_literals)
 
 
 from front.bounded_text import BoundedText  # noqa: E402
@@ -131,11 +131,9 @@ VISION_START = "<|vision_start|>"
 REPEAT_STOP_TOKENS = 256
 ANSWER_ROOM_MIN_CAP = 1024    # 0.1.45: from this max_tokens on, thinking without a budget is closed early enough to leave room to answer
 ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
-# #123: what closes the thinking when it reaches reasoning_budget_tokens (the model's own end-of-thinking tag after it)
+# #123: the thinking that reaches reasoning_budget_tokens is closed with the template's TemplateProfile.wrap_up.
 # #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
-# and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
-REASONING_CLOSE = "\n</think>\n\n"
-REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
+# and no call, is continued once with the thinking closed (TemplateProfile.close)
 # A stop token written inside an open code span or fence is the model quoting the marker (`<|im_end|>`), not ending
 # its turn: it is replaced by the marker's text and the reply goes on, at most this many times per reply.
 # STRATA_LITERAL_STOP=0 turns it off.
@@ -2354,10 +2352,11 @@ class StopMatcher:
 
 
 class Service:
-    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "sfnx",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.profile = template_profile(template)     # the levels and thinking closes this template takes
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
 
@@ -2784,8 +2783,9 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.template.render(marked, tools=marked_tools, **kwargs)
+        marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
+                                                            self.profile.tool_response_wrap)
+        prompt = self.template.render(marked, tools=marked_tools, **self.profile.kwargs(kwargs))
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -3033,7 +3033,7 @@ class Service:
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
         parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True,
-                              declared_only=declared_only)
+                              declared_only=declared_only, quoted_think_end=self.profile.quoted_think_end)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -3274,7 +3274,7 @@ class Service:
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE, parse_special=True)
+                            extra = self.tok.encode(self.profile.close, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[sfnx] the reply ended inside its thinking with no answer: closing the "
                                       "thinking once and continuing (reasoning_close_retry)", flush=True)
@@ -3295,12 +3295,12 @@ class Service:
                         # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
                         # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
-                        # thinking ended, after the blank line the template puts before a call.
+                        # thinking ended, after the newlines the template puts before a call (call_gap).
                         if wrap:
                             budget = st["thinking_budget"] = None
-                            text = REASONING_WRAP_UP + (force or "")
+                            text = self.profile.wrap_up + (force or "")
                         else:
-                            text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                            text = "\n" * (self.profile.call_gap - (len(tail) - len(tail.rstrip("\n")))) + force
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
@@ -4787,8 +4787,8 @@ def clean_shared_defaults(d) -> dict:
         if number and not math.isfinite(value):
             raise ValueError(f"{key}: a finite number, not {value!r}")
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high"):
-                raise ValueError("reasoning_effort: none, low, medium or high")
+            if value not in ("none", "low", "medium", "high", "xhigh"):
+                raise ValueError("reasoning_effort: none, low, medium, high or xhigh")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -4905,7 +4905,8 @@ def check_config(path) -> None:
             raise SystemExit(f"[sfnx] {path}: rope scale {s!r}: want 1 (off) or a number above 1")
     cwd = cfg["cwd"]
     tok = Path(cfg.get("tokenizer") or "")
-    files = {f"tokenizer's {n}": tok / n for n in ("vocab.json", "merges.txt", "token_type.json")}
+    files = {f"tokenizer's {n}": tok / n for n in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json",
+                                                    "chat_template.jinja")}
     files["exe"] = Path(cwd) / cfg["exe"]
     vision = cfg.get("vision") or {}
     files.update({f"vision.{k}": Path(cwd) / vision[k] for k in ("exe", "cpu_exe", "mmproj", "model") if isinstance(vision.get(k), str)})
@@ -4915,10 +4916,15 @@ def check_config(path) -> None:
         if arg(flag) is not None:
             files[flag] = Path(cwd) / arg(flag)
     missing = [f"{what} {p}" for what, p in files.items() if not p.is_file()]
-    if arg("--mtp") is not None and not (Path(cwd) / arg("--mtp")).is_dir():
+    # "nextn": the draft layer the GGUF carries (the 27B's, the 35B's), not a directory
+    if arg("--mtp") not in (None, "nextn") and not (Path(cwd) / arg("--mtp")).is_dir():
         missing.append(f"--mtp {Path(cwd) / arg('--mtp')}")
     if missing:
         raise SystemExit(f"[sfnx] {path}: missing {'; '.join(missing)}")
+    try:
+        template_profile(ChatTemplate(tok / "chat_template.jinja"))
+    except ValueError as e:
+        raise SystemExit(f"[sfnx] {path}: {tok / 'chat_template.jinja'}: {e}") from None
 
 
 # #1819: llama.cpp clients call the repetition penalty and its window repeat_penalty / repeat_last_n; they are the
@@ -5043,6 +5049,9 @@ MODEL_CARD_SAMPLING = {
     # Qwen3.8-Flash-Next (and Gyro, the same base model)
     "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
                  "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Qwen4-35B-A3B (huggingface.co/Qwen/Qwen4-35B-A3B; its generation_config.json has the thinking set)
+    "qwen4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+              "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
 }
 
 
@@ -5052,9 +5061,41 @@ def model_card_sampling(arch, thinking) -> dict:
     return dict(sets["thinking" if thinking else "instruct"]) if sets else {}
 
 
+def check_pack_ids(ids: dict[str, int]) -> None:
+    """ValueError unless the pack numbers its turn tokens as the engine and this server hold them: EOS_IDS (the
+    engine's EOS) and StrataEngine.TURN_ID (its default --turn-token)."""
+    eos = {ids.get("<|endoftext|>"), ids.get(IM_END)}
+    if eos != EOS_IDS or ids.get(IM_START) != StrataEngine.TURN_ID:
+        raise ValueError(f"its <|endoftext|>, <|im_end|> and <|im_start|> are ids {ids.get('<|endoftext|>')}, "
+                         f"{ids.get(IM_END)} and {ids.get(IM_START)}; the engine and this server stop on "
+                         f"{sorted(EOS_IDS)} and open turns at {StrataEngine.TURN_ID}")
+
+
+def load_tokenizer(tpath: Path):
+    """The pack's tokenizer (tools/tokenizer_pack.py writes the pack); ValueError naming what is wrong with it."""
+    import strata_tokenizer as ST
+    vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
+    tokens = [None] * len(vocab)
+    for t, i in vocab.items():
+        tokens[i] = t
+    merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
+    types = json.loads((tpath / "token_type.json").read_text())
+    # the pack's pre-tokenizer: Flash-Next's qwen35, the 35B's qwen4
+    summary = tpath / "tokenizer.json"
+    if not summary.is_file():
+        raise ValueError(f"the tokenizer's {summary} is missing: it names the pre-tokenizer (tools/tokenizer_pack.py "
+                         "writes it)")
+    try:
+        tok = ST.Tokenizer(tokens, merges, types, pre=json.loads(summary.read_text(encoding="utf-8"))["pre"])
+        check_pack_ids(tok.ids)
+    except (KeyError, ValueError) as e:
+        raise ValueError(f"the tokenizer's {summary}: {e}") from None
+    return tok
+
+
 def default_model_name(cfg: dict) -> str:
     """The config's "model_name", else the model's own."""
-    return cfg.get("model_name") or "qwen3.8-flash-next"
+    return cfg.get("model_name") or "sfnx"
 
 
 def main(argv=None) -> int:
@@ -5153,14 +5194,19 @@ def main(argv=None) -> int:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}): \"tokenizer\" in the config names "
                  "its directory (data/tokenizer)")
     if a.tokenizer or cfg.get("tokenizer"):
-        import strata_tokenizer as ST
-        vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
-        tokens = [None] * len(vocab)
-        for t, i in vocab.items():
-            tokens[i] = t
-        merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
-        types = json.loads((tpath / "token_type.json").read_text())
-        tok = ST.Tokenizer(tokens, merges, types)
+        try:
+            tok = load_tokenizer(tpath)
+        except ValueError as e:
+            ap.error(str(e))
+    # the model's own chat template, exported with its tokenizer; the mock without one renders Flash-Next's
+    tpl = tpath / "chat_template.jinja" if a.tokenizer or cfg.get("tokenizer") else ROOT / "front/chat_template.jinja"
+    if not tpl.is_file():
+        ap.error(f"the tokenizer's chat template {tpl} is missing (tools/tokenizer_pack.py writes it)")
+    template = ChatTemplate(tpl)
+    try:
+        print(f"[sfnx] chat template: {template_profile(template).name} ({tpl})", flush=True)
+    except ValueError as e:
+        ap.error(f"{tpl}: {e}")
 
     if a.engine == "sfnx":
         if not cfg:
@@ -5192,14 +5238,11 @@ def main(argv=None) -> int:
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja" if a.tokenizer or cfg.get("tokenizer") else None
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl is not None and tpl.exists() else ROOT / "front/chat_template.jinja"),
-                  model_name=default_model_name(cfg), vision=vision,
+    svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     if a.engine == "sfnx":                            # the model card's sampling when nothing else is said (see MODEL_CARD_SAMPLING)
-        svc.model_arch = "qwen4exp"
+        svc.model_arch = svc.profile.model_card
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])

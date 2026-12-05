@@ -174,13 +174,13 @@ int main() {
             cudaMalloc(&q8, (size_t) MAXT * q8_1_bytes(N));
             const double mb = (2.0 * LR * D * (1 + 2.0 / 32) + HC * D * 2) / 1e6;
             const float us = time_us([&](cudaStream_t s) {
-                hc_read(R, bo, inj, wn, wd, wu, wi, 1e-6f, mixed, injo, scratch, herr, T, s, q8);
+                hc_read(R, bo, inj, wn, wd, wu, wi, false, 1e-6f, mixed, injo, scratch, herr, T, s, q8);
             });
             std::printf("T=%d hc_read       %7.1f us (%5.1f MB, %4.0f GB/s)\n", T, us, mb, mb / us * 1e3);
             for (const int g : {72, 64, 40}) {   // as a card of g SMs runs it (a 72-SM PG500-216)
                 hc_prepare(scratch, g);
                 const float ug = time_us([&](cudaStream_t s) {
-                    hc_read(R, bo, inj, wn, wd, wu, wi, 1e-6f, mixed, injo, scratch, herr, T, s, q8);
+                    hc_read(R, bo, inj, wn, wd, wu, wi, false, 1e-6f, mixed, injo, scratch, herr, T, s, q8);
                 });
                 std::printf("T=%d hc_read on %d %7.1f us (x%.2f)\n", T, g, ug, ug / us);
             }
@@ -196,7 +196,7 @@ int main() {
                     l2_prefetch(wd.q, (size_t) LR * D, st);
                     l2_prefetch(wd.d, (size_t) LR * D / 32 * 2, st);
                     cudaEventRecord(e0, st);
-                    hc_read(R, bo, inj, wn, wd, wu, wi, 1e-6f, mixed, injo, scratch, herr, T, st, q8);
+                    hc_read(R, bo, inj, wn, wd, wu, wi, false, 1e-6f, mixed, injo, scratch, herr, T, st, q8);
                     cudaEventRecord(e1, st);
                     cudaEventSynchronize(e1);
                     float ms;

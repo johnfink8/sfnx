@@ -266,6 +266,28 @@ def toy() -> ST.Tokenizer:
     return ST.Tokenizer(tokens, merges)
 
 
+class IgnoreMerges(unittest.TestCase):
+    """qwen4 (the 35B): a pre-token that is a vocabulary entry is that one token, as llama.cpp's ignore_merges;
+    qwen35 (Flash-Next) merges it as always."""
+
+    def tok(self, pre):
+        base = [ST.BYTE_TO_UNICODE[b] for b in range(256)]
+        merges = ["a b", "b c"]   # "abc" by the merges: "ab" first (rank 0), then no "ab c" merge: [ab, c]
+        return ST.Tokenizer(base + ["ab", "bc", "abc"], merges, pre=pre)
+
+    def test_a_whole_word_in_the_vocabulary_stays_whole(self):
+        q4, q35 = self.tok("qwen4"), self.tok("qwen35")
+        self.assertEqual(q35.encode("abc"), [256, ord("c")])
+        self.assertEqual(q4.encode("abc"), [258])
+        self.assertEqual(q4.encode("abcabd"), [256, ord("c"), 256, ord("d")])   # not a vocabulary entry: merged
+        for t in (q4, q35):
+            self.assertEqual(t.decode(t.encode("abc abc")), "abc abc")
+
+    def test_an_unknown_pre_tokenizer_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.tok("qwen3")
+
+
 class PieceCache(unittest.TestCase):
     def test_same_ids_cold_warm_and_off(self):
         rng = random.Random(7)

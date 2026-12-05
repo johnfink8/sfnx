@@ -1,0 +1,114 @@
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0a31c2187..bb38eeffd 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "fusion.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+@@ -149,6 +150,7 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
+ }
+ 
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return false; }
+     ggml_tensor *       src0 = tensor->src[0];
+     ggml_tensor *       src1 = tensor->src[1];
+     const ggml_tensor * dst  = tensor;
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 632ce4b71..072870442 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "mmq-few.cuh"
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+@@ -1384,6 +1385,7 @@ static bool mmq_few_use_fp4(const ggml_type type, const ggml_prec prec_requested
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
++    GGML_ASSERT(!getenv("FNX_CUBLAS_ONLY") && "quantized-activation kernel ran under FNX_CUBLAS_ONLY");
+     GGML_TENSOR_BINARY_OP_LOCALS;
+ 
+     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+@@ -1542,6 +1544,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+ }
+ 
+ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return false; }
+     const int64_t   ncols          = ids ? ids->ne[1] : src1->ne[1];
+     const ggml_prec prec_requested = ggml_prec_get_src(dst, 1);
+     // NVFP4: src1 precisions that MMQ does not take (e.g. F16 without GGML_CUDA_MMQ_PREC) stay with MMVQ and MMQ, like without few-row
+@@ -1581,11 +1584,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+ 
+ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
++    GGML_ASSERT(!getenv("FNX_CUBLAS_ONLY") && "quantized-activation kernel ran under FNX_CUBLAS_ONLY");
+     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst, fusion);
+     GGML_ABORT("few-row MMQ is not supported on MUSA");
+ }
+ 
+ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return false; }
+     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
+     return false;
+ }
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index e58c2fc77..760848f13 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "common.cuh"
+ #include "mmq.cuh"
+ #include "quantize.cuh"
+@@ -170,6 +171,7 @@ static int ggml_cuda_mmq_get_J_best(
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
++    GGML_ASSERT(!getenv("FNX_CUBLAS_ONLY") && "quantized-activation kernel ran under FNX_CUBLAS_ONLY");
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+@@ -398,6 +400,7 @@ void ggml_cuda_mul_mat_q(
+ }
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return false; }
+ #ifdef GGML_CUDA_FORCE_CUBLAS
+     return false;
+ #endif // GGML_CUDA_FORCE_CUBLAS
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5a4a6108b..554c7bca6 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "mmvq.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+@@ -297,6 +298,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
+ 
+ // Host function: returns the max batch size for the current arch+type at runtime.
+ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return 0; }
+     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
+     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+         cc = ggml_cuda_highest_compiled_arch(cc);
+@@ -331,6 +333,7 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+ }
+ 
+ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
++    if (getenv("FNX_CUBLAS_ONLY")) { return false; }
+     if (!ggml_is_quantized(type)) {
+         return false;
+     }
+@@ -1549,6 +1552,7 @@ static void mul_mat_vec_q_switch_type(
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
++    GGML_ASSERT(!getenv("FNX_CUBLAS_ONLY") && "quantized-activation kernel ran under FNX_CUBLAS_ONLY");
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.

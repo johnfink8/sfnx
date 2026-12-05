@@ -1,7 +1,7 @@
 #!/bin/bash
 # One request at a time through the front end: a code edit (ref/edit1.bin, its reply ends at 636 tokens) and new code
 # (ref/code1.bin, 1,024 tokens), temperature 0, and prose reasoning in the style of thinking (ref/prose2.bin, 1,024
-# tokens) with the server's own sampling (prod: temperature 0.6, top_p 0.95, presence 1.0) as real thinking is
+# tokens) with the server's own sampling (its config's, or the model's defaults when it sets none) as real thinking is
 # decoded; thinking off, three runs each (prose five: it is sampled) with a random tag in front, so nothing is reused;
 # then the engine's own line for each request (tokens a round, ms a round) and the GPUs' mean use while they ran.
 #   serve/solo_decode.sh [BASE_URL] [ENGINE_LOG]      (default: prod, http://127.0.0.1:8080/v1, serve/sfnx.log)
@@ -11,7 +11,8 @@ F=$(dirname "$HERE")
 PY=$F/.venv/bin/python
 URL=${1:-http://127.0.0.1:8080/v1}
 L=${2:-$HERE/sfnx.log}
-G=$F/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+. "$F/tools/model_path.sh"
+G=$(default_model "$F") || exit 1
 curl -sf -m 5 "$URL/models" > /dev/null || { echo "no server at $URL"; exit 1; }
 stream() {   # prompt tokens [greedy|served]
     PYTHONPATH=$F/llama.cpp/gguf-py $PY "$F/tools/strata_stream.py" "$G" "$F/ref/$1.bin" "$URL/chat/completions" "$2" "${3:-greedy}"

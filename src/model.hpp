@@ -23,8 +23,11 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#ifndef FNX_27B
-#error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+#if !defined(FNX_27B) || !defined(FNX_35B)
+#error "FNX_27B or FNX_35B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b or 27b)"
+#endif
+#if FNX_27B && FNX_35B
+#error "FNX_27B and FNX_35B are both set"
 #endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
@@ -36,6 +39,12 @@ constexpr int FFD = 17408;                             // the dense FFN's width
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
 constexpr int S27_PP = 256;                            // K/V positions a page (s27_attn.cuh)
+#elif FNX_35B
+// Qwen4-35B-A3B: Flash-Next's layers at smaller shapes, its draft layer the GGUF's blk.NL
+constexpr int N = 2048, HC = 4, D = N * HC, LR = 256;
+constexpr int NL = 40, NEXP = 256, TOPK = 8, FF = 512, FF_SH = 512;
+constexpr int NKH = 16, NVH = 32, HS = 128;            // recurrent: key heads, value heads, head size
+constexpr int NQH = 16, NKVH = 2, HD = 256, NROT = 64; // attention
 #else
 constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
 constexpr int NL = 48, NEXP = 512, TOPK = 10, FF = 640, FF_SH = 640;
@@ -49,7 +58,7 @@ constexpr int MAXT = 16;                               // rows per window
 constexpr int QSA_KEY = 128;
 constexpr int QSA_HEADS = 4;                             // indexer query heads: the qk projection is QSA_HEADS + 1 of these
 constexpr int QSA_TOP_K = 2048;                          // indexer positions kept (metadata top_k): qsa.cuh's QSA_TOP is this over the pool
-constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = 160;
+constexpr int PLE_LAYER = 1, PLE_ORDERS = 3, PLE_HEADS = 16, PLE_DIM = N / PLE_HEADS;
 
 }  // namespace fnx
 
@@ -64,7 +73,6 @@ static_assert(ncard_ok(NCARD), "FNX_NCARD: 2, 3, 4, 6 or 8 cards (card_split.hpp
 constexpr int FF_CARD_MAX = (FF + 32 * NCARD - 1) / (32 * NCARD) * 32;
 // the shared expert's FF slice on a card, at most, for its fused path inside the routed launches (dense.cuh)
 constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
-static_assert(NQH % NCARD == 0, "the attention's query heads split evenly over the cards");
 
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 
@@ -119,9 +127,10 @@ struct ExpertCache {
 struct LayerW {
     // copied
     const float* hc_norm[2] = {};      // attn, ffn: [hc*n] f32
-    Q8S hc_down[2];                    // [LR][D]
+    Q8S hc_down[2];                    // [LR][D], or [LR + HC][D] with the inject rows (hc_inj_q8)
     Q8S hc_up[2];                      // [D][LR]
-    uint16_t* hc_inj[2] = {};          // bf16 [HC][D]
+    uint16_t* hc_inj[2] = {};          // bf16 [HC][D], or null with hc_inj_q8
+    bool hc_inj_q8[2] = {};            // the GGUF's hc_*_down_inject: the inject rows are hc_down's last HC, Q8_0
     float* router = nullptr;           // f32 [NEXP + 1][N]: the router's rows, then the shared expert's gate
     // recurrent slice: this card's key heads and their value heads
     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]
@@ -208,7 +217,7 @@ struct MtpCard {
     LayerW L;
     DW fc_emb, fc_hid;                 // every card: [N][N] each
     const float* norm_emb = nullptr;   // [N]
-    const float* norm_hid = nullptr;   // [D]: one RMS over the four streams
+    const float* norm_hid = nullptr;   // [D]: one RMS over the four streams (the 35B: [HC][N], one per stream)
     const float* mix_norm = nullptr;   // the final mixer (no inject)
     Q8S mix_down, mix_up;
     DW head;

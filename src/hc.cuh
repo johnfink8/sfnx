@@ -18,11 +18,14 @@ namespace {
 constexpr int H_SL = 512, H_NS = D / H_SL, H_SPS = N / H_SL, H_RPG = 96;
 constexpr int H_ROWS = LR + HC, H_RG = (H_ROWS + H_RPG - 1) / H_RPG;
 static_assert(H_RPG % 32 == 0, "lo blocks inside a group");
-constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_BLOCKS = H_NS * H_RG;
+constexpr int H_TPRD = 8, H_DT = (H_RPG * H_TPRD + 31) / 32 * 32, H_DBLOCKS = H_NS * H_RG;
 // up: 32 columns per block, H_TPRU lanes per column; lane b < LR / 32 takes lo's 32-value block b
-constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32;
-static_assert(H_BLOCKS * H_UPC == N, "one up block per down block");
+constexpr int H_UPC = 32, H_TPRU = 16, H_UB = LR / 32, H_UBLOCKS = N / H_UPC;
+static_assert(N % H_UPC == 0 && D % H_SL == 0 && N % H_SL == 0, "whole slices and up blocks");
 static_assert(H_UPC * H_TPRU <= H_DT && H_UB <= H_TPRU, "the up lanes");
+// the work's shares: block vb takes down share vb when there is one and up share vb when there is one (Flash-Next:
+// 80 of each; the 35B: 48 down, 64 up)
+constexpr int H_BLOCKS = H_DBLOCKS > H_UBLOCKS ? H_DBLOCKS : H_UBLOCKS;
 // the grid barrier's counter runs modulo hc_bar_mod(g), a multiple of the grid size g, so every barrier's g arrivals
 // stay in one generation [k * g, (k + 1) * g) across the wrap
 __host__ __device__ constexpr unsigned hc_bar_mod(unsigned g) { return 0xffffffffu / g * g; }
@@ -32,9 +35,10 @@ struct HcArgs {
     const float* bo;
     const float* inj_prev;
     const float* w_norm;
-    Q8S w_down;
+    Q8S w_down;                // [LR][D], or [LR + HC][D] with the inject rows (inj_q8)
     Q8S w_up;
-    const uint16_t* w_inj;
+    const uint16_t* w_inj;     // the inject rows in bf16 [HC][D], read on xs; null: none, or w_down's (inj_q8)
+    bool inj_q8;               // w_down holds the inject rows too (a GGUF's hc_*_down_inject: Q8_0 on xq, as llama.cpp's)
     float eps;
     float* mixed;
     float* inject;
@@ -128,9 +132,10 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     auto& gs = up.gs;
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const unsigned grid = WALK ? gridDim.x : (unsigned) H_BLOCKS;
+    const bool has_inj = a.w_inj || a.inj_q8;
     // ---------------- down, for each of the block's shares vb
     int vb = blockIdx.x;
-    do {
+    if (vb < H_DBLOCKS) do {
     if (vb != blockIdx.x) __syncthreads();   // the last share's dots are done with xs / xq / xd
     const int s = vb / H_RG, grp = vb % H_RG;
     const int col0 = s * H_SL, c = col0 / N, i0 = col0 - c * N;
@@ -168,12 +173,12 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     {
         constexpr int NQ = H_SL / 8 / H_TPRD;
         const int j = t % H_TPRD, row = grp * H_RPG + t / H_TPRD;
-        const int nrows = a.w_inj ? H_ROWS : LR;
+        const int nrows = has_inj ? H_ROWS : LR;
         const bool live = t / H_TPRD < H_RPG && row < nrows;
         const int rr = live ? row : 0;
         // the thread's weights to registers, then one pass per row t (rolled: unrolled over T the kernel is tens of KB
         // of code, fetched cold at every launch)
-        if (rr < LR) {
+        if (rr < LR || a.inj_q8) {
             const uint2* w2 = reinterpret_cast<const uint2*>(a.w_down.q + (size_t) rr * D + col0);
             const uint16_t* wd = a.w_down.d + ((size_t) rr * D + col0) / 32;
             uint2 u[NQ];
@@ -216,7 +221,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             }
         }
     }
-    } while (WALK && (vb += grid) < H_BLOCKS);
+    } while (WALK && (vb += grid) < H_DBLOCKS);
     // the up weights of share vb's 32 columns: lane uj < H_UB of column udd takes block uj of each stream's row. The
     // block's first share's are in flight through the reduction (nothing reads them before the barrier, so nothing
     // waits for them); a later share's load after the last share's up part
@@ -236,7 +241,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
                 wsh[cc] = __ldg(a.w_up.d + urow * (LR / 32) + uj);
             }
     };
-    load_up(blockIdx.x);
+    if (blockIdx.x < H_UBLOCKS) load_up(blockIdx.x);
     grid_sync(a.bar, a.err, grid);
     if constexpr (ONE) {
         // ---------------- reduce, in every block: rs, then lo per (token k, lo block b) a warp into lq / ld
@@ -257,7 +262,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             }
             q8_block(silu_(sum / (float) HC), &lq[k][r & ~31], &ld[k][r / 32]);
         }
-        if (blockIdx.x == 0 && a.w_inj && warp < T && lane < HC) {
+        if (blockIdx.x == 0 && has_inj && warp < T && lane < HC) {
             const int k = warp, r = LR + lane;
             float pv[H_NS];
 #pragma unroll
@@ -282,7 +287,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             const int k = inj_item ? it - T * (LR / 32) : it / (LR / 32);
             // every lane runs the same path (q8_block shuffles across the warp); only an inject item's first HC lanes
             // have a row
-            const bool active = !inj_item || (a.w_inj && lane < HC);
+            const bool active = !inj_item || (has_inj && lane < HC);
             const int r = !active ? 0 : inj_item ? LR + lane : (it % (LR / 32)) * 32 + lane;
             float pv[H_NS];
 #pragma unroll
@@ -309,7 +314,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
     }
     // ---------------- up, share vb = 32 columns b
     vb = blockIdx.x;
-    do {
+    if (vb < H_UBLOCKS) do {
     if (vb != blockIdx.x) {
         __syncthreads();   // the last share is done with gs / ms
         load_up(vb);
@@ -376,7 +381,7 @@ __global__ void __launch_bounds__(H_DT, 1) k_hc(HcArgs a) {
             if (lane == 0) a.td[(size_t) warp * (N / 32) + b] = __half2float(__float2half(dq));
         }
     }
-    } while (WALK && (vb += grid) < H_BLOCKS);
+    } while (WALK && (vb += grid) < H_UBLOCKS);
 }
 
 // one: k_hc's one-barrier form (built for windows of up to 8 rows); grid: the card's, from hc_prepare

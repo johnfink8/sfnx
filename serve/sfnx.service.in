@@ -1,5 +1,5 @@
 [Unit]
-Description=sFNX: Qwen3.8-Flash-Next split over the V100s (OpenAI/Anthropic API on 0.0.0.0:8080)
+Description=sFNX: the built model (Qwen4-35B-A3B by default) split over the V100s (OpenAI/Anthropic API on 0.0.0.0:8080)
 After=network-online.target nvidia-power-limit.service
 Wants=network-online.target
 

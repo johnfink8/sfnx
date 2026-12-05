@@ -177,6 +177,115 @@ template <> struct MmTile<GGML_TYPE_Q5_1> {
         mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
     }
 };
+// The repacked K-quant blocks (moe_w.cuh): each value made in f32 and rounded once to f16, as llama.cpp's
+// dequantize_block_q5_K / q6_K make theirs (d1 q - m1, d sc q) for the cuBLAS product
+template <int TYPE> struct MmTileKs {
+    uint32_t v[KS_BLOCK_BYTES / 4];
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const uint32_t* b = reinterpret_cast<const uint32_t*>((const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * KS_BLOCK_BYTES);
+#pragma unroll
+            for (int l = 0; l < KS_BLOCK_BYTES / 4; ++l) v[l] = b[l];
+        }
+    }
+    __device__ __forceinline__ void put(int, int kc, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 lo[8], hi[8];
+        if (live) {
+            float dl, dh, m;
+            if constexpr (TYPE == T_Q5_KS) {
+                dl = dh = __uint_as_float(v[0]);
+                m = __uint_as_float(v[1]);
+            } else {
+                const float d = __half2float(__ushort_as_half((uint16_t) (v[0] & 0xFFFF)));
+                dl = d * (float) (int8_t) (v[0] >> 16);
+                dh = d * (float) (int8_t) (v[0] >> 24);
+                m = 0.f;
+            }
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint32_t a, b;
+                if constexpr (TYPE == T_Q5_KS) ks_q5(v, w, a, b);
+                else ks_q6(v, w, a, b);
+                float x[4], y[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const int qa = (int) ((a >> (8 * k)) & 0xFF), qb = (int) ((b >> (8 * k)) & 0xFF);
+                    if constexpr (TYPE == T_Q5_KS) x[k] = dl * (float) qa - m, y[k] = dh * (float) qb - m;
+                    else x[k] = dl * (float) (qa - 32), y[k] = dh * (float) (qb - 32);
+                }
+                lo[2 * w] = __floats2half2_rn(x[0], x[1]);
+                lo[2 * w + 1] = __floats2half2_rn(x[2], x[3]);
+                hi[2 * w] = __floats2half2_rn(y[0], y[1]);
+                hi[2 * w + 1] = __floats2half2_rn(y[2], y[3]);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, lo);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
+    }
+};
+template <> struct MmTile<T_Q5_KS> : MmTileKs<T_Q5_KS> {};
+template <> struct MmTile<T_Q6_KS> : MmTileKs<T_Q6_KS> {};
+
+// Q6_K (210-byte blocks of 256, so 2-byte aligned: 16-bit loads). A thread's 32 columns are unit c of the block: half
+// c / 4 of 128 values, group g = c % 4 within it. Value l is ql[64 (c / 4) + 32 (g & 1) + l]'s nibble g / 2 with bits
+// 2g, 2g + 1 of qh[32 (c / 4) + l] above it, times scales[8 (c / 4) + 2g + l / 16]: d * sc * (q - 32) in f32, rounded
+// once to f16, as llama.cpp's dequantize_block_q6_K makes it
+template <> struct MmTile<GGML_TYPE_Q6_K> {
+    uint16_t ql[16], qh[16], sc, d;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const int c = (k0 % 256) / 32 + u, h = c / 4, g = c % 4;
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 256) * 210;
+            const uint16_t* pl = reinterpret_cast<const uint16_t*>(b + 64 * h + 32 * (g & 1));
+            const uint16_t* ph = reinterpret_cast<const uint16_t*>(b + 128 + 32 * h);
+#pragma unroll
+            for (int l = 0; l < 16; ++l) ql[l] = pl[l], qh[l] = ph[l];
+            sc = *reinterpret_cast<const uint16_t*>(b + 192 + 8 * h + 2 * g);
+            d = *reinterpret_cast<const uint16_t*>(b + 208);
+        }
+    }
+    __device__ __forceinline__ void put(int k0, int kc, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 y[16];
+        if (live) {
+            const int g = ((k0 % 256) / 32 + u) % 4, ls = 4 * (g >> 1), hs = 2 * g;
+            const float df = __half2float(__ushort_as_half(d));
+            const float d0 = df * (float) (int8_t) (sc & 0xFF), d1 = df * (float) (int8_t) (sc >> 8);
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t lw = (uint32_t) ql[2 * w] | ((uint32_t) ql[2 * w + 1] << 16);
+                const uint32_t hw = (uint32_t) qh[2 * w] | ((uint32_t) qh[2 * w + 1] << 16);
+                const uint32_t q = ((lw >> ls) & 0x0F0F0F0Fu) | (((hw >> hs) & 0x03030303u) << 4);
+                const float ds = w < 4 ? d0 : d1;
+                float x[4];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) x[k] = ds * (float) ((int) ((q >> (8 * k)) & 0xFF) - 32);
+                y[2 * w] = __floats2half2_rn(x[0], x[1]);
+                y[2 * w + 1] = __floats2half2_rn(x[2], x[3]);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 16; ++l) y[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, y);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, y + 8);
+    }
+};
+
 template <> struct MmTile<GGML_TYPE_Q8_0> {
     uint16_t v[17];
     bool live, item;

@@ -175,7 +175,7 @@ llama.cpp where it was.
   1.1e-6, against 2.25e-7 with the decay through double, as `gdn_prompt` already took it. This is the 27B's only; its
   build has it behind `#if FNX_27B`.
 
-`bin/fnx_run MODEL exact` runs the set, as `tools/lab.sh exact` does for Flash-Next (the lab holds Flash-Next only).
+`bin/fnx_run MODEL exact` runs the set, as `tools/lab.sh exact` does for Flash-Next and the 35B (the lab holds those two).
 The 27B's references are `ref/lgr/llama_cuda_Qwen3.8-27B-Q8_0_<prompt>.lgr` and `ref/img/sphinx_Qwen3.8-27B-Q8_0.*`,
 made locally like the rest of `ref/lgr/`; the bar's, `llama_cpu_*` and `llama_cublas_*` (llama.cpp built with
 `ref/llama_cublas_only.patch`, run with `FNX_CUBLAS_ONLY=1`) beside them. `tools/s27_cmp.py` compares a layer dump
@@ -199,6 +199,141 @@ for byte identical on all four prompts, and every window size gives the 5-row wi
 its sampler and the top-k ties pass. Its decode is main's: edit1 366.1 against 365.5 tok/s, code1 180.4 against
 177.7, prose2 with prod's sampling 120.9 against 121.6 (GPUs 87% busy, 115 W). The 27B's logits on the shared engine
 are byte for byte the ones before the move.
+
+## The 35B
+
+Qwen4-35B-A3B Q8_0 (the config's), UD-Q6_K_XL and UD-Q4_K_XL (`make FNX_MODEL=35b`, [docs/config.md](config.md#model)), measured 2026-12-04.
+Each quant has a bar of its own (`QUANT_BARS` in `tools/fnx_run.cpp`; a quant without one fails "no documented bar"),
+built the 27B's way, from llama.cpp a274a3948 (the first with the 35B's fused tensors and its `qwen4` pre-tokenizer):
+the widest gap between its own ways of running the model, each teacher-forced on its CUDA greedy run's tokens. Those
+are its CPU backend, its CUDA with every product through cuBLAS (`ref/llama_cublas_only_qwen4.patch`, the 27B's patch
+moved to that llama.cpp, under `FNX_CUBLAS_ONLY=1`), and for `long64` its q8_0 K/V and cuBLAS paths. Top-1 and KL
+both take the widest. The model's llama.cpp backends sit far further apart than Flash-Next's: code KL 9.23e-3 between
+CPU and CUDA, 19x Flash-Next's.
+
+`bin/fnx_run MODEL exact` (or `tools/lab.sh exact`; the lab holds the 35B), as `serve/sfnx.json` runs it: int8
+K/V, every expert in VRAM, the prompt through the prompt path, windows of 5. UD-Q4_K_XL, all against llama.cpp's
+default CUDA run:
+
+| Prompt | | Top-1 agrees | KL mean |
+| --- | --- | --- | --- |
+| Code, 300 steps | sFNX | 97.33% | 8.46e-3 |
+| | llama.cpp CPU | 96.00% | 9.23e-3 |
+| | llama.cpp cuBLAS | 98.33% | 7.85e-3 |
+| Code edit, 300 steps | sFNX | 100.00% | 1.85e-5 |
+| | llama.cpp CPU | 100.00% | 9.91e-6 |
+| | llama.cpp cuBLAS | 100.00% | 1.77e-5 |
+| The logo's source picture, 200 steps | sFNX | 88.50% | 3.96e-2 |
+| | llama.cpp CPU | 88.50% | 5.57e-2 |
+| | llama.cpp cuBLAS | 88.50% | 5.05e-2 |
+| 62,794-token prompt (`ref/long64`), 200 steps | sFNX | 96.50% | 9.44e-3 |
+| | llama.cpp q8_0 K/V | 98.50% | 6.06e-3 |
+| | llama.cpp cuBLAS | 98.00% | 7.96e-3 |
+
+Windows of 1, 2, 3, 11 and 16 rows give the 5-row windows' logits byte for byte. The slack is Flash-Next's (1.25x;
+1.0 for long64).
+
+**Code, edit and the picture are within the bar; long64 is not** (KL 1.19x the bar, where the slack is 1.0; top-1
+1.5 points under it, the most `TOP1_SLACK` allows). sFNX sits closest to llama.cpp's f16-activation path, not its
+default. Pairwise KL means on long64:
+
+| | llama.cpp CUDA | llama.cpp cuBLAS | llama.cpp q8_0 K/V |
+| --- | --- | --- | --- |
+| sFNX | 9.44e-3 | 5.95e-3 | 9.29e-3 |
+| llama.cpp CUDA | | 7.96e-3 | 6.06e-3 |
+| llama.cpp cuBLAS | | | 7.59e-3 |
+
+Its first step shows the same: KL 0.45 against llama.cpp's default CUDA, 0.046 against its cuBLAS path, where those two
+paths are 0.28 apart. sFNX multiplies f16 activations, as the cuBLAS path does; llama.cpp's default quantizes them to
+q8_1. Measured against the cuBLAS path, long64 is within the bar.
+
+**The draft layer normalizes each stream on its own.** llama.cpp normalizes the draft layer's hidden input per
+hyper-connection stream: `hnorm` is [HC][N], and its rows differ widely (row 3's mean 0.04, row 0's 0.82). The 35B's
+build does the same (`rms_norm_streams`); Flash-Next keeps its one norm over D and its logits are unchanged. The draft
+only proposes tokens, so the main model's logits do not move either way; decode speed was within noise of the old norm.
+
+On two cards (`FNX_NCARD=2`): code 98.00% / 8.65e-3 and the picture 4.55e-2, within the bar; long64 99.0% / 9.46e-3,
+over its KL as on three; **edit1 2.85e-5, 1.61x the bar**. Flash-Next's two-card case again: the fp16 sums between
+two cards. `FNX_RING_F32=1` brings edit1 to 1.25e-5, within it (code 1.02e-2, picture 4.91e-2, long64 1.07e-2), and
+costs 25% of code's decode (189 against 252 tok/s). The windows give the 5-row windows' logits byte for byte there too.
+
+**Q8_0 is within its bar on all four prompts.** Its references and spreads were made the same way, on the Q8_0 GGUF;
+the same run, on three cards:
+
+| Prompt | | Top-1 agrees | KL mean |
+| --- | --- | --- | --- |
+| Code, 300 steps | sFNX | 96.67% | 1.14e-2 |
+| | llama.cpp CPU | 96.67% | 9.93e-3 |
+| | llama.cpp cuBLAS | 96.00% | 1.33e-2 |
+| Code edit, 300 steps | sFNX | 100.00% | 1.39e-5 |
+| | llama.cpp CPU | 100.00% | 9.92e-6 |
+| | llama.cpp cuBLAS | 100.00% | 1.18e-5 |
+| The logo's source picture, 200 steps | sFNX | 93.50% | 6.35e-2 |
+| | llama.cpp CPU | 94.00% | 5.61e-2 |
+| | llama.cpp cuBLAS | 94.50% | 7.72e-2 |
+| 62,794-token prompt (`ref/long64`), 200 steps | sFNX | 98.00% | 6.46e-3 |
+| | llama.cpp q8_0 K/V | 97.00% | 6.96e-3 |
+| | llama.cpp cuBLAS | 97.00% | 6.90e-3 |
+
+Windows of 1, 2, 3, 11 and 16 rows give the 5-row windows' logits byte for byte, and the batched windows (1, 2, 3 and 6
+lanes, with drafts) give each lane its tokens alone. Not run on Q8_0: two cards, the sampler test.
+
+**UD-Q6_K_XL: within its bar but for the code edit.** Its experts are Q6_K throughout, everything else Q8_0. Decode
+dots its gate and up as llama.cpp's mmvq does (`vec_dot_q6_K_q8_1`); the prompt path dequantizes them to f16 as
+llama.cpp's `dequantize_block_q6_K` does (d sc (q - 32) in f32, rounded once) for the tensor cores. Three cards:
+
+| Prompt | | Top-1 agrees | KL mean |
+| --- | --- | --- | --- |
+| Code, 300 steps | sFNX | 97.00% | 1.19e-2 |
+| | llama.cpp CPU | 96.67% | 9.96e-3 |
+| | llama.cpp cuBLAS | 96.67% | 1.30e-2 |
+| Code edit, 300 steps | sFNX | 100.00% | **5.79e-5** |
+| | llama.cpp CPU | 100.00% | 6.58e-6 |
+| | llama.cpp cuBLAS | 100.00% | 2.40e-5 |
+| The logo's source picture, 200 steps | sFNX | 98.00% | 1.08e-2 |
+| | llama.cpp CPU | 97.50% | 1.00e-2 |
+| | llama.cpp cuBLAS | 98.50% | 1.41e-2 |
+| 62,794-token prompt (`ref/long64`), 200 steps | sFNX | 97.50% | 7.78e-3 |
+| | llama.cpp q8_0 K/V | 97.50% | 8.18e-3 |
+| | llama.cpp cuBLAS | 98.00% | 7.66e-3 |
+
+The edit is 2.4x its bar's KL (1.9x past the slack), and 8.39e-6 from llama.cpp's cuBLAS path: the f16 prompt path
+follows that one, where llama.cpp's default runs these experts on q8_1 activations. `FNX_PF_MOE_Q8=1` (the prompt's
+experts through the decode kernels' q8_1 arithmetic) brings the edit to 1.49e-5, within it, with code 1.51e-2 and the
+picture 1.15e-2 (within) and long64 6.68e-3; it reads prompts at 2,351 tok/s against 6,074, so the f16 path stays and
+`exact` reports the edit as FAIL, as it does UD-Q4_K_XL's long64. For scale, llama.cpp's own CUDA logits of
+UD-Q6_K_XL are 1.44e-5 from its Q8_0's on the edit (UD-Q4_K_XL's 3.97e-5), top-1 agreeing at every step. Windows of 1, 2, 3, 11
+and 16 rows give the 5-row windows' logits byte for byte; the batched windows (1, 2, 3 and 6 lanes, with drafts) give
+each lane its tokens alone; `serve/api_smoke.py` and `serve/image_test.py` pass through the front end. No base is
+kept for it (`exact base` refuses one while a prompt is outside its bar). Not run: two cards, the sampler test.
+
+**Unsloth's other quants are refused as they load.** Each names what it holds that the engine cannot run: embeddings,
+shared experts or draft-layer projections that are not Q8_0 (UD-Q5_K_XL, UD-Q5_K_M, UD-Q6_K, UD-Q4_K_M and down; BF16
+in UD-Q8_K_XL), or routed experts in a type without kernels on every path (`src/moe_types.hpp`: gate and up Q4_K, Q5_K,
+Q5_1, Q6_K or Q8_0; down Q5_1, Q8_0, Q5_K or Q6_K).
+
+Checked on the 35B as on Flash-Next, at UD-Q4_K_XL (the other quants as their own paragraphs say):
+
+- **Batched windows** give each lane its tokens alone, plain and with drafts (`tools/lab.sh batch`: 1, 2, 3 and 6
+  lanes), on three cards and on two.
+- **The speculative sampler** matches plain sampling through three batched lanes with drafts (`SAMPLE_TEST_LANES=3
+  bin/sample_test`, open1, 24 positions): 600 seeds gave a lowest p of 0.002 at one position, so it was run again at
+  1,200 seeds, where every p >= 0.036.
+- **The API and pictures through the front end** (`serve/sfnx.json` as shipped: the arena on, the routing
+  profile loaded): `serve/api_smoke.py` 10 of 10, `serve/image_test.py` 6 of 6, and `pytest front/` 614 passed.
+- **The front end's tokenizer** packs the GGUF's own (`tools/tokenizer_pack.py`, checked by
+  `tools/tokenizer_check.py`), with its six tags as control tokens. The front end refuses a pack whose special ids
+  differ from the engine's, and a chat template it does not know.
+
+**Flash-Next on this build gives main's logits.** Its exact check against a base written by main's build (9808733) is
+byte for byte identical on all four prompts. Its batched windows pass, and its decode is main's (edit1 377.6 against
+378.8 tok/s, code1 201.4 against 203.8, prose2 139.0 against 139.1).
+
+**What the checks found on the way:**
+
+- **The lab's `reload` ran the old library.** `dlclose` does not unload `libfnx_lab.so` while CUDA's registrations pin
+  it, so a rebuilt library was never loaded and a changed kernel looked like it changed nothing. `fnx_lab` now compares
+  the inode it runs with the file's and refuses, and `tools/lab.sh cmd reload` starts a new worker.
 
 ## Other card counts
 
@@ -364,9 +499,10 @@ For engine work the model stays loaded and each change costs seconds (`tools/lab
 - **A worker** (`bin/fnx_lab --attach`) maps that memory at the same addresses, takes the cards' tables over a socket,
   places the experts by its own settings, and runs commands from `build/libfnx_lab.so`: ~7 s to attach. A worker whose
   kernels fault ends, and the next command attaches a new one; the model is not loaded again.
-- **Settings:** prod's are the defaults. `cmd "set VAR=..."` reloads the engine library (engine settings, at once);
-  `FNX_ARENA`, `FNX_EXPERT_RAM_GIB` and `FNX_EXPERT_PROFILE` place the experts again in place (~3 s). A rebuilt library:
-  `cmd reload`. A changed loader: `make lab`, `unload`, `start`.
+- **Settings:** prod's are the defaults. `cmd "set VAR=..."` (or `unset VAR`) starts a new worker with the setting, kept
+  for its replacements: `dlclose` leaves the library and the settings it read once mapped, so only a new process reads
+  them again. The new worker places the experts by `FNX_ARENA`, `FNX_EXPERT_RAM_GIB` and `FNX_EXPERT_PROFILE`. A rebuilt
+  library: `cmd reload` (a new worker too). A changed loader: `make lab`, `unload`, `start`.
 - **Commands:** `read N...` (a prompt read's time, the GPUs sampled); `exact [NAME]` (logits on the 62k prompt, code1,
   edit1 and the picture through the prompt path, against the held model's llama.cpp references and a base;
   `exact base` writes the base); `decode [N] [K] [LK]` (one request alone as prod decodes it, edit1 and code1: tok/s and

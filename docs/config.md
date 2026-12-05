@@ -8,8 +8,9 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 
 | File | What it is |
 | --- | --- |
-| `serve/sfnx.json` | prod: UD-Q4_K_XL, 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080 |
-| `serve/sfnx-q8.json` | the Q8_0 build: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
+| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-fnx.json` | Qwen3.8-Flash-Next UD-Q4_K_XL, for an engine built with `make FNX_MODEL=fnx`: 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2, port 8095. `models` must point at the folder holding Flash-Next's `UD-Q4_K_XL/` and its `mmproj-F16.gguf`. The configs below up to the 27B's are Flash-Next's too, for the same build |
+| `serve/sfnx-q8.json` | Flash-Next's Q8_0: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
 | `serve/sfnx-gap.json` | a check config: prod's 262k context with a 440-page own pool (`FNX_ARENA_BASE_PAGES`), so reads and decodes lend |
 | `serve/sfnx-pool.json` | a check config: 32k context, `--spec 4`, `--lookup 7`, no env of its own — the arena is on, only the context is small |
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
@@ -20,7 +21,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 
 Every path in these configs is relative to the checkout — `cwd` is `.`, the engine is `bin/sfnx`, the log is
 `serve/sfnx.log` — so a second worktree serves from its own tree. The GGUFs come through a `models` link in the
-checkout, pointing at the folder holding `UD-Q4_K_XL/`, `Q8_0/` and `mmproj-F16.gguf`.
+checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
+one model a checkout, the one it was built for.
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -73,13 +75,13 @@ Validating a count: [docs/verification.md](verification.md#other-card-counts).
 
 ## Model
 
-`FNX_MODEL` is a build setting like `FNX_NCARD`: `make FNX_MODEL=fnx` (the default, prod) builds for Flash-Next,
-`make FNX_MODEL=27b` for Qwen3.8-27B, the dense model of the same family (64 layers, 48 recurrent and 16 attention,
+`FNX_MODEL` is a build setting like `FNX_NCARD`: `make` (`FNX_MODEL=35b`, the default, prod) builds for
+Qwen4-35B-A3B (below), `make FNX_MODEL=fnx` for Qwen3.8-Flash-Next, `make FNX_MODEL=27b` for Qwen3.8-27B, the dense model of the same family (64 layers, 48 recurrent and 16 attention,
 width 5120, a 17,408-wide FFN, Q8_0 only). `build/model` records which `build/` was made for; another rebuilds
-everything. Both models run on one Engine (`src/engine_common.cu` for what they share, `src/engine_parts.hpp` for what
+everything. Every model runs on one Engine (`src/engine_common.cu` for what they share, `src/engine_parts.hpp` for what
 each brings); the 27B's layers and prompt path are `src/s27_engine.cu` and `src/s27_prefill.cu`, and its differences
 in other shared files sit in `#if FNX_27B` blocks. So `bin/sfnx`, the front end, `bin/batch_test`, `bin/sample_test`
-and `bin/fnx_run` serve and check it unchanged; the lab holds Flash-Next only (the 27B loads plain, ~30 s).
+and `bin/fnx_run` serve and check it unchanged; the lab holds Flash-Next or the 35B (the 27B loads plain, ~30 s).
 
 How the 27B splits, on two, three or four cards (`FNX_NCARD`; the Makefile refuses another count for it, as a card's
 query heads would read unequal numbers of KV heads). Two and three are measured, four builds and has never run:
@@ -101,6 +103,35 @@ default 256), `FNX_PF_SCORES` (those scores as `f16`, the default, or `f32`: [do
 [docs/verification.md](verification.md#the-27b)), `FNX_PF_WINDOWS=1` (a check: a prompt through decode windows). Its
 K/V is f16 (llama.cpp's default): `FNX_KV8=1` is refused, as is any of Flash-Next's settings for what the 27B has
 not (experts, the arena, hyper-connections, QSA, that prompt path's knobs).
+
+**The 35B** (`make`, `serve/sfnx.json`; prod) is Qwen4-35B-A3B at Q8_0: Flash-Next's layers at
+smaller shapes (40 layers, width 2048, 256 experts a layer of FF 512, top 8; 32 value heads in the recurrent layers,
+16 query heads in attention). It is Flash-Next's engine and lab, with its differences behind `#if FNX_35B`; every
+Flash-Next setting applies. What differs:
+
+- **Its draft layer is the GGUF's own** (`blk.40`, `--mtp nextn`), with Flash-Next's draft vocabulary. Its hidden input
+  is normalized one hyper-connection stream at a time, as llama.cpp does for this model.
+- **Its splits are uneven on three cards**: value heads 11 / 11 / 10, query heads 6 / 5 / 5 for the attention's merge
+  and output projection, the experts' FF width in 32-value blocks (6 / 5 / 5). Two and three cards are measured; four,
+  six and eight build and have never run.
+- **Its quants**: Q8_0 (the config's: within its exactness bar on every prompt, and within 11% of UD-Q4_K_XL's
+  decode), UD-Q6_K_XL and UD-Q4_K_XL (point `--native` and the vision `model` at the other's GGUF, e.g.
+  `models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`), each with its own exactness bar. On two cards
+  only UD-Q4_K_XL has run: Q8_0's 56 GB would leave ~2 GB a card for K/V and scratch with every expert in
+  VRAM (an estimate), so it likely needs some in RAM (`FNX_EXPERT_RAM_GIB`) or a shorter context; unmeasured. Unsloth's others are refused as
+  they load, naming what they hold that the engine cannot run (`src/moe_types.hpp` lists the experts' types).
+- **Its experts' down matrices** (Q5_K and Q6_K in the UD-Q4_K_XL) are repacked at load into split-friendly layouts of
+  the same values (`tools/ks_check.cpp` checks the repack against the GGUF's own dequantization).
+- **Every expert sits in VRAM by default** (`FNX_EXPERT_RAM_GIB` defaults to 0 here: Q8_0 takes ~11 GiB of experts a card
+  on three, UD-Q4_K_XL ~7). A box with less VRAM can put the coldest in RAM, ranked by
+  `data/expert-routes-35b.bin`: the 35B's routing tallied while it served 61 changesets of the code-review panel
+  behind Flash-Next's profile, each as a review request (their patch and reviews read, a 1,536-token reply).
+- **Its references** come from llama.cpp a274a3948 or later, the first with its fused tensors and its `qwen4`
+  pre-tokenizer: the reference tools and the picture encoder link `llama.cpp-qwen4/` (`make LLAMA_REF=path` for
+  elsewhere), while the engine's kernels keep a37cc46's headers. The front end's tokenizer is `data/tokenizer-35b`,
+  packed from the GGUF (`tools/tokenizer_pack.py`).
+- **The front end** knows the 35B's chat template (its tool-call ids, its `xhigh` reasoning effort) and refuses a
+  template it does not know.
 
 ## Engine settings
 

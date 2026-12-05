@@ -24,6 +24,12 @@ enum GgmlType : uint32_t {
     T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ4_NL = 20, T_BF16 = 30,
 };
 
+// Engine-only layouts, never read from a file (type_info refuses them): K-quant expert down matrices repacked by the
+// loader into 32-column blocks, the same values, so a card's FF slice can start at any 32 columns (moe_w.cuh has the
+// block layouts). Numbered in the range ggml leaves unused below its enum's 64.
+enum RepackType : uint32_t { T_Q5_KS = 60, T_Q6_KS = 61 };
+constexpr int KS_BLOCK_BYTES = 28;
+
 struct TypeInfo {
     int block;   // elements per block
     int bytes;   // bytes per block
@@ -102,6 +108,7 @@ public:
     Stager(const Stager&) = delete;
     Stager& operator=(const Stager&) = delete;
     const Tensor& t(int group, const std::string& name);   // waits until the group is read; throws after abort()
+    bool has(int group, const std::string& name) const;    // whether the group lists the tensor (no wait)
     void done(int group);
     void abort(const std::string& why);                    // a consumer failed: wakes and ends everything
     // what was read: from the disk / from the page cache, bytes, and the seconds the reads took (reading only)

@@ -2,11 +2,12 @@
 
 <p align="start"><img src="front/web/sphynx.svg" width="96" alt="sFNX"></p>
 
-**Qwen3.8-Flash-Next at 382 tokens a second on a code edit, for $1,800 of used GPUs.**
+**Qwen4-35B-A3B at 497 tokens a second on a code edit, for $1,800 of used GPUs.**
 
 Three Tesla V100-32GB cards at ~$600 each, on PCIe Gen3 with no NVLink. Six conversations at once, each holding the
 full 262,144-token context, served by sFNX's own OpenAI chat and responses, Anthropic messages, tools and picture
-front end (`front/`). Unsloth's UD-Q4_K_XL in prod; Q8_0 runs too with part of its experts in RAM.
+front end (`front/`). Unsloth's Q8_0 in prod, every expert in VRAM. sFNX was built for Qwen3.8-Flash-Next, which
+still runs on the same engine ([below](#flash-next)); the 35B is its architecture at smaller shapes.
 
 **Every layer is split across all three cards**, so one request reads weights from all three cards' memory at the same
 time. Splitting by layers — llama.cpp's default — passes one small activation per card boundary and works over any
@@ -17,16 +18,40 @@ split tensors assume NVLink, and split attention by heads, which needs 2, 4 or 8
 
 | What it splits | How |
 | --- | --- |
-| Experts (512 a layer) | a third of each expert's FF width per card |
-| Recurrent (Gated DeltaNet) layers | 16 value heads per card |
+| Experts (256 a layer; Flash-Next's 512) | each expert's FF width, in 32-value blocks: 6 / 5 / 5 (Flash-Next's a third each) |
+| Recurrent (Gated DeltaNet) layers | value heads: 11 / 11 / 10 (Flash-Next's 16 a card) |
 | Attention K/V | by position: blocks of 4 dealt round-robin, partial results merged |
 | Output head | a third of the vocabulary per card |
 | Copied on every card | hyper-connection mixes, router, embeddings |
 
 ## Speed
 
-UD-Q4_K_XL at prod's config (`serve/sfnx.json`), one request through `front/` unless the row says otherwise. Every run
-behind these numbers, with its method: [docs/benchmarks.md](docs/benchmarks.md).
+Q8_0 at prod's config (`serve/sfnx.json`), one request through `front/` (`serve/solo_decode.sh` on prod) unless the
+row says otherwise. Every run behind these numbers, with its method:
+[docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b).
+
+| Workload | |
+| --- | --- |
+| Code edit, greedy | 491–497 tok/s |
+| New code, greedy | 239–242 tok/s |
+| Prose, prod's sampling | 184–191 tok/s |
+| Six conversations decoding at once, with drafts (`tools/lab.sh batch`) | 387 tok/s combined |
+| Prompt reading: 8k / 32k / 62k tokens (`tools/lab.sh read`) | 5,994 / 5,941 / 5,695 tok/s |
+
+llama.cpp decodes the 35B at 76 tok/s on these cards (UD-Q4_K_XL, its layer split, no drafts). Q8_0's logits are
+within the widest gap between llama.cpp's own ways of running it on every prompt of the checks
+([docs/verification.md](docs/verification.md#the-35b)). Its other quants: [below](#the-35bs-quants). The headline's 497 is the top of
+three greedy code-edit runs; a range is the spread across runs, not a confidence interval.
+
+**Coming from Flash-Next:** `make` builds the 35B and `serve/sfnx.json` serves it. Flash-Next is
+`make FNX_MODEL=fnx` with `serve/sfnx-fnx.json` (`make install CONFIG=serve/sfnx-fnx.json` for the unit); the
+`q8`, `2card`, `4card`, `gap` and `pool` configs are its too. A build loads only its own model's GGUFs, and says so.
+
+## Flash-Next
+
+Qwen3.8-Flash-Next UD-Q4_K_XL at its config (`serve/sfnx-fnx.json`, prod until 2026-12-04), one request through
+`front/` unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
+27B's, measure Flash-Next.
 
 | Workload | |
 | --- | --- |
@@ -38,8 +63,8 @@ behind these numbers, with its method: [docs/benchmarks.md](docs/benchmarks.md).
 | 114k-token prompt, cold read | 3,373 tok/s |
 | Warm turn (+2k on a 30k conversation), first token | 0.95 s median |
 
-A range is the spread across runs, not a confidence interval; the 382 in the headline is the top of three greedy
-code-edit runs. The gap between the first row and the third is the drafts: one verify window costs about the same
+A range is the spread across runs, not a confidence interval; 382 is the top of three greedy code-edit runs.
+The gap between the first row and the third is the drafts: one verify window costs about the same
 whether it accepts one token or sixteen, and code drafts where prose does not.
 
 ## Fewer cards
@@ -127,26 +152,55 @@ at 1.27x its KL. llama.cpp decodes the 27B Q8_0 at ~24 tok/s on this box, one re
 sFNX's 1,511. Without drafts the two engines are within 7% (38.9 against 41.8 tok/s). Details:
 [docs/benchmarks.md](docs/benchmarks.md#qwen38-27b), [docs/verification.md](docs/verification.md#the-27b).
 
+## The 35B's quants
+
+The default build (`make`) runs Qwen4-35B-A3B at Unsloth's Q8_0 (`serve/sfnx.json`), UD-Q6_K_XL or UD-Q4_K_XL (point
+`--native` and the vision `model` at theirs): Flash-Next's layers at smaller shapes, on Flash-Next's engine, with its
+own draft layer from the GGUF and every expert in VRAM ([docs/config.md](docs/config.md#model)).
+
+| Workload, one request through the lab's runs unless the row says otherwise | UD-Q4_K_XL, three cards | UD-Q4_K_XL, two cards | UD-Q6_K_XL, three cards | Q8_0, three cards |
+| --- | --- | --- | --- | --- |
+| Code edit, greedy | 540–557 tok/s | 540 tok/s | 535 tok/s | 494 tok/s |
+| New code, greedy | 240–264 tok/s | 252 tok/s | 250 tok/s | 242 tok/s |
+| Prose, prod's sampling | 195–200 tok/s | 193 tok/s | 191 tok/s | 187 tok/s |
+| Six conversations decoding at once (`tools/lab.sh batch`), with drafts | 408 tok/s combined | | 403 tok/s combined | 387 tok/s combined |
+| Prompt reading: 8k / 32k / 62k tokens | 6,400 / 6,336 / 6,064 tok/s | 5,483 / 5,396 / 5,185 tok/s | 6,074 / 5,922 / 5,684 tok/s | 5,994 / 5,941 / 5,695 tok/s |
+
+Flash-Next measured the same day on the same cards: 378, 203 and 139 tok/s; llama.cpp decodes the 35B UD-Q4_K_XL at
+76 tok/s there (its layer split, no drafts). Its logits are held to the widest gap between llama.cpp's own ways of
+running the 35B, one bar a quant, 16-20x wider than Flash-Next's because those ways disagree that much. Q8_0 is
+within its bar on all four prompts. At UD-Q4_K_XL code, the edit and the picture are within it; the 62k prompt is at
+1.19x its KL, and sits closest to llama.cpp's own f16-activation path. Q8_0's 13 GB of weights a card (UD-Q4_K_XL's:
+8) cost it up to 11% of the decode speed (the code edit; new code is within the spread). UD-Q6_K_XL is within its bar
+on code, the picture and the 62k prompt; its code edit is at 2.4x its KL, sitting by llama.cpp's own f16-activation
+path (`FNX_PF_MOE_Q8=1` brings it within, at 2.6x slower prompt reading). Unsloth's other quants are refused as they
+load: their embeddings, shared experts or draft layer are not Q8_0, or their experts are in types the kernels lack.
+Two cards need the fp32 sums (`FNX_RING_F32=1`, 25% slower) for UD-Q4_K_XL's edit to pass, as Flash-Next's two-card
+build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b),
+[docs/verification.md](docs/verification.md#the-35b).
+
 ## Running it
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked
-out (or linked) as `llama.cpp/` (`make LLAMA=path` for elsewhere), the front end's venv (`.venv`, from `pyproject.toml`; see [front/README.md](front/README.md)), the draft
-layer's files in `data/mtp-rt/`, and a `models` link to the folder holding the GGUFs — `UD-Q4_K_XL/`, `Q8_0/` and
-`mmproj-F16.gguf`.
+out (or linked) as `llama.cpp/` (`make LLAMA=path` for elsewhere) and, for the 35B's picture encoder and references,
+llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the front end's venv (`.venv`, from
+`pyproject.toml`; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
+`Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
+`data/mtp-rt/`, and its own folder as `models`.
 Every path in the configs and scripts is relative to the checkout. The cards' IOMMU groups must be identity domains
 and every pair of cards must be CUDA peers: the ring writes between cards, and the engine checks the cards and their
 links at start and refuses to run otherwise ([docs/config.md](docs/config.md#boot-requirement)).
 
 ```bash
-ln -s /path/to/Qwen3.8-Flash-Next models
+ln -s /path/to/Qwen4-35B-A3B models
 python3.14 -m venv .venv && .venv/bin/pip install .   # the front end's packages (pyproject.toml)
 make -j32                    # bin/sfnx and the picture encoder; ~2 min from scratch on this box
 make install                 # the systemd unit for this checkout and user: port 8080, enabled at boot
 sudo systemctl start sfnx    # ~80 s to load; the API is on port 8080
 ```
 
-`serve/run.sh` runs the same config as a transient unit on port 8095; `serve/run.sh serve/sfnx-q8.json` the Q8_0
-build. For two cards: `make FNX_NCARD=2 -j32 bin/sfnx`, then `serve/run.sh serve/sfnx-2card.json`; for four,
+`serve/run.sh` runs the same config as a transient unit on port 8095. Flash-Next: `make FNX_MODEL=fnx -j32`, then
+`serve/run.sh serve/sfnx-fnx.json`, or `serve/sfnx-q8.json` for its Q8_0. For Flash-Next on two cards: `make FNX_NCARD=2 -j32 bin/sfnx`, then `serve/run.sh serve/sfnx-2card.json`; for four,
 `FNX_NCARD=4` and `serve/sfnx-4card.json` (a build refuses to start on any other number of cards). For RTX 3090s,
 `make ARCH=86` (llama.cpp's build too: a make stops if `llama.cpp/build` was made for another arch). A config of your own lives outside the checkout:
 `make install CONFIG=/etc/sfnx/sfnx.json` (or `~/sfnx.json`, any path) makes it the service's. Engine settings,
@@ -156,7 +210,7 @@ and the files they read: [docs/config.md](docs/config.md).
 
 | | |
 | --- | --- |
-| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what both models share), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next, `s27_engine.cu` and `s27_prefill.cu` for the 27B), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
+| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
@@ -165,16 +219,17 @@ and the files they read: [docs/config.md](docs/config.md).
 
 ## Limits
 
-- Two models (Flash-Next; the 27B as a build of its own, at Q8_0 only, on two or three cards; four build and are
-  untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
+- Three models (the 35B, the default, at Q8_0, UD-Q6_K_XL or UD-Q4_K_XL, on two or three cards (UD-Q4_K_XL only on
+  two so far); Flash-Next as a build of its own; the 27B as a build of its own, at Q8_0 only, on two or three cards; four build and are untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
   (`ARCH=86`) run at a tester's, not yet checked against llama.cpp; 80, 89, 90, 100 and 120 build but have never run,
   and Turing is refused. No FP8, and no CUDA 13 (it drops `sm_70`).
 - Every pair of cards must be CUDA peers over PCIe: GeForce cards need a community driver patch and full Resizable BAR
   for that, and there is no fallback for a box without it.
 - Not tied to one quantization, but a GGUF has to keep its embeddings, shared expert and draft-layer projections at
   Q8_0, and its routed experts in a type the kernels have ([docs/design.md](docs/design.md)); anything else throws at
-  load. Both quants above are held to the same exactness bar ([docs/verification.md](docs/verification.md)).
-- VRAM is essentially full at idle: 238 MiB free on cards 0 and 1, 2,492 MiB on card 2 beside the picture encoder.
+  load. Each quant is held to its own exactness bar ([docs/verification.md](docs/verification.md)).
+- Flash-Next's VRAM is essentially full at idle: 238 MiB free on cards 0 and 1, 2,492 MiB on card 2 beside the
+  picture encoder. The 35B Q8_0 leaves 13–15 GiB a card.
 - Prompts are read one at a time; the other lanes keep decoding between a read's chunks.
 - Six lanes of temperature-1.0 prose decode ~5% under one-row-a-lane batching (`FNX_BATCH_DRAFTS=0`).
 - A prompt re-read on a lane that held another conversation can differ in its last bits (~1e-4 first-token KL), and
