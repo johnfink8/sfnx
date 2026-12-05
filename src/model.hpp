@@ -77,7 +77,8 @@ constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 
 // Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]. A 16-bit
-// GGUF's matrix (F16, or BF16 that F16 holds exactly: Up::f16_all) is h, f16 [rows][n], with q and d null
+// GGUF's matrix (F16, or BF16 rounded to F16: exact in F16's normal range; Up::f16_all) is h, f16 [rows][n], with q and
+// d null
 struct Q8S {
     int8_t* q = nullptr;
     uint16_t* d = nullptr;

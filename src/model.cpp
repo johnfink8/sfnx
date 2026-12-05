@@ -402,11 +402,12 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // ---- 16-bit matrices (F16, or BF16 held as F16: plan_16bit checked that F16 holds every value)
+    // ---- 16-bit matrices (F16, or BF16 held as F16: plan_16bit refused values past F16's range and counted those
+    // under its normal range, which round to subnormals)
     static bool w16(uint32_t type) { return type == T_F16 || type == T_BF16; }
     // n values of t from src as f16
     static void to_f16(const Tensor& t, const uint8_t* src, size_t n, uint16_t* o) {
-        if (t.type != T_F16 && t.type != T_BF16) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not F16 or BF16");
+        if (t.type != T_F16 && t.type != T_BF16) throw std::runtime_error(t.name + " is " + type_name(t.type) + ", not F16 or BF16");
         for (size_t i = 0; i < n; ++i) {
             uint16_t b;
             std::memcpy(&b, src + 2 * i, 2);
@@ -424,7 +425,7 @@ struct Up {
         }
     }
     static void need_w16(const Tensor& t, int64_t cols_multiple) {
-        if (!w16(t.type)) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not F16 or BF16");
+        if (!w16(t.type)) throw std::runtime_error(t.name + " is " + type_name(t.type) + ", not F16 or BF16");
         if (t.ne[0] % cols_multiple)
             throw std::runtime_error(t.name + " is " + std::to_string(t.ne[0]) + " wide: the f16 reads take rows of a multiple of " +
                                      std::to_string(cols_multiple));
@@ -502,7 +503,7 @@ struct Up {
         need_width(t1, width);
         need_width(t2, width);
         if (w16(t1.type) != w16(t2.type))
-            throw std::runtime_error(t1.name + " (type " + std::to_string(t1.type) + ") and " + t2.name + " (type " + std::to_string(t2.type) +
+            throw std::runtime_error(t1.name + " (" + type_name(t1.type) + ") and " + t2.name + " (" + type_name(t2.type) +
                                      ") are read as one matrix: both 16-bit or neither");
         return w16(t1.type) ? f16_rows2(t1, r1, &t2, r2) : dense(rows2(t1, r1, t2, r2));
     }
@@ -967,8 +968,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         {
             const Tensor &tg = L(l, "ffn_gate_exps.weight"), &td = L(l, "ffn_down_exps.weight");
             if (!moe_gu_type_ok(tg.type) || !moe_down_type_ok(ks_type(td.type) ? ks_type(td.type) : td.type))
-                throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s routed experts are gate|up type " + std::to_string(tg.type) +
-                                         ", down type " + std::to_string(td.type) +
+                throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s routed experts are gate|up " + type_name(tg.type) +
+                                         ", down " + type_name(td.type) +
                                          ": the expert kernels take gate|up Q4_K, Q5_K, Q5_1, Q6_K or Q8_0 and down Q5_1, Q8_0, Q5_K or Q6_K "
                                          "(src/moe_types.hpp)");
         }
@@ -1177,7 +1178,7 @@ struct MtpFiles {
             const uint32_t use = is_down && ks_type(s.type) ? ks_type(s.type) : s.type;
             if (is_down ? moe_down_type_ok(use) : moe_gu_type_ok(s.type)) return s;
             if (s.type != T_F16 && s.type != T_BF16 && s.type != T_F32)
-                throw std::runtime_error("mtp: " + s.name + " is type " + std::to_string(s.type) +
+                throw std::runtime_error("mtp: " + s.name + " is " + type_name(s.type) +
                                          ": the MoE kernels don't read it, and only F32, F16 and BF16 are rounded to Q8_0 here");
             if (s.ne[0] % 32) throw std::runtime_error("mtp: " + s.name + " is " + std::to_string(s.ne[0]) + " wide, not whole Q8_0 blocks");
             const std::vector<float> v = dequant(s);
@@ -1195,8 +1196,8 @@ struct MtpFiles {
         up = expert_t("ffn_up_exps.weight", false);
         down = expert_t("ffn_down_exps.weight", true);
         if (gate.type != up.type)
-            throw std::runtime_error("mtp: the draft layer's gate experts are type " + std::to_string(gate.type) + " and its up experts " +
-                                     std::to_string(up.type) + ": they are read as one matrix");
+            throw std::runtime_error("mtp: the draft layer's gate experts are " + type_name(gate.type) + " and its up experts " +
+                                     type_name(up.type) + ": they are read as one matrix");
         etype = gate.type;
         std::fprintf(stderr, "fnx: draft layer from the GGUF (%s), experts %s\n", (b + "*").c_str(),
                      rounded ? "rounded to Q8_0 (the file's type has no MoE kernel)" : "as stored");
@@ -1568,9 +1569,27 @@ static void plan_16bit(const Gguf& g) {
         return dot != std::string::npos &&
                (name.compare(dot + 1, std::string::npos, "ple_key.weight") == 0 || name.compare(dot + 1, std::string::npos, "ple_value.weight") == 0);
     };
+    // a 16-bit tensor's values: an inf or NaN refuses the file
+    auto finite16 = [](const std::string& name, const Tensor& t) {
+        const uint16_t* v = reinterpret_cast<const uint16_t*>(t.data);
+        const uint16_t exp = t.type == T_F16 ? 0x7c00u : 0x7f80u;
+        for (size_t i = 0; i < t.nbytes / 2; ++i)
+            if ((v[i] & exp) == exp) throw std::runtime_error("fnx: " + name + " holds an inf or NaN");
+    };
+    // the layers' indexer projections and the separate hc inject rows are held as bf16 (Up::bf16): F32, Q8_0 or BF16
+    auto is_bf16_held = [](const std::string& name) {
+        if (name.rfind("blk.", 0) != 0 || std::atoi(name.c_str() + 4) >= NL) return false;
+        const size_t dot = name.find('.', 4);
+        if (dot == std::string::npos) return false;
+        for (const char* r : {"indexer.q_proj.weight", "indexer.k_proj.weight", "hc_attn_inject.weight", "hc_ffn_inject.weight"})
+            if (name.compare(dot + 1, std::string::npos, r) == 0) return true;
+        return false;
+    };
     uint32_t ple_type = UINT32_MAX;
     std::string ple_first;
     for (const auto& [name, t] : g.tensors()) {
+        if (is_bf16_held(name) && t.type != T_F32 && t.type != T_Q8_0 && t.type != T_BF16)
+            throw std::runtime_error("fnx: " + name + " is " + type_name(t.type) + ": it is held as bf16, from F32, Q8_0 or BF16");
         if (!is_ple(name)) continue;
         if (t.type != T_Q8_0 && t.type != T_F16 && t.type != T_BF16)
             throw std::runtime_error("fnx: " + name + " is " + type_name(t.type) +
@@ -1579,6 +1598,7 @@ static void plan_16bit(const Gguf& g) {
         else if (t.type != ple_type)
             throw std::runtime_error("fnx: " + ple_first + " is " + type_name(ple_type) + " and " + name + " " + type_name(t.type) +
                                      ": the PLE projections are read as one type");
+        if (t.type != T_Q8_0) finite16(name, t);
     }
     size_t n_f16 = 0, n_bf16 = 0, rounded = 0;
     float worst = 0.f;
@@ -1598,8 +1618,7 @@ static void plan_16bit(const Gguf& g) {
         const uint16_t* v = reinterpret_cast<const uint16_t*>(t.data);
         if (t.type == T_F16) {
             ++n_f16;
-            for (size_t i = 0; i < t.nbytes / 2; ++i)
-                if ((v[i] & 0x7c00u) == 0x7c00u) throw std::runtime_error("fnx: " + name + " holds an inf or NaN");
+            finite16(name, t);
             continue;
         }
         ++n_bf16;
