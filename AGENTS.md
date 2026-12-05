@@ -16,13 +16,17 @@ the verification and the settings.
   `peer_probe.cu` / `.hpp` (every link written and watched before the engine uses it, and the report and failure text
   it prints). `kernels.cu`
   compiles as nine objects (`-DFNX_KPART=0..8`), each holding its share of the launchers.
-- **Two models, one Engine** (`engine.hpp`): `engine_common.cu` holds what does not depend on the model (lanes and
+- **Three models, one Engine** (`engine.hpp`): `engine_common.cu` holds what does not depend on the model (lanes and
   pages, windows over one lane or many, commits, saved states, the draft layer's window, the sampler's candidates, the
   window graphs), written against `engine_parts.hpp`; each model brings its per-card buffers and the few helpers that
-  header names (`engine_impl.hpp` for Flash-Next, `s27_impl.hpp` for the 27B), its layers and embeddings (`engine.cu`,
+  header names (`engine_impl.hpp` for Flash-Next and the 35B, `s27_impl.hpp` for the 27B), its layers and embeddings (`engine.cu`,
   `s27_engine.cu`) and its prompt path (`prefill.cu`, `s27_prefill.cu`; their shared checks and ring conversions in
   `pf_common.cuh`). `owned.hpp` is the release list every engine registers on. A third model is a third header and
   engine file.
+- **The 35B** (`make FNX_MODEL=35b`, Qwen4-35B-A3B, docs/config.md "Model"): Flash-Next's engine and lab at the
+  35B's shapes, its differences in `#if FNX_35B` blocks (its draft layer from the GGUF, uneven splits on three cards,
+  the Q5_K / Q6_K down matrices repacked at load: `quant_host.hpp`, checked by `ks_check`). Its references come from
+  llama.cpp a274a3948 (`llama.cpp-qwen4/`, `LLAMA_REF`), its front-end tokenizer from `tokenizer_pack.py`.
 - **The 27B** (`make FNX_MODEL=27b`, Qwen3.8-27B dense, docs/config.md "Model"): `s27_attn.cuh` (head-split paged
   attention), `s27_ring3.cuh` (its sums); its differences in shared files (the loader, the kernels, the planner) sit
   in `#if FNX_27B` blocks. Its tools: `s27_run` (a prompt and greedy decode with drafts), `s27_ring_test` (its sums,
@@ -38,7 +42,8 @@ the verification and the settings.
 - **`vision/`**: the picture encoder process, on llama.cpp's mtmd.
 - **`ref/`**: reference prompts (`*.bin`, token ids), the llama.cpp reference tools and their comparison scripts.
 - **`data/`**: the tokenizer, the draft vocabulary, and `expert-routes.bin` (expert use tallied over an agentic
-  code-review panel; it ranks which experts go to RAM).
+  code-review panel; it ranks which experts go to RAM; `expert-routes-35b.bin` the 35B's, over the same panel's
+  changesets), `tokenizer-35b/` the 35B's tokenizer.
 
 ## Who uses it, and what it may assume
 
@@ -49,7 +54,8 @@ finding; a hidden *failure* is.
 The bar is correctness first: logits match llama.cpp to the same tolerance as llama.cpp's own CPU backend, on text and
 pictures, at temperature 0, and in distribution when sampled with drafts. For the 27B, whose two llama.cpp backends
 agree 5–30x more closely than Flash-Next's, the tolerance is the widest of llama.cpp's own ways of running it (its
-CPU backend, its CUDA with and without int8 products of quantized activations: docs/verification.md, "The 27B"). `docs/benchmarks.md` is the contract; a
+CPU backend, its CUDA with and without int8 products of quantized activations: docs/verification.md, "The 27B"), and
+the 35B's the same way ("The 35B"). `docs/benchmarks.md` is the contract; a
 change that silently moves them is a regression. Prod's settings are the code's defaults; environment settings exist
 to try better ones, and a new behaviour lands off by default until the GPU checks below pass.
 
@@ -89,7 +95,7 @@ for GPU work and start it again when the work is done.
 The lab (`tools/lab.sh`, usage at its top) holds the model once (`fnx_hold`, which leaves the n-gram table on the disk
 for its workers to place by their own `FNX_NGRAM`, so a model on a spinning disk is refused at the holder) and runs `fnx_run`'s commands in a
 worker, so a code change costs a library rebuild and `cmd reload`, not a model load. `set VAR=value` / `unset VAR`
-change engine settings and are kept for replacement workers. `lab.sh cmd` (and so `exact`, `batch`, `decode`, `trace`)
+start a new worker with the setting, kept for its replacements. `lab.sh cmd` (and so `exact`, `batch`, `decode`, `trace`)
 exits with the worker's result code. The lab shows the build as many cards as it was made for (`build/ncard`). For
 another count n (2 measured; 4, 6, 8 build but have never run, `docs/verification.md` says how to validate them):
 `make FNX_NCARD=n lab` and a lab directory of their own (`FNX_LAB_DIR=/tmp/fnx-lab-$UID-${n}card` on every `lab.sh`
@@ -121,8 +127,8 @@ Its llama.cpp references (docs/verification.md, "The 27B") are made locally like
 | `.venv/bin/python -m pytest -q front/` | the front end (CPU only) | pytest |
 
 CI (`.github/workflows/ci.yml`, every PR and push to main, no GPU) builds `lab bin/sfnx test-bin` for sm_70 on every
-card count, sm_86 on three and four and every other arch on three, the 27B's programs (`make FNX_MODEL=27b`) on sm_70
-and two, three and four cards, and runs the CPU-only checks above and the front end's tests (a skipped test fails it). The GPU rows stay the author's and the lead's to run.
+card count, sm_86 on three and four and every other arch on three, the 35B on sm_70 and every card count, the 27B's
+programs (`make FNX_MODEL=27b`) on sm_70 and two, three and four cards, and runs the CPU-only checks above and the front end's tests (a skipped test fails it). The GPU rows stay the author's and the lead's to run.
 
 Bases live in `/tmp/fnx-lab-$UID`, which a reboot empties: regenerate them with the previous build before judging a
 new one.

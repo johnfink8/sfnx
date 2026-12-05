@@ -127,6 +127,33 @@ at 1.27x its KL. llama.cpp decodes the 27B Q8_0 at ~24 tok/s on this box, one re
 sFNX's 1,511. Without drafts the two engines are within 7% (38.9 against 41.8 tok/s). Details:
 [docs/benchmarks.md](docs/benchmarks.md#qwen38-27b), [docs/verification.md](docs/verification.md#the-27b).
 
+## The 35B
+
+`make FNX_MODEL=35b` builds sFNX for Qwen4-35B-A3B, at Unsloth's Q8_0 (`serve/sfnx-35b.json`), UD-Q6_K_XL or UD-Q4_K_XL:
+Flash-Next's layers at smaller shapes, on Flash-Next's engine, with its own draft layer from the GGUF and every expert
+in VRAM. The same front end, lanes, drafts, conversation cache and pictures ([docs/config.md](docs/config.md#model)).
+
+| Workload, one request through the lab's runs unless the row says otherwise | UD-Q4_K_XL, three cards | UD-Q4_K_XL, two cards | UD-Q6_K_XL, three cards | Q8_0, three cards |
+| --- | --- | --- | --- | --- |
+| Code edit, greedy | 540–557 tok/s | 540 tok/s | 535 tok/s | 494 tok/s |
+| New code, greedy | 240–264 tok/s | 252 tok/s | 250 tok/s | 242 tok/s |
+| Prose, prod's sampling | 195–200 tok/s | 193 tok/s | 191 tok/s | 187 tok/s |
+| Six conversations decoding at once (`tools/lab.sh batch`), with drafts | 408 tok/s combined | | 403 tok/s combined | 387 tok/s combined |
+| Prompt reading: 8k / 32k / 62k tokens | 6,400 / 6,336 / 6,064 tok/s | 5,483 / 5,396 / 5,185 tok/s | 6,074 / 5,922 / 5,684 tok/s | 5,994 / 5,941 / 5,695 tok/s |
+
+Flash-Next measured the same day on the same cards: 378, 203 and 139 tok/s; llama.cpp decodes the 35B UD-Q4_K_XL at
+76 tok/s there (its layer split, no drafts). Its logits are held to the widest gap between llama.cpp's own ways of
+running the 35B, one bar a quant, 16-20x wider than Flash-Next's because those ways disagree that much. Q8_0 is
+within its bar on all four prompts. At UD-Q4_K_XL code, the edit and the picture are within it; the 62k prompt is at
+1.19x its KL, and sits closest to llama.cpp's own f16-activation path. Q8_0's 13 GB of weights a card (UD-Q4_K_XL's:
+8) cost it up to 11% of the decode speed (the code edit; new code is within the spread). UD-Q6_K_XL is within its bar
+on code, the picture and the 62k prompt; its code edit is at 2.4x its KL, sitting by llama.cpp's own f16-activation
+path (`FNX_PF_MOE_Q8=1` brings it within, at 2.6x slower prompt reading). Unsloth's other quants are refused as they
+load: their embeddings, shared experts or draft layer are not Q8_0, or their experts are in types the kernels lack.
+Two cards need the fp32 sums (`FNX_RING_F32=1`, 25% slower) for UD-Q4_K_XL's edit to pass, as Flash-Next's two-card
+build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b),
+[docs/verification.md](docs/verification.md#the-35b).
+
 ## Running it
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked
@@ -156,7 +183,7 @@ and the files they read: [docs/config.md](docs/config.md).
 
 | | |
 | --- | --- |
-| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what both models share), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next, `s27_engine.cu` and `s27_prefill.cu` for the 27B), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
+| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
@@ -165,8 +192,9 @@ and the files they read: [docs/config.md](docs/config.md).
 
 ## Limits
 
-- Two models (Flash-Next; the 27B as a build of its own, at Q8_0 only, on two or three cards; four build and are
-  untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
+- Three models (Flash-Next; the 35B as a build of its own, at Q8_0, UD-Q6_K_XL or UD-Q4_K_XL, on two or three cards (UD-Q4_K_XL only on two so
+  far); the 27B as a
+  build of its own, at Q8_0 only, on two or three cards; four build and are untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
   (`ARCH=86`) run at a tester's, not yet checked against llama.cpp; 80, 89, 90, 100 and 120 build but have never run,
   and Turing is refused. No FP8, and no CUDA 13 (it drops `sm_70`).
 - Every pair of cards must be CUDA peers over PCIe: GeForce cards need a community driver patch and full Resizable BAR

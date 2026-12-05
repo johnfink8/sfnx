@@ -8,6 +8,7 @@
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
+#   LLAMA_REF=path  the llama.cpp the references and the picture encoder link: LLAMA, or ./llama.cpp-qwen4 for 35b
 #   ARCH=86         the cards' compute capability: 70 (V100, prod, the default), 86 (RTX 3090), or 80, 89, 90, 100, 120
 #                   (build, never run)
 #   CUDA=path       the CUDA toolkit, /usr/local/cuda by default: nvcc, CUPTI and llama.cpp's build all come from it
@@ -29,7 +30,7 @@ override ARCH := $(strip $(ARCH))
 $(if $(word 2,$(ARCH)),$(error ARCH: one value, not '$(ARCH)'))
 $(if $(filter 75,$(ARCH)),$(error ARCH: 75 (Turing) gives a block 64 KB of shared memory, and the prompt path's recurrent kernel takes ~73 KB))
 $(if $(filter 70 80 86 89 90 100 120,$(ARCH)),,$(error ARCH: 70 (V100), 86 (RTX 3090), or 80, 89, 90, 100, 120 (build, never run); not '$(ARCH)'))
-ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench
+ref: ref/fnx_ref ref/fnx_logref ref/img_logref ref/mmid_bench bin/ks_check
 trace: tools/trace/libcupti_trace.so
 CUPTI := $(CUDA)/extras/CUPTI
 tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
@@ -64,6 +65,10 @@ install: build
 # llama.cpp at a37cc46 (its ggml headers; its libraries for the picture encoder): a checkout in llama.cpp/, or LLAMA=path
 LLAMA ?= $(CURDIR)/llama.cpp
 GG := $(LLAMA)/ggml
+# the llama.cpp the reference tools (ref/) and the picture encoder link: they load the model itself, and the 35B's GGUF
+# (fused tensors, the "qwen4" pre-tokenizer) needs one with its support (ggml-org/llama.cpp#33626; a274a3948 here): a
+# checkout in llama.cpp-qwen4/, or LLAMA_REF=path. The engine's kernels keep the ggml headers above for every model
+LLAMA_REF ?= $(if $(filter 35b,$(FNX_MODEL)),$(CURDIR)/llama.cpp-qwen4,$(LLAMA))
 NVFLAGS := -DFNX_DIR='"$(CURDIR)"' -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets -I$(GG)/src/ggml-cuda -I$(GG)/src -I$(GG)/include --expt-relaxed-constexpr
 # the cards every layer is split across (src/model.hpp): 3 (prod), or 2, 4, 6 or 8 (make FNX_NCARD=4 ...; the counts
 # the model's shapes divide by, src/card_split.hpp; above three untested on hardware). build/ncard holds the count the
@@ -73,23 +78,26 @@ FNX_NCARD ?= 3
 # stripped and one word, as ARCH is
 override FNX_NCARD := $(strip $(FNX_NCARD))
 $(if $(word 2,$(FNX_NCARD)),$(error FNX_NCARD: one value, not '$(FNX_NCARD)'))
-$(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (the 24 query heads and 48 value heads split evenly, a 32-value FF block on every card, at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
+$(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (src/card_split.hpp; at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
 NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
-# the model (src/model.hpp): fnx (Flash-Next, prod) or 27b (Qwen3.8-27B: src/s27_*, bin/s27_run). build/model holds
-# it as build/ncard holds the count; the 27B is built for two, three or four cards (src/s27_attn.cuh: every card reads
-# as many KV heads), other counts refused
+# the model (src/model.hpp): fnx (Flash-Next, prod), 35b (Qwen4-35B-A3B: Flash-Next's architecture at smaller shapes,
+# the same engine) or 27b (Qwen3.8-27B: src/s27_*, bin/s27_run). build/model holds it as build/ncard holds the count;
+# the 27B is built for two, three or four cards (src/s27_attn.cuh: every card reads as many KV heads), other counts
+# refused
 FNX_MODEL ?= fnx
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx or 27b, not '$(FNX_MODEL)'))
+$(if $(filter fnx 35b 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b or 27b, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
-NVFLAGS += -DFNX_27B=$(FNX_27B)
-# the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next only (the 27B loads plain); refused
+FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
+MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B)
+NVFLAGS += $(MODEL_DEFS)
+# the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
 S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
-$(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's, not FNX_MODEL=27b's))
+$(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's and the 35B's, not FNX_MODEL=27b's))
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -107,25 +115,25 @@ $(call stamp,build/cuda,$(NVCC_ID))
 STAMPS := build/ncard build/arch build/cuda build/model
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -DFNX_27B=$(FNX_27B) -o $@ tools/gguf_test.cpp src/gguf.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -DFNX_27B=$(FNX_27B) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -DFNX_27B=$(FNX_27B) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
+	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_27B=$(FNX_27B) -o $@ tools/batch_plan_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -o $@ tools/pf_ring_plan_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/rope_test.cpp
 # the start-up card checks against real cards' numbers and sysfs text, on the CPU alone
 bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe.hpp src/model.hpp src/card_split.hpp src/gguf.hpp build/ncard build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) -DFNX_27B=$(FNX_27B) -o $@ tools/card_check_test.cpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/card_check_test.cpp
 
 # one object per source in build/ (headers tracked by nvcc's own dependency files), so a change recompiles only the
 # objects it touches; every engine program and the lab's library link the same objects (position independent).
@@ -204,7 +212,7 @@ build/tool_fnx_hold.o build/tool_fnx_lab.o: build/loader_rev.$(LOADER_REV)
 build/tool_fnx_hold.o build/tool_fnx_lab.o: NVFLAGS += -DFNX_LOADER_REV='"$(LOADER_REV)"'
 
 # the image encoder (vision/): llama.cpp's mtmd, built there with CUDA for ARCH
-LU := $(LLAMA)
+LU := $(LLAMA_REF)
 # llama.cpp's libraries are built once (the rule below has no prerequisites), so ones built for another arch or with
 # another nvcc stop here, not at the first picture ("no kernel image") or as kernels the driver compiles from PTX at
 # load. The arch is the cubins' in libggml-cuda.so itself; nvcc is the one CMake found when it configured, by its path
@@ -235,22 +243,27 @@ llama-check: $(LU)/build/bin/libmtmd.so
 	now=$$(printf '%s\n' "$$ver" | sed -n 's/.*, V\([0-9.]*\)$$/\1/p'); \
 	[ -n "$$now" ] || { echo "llama-check: no version in $(NVCC) --version: '$$ver'" >&2; exit 1; }; \
 	[ "$$was" = "$$now" ] || { echo "llama-check: llama.cpp in $(LU)/build was configured with nvcc $$was ($$1), this build's $(NVCC) is $$now. CMake keeps the compiler it first found: move $(LU)/build aside and make builds it again with $(NVCC)" >&2; exit 1; }
-bin/sfnx-vision: vision/sfnx_vision.cpp vision/*.h $(LU)/build/bin/libmtmd.so build/arch | llama-check
-	mkdir -p bin && g++-14 -O2 -std=c++17 -I$(LU)/include -I$(GG)/include -I$(LU)/tools/mtmd -o $@ vision/sfnx_vision.cpp \
+bin/sfnx-vision: vision/sfnx_vision.cpp vision/*.h $(LU)/build/bin/libmtmd.so build/arch build/model | llama-check
+	mkdir -p bin && g++-14 -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -I$(LU)/tools/mtmd -o $@ vision/sfnx_vision.cpp \
 	    -L$(LU)/build/bin -lmtmd -lllama -lggml -lggml-base -lggml-cpu -Wl,-rpath,$(LU)/build/bin -lpthread
 
 # the llama.cpp reference tools (ref/): logits and tensor dumps the exactness checks compare against
-LLFLAGS = -O2 -std=c++17 -I$(LU)/include -I$(GG)/include -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin
-ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so | llama-check
+LLFLAGS = -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin
+ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	g++-14 $(LLFLAGS) -o $@ $< -lllama -lggml -lggml-base
-ref/img_logref: ref/img_logref.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so | llama-check
+ref/img_logref: ref/img_logref.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	g++-14 $(LLFLAGS) -I$(LU)/tools/mtmd -o $@ $< -lmtmd -lllama -lggml -lggml-base
 ref/mmid_bench: ref/mmid_bench.cpp $(LU)/build/bin/libmtmd.so | llama-check
 	g++-14 $(LLFLAGS) -o $@ $< -lggml -lggml-base -lggml-cuda
+# ggml's own dequantization is the reference: the CPU library of the llama.cpp in $(LU), so it is built with the
+# reference tools (make ref), not test-bin
+bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
+	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -I$(LU)/ggml/include -o $@ tools/ks_check.cpp src/gguf.cpp \
+	    -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
 $(LU)/build/bin/libmtmd.so:
-	test -d $(LU)/.git || { echo "clone llama.cpp at a37cc46 into $(LU) first (or make LLAMA=path)" >&2; exit 1; }
+	test -d $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)

@@ -29,7 +29,8 @@ heuristics. The config's keys and the front end's `STRATA_*` environment variabl
 encoder), with its test.
 
 The data the config names (`data/`, not in git except as noted): `data/tokenizer` (vocab, merges, token types and the
-chat template, exported from the GGUF by Strata's tokenizer tool), `data/draft_vocab_en.bin` (the draft layer's
+chat template, exported from the GGUF by Strata's tokenizer tool; `data/tokenizer-35b` is Qwen4-35B-A3B's, from
+`tools/tokenizer_pack.py`), `data/draft_vocab_en.bin` (the draft layer's
 vocabulary) and `data/mtp-rt` (the draft layer's weights in the engine's format: Strata's `mtp_rt.py` files, plus
 `experts-q4_0.bin`, its routed experts as Q4_0 made by `tools/mtp_experts.py q4_0` from the BF16 checkpoint tensors that
 Strata's `mtp_fetch.py` saves; the engine reads it by default, `FNX_MTP_EXPERTS=q2_0` reads Strata's Q2_0 instead).

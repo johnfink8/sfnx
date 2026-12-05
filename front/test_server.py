@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from front.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from front.frontend import QWEN38, ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
 from front.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, MockEngine,  # noqa: E402
                           Service, StrataEngine, api_key_of, engine_args, key_matches, prompt_tokens_seen,
                           request_timings, serve)
@@ -476,7 +476,7 @@ class ImageMarkers(unittest.TestCase):
         # a text-only tool result renders exactly as before: one string
         msgs = [{"role": "user", "content": "q"}, call,
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "r"}]}]}]
-        self.assertEqual(anthropic_to_messages({"messages": msgs})[0][-1], {"role": "tool", "content": "r"})
+        self.assertEqual(anthropic_to_messages({"messages": msgs})[0][-1], {"role": "tool", "content": "r", "tool_call_id": "t1"})
 
     def test_the_whole_marker_in_text_before_images(self):
         # Text quoting the template's marker (an agent reading chat_template.jinja) took the first picture's rows, the
@@ -1268,7 +1268,7 @@ class ClientShapes(unittest.TestCase):
         listed = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "", "tool_calls": call}]
         encoded = [listed[0], dict(listed[1], tool_calls=json.dumps(call))]
         want = openai_to_messages({"messages": listed})[0]
-        self.assertEqual(want[1]["tool_calls"], [{"function": {"name": "f", "arguments": {"x": 1}}}])
+        self.assertEqual(want[1]["tool_calls"], [{"function": {"name": "f", "arguments": {"x": 1}}, "id": "c1"}])
         self.assertEqual(openai_to_messages({"messages": json.dumps(listed)})[0], want)
         self.assertEqual(openai_to_messages({"messages": json.dumps(encoded)})[0], want)
         anth = [{"role": "user", "content": "u"}]
@@ -1291,7 +1291,7 @@ class ClientShapes(unittest.TestCase):
         bad_call = [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{malformed_json"}}]
         msgs, tools, kwargs = openai_to_messages({"messages": [{"role": "user", "content": "u"},
                                                                {"role": "assistant", "content": "", "tool_calls": bad_call}]})
-        self.assertEqual(msgs[1]["tool_calls"], [{"function": {"name": "f", "arguments": {"arguments": "{malformed_json"}}}])
+        self.assertEqual(msgs[1]["tool_calls"], [{"function": {"name": "f", "arguments": {"arguments": "{malformed_json"}}, "id": "c1"}])
         tpl = ChatTemplate(ROOT / "front/chat_template.jinja")
         rendered = tpl.render(msgs, tools=tools, **kwargs)
         self.assertIn("<function=f>", rendered)
@@ -2694,7 +2694,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(len(self.engine.prompts), 1)
 
     def test_the_budget_wraps_up_the_thinking(self):
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         code, b = self.openai(reasoning_budget_tokens=20)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -2710,7 +2710,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_llama_cpp_thinking_budget_tokens_is_the_same_budget(self):
         """llama.cpp's name (pi-llama-cpp sends it): the same wrap-up; reasoning_budget_tokens wins when both are set."""
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         wrap = REASONING_WRAP_UP.split("</think>")[0]
         code, b = self.openai(thinking_budget_tokens=20)
         self.assertEqual(code, 200, b)
@@ -2727,7 +2727,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual((msg["content"], b["choices"][0]["finish_reason"]), ("The ", "stop"))
 
     def test_anthropic_stream(self):
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         code, raw = self.post("/v1/messages", {"model": "m", "max_tokens": 400, "stream": True,
                                                "reasoning_budget_tokens": 30,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
@@ -2769,7 +2769,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_anthropic_thinking_budget_tokens_is_a_budget(self):
         """0.1.45: thinking {type: enabled, budget_tokens: N} closes the thinking after N tokens (it was only a level)."""
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         code, b = self.post("/v1/messages", {"model": "m", "max_tokens": 400, "thinking": {"type": "enabled", "budget_tokens": 30},
                                              "messages": [{"role": "user", "content": "2+2?"}]})
         self.assertEqual(code, 200, b)
@@ -2795,7 +2795,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_the_config_budget_reaches_the_anthropic_and_effort_requests(self):
         """#984: a config budget applies to a request that sets no budget of its own, whatever its max_tokens and
         reasoning_effort say, on the Anthropic route too."""
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         self.svc.reasoning_budget_tokens = 20
         code, raw = self.post("/v1/messages", {"model": "m", "max_tokens": 3000, "stream": True,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
@@ -3057,7 +3057,7 @@ class ForcedToolChoice(unittest.TestCase):
                     self.assertTrue(self.tok.decode(self.engine.prompts[0]).endswith("</think>\n\n" + opening))
 
     def test_the_budget_wrap_up_opens_the_call(self):
-        from front.server import REASONING_WRAP_UP
+        REASONING_WRAP_UP = QWEN38.wrap_up
         code, b = self.openai(tool_choice="required", reasoning_budget_tokens=20)
         finish, calls, reasoning = self.call_of(code, b, False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
@@ -4464,7 +4464,7 @@ class StopTokenInsideAReply(unittest.TestCase):
                 engine.turns, engine.last_prompt, tok)
 
     def test_a_stop_inside_the_thinking_is_closed_and_answered_with_close_retry(self):
-        from front.server import REASONING_CLOSE
+        REASONING_CLOSE = QWEN38.close
         reasoning, content, finish, turns, last, tok = self.run_scripts(["Let me check.", "It is 4."],
                                                                         close_retry=True)
         self.assertEqual((reasoning, content, finish, turns), ("Let me check.\n", "It is 4.", "stop", 2))

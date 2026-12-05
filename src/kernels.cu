@@ -226,6 +226,36 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     }
 }
 
+// y[t][row] = W[row] . x[t] for bf16 W [rows][n], f32 x (the 35B's ple_key / ple_value: llama.cpp's CUDA multiplies
+// a BF16 matrix on f32 activations, not q8_1): a warp per row, 8 values a lane a chunk
+template <int T>
+__global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
+                                                  int rows, int n) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + warp;
+    if (row >= rows) return;
+    const uint4* w8 = reinterpret_cast<const uint4*>(W + (size_t) row * n);
+    float s[T] = {};
+    for (int c = lane; c < n / 8; c += 32) {
+        const uint4 u = __ldg(w8 + c);
+        const uint16_t* h = reinterpret_cast<const uint16_t*>(&u);
+        float w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = __uint_as_float((unsigned) h[j] << 16);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float4 a = *reinterpret_cast<const float4*>(x + (size_t) t * n + c * 8);
+            const float4 b = *reinterpret_cast<const float4*>(x + (size_t) t * n + c * 8 + 4);
+            s[t] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w + w[4] * b.x + w[5] * b.y + w[6] * b.z + w[7] * b.w;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = wsum(s[t]);
+        if (lane == 0) y[(size_t) t * rows + row] = v;
+    }
+}
+
 // k_gemv_f32<T, 4>'s block for `row`, in a block of Q8S_THREADS (warps past the four take no columns), the same sums
 template <int T>
 __device__ __forceinline__ void gemv4_block(const float* __restrict__ W, const float* __restrict__ x, float* __restrict__ y, int rows,
@@ -481,7 +511,12 @@ __global__ void k_attn_prep(float* qg, float* k, const float* qn, const float* k
 // [0, pos0 + t] (len: the context over ATT_SPLITS, rounded up to ATT_CH) in chunks of ATT_CH, for the local q heads
 // of that KV head, with an online softmax; it writes each head's running max, sum and HD accumulators. The combine
 // (block per local head and row) weighs the splits by exp(max_s - max), divides, and applies sigmoid(gate).
-constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK, ATT_OWN = NQH / NCARD;
+constexpr int ATT_SPLITS = 16, ATT_CH = 32, ATT_QPK = NQH / NKVH, ATT_MAXH = ATT_QPK;
+// the merge's head chunks: card c owns heads [att_q0(c), att_q0(c) + att_nq(c)) (card_split.hpp), at most ATT_OWN, the
+// stride of the merge's slots and the width of its grid
+constexpr int ATT_OWN = QH_CARD_MAX;
+__host__ __device__ constexpr int att_q0(int c) { return qhead_lo(NCARD, c); }
+__host__ __device__ constexpr int att_nq(int c) { return qhead_hi(NCARD, c) - qhead_lo(NCARD, c); }
 constexpr int ATT_ROWS = 64;   // rows the attention's scratch and merge ring hold (a prompt group; windows use MAXT)
 struct AttPart {
     float m, z;
@@ -614,10 +649,11 @@ __device__ __forceinline__ void att_merge(float& m, float& z, float& a, float m2
     m = mn;
 }
 
-// the cards' partials reduced onto each head's card (chunk c: heads [ATT_OWN c, ATT_OWN (c + 1))) in NCARD - 1 hops on
-// the ring: card g sends its partial of chunk g - 1 to g + 1; each card after merges its own into it and sends it on,
-// until the chunk's card, which merges its own last and applies the gate: out[t][h - ATT_OWN g] for its heads. fp32 LL
-// words, one receive slot per hop.
+// the cards' partials reduced onto each head's card (chunk c: heads [att_q0(c), att_q0(c) + att_nq(c))) in NCARD - 1
+// hops on the ring: card g sends its partial of chunk g - 1 to g + 1; each card after merges its own into it and sends
+// it on, until the chunk's card, which merges its own last and applies the gate: out[t][h - att_q0(g)] for its heads.
+// fp32 LL words, one receive slot per hop. Block hl takes head hl of every chunk that has one: a chunk with fewer heads
+// than ATT_OWN skips that block's hops on every card alike
 __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, const float* part, float* out, int T,
                                                   const unsigned* tagp, int call) {
     const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
@@ -627,7 +663,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
     unsigned long long* in = (unsigned long long*) r.in + (tag & 1) * set_sz;
     unsigned long long* nin = (unsigned long long*) r.next_in + (tag & 1) * set_sz;
     auto word = [&](unsigned long long* b, int step, int k) { return b + step * slot_sz + ((size_t) t * ATT_OWN + hl) * W + k; };
-    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + chunk * ATT_OWN + hl) * W + k]; };
+    auto mine = [&](int chunk, int k) { return part[((size_t) t * NQH + att_q0(chunk) + hl) * W + k]; };
     auto put = [&](unsigned long long* p, float v) {
         *(volatile unsigned long long*) p = (unsigned long long) __float_as_uint(v) | ((unsigned long long) tag << 32);
     };
@@ -642,8 +678,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         return __uint_as_float((unsigned) w);
     };
     // hop 1: my partial of chunk g - 1
-    {
-        const int c = (g + NCARD - 1) % NCARD;
+    if (const int c = (g + NCARD - 1) % NCARD; hl < att_nq(c)) {
         put(word(nin, 0, i), mine(c, i));
         if (i == 0) {
             put(word(nin, 0, HD), mine(c, HD));
@@ -654,6 +689,7 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
 #pragma unroll
     for (int s = 1; s < NCARD - 1; ++s) {
         const int c = (g + 2 * NCARD - 1 - s) % NCARD;
+        if (hl >= att_nq(c)) continue;
         float m = take(word(in, s - 1, HD)), z = take(word(in, s - 1, HD + 1)), a = take(word(in, s - 1, i));
         att_merge(m, z, a, mine(c, HD), mine(c, HD + 1), mine(c, i));
         put(word(nin, s, i), a);
@@ -663,11 +699,11 @@ __global__ void __launch_bounds__(HD) k_att_merge(AttRing r, const float* qg, co
         }
     }
     // my chunk: the others' merged partial, then mine; the gate
-    {
+    if (hl < att_nq(g)) {
         float m = take(word(in, NCARD - 2, HD)), z = take(word(in, NCARD - 2, HD + 1)), a = take(word(in, NCARD - 2, i));
         att_merge(m, z, a, mine(g, HD), mine(g, HD + 1), mine(g, i));
-        const int hg = g * ATT_OWN + hl;
-        out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+        const int hg = att_q0(g) + hl;
+        out[((size_t) t * att_nq(g) + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
     }
 }
 
@@ -1001,6 +1037,20 @@ void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, 
     ck_launch("gemv_f32");
 }
 
+void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st) {
+    if (n % 8 || (uintptr_t) W % 16 || (uintptr_t) x % 16) throw std::runtime_error("gemv_bf16: rows of a multiple of 8 values, 16-byte aligned");
+    cudaStream_t s = (cudaStream_t) st;
+    const int grid = (rows + 7) / 8;
+    switch (T) {
+#define FNX_T(t) case t: k_gemv_bf16<t><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        FNX_T(1) FNX_T(2) FNX_T(3) FNX_T(4) FNX_T(5) FNX_T(6) FNX_T(7) FNX_T(8)
+        FNX_T(9) FNX_T(10) FNX_T(11) FNX_T(12) FNX_T(13) FNX_T(14) FNX_T(15) FNX_T(16)
+#undef FNX_T
+        default: throw std::runtime_error("gemv_bf16: T out of range");
+    }
+    ck_launch("gemv_bf16");
+}
+
 #endif
 #if FNX_KPART == 3
 size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
@@ -1052,9 +1102,9 @@ int hc_prepare(float* scratch, int cap) {
 }
 
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
-             const uint16_t* w_inj, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
+             const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
              void* q8) {
-    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
+    HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, inj_q8, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;
     a.ssp = a.part + (size_t) H_NS * T * H_ROWS;
@@ -1940,6 +1990,9 @@ void moe_mm(bool down, const DW& A, size_t sa, const Job* jobs, const int* njobs
         case T_Q5_1: moe_launch<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q4_0: moe_launch<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         case T_Q8_0: moe_launch<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q6_K: moe_launch<GGML_TYPE_Q6_K>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q5_KS: moe_launch<QT_Q5_KS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
+        case T_Q6_KS: moe_launch<QT_Q6_KS>(down, w, jobs, njobs, njobs_max, in, (float*) out, s, T); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down" : "moe_gate_up");
@@ -1996,6 +2049,9 @@ void moe_mm_big(bool down, const DW& A, size_t sa, const BigJob* jobs, const int
         case T_Q5_1: moe_launch_big<GGML_TYPE_Q5_1>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q4_0: moe_launch_big<GGML_TYPE_Q4_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         case T_Q8_0: moe_launch_big<GGML_TYPE_Q8_0>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q6_K: moe_launch_big<GGML_TYPE_Q6_K>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q5_KS: moe_launch_big<QT_Q5_KS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
+        case T_Q6_KS: moe_launch_big<QT_Q6_KS>(down, w, jobs, njobs, njobs_cap, in, (float*) out, s); break;
         default: throw std::runtime_error("moe: expert type " + std::to_string(A.type) + " not handled");
     }
     ck_launch(down ? "moe_down (big jobs)" : "moe_gate_up (big jobs)");
@@ -2196,13 +2252,15 @@ void l2_prefetch(const void* p, size_t bytes, void* st) {
 namespace fnx {
 namespace {
 // y[r] = x[r] / sqrt(mean(x[r]^2) + eps) * w, a block per row
-__global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, float eps) {
+// row r takes the weight's row r % wrows
+__global__ void k_rms_norm_rows(const float* x, const float* w, float* y, int n, int wrows, float eps) {
     __shared__ float sh[32];
     const float* xr = x + (size_t) blockIdx.x * n;
+    const float* wr = w + (size_t) (blockIdx.x % wrows) * n;
     float s = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) s += xr[i] * xr[i];
     const float r = rsqrtf(block_sum(s, sh) / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * w[i];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[(size_t) blockIdx.x * n + i] = xr[i] * r * wr[i];
 }
 // R[t][c][i] = h[t][c][i] + e[t][i]
 __global__ void k_add_streams(const float* h, const float* e, float* R) {
@@ -2213,8 +2271,12 @@ __global__ void k_add_streams(const float* h, const float* e, float* R) {
 }  // namespace
 
 void rms_norm_rows(const float* x, const float* w, float* y, int rows, int n, float eps, void* st) {
-    k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, eps);
+    k_rms_norm_rows<<<rows, 1024, 0, (cudaStream_t) st>>>(x, w, y, n, 1, eps);
     ck_launch("rms_norm_rows");
+}
+void rms_norm_streams(const float* x, const float* w, float* y, int T, float eps, void* st) {
+    k_rms_norm_rows<<<HC * T, 1024, 0, (cudaStream_t) st>>>(x, w, y, N, HC, eps);
+    ck_launch("rms_norm_streams");
 }
 void add_streams(const float* h, const float* e, float* R, int T, void* st) {
     k_add_streams<<<dim3((D + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(h, e, R);

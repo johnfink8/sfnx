@@ -33,11 +33,12 @@ refused "not '81'" ARCH=81
 refused "not 'sm_86'" ARCH=sm_86
 refused "FNX_NCARD: one value, not '3 4'" "FNX_NCARD=3 4"
 refused "not '5'" FNX_NCARD=5
-refused "FNX_MODEL: fnx or 27b, not 'q4'" FNX_MODEL=q4
+refused "FNX_MODEL: fnx, 35b or 27b, not 'q4'" FNX_MODEL=q4
 refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 # each model's programs asked of the other's build, which would otherwise rewrite build/model on the way to refusing
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
-refused "Flash-Next's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
+refused "Flash-Next's and the 35B's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
+refused "make FNX_MODEL=27b" FNX_MODEL=35b bin/s27_run
 # the same settings padded with spaces, from the command line and from the environment
 make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"

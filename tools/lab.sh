@@ -5,8 +5,8 @@
 # MODEL. Both run prod's settings, the engine's defaults; variables override them.
 #   tools/lab.sh start [MODEL.gguf] ["-E VAR=value ..."]   the holder if it is not holding MODEL (default Q4), then a
 #                                                          worker with these variables (kept for its replacements)
-#   tools/lab.sh cmd "read 30720"     a fnx_run command, or set/unset VAR (engine settings at once; FNX_ARENA,
-#                                     FNX_EXPERT_RAM_GIB, FNX_EXPERT_PROFILE place the experts again, ~seconds), reload
+#   tools/lab.sh cmd "read 30720"     a fnx_run command, or set/unset VAR (an engine setting: a new worker
+#                                     starts with it, ~seconds; it places the experts by FNX_ARENA and the rest), reload
 #   tools/lab.sh read N [N...]        the first N tokens of ref/long64.bin through the prompt path: time, tok/s, the GPUs
 #   tools/lab.sh exact [NAME]         logits on ref/long64, code1 and edit1 (prompt path + the reference's steps)
 #                                     against llama.cpp and against $DIR/MODEL-base[-PROMPT].lgr, both the held
@@ -20,7 +20,7 @@
 #   tools/lab.sh trace "read 30720"   the command traced (CUPTI): each card's kernel totals and idle gaps
 #   tools/lab.sh stop                 the worker (the holder keeps the model)
 #   tools/lab.sh unload               the worker and the holder
-# make build/libfnx_lab.so between commands, then "reload" (set/unset reload by themselves); a change to the loader
+# make build/libfnx_lab.so between commands, then "cmd reload" (a new worker, as set/unset start one); a change to the loader
 # (model.*, card_split.hpp, gguf.*, store.*, lab_proto.hpp) needs `make lab`, then unload + start: the holder refuses a worker built
 # from other loader sources. cmd and the checks exit with the worker's result (0 passed, 1 failed, 70 a broken worker).
 cd "$(dirname "$0")/.." || exit 1
@@ -115,6 +115,12 @@ start)
     ;;
 cmd)
     active fnx-hold || { echo "the lab is not started (tools/lab.sh start)"; exit 1; }
+    # a rebuilt library in a new worker: dlclose leaves the CUDA runtime's registrations (and the old code) mapped
+    if [ "$2" = reload ]; then
+        sudo systemctl stop fnx-lab
+        worker
+        exit $?
+    fi
     # worker.env is read back by word splitting (a value with a space would become two arguments)
     case "$2" in "set "*" "* | "set "*"	"*) echo "set: a value with a space or tab cannot be kept for replacement workers" >&2; exit 2 ;; esac
     # a worker that ends between the check and the write leaves the pipe without a reader: the write times out, a new
@@ -155,7 +161,14 @@ cmd)
     rc=$(printf '%s\n' "$out" | sed -n 's/^== done \([0-9]*\).*/\1/p' | tail -1)
     [ -n "$rc" ] || { echo "(no result line from the worker)"; exit 1; }
     case "$2" in
-    "set "* | "unset "*) [ "$rc" = 0 ] && env_record "$2" ;;
+    # a setting read once per process is read again only by a new process (dlclose leaves the library and its statics
+    # mapped): the worker checked the setting, worker.env keeps it, and a new worker starts with it
+    "set "* | "unset "*)
+        [ "$rc" = 0 ] || exit "$rc"
+        env_record "$2"
+        sudo systemctl stop fnx-lab
+        worker > /dev/null || exit 1
+        ;;
     esac
     exit "$rc"
     ;;

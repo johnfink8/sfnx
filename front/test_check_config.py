@@ -9,14 +9,18 @@ from pathlib import Path
 
 from front.server import check_config
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 class CheckConfig(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         tmp = Path(self.dir.name)
         (tmp / "tok").mkdir()
-        for n in ("vocab.json", "merges.txt", "token_type.json"):
+        for n in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json"):
             (tmp / "tok" / n).write_text("")
+        (tmp / "tok" / "chat_template.jinja").write_text((ROOT / "front/chat_template.jinja").read_text(encoding="utf-8"),
+                                                         encoding="utf-8")
         for n in ("engine", "model.gguf", "vocab.bin"):
             (tmp / n).write_text("")
         (tmp / "mtp").mkdir()
@@ -44,6 +48,10 @@ class CheckConfig(unittest.TestCase):
         self.run_check()
         self.run_check(args=self.engine_args + ["--max-context", "524288", "--rope-scale", "2"])
         self.run_check(env={"FNX_ROPE_SCALE": "1"})
+        self.run_check(args=["--native", str(self.tmp / "model.gguf"), "--mtp", "nextn"])
+        (self.tmp / "tok" / "chat_template.jinja").write_text(
+            (ROOT / "data/tokenizer-35b/chat_template.jinja").read_text(encoding="utf-8"), encoding="utf-8")
+        self.run_check()
 
     def test_refuses_what_the_start_would(self):
         self.refused("unknown config key", modle_name="x")
@@ -57,6 +65,10 @@ class CheckConfig(unittest.TestCase):
         self.refused("--draft-vocab", args=["--draft-vocab", str(self.tmp / "gone.bin")])
         self.refused('needs "--vision"', vision={"exe": str(self.tmp / "engine")})
         self.refused("temperature", sampling={"temperature": "hot"})
+        (self.tmp / "tok" / "chat_template.jinja").write_text("{{ messages[0].content }}")
+        self.refused("none this server knows")
+        (self.tmp / "tok" / "chat_template.jinja").unlink()
+        self.refused("chat_template.jinja")
 
     def test_refuses_bad_context_and_scale(self):
         a = self.engine_args

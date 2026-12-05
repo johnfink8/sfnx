@@ -142,9 +142,14 @@ __global__ void __launch_bounds__(HCB_THREADS) k_hcb_prep(float* __restrict__ R,
         inject_out[t * HC + i0] = s;
     }
 }
-// lo = silu(down / HC) as f16
-__global__ void k_hcb_lo(const float* __restrict__ down, int n, __half* __restrict__ lo) {
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < n; e += gridDim.x * blockDim.x) lo[e] = __float2half(pf_silu(down[e] / (float) HC));
+// lo = silu(down / HC) as f16, from C rows of ld floats (LR, or LR + HC with the inject rows after); with inject
+// (ld LR + HC) row t's last HC floats go to inject[t] as they are
+__global__ void k_hcb_lo(const float* __restrict__ down, int C, int ld, __half* __restrict__ lo, float* __restrict__ inject) {
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < C * ld; e += gridDim.x * blockDim.x) {
+        const int t = e / ld, r = e % ld;
+        if (r < LR) lo[(size_t) t * LR + r] = __float2half(pf_silu(down[e] / (float) HC));
+        else inject[t * HC + r - LR] = down[e];
+    }
 }
 // per row t: mixed[t][i] = mean_c xn_c[i] * sigmoid(up_c[i]), then (with w_inj: bf16 rows of D) inject[t][r] =
 // w_inj[r] . xn[t]: warps 4 r .. 4 r + 3 take a quarter of D each, their sums added in order. xn = R wn rs,
@@ -425,13 +430,31 @@ void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x,
     const float one = 1.0f, zero = 0.0f;
     ckb(cublasSgemm(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, C, cols, &one, W, cols, x, cols, &zero, out, ldo), "sgemm");
 }
+// out = W . x for a BF16 matrix [rows][cols] on f32 x: its rows to f32 in slices through the f16 staging (as floats),
+// each slice an sgemm
+void pf_dense_bf16(Engine::Pf& p, const DW& w, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+    if (w.type != T_BF16 || !w.p) throw std::runtime_error("prefill: pf_dense_bf16 needs a BF16 matrix");
+    const int rows = w.n_out, cols = w.n_in;
+    const size_t cap = PF_WH / 2;   // floats the staging holds
+    if ((size_t) cols > cap) throw std::runtime_error("prefill: a BF16 matrix's rows don't fit the staging");
+    const int slice = (int) std::min<size_t>(rows, cap / cols / 128 * 128);
+    float* wf = reinterpret_cast<float*>(p.wh);
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        k_bf16_f32<<<grid_for((size_t) nr * cols), 256, 0, s>>>((const uint16_t*) w.p + (size_t) r0 * cols, (size_t) nr * cols, wf);
+        pf_sgemm(p, wf, nr, cols, x, C, out + r0, ldo);
+    }
+}
 // the hyper-connection read for C rows (see hc.cuh for what it computes)
 void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
-                const uint16_t* w_inj, float eps, float* mixed, float* inject, int C, cudaStream_t s) {
-    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
-    k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
-    pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s);
-    k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+                const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, int C, cudaStream_t s) {
+    if (inj_q8 && (w_inj || !inject)) throw std::runtime_error("pf_hc_read: inject rows both in w_down and in w_inj, or nowhere to put them");
+    // the inject rows here (bf16 w_inj), or as w_down's last HC rows in its gemm (inj_q8)
+    k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
+    const int rows = inj_q8 ? LR + HC : LR;
+    k_q8s_f16<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) rows * D, p.wh);
+    pf_gemm(p, p.wh, rows, D, p.xh, C, p.lo32, rows, s);
+    k_hcb_lo<<<grid_for((size_t) C * rows), 256, 0, s>>>(p.lo32, C, rows, p.lo16, inject);
     k_q8s_f16<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, p.wh);
     if (p.f16acc) {
         // pf_gemm's f16 path stages through up32: here up32 is the result, so stage through xh (free once lo is made)
@@ -651,7 +674,7 @@ void Engine::prefill_alloc() {
         p->xh = palloc<__half>((size_t) pf_c_ * D);
         p->R = palloc<float>((size_t) pf_c_ * D);
         p->rs = palloc<float>((size_t) pf_c_ * HC);
-        p->lo32 = palloc<float>((size_t) pf_c_ * LR);
+        p->lo32 = palloc<float>((size_t) pf_c_ * (LR + HC));   // with the inject rows (pf_hc_read, inj_q8)
         p->lo16 = palloc<__half>((size_t) pf_c_ * LR);
         p->mixed = palloc<float>((size_t) pf_c_ * N);
         p->bo_f = palloc<float>((size_t) pf_c_ * N);
@@ -844,11 +867,15 @@ void Engine::prefill_draft(int C, int set) {
         ckc(cudaMemcpyAsync(p.ple_emb + (size_t) (C - 1) * N, pf_after_[set], (size_t) N * 4, cudaMemcpyHostToDevice, s), "draft after");
         rms_norm_rows(p.ple_emb, mc.norm_emb, p.mixed, C, N, eps, s);   // mixed: free until the hc read below
         pf_dense(p, mc.fc_emb.s, N, N, p.mixed, C, p.bo_f, N, s);
-        // the source: one RMS over the four streams, then fc_hidden per stream (HC * C rows of N)
+        // the source: one RMS over the four streams (the 35B: one per stream), then fc_hidden per stream (HC * C rows of N)
+#if FNX_35B
+        rms_norm_streams(p.R, mc.norm_hid, p.xf, C, eps, s);
+#else
         rms_norm_rows(p.R, mc.norm_hid, p.xf, C, D, eps, s);
+#endif
         pf_dense(p, mc.fc_hid.s, N, N, p.xf, HC * C, p.up32, N, s);
         add_streams(p.up32, p.bo_f, p.R, C, s);
-        pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, eps, p.mixed, nullptr, C, s);
+        pf_hc_read(p, p.R, nullptr, nullptr, L.hc_norm[0], L.hc_down[0], L.hc_up[0], nullptr, false, eps, p.mixed, nullptr, C, s);
         if (L.idx_wq) {
             k_bf16_f32<<<grid_for((size_t) 512 * N), 256, 0, s>>>(L.idx_wq, (size_t) 512 * N, p.widx);
             k_bf16_f32<<<grid_for((size_t) 128 * N), 256, 0, s>>>(L.idx_wk, (size_t) 128 * N, p.widx + (size_t) 512 * N);
@@ -1066,8 +1093,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     ckc(cudaMemcpyAsync(p.ple_emb, pf_ple_[set], (size_t) C * N * 4, cudaMemcpyHostToDevice, s), "ple");
                     hc_write(p.R, p.bo_f, p.inj_f, C, s);
                     apply = false;
-                    pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
-                    pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    if (w.ple_key.type == T_BF16) {   // the 35B's
+                        pf_dense_bf16(p, w.ple_key, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
+                        pf_dense_bf16(p, w.ple_value, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    } else {
+                        pf_dense(p, w.ple_key.s, w.ple_key.n_out, w.ple_key.n_in, p.ple_emb, C, p.ple_key, w.ple_key.n_out, s);
+                        pf_dense(p, w.ple_value.s, w.ple_value.n_out, w.ple_value.n_in, p.ple_emb, C, p.ple_val, w.ple_value.n_out, s);
+                    }
                     // per group (the conv history runs row by row); ple_tmp holds a group's gated and normed rows
                     for (int g = 0; g < ng; ++g) {
                         const int r0 = g * MAXT, Tg = std::min(MAXT, C - r0);
@@ -1075,7 +1107,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                                  w.ple_norm_query, w.ple_norm_conv, w.ple_conv, b.ple_hist, b.ple_hsnap, Tg, eps, s, p.ple_tmp);
                     }
                 }
-                pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], eps, p.mixed,
+                pf_hc_read(p, p.R, apply ? p.bo_f : nullptr, p.inj_f, L.hc_norm[0], L.hc_down[0], L.hc_up[0], L.hc_inj[0], L.hc_inj_q8[0], eps, p.mixed,
                            p.inj_a, C, s);
                 if (!is_attn(l)) {
                     const int nv = w.nv(), ch = w.conv_ch(), rs_qkvz = ch + nv * HS;
@@ -1138,7 +1170,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 // the draft layer's source: R with the last attention write folded in, as a window's FFN-half read leaves it
                 each([&](int, CardBuf& b, const CardW& w, Pf& p) {
                     const LayerW& L = w.L[l];
-                    pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, b.st);
+                    pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], eps, p.mixed, p.inj_f, C, b.st);
                 });
                 continue;
             }
@@ -1152,7 +1184,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     gu_e.ep = p.ep_gu + (size_t) l * NEXP, down_e.ep = p.ep_dn + (size_t) l * NEXP;
                     if (j == 0) ckc(cudaStreamWaitEvent(s, p.ev_ready[l & 1], 0), "stage in");
                 }
-                pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], eps, p.mixed, p.inj_f, C, s);
+                pf_hc_read(p, p.R, p.bo_a, p.inj_a, L.hc_norm[1], L.hc_down[1], L.hc_up[1], L.hc_inj[1], L.hc_inj_q8[1], eps, p.mixed, p.inj_f, C, s);
                 if (p.moe_q8) quantize_q8_1(p.mixed, p.xq, N, C, s);   // else xh holds the hc read's f16 of mixed
                 pf_sgemm(p, L.router, NEXP + 1, N, p.mixed, C, p.logits, NEXP + 1);
                 k_pf_top10<<<(C + 7) / 8, 256, 0, s>>>(p.logits, C, p.topi, p.topw);

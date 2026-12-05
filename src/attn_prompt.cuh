@@ -2,7 +2,7 @@
 // walks the row's attended positions on this card, APC at a time, for the KV head's ATT_QPK query heads (rows of a
 // 16-row tile) on the tensor cores: S = q k^T and O += p v as f16 x f16 with f32 accumulation, q and p rounded to f16
 // as llama.cpp's CUDA attention takes them. Online softmax per head.
-// The partial (acc, max, sum) of every head goes to part[owner card][row][head of ATT_OWN][HD + 2]; the merge across cards
+// The partial (acc, max, sum) of every head goes to part[owner card][row][its head of the owner's, ATT_OWN a row][HD + 2]; the merge across cards
 // (k_pf_attn_merge, after the exchange) applies the gate.
 namespace {
 
@@ -175,7 +175,10 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
     }
     __syncthreads();
     if (orow < ATT_QPK) {
-        const int h = kvh * ATT_QPK + orow, k = h / ATT_OWN, hl = h % ATT_OWN;
+        const int h = kvh * ATT_QPK + orow;
+        int k = 0;
+        while (k + 1 < NCARD && att_q0(k + 1) <= h) ++k;
+        const int hl = h - att_q0(k);
         float* dst = part + (((size_t) k * C + t) * ATT_OWN + hl) * AP_W;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[ocol + 16 * j] = o[j];
@@ -190,6 +193,7 @@ __global__ void __launch_bounds__(AP_THREADS) k_pf_attn(const float* __restrict_
 __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ own, const float* __restrict__ recv,
                                                       const float* __restrict__ qg, float* __restrict__ out, int C, int card) {
     const int t = blockIdx.x, hl = blockIdx.y, i = threadIdx.x;
+    if (hl >= att_nq(card)) return;
     const size_t at = ((size_t) t * ATT_OWN + hl) * AP_W;
     float m = own[at + HD], z = own[at + HD + 1], a = own[at + i];
 #pragma unroll
@@ -197,8 +201,8 @@ __global__ void __launch_bounds__(HD) k_pf_attn_merge(const float* __restrict__ 
         const float* src = recv + (size_t) k * C * ATT_OWN * AP_W + at;
         att_merge(m, z, a, src[HD], src[HD + 1], src[i]);
     }
-    const int hg = card * ATT_OWN + hl;
-    out[((size_t) t * ATT_OWN + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
+    const int hg = att_q0(card) + hl;
+    out[((size_t) t * att_nq(card) + hl) * HD + i] = a / z * sigm(qg[((size_t) t * NQH + hg) * 2 * HD + HD + i]);
 }
 
 }  // namespace

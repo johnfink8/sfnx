@@ -61,9 +61,18 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
+# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> ignore_merges.  `qwen4` (the 35B) is
+# `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token that is itself a
+# vocabulary entry is that one token, whatever the merges would make of it.
+PRE = {"qwen35": False, "qwen4": True}
+
 
 class Tokenizer:
-    def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None):
+    def __init__(self, tokens: list[str], merges: list[str], token_types: list[int] | None = None, pre: str = "qwen35"):
+        if pre not in PRE:
+            raise ValueError("pre-tokenizer %r is not implemented here (%s)" % (pre, ", ".join(sorted(PRE))))
+        self.pre = pre
+        self.ignore_merges = PRE[pre]
         self.tokens = tokens
         self.token_types = token_types
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -201,12 +210,16 @@ class Tokenizer:
             got = cache.get(piece)
             if got is None:
                 mapped = "".join(BYTE_TO_UNICODE[b] for b in piece.encode("utf-8"))
-                got = []
-                for tok in self._bpe(mapped):
-                    i = self.ids.get(tok)
-                    if i is None:
-                        raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
-                    got.append(i)
+                whole = self.ids.get(mapped) if self.ignore_merges else None
+                if whole is not None:
+                    got = [whole]
+                else:
+                    got = []
+                    for tok in self._bpe(mapped):
+                        i = self.ids.get(tok)
+                        if i is None:
+                            raise KeyError("BPE produced a token outside the vocabulary: %r" % tok)
+                        got.append(i)
                 if len(cache) < self.PIECE_CACHE_MAX:
                     cache[piece] = got
             out.extend(got)

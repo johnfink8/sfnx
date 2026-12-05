@@ -26,6 +26,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import jinja2
+import jinja2.ext
+from jinja2 import nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +37,21 @@ LOGGER = logging.getLogger(__name__)
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
+
+
+class GenerationBlock(jinja2.ext.Extension):
+    """`{% generation %}...{% endgeneration %}`, as transformers' AssistantTracker parses it: the body renders as it
+    is.  transformers only records the block's spans for return_assistant_tokens_mask, which this server never asks."""
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return nodes.CallBlock(self.call_method("_body"), [], [], body).set_lineno(lineno)
+
+    @staticmethod
+    def _body(caller):
+        return caller()
 
 
 class ChatTemplate:
@@ -47,7 +64,8 @@ class ChatTemplate:
         def tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=False):
             return json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
 
-        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
+                                            extensions=[GenerationBlock, "jinja2.ext.loopcontrols"])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
         self.source = Path(path).read_text(encoding="utf-8")
@@ -134,32 +152,101 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 # checkpoints where a prompt's closing run of them starts, so the next turn resumes there instead of from scratch.
 LATE_NOTE = "strata_late_note"
 
-# Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
-# enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
+# Thinking levels as clients spell them -> the client's level: low, medium, high or xhigh, or None for no thinking
+# (enable_thinking=false).  The loaded template's own spelling of each level is its TemplateProfile's.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+          "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 def effort_kwargs(value) -> dict:
-    """A reasoning effort as given by a client -> the template's kwargs.  Unknown values are a 400, not a crash."""
+    """A reasoning effort as given by a client -> the template's kwargs, in the client's levels (TemplateProfile.kwargs
+    turns them into the template's).  Unknown values are a 400, not a crash."""
     if value is None or value == "":
         return {}
     if value is False:
         return {"enable_thinking": False}
     key = str(value).strip().lower()
     if key not in EFFORT:
-        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
+        raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium, high or xhigh")
     level = EFFORT[key]
     return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
 
 
 def budget_effort(tokens) -> dict:
-    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, else high."""
+    """Anthropic's thinking budget (budget_tokens) -> a level: under 2K low, under 8K medium, under 24K high, else
+    xhigh (Claude Code's largest budget, 31999)."""
     try:
         n = int(tokens)
     except (TypeError, ValueError):
         return {}
-    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "xhigh"}
+    return {"reasoning_effort": "low" if n < 2048 else "medium" if n < 8192 else "high" if n < 24576 else "xhigh"}
+
+
+@dataclass(frozen=True)
+class TemplateProfile:
+    """What the server writes around a chat template's thinking and how it reads the model's.  Found from what the
+    template itself renders (template_profile), so a pack whose template is none of these is refused at start instead
+    of being sent levels it raises on or closes it never writes."""
+    name: str
+    levels: dict[str, str]        # the client's level (EFFORT's values) -> the template's reasoning_effort
+    refused: str                  # a reasoning_effort the template raises on: told apart from one that takes anything
+    opens: str                    # the generation prompt's end while thinking
+    closed: str                   # the generation prompt's end with enable_thinking=false
+    close: str                    # what the server writes to end the thinking (#1053)
+    wrap_up: str                  # what it writes when the thinking budget runs out (#123)
+    call_gap: int                 # the newlines the template puts between </think> and a call
+    quoted_think_end: bool        # #537: the model's own </think> is followed by a line break, so one that is not
+                                  # (right after a quote) is the model quoting the tag
+    tool_response_wrap: bool      # a user turn that is all <tool_response>...</tool_response> is a tool result here
+    model_card: str               # MODEL_CARD_SAMPLING's family
+
+    def kwargs(self, kwargs: dict) -> dict:
+        """The template kwargs with the client's level in the template's spelling."""
+        level = kwargs.get("reasoning_effort")
+        if level is None:
+            return kwargs
+        if level not in self.levels:
+            raise ValueError(f"reasoning effort {level!r} has no level in the {self.name} template")
+        return {**kwargs, "reasoning_effort": self.levels[level]}
+
+
+_WRAP_UP = "I have thought about this long enough; time to give my answer."
+# Qwen3.8-Flash-Next and the 27B (data/tokenizer): high is its xhigh, its default
+QWEN38 = TemplateProfile("qwen3.8", {"low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh"}, "off",
+                         "<|im_start|>assistant\n<think>\n", "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                         "\n</think>\n\n", f"\n\n{_WRAP_UP}\n</think>\n\n", 2, True, True, "qwen4exp")
+# Qwen4-35B-A3B (data/tokenizer-35b): it has no medium; a client's medium (OpenAI's default level) is its default
+QWEN4 = TemplateProfile("qwen4", {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}, "medium",
+                        "<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>",
+                        "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "qwen4")
+PROFILES = (QWEN38, QWEN4)
+
+
+def template_profile(template: ChatTemplate) -> TemplateProfile:
+    """The profile whose levels the template takes, whose refused level it raises on, and whose generation prompts it
+    writes; ValueError naming what it does write when none fits."""
+    user = [{"role": "user", "content": "profile_probe_user"}]
+
+    def render(**kwargs):
+        try:
+            return template.render(user, **kwargs)
+        except jinja2.exceptions.TemplateError as e:
+            return e
+
+    seen = {"thinking": render(), "off": render(enable_thinking=False)}
+    for p in PROFILES:
+        prompts = [render(reasoning_effort=v) for v in set(p.levels.values())]
+        if (all(isinstance(x, str) and x.endswith(p.opens) for x in [seen["thinking"], *prompts])
+                and isinstance(seen["off"], str) and seen["off"].endswith(p.closed)
+                and isinstance(render(reasoning_effort=p.refused), Exception)):
+            return p
+    raise ValueError(f"the chat template is none this server knows ({', '.join(p.name for p in PROFILES)}): its "
+                     f"generation prompt ends {_tail(seen['thinking'])} thinking and {_tail(seen['off'])} with "
+                     "enable_thinking=false")
+
+
+def _tail(rendered) -> str:
+    return repr(rendered[-40:]) if isinstance(rendered, str) else f"in an error ({rendered})"
 
 
 def _has_image(content) -> bool:
@@ -334,12 +421,14 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS,
+                        tool_response_wrap: bool = True):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
     An assistant message whose content opens with a whole <think>...</think> block (clients that send the reasoning
-    inline) keeps that one block as the model's markers, as before."""
+    inline) keeps that one block as the model's markers, as before.  `tool_response_wrap`
+    (TemplateProfile.tool_response_wrap): a user turn that is all <tool_response>...</tool_response> keeps that pair."""
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
@@ -351,7 +440,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
         for k, v in m.items():
             if k != "role":
                 m[k] = _mark_deep(v, mine)
-        if m.get("role") == "user":
+        if m.get("role") == "user" and tool_response_wrap:
             kept = _keep_tool_result_wrap(content, tags)
             if kept is not None:
                 m["content"] = kept
@@ -500,6 +589,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         content = _check_parts(m.get("content"), f"messages[{i}].content",
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
+        if role == "tool" and m.get("tool_call_id") is not None:
+            out["tool_call_id"] = m["tool_call_id"]       # a template may order a call's results by it (Qwen4's)
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
@@ -508,7 +599,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                call = {"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}}
+                if c.get("id") is not None:
+                    call["id"] = c["id"]
+                calls.append(call)
             out["tool_calls"] = calls
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
@@ -586,12 +680,18 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                call = {"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}}
+                if block.get("id") is not None:
+                    call["id"] = block["id"]
+                calls.append(call)
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
-                messages.append({"role": "tool", "content": _parts_of(_check_parts(
-                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
+                result = {"role": "tool", "content": _parts_of(_check_parts(
+                    block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))}
+                if block.get("tool_use_id") is not None:
+                    result["tool_call_id"] = block["tool_use_id"]
+                messages.append(result)
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -794,8 +894,9 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 declared_only: bool = False):
+                 declared_only: bool = False, quoted_think_end: bool = True):
         self.state = "reasoning" if thinking else "content"
+        self.quoted_think_end = quoted_think_end      # TemplateProfile.quoted_think_end
         self.buf = ""
         self.lead = False
         self.schemas = {t.get("name"): t for t in tools or []}
@@ -911,7 +1012,10 @@ class OutputParser:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
         or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        tag has not arrived.  A template whose model writes its answer right after </think> has no such tell: there
+        every </think> is the end."""
+        if not self.quoted_think_end:
+            return False
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
