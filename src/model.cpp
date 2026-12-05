@@ -1542,7 +1542,11 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // as F16, which the decode gemv and cuBLAS read (a V100 has no BF16 arithmetic). F16 holds a BF16 value exactly unless
 // it is past 65504, refused here, or under 2^-14, F16's least normal value, rounded to F16's subnormals and counted.
 // An F32 matrix there is refused: the engine has no 32-bit path for them. Checked over the file before any card loads,
-// with one line of what it found
+// with one line of what it found.
+// Each dense matrix's type is checked there too, against what both of its readers take: prefill reads the layers'
+// matrices as the Q8_0 split or f16 only (pf_dense_xh), so a K-quant there would load, decode, and fail on the first
+// long prompt; the output head is decode's alone (dense(): the split, f16, or mmvq's types); the PLE projections as
+// the split, f16 or bf16 (ple_dense, pf_dense_bf16), both the same type
 static void plan_16bit(const Gguf& g) {
     static const char* const roles[] = {"hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_down_inject.weight", "hc_ffn_down.weight",
                                         "hc_ffn_up.weight", "hc_ffn_down_inject.weight", "attn_qkv_gate.weight", "attn_qkv.weight",
@@ -1557,6 +1561,24 @@ static void plan_16bit(const Gguf& g) {
             if (name.compare(dot + 1, std::string::npos, r) == 0) return true;
         return false;
     };
+    auto is_ple = [](const std::string& name) {
+        if (name.rfind("blk.", 0) != 0) return false;
+        const size_t dot = name.find('.', 4);
+        return dot != std::string::npos &&
+               (name.compare(dot + 1, std::string::npos, "ple_key.weight") == 0 || name.compare(dot + 1, std::string::npos, "ple_value.weight") == 0);
+    };
+    uint32_t ple_type = UINT32_MAX;
+    std::string ple_first;
+    for (const auto& [name, t] : g.tensors()) {
+        if (!is_ple(name)) continue;
+        if (t.type != T_Q8_0 && t.type != T_F16 && t.type != T_BF16)
+            throw std::runtime_error("fnx: " + name + " is " + type_name(t.type) +
+                                     ": the PLE projections are read as Q8_0 or 16-bit (F16, BF16), both the same type");
+        if (ple_type == UINT32_MAX) ple_type = t.type, ple_first = name;
+        else if (t.type != ple_type)
+            throw std::runtime_error("fnx: " + ple_first + " is " + type_name(ple_type) + " and " + name + " " + type_name(t.type) +
+                                     ": the PLE projections are read as one type");
+    }
     size_t n_f16 = 0, n_bf16 = 0, rounded = 0;
     float worst = 0.f;
     for (const auto& [name, t] : g.tensors()) {
@@ -1564,6 +1586,16 @@ static void plan_16bit(const Gguf& g) {
         if (t.type == T_F32)
             throw std::runtime_error("fnx: " + name + " is F32: dense matrices are read as Q8_0 or 16-bit (F16, BF16); the engine has no "
                                      "32-bit path for them");
+        if (name == "output.weight") {
+            if (t.type != T_Q8_0 && t.type != T_F16 && t.type != T_BF16 && t.type != T_Q4_K && t.type != T_Q5_K && t.type != T_Q5_1 &&
+                t.type != T_Q6_K)
+                throw std::runtime_error("fnx: output.weight is " + type_name(t.type) +
+                                         ": the output head is read as Q8_0, 16-bit (F16, BF16), Q4_K, Q5_K, Q5_1 or Q6_K");
+        } else if (t.type != T_Q8_0 && t.type != T_F16 && t.type != T_BF16) {
+            throw std::runtime_error("fnx: " + name + " is " + type_name(t.type) +
+                                     ": the layers' dense matrices are read as Q8_0 or 16-bit (F16, BF16), the types prompt reading "
+                                     "takes as well as decode");
+        }
         if (t.type != T_F16 && t.type != T_BF16) continue;
         const uint16_t* v = reinterpret_cast<const uint16_t*>(t.data);
         if (t.type == T_F16) {

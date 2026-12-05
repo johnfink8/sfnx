@@ -35,6 +35,7 @@ struct TypeInfo {
     int bytes;   // bytes per block
 };
 TypeInfo type_info(uint32_t t);   // throws on a type fnx does not know
+std::string type_name(uint32_t t);   // ggml's name ("Q4_K"), or "type N" for one fnx does not know
 
 struct Tensor {
     std::string name;
