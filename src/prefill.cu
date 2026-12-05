@@ -1228,6 +1228,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
                     pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
                 } else {
+                    if (L.sh_down.type != T_F16 || L.sh_down.n_out != N || L.sh_down.n_in != ffs)
+                        throw std::runtime_error("prefill: the shared expert's down is neither split Q8_0 nor an F16 " + std::to_string(N) +
+                                                 " by " + std::to_string(ffs));
                     pf_gemm(p, reinterpret_cast<const __half*>(L.sh_down.p), N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
                 }
                 ckc(cudaGetLastError(), "ffn");

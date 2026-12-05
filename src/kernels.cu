@@ -1083,6 +1083,10 @@ void hc_read16_t(float* R, const float* bo, const float* inj_prev, const float* 
     float* xs = scratch;   // then g
     float* rs = scratch + (size_t) T * D;
     float* lo = rs + (size_t) T * HC;
+    if (!w_down.h || !w_up.h) throw std::runtime_error("hc_read: the 16-bit read without both f16 matrices");
+    if (inj_q8 && w_inj) throw std::runtime_error("hc_read: inject rows both in the down matrix and apart");
+    for (const void* m : {(const void*) w_down.h, (const void*) w_up.h, (const void*) w_inj})
+        if ((uintptr_t) m % 16) throw std::runtime_error("hc_read: a 16-bit matrix not 16-byte aligned (its reads are uint4)");
     const bool has_inj = w_inj || inj_q8;
     if (has_inj && !inject) throw std::runtime_error("hc_read: inject rows and nowhere to put them");
     const int nrows = has_inj ? LR + HC : LR;

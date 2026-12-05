@@ -404,20 +404,21 @@ struct Up {
     static bool w16(uint32_t type) { return type == T_F16 || type == T_BF16; }
     // n values of t from src as f16
     static void to_f16(const Tensor& t, const uint8_t* src, size_t n, uint16_t* o) {
-        if (t.type == T_F16) {
-            std::memcpy(o, src, n * 2);
-            return;
-        }
-        if (t.type != T_BF16) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not F16 or BF16");
+        if (t.type != T_F16 && t.type != T_BF16) throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not F16 or BF16");
         for (size_t i = 0; i < n; ++i) {
             uint16_t b;
             std::memcpy(&b, src + 2 * i, 2);
-            const uint32_t u = (uint32_t) b << 16;
-            float f;
-            std::memcpy(&f, &u, 4);
-            o[i] = f32_to_f16(f);
-            if ((o[i] & 0x7c00u) == 0x7c00u && std::isfinite(f))
-                throw std::runtime_error(t.name + ": a BF16 value (" + std::to_string(f) + ") past F16's range");
+            float f = 0.f;
+            if (t.type == T_F16) {
+                o[i] = b;
+            } else {
+                const uint32_t u = (uint32_t) b << 16;
+                std::memcpy(&f, &u, 4);
+                o[i] = f32_to_f16(f);
+            }
+            if ((o[i] & 0x7c00u) == 0x7c00u)
+                throw std::runtime_error(t.name + ": " + (t.type == T_BF16 && std::isfinite(f) ? "a BF16 value (" + std::to_string(f) + ") past F16's range"
+                                                                                               : std::string("an inf or NaN weight")));
         }
     }
     static void need_w16(const Tensor& t, int64_t cols_multiple) {
@@ -475,21 +476,38 @@ struct Up {
         return w;
     }
     // the hc read's matrices: Q8_0 split, or a 16-bit GGUF's as f16
-    Q8S hc_mat(const Tensor& t) {
+    Q8S hc_mat(const Tensor& t, int64_t nrows, int64_t width) {
+        if (t.ne[0] != width || t.nrows() != nrows || t.ne[1] != nrows)
+            throw std::runtime_error("fnx: " + t.name + " is " + std::to_string(t.ne[0]) + " by " + std::to_string(t.nrows()) + ", not the " +
+                                     std::to_string(width) + " by " + std::to_string(nrows) + " the hc read takes");
         if (!w16(t.type)) return q8split(t);
         Q8S s;
         s.h = f16_all(t);
         return s;
     }
     // a dense matrix's rows / column blocks: a 16-bit GGUF's as f16, any other type as dense() takes it
-    DW drows(const Tensor& t, const std::vector<int>& rs) { return w16(t.type) ? f16_rows2(t, rs, nullptr, {}) : dense(rows(t, rs)); }
-    DW drows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
+    // width: the input the matrix is read against (the activation's row), checked for every type
+    static void need_width(const Tensor& t, int64_t width) {
+        if (t.ne[0] != width)
+            throw std::runtime_error("fnx: " + t.name + " is " + std::to_string(t.ne[0]) + " wide, not the " + std::to_string(width) +
+                                     " its input row holds");
+    }
+    DW drows(const Tensor& t, int64_t width, const std::vector<int>& rs) {
+        need_width(t, width);
+        return w16(t.type) ? f16_rows2(t, rs, nullptr, {}) : dense(rows(t, rs));
+    }
+    DW drows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2, int64_t width) {
+        need_width(t1, width);
+        need_width(t2, width);
         if (w16(t1.type) != w16(t2.type))
             throw std::runtime_error(t1.name + " (type " + std::to_string(t1.type) + ") and " + t2.name + " (type " + std::to_string(t2.type) +
                                      ") are read as one matrix: both 16-bit or neither");
         return w16(t1.type) ? f16_rows2(t1, r1, &t2, r2) : dense(rows2(t1, r1, t2, r2));
     }
-    DW dcols(const Tensor& t, const std::vector<int>& blocks) { return w16(t.type) ? f16_cols(t, blocks) : dense(cols(t, blocks)); }
+    DW dcols(const Tensor& t, int64_t width, const std::vector<int>& blocks) {
+        need_width(t, width);
+        return w16(t.type) ? f16_cols(t, blocks) : dense(cols(t, blocks));
+    }
     // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
     DW rows(const Tensor& t, const std::vector<int>& rows) {
         DW w;
@@ -876,13 +894,13 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 if (di.ne[0] != D || di.ne[1] != LR + HC)
                     throw std::runtime_error("fnx: " + di.name + " is " + std::to_string(di.ne[0]) + " by " + std::to_string(di.ne[1]) +
                                              ", not the " + std::to_string(D) + " by " + std::to_string(LR + HC) + " the hc read takes");
-                w.hc_down[h] = up.hc_mat(di);
+                w.hc_down[h] = up.hc_mat(di, LR + HC, D);
                 w.hc_inj_q8[h] = true;
             } else {
-                w.hc_down[h] = up.hc_mat(L(l, (pre + "down.weight").c_str()));
+                w.hc_down[h] = up.hc_mat(L(l, (pre + "down.weight").c_str()), LR, D);
                 w.hc_inj[h] = up.bf16(L(l, (pre + "inject.weight").c_str()));
             }
-            w.hc_up[h] = up.hc_mat(L(l, (pre + "up.weight").c_str()));
+            w.hc_up[h] = up.hc_mat(L(l, (pre + "up.weight").c_str()), D, LR);
             hc_pair(w.hc_down[h], w.hc_up[h], blk + pre + "*");
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
@@ -901,9 +919,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                              ", not " + std::to_string(N) + " by " + std::to_string(QKV_ROWS + NVH * HS));
                 std::vector<int> zr;
                 for (int r : zrows) zr.push_back(QKV_ROWS + r);
-                w.qkvz = up.drows2(t, conv_rows, t, zr);
+                w.qkvz = up.drows2(t, conv_rows, t, zr, N);
             } else {
-                w.qkvz = up.drows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows);
+                w.qkvz = up.drows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows, N);
             }
             if (st.has(l, blk + "ssm_beta_alpha.weight")) {   // beta rows, then alpha's
                 const Tensor& t = L(l, "ssm_beta_alpha.weight");
@@ -915,7 +933,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             } else {
                 w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
             }
-            w.ssm_out = up.dcols(L(l, "ssm_out.weight"), vblocks);
+            w.ssm_out = up.dcols(L(l, "ssm_out.weight"), NVH * HS, vblocks);
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -926,10 +944,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.drows(L(l, "attn_q.weight"), qrows_all);
-            w.wk = up.drows(L(l, "attn_k.weight"), kvrows_all);
-            w.wv = up.drows(L(l, "attn_v.weight"), kvrows_all);
-            w.wo = up.dcols(L(l, "attn_output.weight"), woblocks);
+            w.wq = up.drows(L(l, "attn_q.weight"), N, qrows_all);
+            w.wk = up.drows(L(l, "attn_k.weight"), N, kvrows_all);
+            w.wv = up.drows(L(l, "attn_v.weight"), N, kvrows_all);
+            w.wo = up.dcols(L(l, "attn_output.weight"), NQH * HD, woblocks);
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -954,8 +972,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
-        w.sh_gu = up.drows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1));
-        w.sh_down = up.dcols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32));
+        w.sh_gu = up.drows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1), N);
+        w.sh_down = up.dcols(L(l, "ffn_down_shexp.weight"), FF_SH, range(c.ff0 / 32, c.ff1 / 32));
         for (const DW* d : {&w.sh_gu, &w.sh_down})
             if (!d->s.q && d->type != T_F16) throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s shared expert is not Q8_0, F16 or BF16");
         if (l == PLE_LAYER) {
@@ -982,10 +1000,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         st.done(l);
     }
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
-    c.head_down = up.hc_mat(st.t(NL, "output_hc_down.weight"));
-    c.head_up = up.hc_mat(st.t(NL, "output_hc_up.weight"));
+    c.head_down = up.hc_mat(st.t(NL, "output_hc_down.weight"), LR, D);
+    c.head_up = up.hc_mat(st.t(NL, "output_hc_up.weight"), D, LR);
     hc_pair(c.head_down, c.head_up, "output_hc_*");
-    c.out = up.drows(st.t(NL, "output.weight"), range(c.v0, c.v1));
+    c.out = up.drows(st.t(NL, "output.weight"), N, range(c.v0, c.v1));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
@@ -1545,16 +1563,22 @@ static void plan_16bit(const Gguf& g) {
         if (t.type == T_F32)
             throw std::runtime_error("fnx: " + name + " is F32: dense matrices are read as Q8_0 or 16-bit (F16, BF16); the engine has no "
                                      "32-bit path for them");
-        if (t.type == T_F16) ++n_f16;
-        if (t.type != T_BF16) continue;
-        ++n_bf16;
+        if (t.type != T_F16 && t.type != T_BF16) continue;
         const uint16_t* v = reinterpret_cast<const uint16_t*>(t.data);
+        if (t.type == T_F16) {
+            ++n_f16;
+            for (size_t i = 0; i < t.nbytes / 2; ++i)
+                if ((v[i] & 0x7c00u) == 0x7c00u) throw std::runtime_error("fnx: " + name + " holds an inf or NaN");
+            continue;
+        }
+        ++n_bf16;
         for (size_t i = 0; i < t.nbytes / 2; ++i) {
             const uint32_t u = (uint32_t) v[i] << 16;
             float f;
             std::memcpy(&f, &u, 4);
+            if (!std::isfinite(f)) throw std::runtime_error("fnx: " + name + " holds an inf or NaN");
             const uint16_t h = f32_to_f16(f);
-            if ((h & 0x7c00u) == 0x7c00u && std::isfinite(f))
+            if ((h & 0x7c00u) == 0x7c00u)
                 throw std::runtime_error("fnx: " + name + " holds " + std::to_string(f) +
                                          ", past F16's range: its BF16 values can't be held as F16, which the engine reads");
             const float back = f16_to_f32(h);
