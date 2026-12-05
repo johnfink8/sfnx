@@ -341,6 +341,8 @@ struct Up {
         } else {
             throw std::runtime_error(t.name + ": bf16 conversion supports F32, Q8_0 and BF16");
         }
+        for (uint16_t v : h)
+            if ((v & 0x7f80u) == 0x7f80u) throw std::runtime_error("fnx: " + t.name + " holds an inf or NaN");
         return put<uint16_t>(h.data(), h.size() * 2);
     }
     // a dense matrix for q8s_gemv: Q8_0 slices move to the split layout (other types stay as they are)
@@ -504,8 +506,11 @@ struct Up {
                                      ") are read as one matrix: both 16-bit or neither");
         return w16(t1.type) ? f16_rows2(t1, r1, &t2, r2) : dense(rows2(t1, r1, t2, r2));
     }
-    DW dcols(const Tensor& t, int64_t width, const std::vector<int>& blocks) {
+    DW dcols(const Tensor& t, int64_t width, int64_t nrows, const std::vector<int>& blocks) {
         need_width(t, width);
+        if (t.ne[1] != nrows || t.nrows() != nrows)
+            throw std::runtime_error("fnx: " + t.name + " has " + std::to_string(t.nrows()) + " rows, not the " + std::to_string(nrows) +
+                                     " its output takes");
         return w16(t.type) ? f16_cols(t, blocks) : dense(cols(t, blocks));
     }
     // whole rows of a quantized 2-D tensor (or of matrix `mat` of a 3-D one)
@@ -898,7 +903,11 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 w.hc_inj_q8[h] = true;
             } else {
                 w.hc_down[h] = up.hc_mat(L(l, (pre + "down.weight").c_str()), LR, D);
-                w.hc_inj[h] = up.bf16(L(l, (pre + "inject.weight").c_str()));
+                const Tensor& inj = L(l, (pre + "inject.weight").c_str());
+                if (inj.ne[0] != D || inj.ne[1] != HC || inj.nrows() != HC)
+                    throw std::runtime_error("fnx: " + inj.name + " is " + std::to_string(inj.ne[0]) + " by " + std::to_string(inj.nrows()) +
+                                             ", not the " + std::to_string(D) + " by " + std::to_string(HC) + " the hc read takes");
+                w.hc_inj[h] = up.bf16(inj);
             }
             w.hc_up[h] = up.hc_mat(L(l, (pre + "up.weight").c_str()), D, LR);
             hc_pair(w.hc_down[h], w.hc_up[h], blk + pre + "*");
@@ -933,7 +942,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             } else {
                 w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
             }
-            w.ssm_out = up.dcols(L(l, "ssm_out.weight"), NVH * HS, vblocks);
+            w.ssm_out = up.dcols(L(l, "ssm_out.weight"), NVH * HS, N, vblocks);
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -947,7 +956,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.wq = up.drows(L(l, "attn_q.weight"), N, qrows_all);
             w.wk = up.drows(L(l, "attn_k.weight"), N, kvrows_all);
             w.wv = up.drows(L(l, "attn_v.weight"), N, kvrows_all);
-            w.wo = up.dcols(L(l, "attn_output.weight"), NQH * HD, woblocks);
+            w.wo = up.dcols(L(l, "attn_output.weight"), NQH * HD, N, woblocks);
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -973,7 +982,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
         w.sh_gu = up.drows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1), N);
-        w.sh_down = up.dcols(L(l, "ffn_down_shexp.weight"), FF_SH, range(c.ff0 / 32, c.ff1 / 32));
+        w.sh_down = up.dcols(L(l, "ffn_down_shexp.weight"), FF_SH, N, range(c.ff0 / 32, c.ff1 / 32));
         for (const DW* d : {&w.sh_gu, &w.sh_down})
             if (!d->s.q && d->type != T_F16) throw std::runtime_error("fnx: layer " + std::to_string(l) + "'s shared expert is not Q8_0, F16 or BF16");
         if (l == PLE_LAYER) {
