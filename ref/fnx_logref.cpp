@@ -5,7 +5,7 @@
 //
 //   fnx_logref MODEL.gguf PROMPT.bin N OUT.lgr [CONT.lgr]      (N steps; CONT: take its tokens instead of greedy)
 //   env FNX_LOGREF_GPU=0: CPU only; FNX_LOGREF_UBATCH=n: the prompt in batches of n (default 512); FNX_LOGREF_KV=q8_0:
-//   a q8_0 K/V cache
+//   a q8_0 K/V cache; FNX_LOGREF_THREADS=n: CPU threads (default on the CPU: every core)
 //
 // OUT.lgr: "LGR1", u32 K, i32 n_prompt, i32 prompt[n_prompt], i32 n_steps, then per step i (the distribution of the
 // token after prompt + steps 0..i-1): i32 token taken, f32 lse, K x (i32 id, f32 logit) by logit descending.
@@ -21,6 +21,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static constexpr uint32_t K = 64;
@@ -110,6 +111,14 @@ int main(int argc, char** argv) {
         apply_yarn(cp);   // a scaled build's teacher
         // FNX_LOGREF_UBATCH: the prompt's batch size (1: the prompt through the decode path, token by token)
         cp.n_batch = cp.n_ubatch = std::getenv("FNX_LOGREF_UBATCH") ? std::atoi(std::getenv("FNX_LOGREF_UBATCH")) : 512;
+        // on the CPU, every core (llama.cpp's default is 4: a 62k prompt then takes hours); FNX_LOGREF_THREADS=n sets it
+        if (const char* t = std::getenv("FNX_LOGREF_THREADS")) {
+            const int n = std::atoi(t);
+            if (n < 1) throw std::runtime_error("FNX_LOGREF_THREADS: a thread count, got '" + std::string(t) + "'");
+            cp.n_threads = cp.n_threads_batch = n;
+        } else if (!gpu) {
+            cp.n_threads = cp.n_threads_batch = (int) std::max(1u, std::thread::hardware_concurrency());
+        }
         // FNX_LOGREF_KV=q8_0: the K/V cache as q8_0 (a quantized V cache needs flash attention)
         if (const char* kv = std::getenv("FNX_LOGREF_KV")) {
             if (std::strcmp(kv, "q8_0") != 0) throw std::runtime_error("FNX_LOGREF_KV: only q8_0");
