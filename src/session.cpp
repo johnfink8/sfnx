@@ -346,6 +346,34 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
+void Session::clone_from(const Session& donor, size_t upto) {
+    if (this == &donor || lane_ == donor.lane_)
+        throw std::runtime_error("session: clone_from onto its own lane");
+    if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
+    const State* at = nullptr;
+    for (const State& s : donor.live_.ckpts)
+        if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;
+    if (!at) throw std::runtime_error("session: clone_from: the donor has no checkpoint inside " + std::to_string(upto) + " tokens");
+    const int was = e_.lane();
+    try {
+        park();   // the target's old conversation goes to the shared cache before its lane is replaced
+        e_.use_lane(donor.lane_);
+        std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
+        e_.use_lane(lane_);
+        e_.load_state(*state);
+        e_.load_state(**at);   // back to the checkpoint; the pages past it go back to the pool
+        live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too
+        live_.kv.reset();
+        const size_t keep = (*at)->tokens.size();
+        live_.ckpts.erase(std::remove_if(live_.ckpts.begin(), live_.ckpts.end(), [&](const State& s) { return s->tokens.size() > keep; }),
+                          live_.ckpts.end());
+        e_.use_lane(was);
+    } catch (...) {
+        e_.use_lane(was);
+        throw;
+    }
+}
+
 // least recently used parked conversations out until the held states and `need` more fit the budget
 void Session::evict(size_t need) {
     while (bytes_held() + need > cache_->budget && !cache_->parked.empty()) {

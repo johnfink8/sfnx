@@ -338,6 +338,13 @@ std::vector<int> tail(const std::vector<int>& v, int n) {
     return std::vector<int>(v.size() > (size_t) n ? v.end() - n : v.begin(), v.end());
 }
 
+// the length of the shared prefix of two token sequences (best_slot's scan and admit()'s clone scan both need it)
+static size_t common_prefix(const std::vector<int>& a, const std::vector<int>& b) {
+    size_t k = 0;
+    while (k < a.size() && k < b.size() && a[k] == b[k]) ++k;
+    return k;
+}
+
 // a slot: a lane with its conversation, and when decoding in the batch its request's state
 struct Slot {
     int lane = -1;
@@ -368,6 +375,13 @@ constexpr int pages_for(int n_pos) { return n_pos / fnx::KVP_POS + 1; }
 constexpr int RESUME_ROOM = 16;
 // an admission waits until the prompt and this much of its reply (or all of max_new, if less) fit the pool
 constexpr int ADMIT_REPLY = 2048;
+// a second request for a sequence already live on another lane: copy it only when nearly all of it is reusable. A short
+// shared system prompt, or a long reply after the shared part, is cheaper to read normally than to copy in full.
+// Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
+// against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
+// it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
+// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
+constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
 // the slots go back to the experts; the upkeep runs at most this often
@@ -724,8 +738,7 @@ struct Server {
             size_t k = 0;
             if (slots[(size_t) i].lane >= 0) {
                 e.use_lane(slots[(size_t) i].lane);
-                const std::vector<int>& h = e.history();
-                while (k < h.size() && k < ids.size() && h[k] == ids[k]) ++k;
+                k = common_prefix(e.history(), ids);
             }
             if (best < 0 || k > best_n || (k == best_n && i == prefer)) {
                 best_n = k;
@@ -872,15 +885,59 @@ struct Server {
             }
             decode_step();
         }
+        // best_slot only considers idle lanes. If a decoding lane holds nearly the same sequence, clone its committed
+        // state instead of re-reading the whole prompt beside it. The server is single-threaded here, so no window is
+        // in flight and the donor can resume decoding as soon as the transient host copy has finished.
+        auto shared_prefix = [&](int lane) { return common_prefix(e.lane_history(lane), r.ids); };
+        // clone_n: what the lane would hold to continue from, the target's own shared prefix (at most) or a donor's
+        // checkpoint, where a clone lands
+        size_t clone_n = shared_prefix(sl.lane), donor_tokens = 0, donor_shared = 0;
+        int donor = -1;
+        for (int j = 0; j < (int) slots.size(); ++j) {
+            const Slot& o = slots[(size_t) j];
+            if (!o.decoding || o.paused || o.lane < 0 || !o.sess) continue;
+            // read() continues a prompt from at most its length - 1 tokens, so that caps the reusable prefix
+            const size_t k = std::min(shared_prefix(o.lane), r.ids.size() - 1), h = e.lane_history(o.lane).size();
+            // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
+            // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
+            const size_t c = o.sess->checkpoint_within(k);
+            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+                donor = j;
+                clone_n = c;
+                donor_tokens = h;
+                donor_shared = k;
+            }
+        }
+        double clone_ms = 0;
         fnx::GenStats st;
         try {
             reading = i;
+            if (donor >= 0) {
+                const auto t_clone = std::chrono::steady_clock::now();
+                try {
+                    s.clone_from(*slots[(size_t) donor].sess, clone_n);
+                    clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
+                    std::fprintf(stderr, "sfnx: slot %d cloned %zu tokens from slot %d for a %zu-token shared prefix, kept to its checkpoint at %zu, in %.0f ms\n",
+                                 i, donor_tokens, donor, donor_shared, clone_n, clone_ms);
+                } catch (const fnx::Refused&) {
+                    // The pages reserved for this request cannot hold the donor's whole history at once, and this
+                    // path has no eviction callback. ensure_pages takes all the pages or none, so the target lane is
+                    // left empty (clone_from parked or dropped its old conversation first) with no pages half
+                    // taken: fall through to the normal read, which grows pages incrementally and adapts to
+                    // pressure. The host copy was still paid: clone_ms stays accounted below.
+                    clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
+                    std::fprintf(stderr, "sfnx: slot %d: the donor's %zu tokens do not fit the %d free pages; reading normally\n",
+                                 i, donor_tokens, e.free_pages());
+                }
+            }
             s.read(r.ids, st, progress(i, r.seq), r.hints);
+            st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
             reading = -1;
             if (in.yielded(i, r.seq)) say("YIELDED " + std::to_string(i) + " " + std::to_string(it.read));
             st.prompt_tokens = it.read;
+            st.prompt_ms += clone_ms;   // the copy was paid even though the read was cut short
             done_line(st, fnx::Finish::cancel);
             say("BADM " + std::to_string(i) + " 0");
             return;

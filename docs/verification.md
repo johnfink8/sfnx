@@ -469,6 +469,7 @@ card of another arch than the build's (`src/card_check.hpp`).
 | API surface through the front end (10 checks) | `serve/api_smoke.py` |
 | Pictures through the front end (6 checks) | `serve/image_test.py` |
 | Cancel, and K/V pool pressure on a 32k context (`serve/sfnx-pool.json`, arena on: 6 × 9k conversations, then 3 × 7k with 4,500-token copies). Prints the engine's paused / resumed / pool-full lines and asserts nothing itself — read the printout | `serve/cancel_pool_check.sh` |
+| The live-prefix clone: a second lane copies a decoding one's shared prefix instead of re-prefilling it, and its greedy answer matches the donor lane's | `serve/live_prefix_test.py` against `serve/sfnx-live-prefix.json` |
 | The arena: logits against every expert in VRAM, nothing lent and lending; batched = alone while lending | `tools/arena_check.sh` |
 | Six ~160k-token conversations decoding at once | `serve/arena_long_check.sh` |
 | Draft layer after batched windows in freshly lent pages (guards a NaN the draft layer met there) | `serve/gap_check.sh serve/sfnx-gap.json "plain="` |
