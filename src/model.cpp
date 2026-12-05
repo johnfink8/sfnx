@@ -384,16 +384,51 @@ struct Up {
         s.d = put<uint16_t>(d.data(), d.size() * 2);
         return s;
     }
-    // a whole Q8_0 tensor as int8 values and f16 scales
+    // one F32, F16 or BF16 row of t as f32
+    static void float_row(const Tensor& t, int r, float* o) {
+        const size_t n = (size_t) t.ne[0];
+        if (t.type == T_F32) {
+            std::memcpy(o, row_of(t, r, n * 4), n * 4);
+            return;
+        }
+        if (t.type != T_F16 && t.type != T_BF16)
+            throw std::runtime_error(t.name + ": type " + std::to_string(t.type) + " is not F32, F16 or BF16");
+        const uint8_t* row = row_of(t, r, n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            uint16_t h;
+            std::memcpy(&h, row + 2 * i, 2);
+            if (t.type == T_F16) o[i] = f16_to_f32(h);
+            else {
+                const uint32_t u = (uint32_t) h << 16;
+                std::memcpy(&o[i], &u, 4);
+            }
+        }
+    }
+    static bool plain_float(uint32_t type) { return type == T_F32 || type == T_F16 || type == T_BF16; }
+    // a whole tensor as int8 values and f16 scales. Q8_0 is copied as stored. F32, F16 and BF16 (Unsloth's UD-Q8
+    // dense writers: the hc matrices) are rounded the same way as ggml's quantize_row_q8_0, because the hc kernels
+    // read this split layout only
     Q8S q8split(const Tensor& t) {
-        if (t.type != T_Q8_0) throw std::runtime_error(t.name + ": q8split needs Q8_0");
         const size_t n = (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]);
+        if (n % 32) throw std::runtime_error(t.name + ": q8split needs a multiple of 32 values");
         std::vector<int8_t> q(n);
         std::vector<uint16_t> d(n / 32);
-        for (size_t b = 0; b < n / 32; ++b) {
-            const uint8_t* blk = t.data + b * 34;
-            std::memcpy(&d[b], blk, 2);
-            std::memcpy(&q[b * 32], blk + 2, 32);
+        if (t.type == T_Q8_0) {
+            for (size_t b = 0; b < n / 32; ++b) {
+                const uint8_t* blk = t.data + b * 34;
+                std::memcpy(&d[b], blk, 2);
+                std::memcpy(&q[b * 32], blk + 2, 32);
+            }
+        } else if (plain_float(t.type)) {
+            const std::vector<float> v = dequant(t);
+            std::vector<uint8_t> packed(n / 32 * 34);
+            quant_q8_0(v.data(), (int64_t) n, packed.data());
+            for (size_t b = 0; b < n / 32; ++b) {
+                std::memcpy(&d[b], &packed[b * 34], 2);
+                std::memcpy(&q[b * 32], &packed[b * 34 + 2], 32);
+            }
+        } else {
+            throw std::runtime_error(t.name + ": q8split needs Q8_0, F32, F16 or BF16");
         }
         Q8S s;
         s.q = put<int8_t>(q.data(), q.size());
@@ -514,6 +549,73 @@ struct Up {
         for (int r = 0; r < w.n_out; ++r)
             for (size_t b = 0; b < blocks.size(); ++b)
                 std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
+        w.p = put<uint8_t>(h.data(), h.size());
+        return w;
+    }
+    // rows() of a Q8_0 (or any other stored quant). F32, F16 and BF16 rows are rounded to Q8_0 first: prefill and the
+    // shared expert read the split layout, and mmvq has no BF16
+    DW q8_rows(const Tensor& t, const std::vector<int>& rs) {
+        if (!plain_float(t.type)) return rows(t, rs);
+        if (t.ne[0] % 32) throw std::runtime_error(t.name + ": Q8_0 rows need a multiple of 32 columns");
+        DW w;
+        w.type = T_Q8_0;
+        w.n_in = (int) t.ne[0];
+        w.n_out = (int) rs.size();
+        w.row_bytes = (size_t) (t.ne[0] / 32) * 34;
+        std::vector<float> row((size_t) t.ne[0]);
+        std::vector<uint8_t> h(rs.size() * w.row_bytes);
+        for (size_t i = 0; i < rs.size(); ++i) {
+            float_row(t, rs[i], row.data());
+            quant_q8_0(row.data(), t.ne[0], &h[i * w.row_bytes]);
+        }
+        w.p = put<uint8_t>(h.data(), h.size());
+        return w;
+    }
+    DW q8_rows2(const Tensor& t1, const std::vector<int>& r1, const Tensor& t2, const std::vector<int>& r2) {
+        const bool f1 = plain_float(t1.type), f2 = plain_float(t2.type);
+        if (!f1 && !f2) return rows2(t1, r1, t2, r2);
+        if (!f1 || !f2 || t1.ne[0] != t2.ne[0]) throw std::runtime_error(t1.name + " and " + t2.name + " do not stack");
+        if (t1.ne[0] % 32) throw std::runtime_error(t1.name + ": Q8_0 rows need a multiple of 32 columns");
+        DW w;
+        w.type = T_Q8_0;
+        w.n_in = (int) t1.ne[0];
+        w.n_out = (int) (r1.size() + r2.size());
+        w.row_bytes = (size_t) (t1.ne[0] / 32) * 34;
+        std::vector<float> row((size_t) t1.ne[0]);
+        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
+        size_t i = 0;
+        auto one = [&](const Tensor& t, const std::vector<int>& rs) {
+            for (int r : rs) {
+                float_row(t, r, row.data());
+                quant_q8_0(row.data(), t.ne[0], &h[i * w.row_bytes]);
+                ++i;
+            }
+        };
+        one(t1, r1);
+        one(t2, r2);
+        w.p = put<uint8_t>(h.data(), h.size());
+        return w;
+    }
+    // cols() of a stored quant. A float matrix is rounded to Q8_0 over the asked 32-column blocks (the scale is per
+    // block, so a block matches one quantized out of the whole row)
+    DW q8_cols(const Tensor& t, const std::vector<int>& blocks) {
+        if (!plain_float(t.type)) return cols(t, blocks);
+        if (t.ne[0] % 32) throw std::runtime_error(t.name + ": sliced by columns, which needs a multiple of 32");
+        for (int b : blocks)
+            if (b < 0 || (int64_t) (b + 1) * 32 > t.ne[0])
+                throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(t.ne[0] / 32));
+        DW w;
+        w.type = T_Q8_0;
+        w.n_in = (int) blocks.size() * 32;
+        w.n_out = (int) t.ne[1];
+        w.row_bytes = blocks.size() * 34;
+        std::vector<float> src((size_t) t.ne[0]), slice((size_t) w.n_in);
+        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
+        for (int r = 0; r < w.n_out; ++r) {
+            float_row(t, r, src.data());
+            for (size_t b = 0; b < blocks.size(); ++b) std::memcpy(&slice[b * 32], &src[(size_t) blocks[b] * 32], 32 * sizeof(float));
+            quant_q8_0(slice.data(), w.n_in, &h[(size_t) r * w.row_bytes]);
+        }
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
@@ -804,9 +906,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                                              ", not " + std::to_string(N) + " by " + std::to_string(QKV_ROWS + NVH * HS));
                 std::vector<int> zr;
                 for (int r : zrows) zr.push_back(QKV_ROWS + r);
-                w.qkvz = up.dense(up.rows2(t, conv_rows, t, zr));
+                w.qkvz = up.dense(up.q8_rows2(t, conv_rows, t, zr));
             } else {
-                w.qkvz = up.dense(up.rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
+                w.qkvz = up.dense(up.q8_rows2(L(l, "attn_qkv.weight"), conv_rows, L(l, "attn_gate.weight"), zrows));
             }
             if (st.has(l, blk + "ssm_beta_alpha.weight")) {   // beta rows, then alpha's
                 const Tensor& t = L(l, "ssm_beta_alpha.weight");
@@ -818,7 +920,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             } else {
                 w.ab = up.f32_rows2(L(l, "ssm_alpha.weight"), L(l, "ssm_beta.weight"), vheads, N);
             }
-            w.ssm_out = up.dense(up.cols(L(l, "ssm_out.weight"), vblocks));
+            w.ssm_out = up.dense(up.q8_cols(L(l, "ssm_out.weight"), vblocks));
             w.conv = up.f32_rows(L(l, "ssm_conv1d.weight"), conv_rows, 4);
             std::vector<float> a, dt;
             const size_t nh = (size_t) *std::max_element(vheads.begin(), vheads.end()) + 1;
@@ -829,10 +931,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.dt_bias = up.put<float>(dt.data(), dt.size() * 4);
             w.ssm_norm = up.f32(L(l, "ssm_norm.weight"), HS);
         } else {
-            w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
-            w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
-            w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+            w.wq = up.dense(up.q8_rows(L(l, "attn_q.weight"), qrows_all));
+            w.wk = up.dense(up.q8_rows(L(l, "attn_k.weight"), kvrows_all));
+            w.wv = up.dense(up.q8_rows(L(l, "attn_v.weight"), kvrows_all));
+            w.wo = up.dense(up.q8_cols(L(l, "attn_output.weight"), woblocks));
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");
@@ -857,8 +959,8 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
         w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
-        w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
-        w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
+        w.sh_gu = up.dense(up.q8_rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
+        w.sh_down = up.dense(up.q8_cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
         if (l == PLE_LAYER) {
             const Tensor& pk = L(l, "ple_key.weight");
@@ -886,7 +988,10 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.q8split(st.t(NL, "output_hc_down.weight"));
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
-    c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
+    {
+        const Tensor& ow = st.t(NL, "output.weight");
+        c.out = up.dense(Up::plain_float(ow.type) ? up.q8_rows(ow, range(c.v0, c.v1)) : up.rows(ow, range(c.v0, c.v1)));
+    }
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
         const size_t before = c.bytes;
@@ -949,8 +1054,8 @@ struct MtpFiles {
     std::deque<std::vector<uint8_t>> owned;   // the matrices made here (a deque: their addresses stay put)
     // The 35B's draft layer from its GGUF (blk.NL), under the names of Strata's runtime files: the projections
     // requantized to Q8_0, the hyper-connection matrices to BF16 (as those files hold them; the loader splits them to
-    // Q8 itself), norms and the router F32 as stored, the experts read from the mapping as they are. A draft layer
-    // changes which tokens are tried, never the output, so its requantization is free.
+    // Q8 itself), norms and the router F32 as stored, the experts as stored when a kernel reads that type and rounded
+    // to Q8_0 otherwise. A draft layer changes which tokens are tried, never the output, so its requantization is free.
     explicit MtpFiles(const Gguf& g) {
         const std::string b = "blk." + std::to_string(NL) + ".";
         auto src = [&](const std::string& n) -> const Tensor& { return g.t(b + n); };
@@ -1050,11 +1155,32 @@ struct MtpFiles {
         }
         as_is("self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight");
         as_is("self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight");
-        gate = src("ffn_gate_exps.weight");
-        up = src("ffn_up_exps.weight");
-        down = src("ffn_down_exps.weight");
+        // the routed experts stay as stored when a kernel reads that type. BF16 (this file's draft layer only) is
+        // rounded to Q8_0: the MoE kernels have no BF16, and a draft layer never changes the accepted token
+        auto as_moe = [&](const Tensor& s, bool down) {
+            const uint32_t use = down && ks_type(s.type) ? ks_type(s.type) : s.type;
+            if (down ? moe_down_type_ok(use) : moe_gu_type_ok(s.type)) return s;
+            if (s.type != T_F32 && s.type != T_F16 && s.type != T_BF16)
+                throw std::runtime_error("mtp: " + s.name + " is type " + std::to_string(s.type) +
+                                         ", not a routed-expert type and not F32, F16 or BF16");
+            if (s.ne[0] % 32) throw std::runtime_error("mtp: " + s.name + " is " + std::to_string(s.ne[0]) + " wide, not whole Q8_0 blocks");
+            const std::vector<float> v = dequant(s);
+            const int64_t n = s.ne[0] * s.nrows();
+            std::vector<uint8_t> o((size_t) (n / 32 * 34));
+            quant_q8_0(v.data(), n, o.data());
+            owned.push_back(std::move(o));
+            Tensor x = s;
+            x.type = T_Q8_0;
+            x.data = owned.back().data();
+            x.nbytes = owned.back().size();
+            return x;
+        };
+        gate = as_moe(src("ffn_gate_exps.weight"), false);
+        up = as_moe(src("ffn_up_exps.weight"), false);
+        down = as_moe(src("ffn_down_exps.weight"), true);
         etype = gate.type;
-        std::fprintf(stderr, "fnx: draft layer from the GGUF (%s), experts as stored\n", (b + "*").c_str());
+        std::fprintf(stderr, "fnx: draft layer from the GGUF (%s), experts %s\n", (b + "*").c_str(),
+                     etype == T_Q8_0 && src("ffn_gate_exps.weight").type != T_Q8_0 ? "rounded to Q8_0" : "as stored");
     }
 #endif
     ~MtpFiles() { if (base) munmap(base, size); }
