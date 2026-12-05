@@ -71,8 +71,9 @@ make trace                                             # the CUPTI tracer (tools
 
 - Every path in `serve/*.json`, the scripts and the unit is the checkout's (a config's relative `cwd` is the
   checkout, its other paths are `cwd`'s). The GGUFs come through `models`, a link to the built model's folder (its
-  quants' folders and `mmproj-F16.gguf`). `tools/model_path.sh` names the build's default GGUF (`build/model`): the
-  lab, `labenv.sh` and `solo_decode.sh` load it unless told another. Flash-Next is `make FNX_MODEL=fnx` with
+  quants' folders and `mmproj-F16.gguf`). `tools/model_path.sh` names the build's model and default GGUF (`build/model`): the lab
+  and `solo_decode.sh` load that GGUF unless told another; `labenv.sh` and the scripts sourcing it are Flash-Next's and
+  refuse another build. Flash-Next is `make FNX_MODEL=fnx` with
   `serve/sfnx-fnx.json` and the other Flash-Next configs.
 - llama.cpp at a37cc46 lives in `llama.cpp/` (a checkout or a link; `make LLAMA=path` for elsewhere), built with
   CUDA for the build's `ARCH` by the Makefile on first use. It supplies ggml headers, the picture encoder's libraries and the

@@ -2352,7 +2352,7 @@ class StopMatcher:
 
 
 class Service:
-    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
+    def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "sfnx",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = True):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
@@ -5095,7 +5095,7 @@ def load_tokenizer(tpath: Path):
 
 def default_model_name(cfg: dict) -> str:
     """The config's "model_name", else the model's own."""
-    return cfg.get("model_name") or "qwen3.8-flash-next"
+    return cfg.get("model_name") or "sfnx"
 
 
 def main(argv=None) -> int:

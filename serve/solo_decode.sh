@@ -1,7 +1,7 @@
 #!/bin/bash
 # One request at a time through the front end: a code edit (ref/edit1.bin, its reply ends at 636 tokens) and new code
 # (ref/code1.bin, 1,024 tokens), temperature 0, and prose reasoning in the style of thinking (ref/prose2.bin, 1,024
-# tokens) with the server's own sampling (prod: temperature 0.6, top_p 0.95, presence 1.0) as real thinking is
+# tokens) with the server's own sampling (its config's, or the model's defaults when it sets none) as real thinking is
 # decoded; thinking off, three runs each (prose five: it is sampled) with a random tag in front, so nothing is reused;
 # then the engine's own line for each request (tokens a round, ms a round) and the GPUs' mean use while they ran.
 #   serve/solo_decode.sh [BASE_URL] [ENGINE_LOG]      (default: prod, http://127.0.0.1:8080/v1, serve/sfnx.log)
