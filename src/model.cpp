@@ -1545,8 +1545,9 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // with one line of what it found.
 // Each dense matrix's type is checked there too, against what both of its readers take: prefill reads the layers'
 // matrices as the Q8_0 split or f16 only (pf_dense_xh), so a K-quant there would load, decode, and fail on the first
-// long prompt; the output head is decode's alone (dense(): the split, f16, or mmvq's types); the PLE projections as
-// the split, f16 or bf16 (ple_dense, pf_dense_bf16), both the same type
+// long prompt; prefill never reads the output head, decode does (dense(): the split, f16, or mmvq's types), and the
+// draft head built from it takes a narrower set, checked as the Mtp is built at start (dequant, "a projection is not
+// Q8_0"); the PLE projections as the split, f16 or bf16 (ple_dense, pf_dense_bf16), both the same type
 static void plan_16bit(const Gguf& g) {
     static const char* const roles[] = {"hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_down_inject.weight", "hc_ffn_down.weight",
                                         "hc_ffn_up.weight", "hc_ffn_down_inject.weight", "attn_qkv_gate.weight", "attn_qkv.weight",
@@ -1583,9 +1584,6 @@ static void plan_16bit(const Gguf& g) {
     float worst = 0.f;
     for (const auto& [name, t] : g.tensors()) {
         if (!dense_role(name)) continue;
-        if (t.type == T_F32)
-            throw std::runtime_error("fnx: " + name + " is F32: dense matrices are read as Q8_0 or 16-bit (F16, BF16); the engine has no "
-                                     "32-bit path for them");
         if (name == "output.weight") {
             if (t.type != T_Q8_0 && t.type != T_F16 && t.type != T_BF16 && t.type != T_Q4_K && t.type != T_Q5_K && t.type != T_Q5_1 &&
                 t.type != T_Q6_K)
