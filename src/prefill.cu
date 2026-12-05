@@ -461,8 +461,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     // the inject rows here (bf16 w_inj), or as w_down's last HC rows in its gemm (inj_q8)
     k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
     const int rows = inj_q8 ? LR + HC : LR;
-    // Q8_0 matrices dequantized to f16 in wh; a 16-bit GGUF's f16 ones read as they are
-    if (!w_down.h != !w_up.h) throw std::runtime_error("pf_hc_read: one matrix f16 and the other Q8_0");
+    // Q8_0 matrices dequantized to f16 in wh; a 16-bit GGUF's f16 ones read as they are (each matrix by its own type)
     const __half* wd = reinterpret_cast<const __half*>(w_down.h);
     if (!wd) {
         k_q8s_f16<<<grid_for((size_t) rows * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) rows * D, p.wh);

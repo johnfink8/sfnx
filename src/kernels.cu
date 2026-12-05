@@ -1076,23 +1076,28 @@ size_t hc_scratch_floats(int T) {
     return std::max(q8, f16) + 1;
 }
 
-// hc_read on f16 matrices (hc16.cuh); scratch as hc_read's, its barrier counter untouched
+// hc_read with an f16 matrix (hc16.cuh), the other f16 or the Q8_0 split; scratch as hc_read's, its barrier counter untouched
 template <int T>
 void hc_read16_t(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
                  const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, cudaStream_t s, void* q8) {
     float* xs = scratch;   // then g
     float* rs = scratch + (size_t) T * D;
     float* lo = rs + (size_t) T * HC;
-    if (!w_down.h || !w_up.h) throw std::runtime_error("hc_read: the 16-bit read without both f16 matrices");
+    if (!w_down.h && !w_up.h) throw std::runtime_error("hc_read: the unfused read without an f16 matrix (hc.cuh's is for two Q8_0)");
+    for (const Q8S* m : {&w_down, &w_up})
+        if (!m->h && (!m->q || !m->d)) throw std::runtime_error("hc_read: a matrix neither f16 nor the Q8_0 split");
     if (inj_q8 && w_inj) throw std::runtime_error("hc_read: inject rows both in the down matrix and apart");
     for (const void* m : {(const void*) w_down.h, (const void*) w_up.h, (const void*) w_inj})
         if ((uintptr_t) m % 16) throw std::runtime_error("hc_read: a 16-bit matrix not 16-byte aligned (its reads are uint4)");
+    for (const void* m : {(const void*) w_down.q, (const void*) w_up.q})
+        if ((uintptr_t) m % 8) throw std::runtime_error("hc_read: a Q8_0 matrix's values not 8-byte aligned (its reads are uint2)");
     const bool has_inj = w_inj || inj_q8;
     if (has_inj && !inject) throw std::runtime_error("hc_read: inject rows and nowhere to put them");
     const int nrows = has_inj ? LR + HC : LR;
     k_hc16_prep<<<dim3(HC, T), H16_PREP, 0, s>>>(R, bo, inj_prev, w_norm, xs, rs, eps);
-    k_hc16_down<T><<<(nrows + 7) / 8, 256, 0, s>>>(w_down.h, w_inj, inj_q8, nrows, xs, rs, lo, inject);
-    k_gemv_bf16<T, false><<<(D + 7) / 8, 256, 0, s>>>(w_up.h, lo, xs, D, LR);
+    k_hc16_down<T><<<(nrows + 7) / 8, 256, 0, s>>>(w_down.h, w_down.q, w_down.d, w_inj, inj_q8, nrows, xs, rs, lo, inject);
+    if (w_up.h) k_gemv_bf16<T, false><<<(D + 7) / 8, 256, 0, s>>>(w_up.h, lo, xs, D, LR);
+    else k_hc16_up_q8<T><<<(D + 7) / 8, 256, 0, s>>>(w_up.q, w_up.d, lo, xs);
     int8_t* tq = nullptr;
     float* td = nullptr;
     if (q8) twin_of(q8, N, tq, td);
@@ -1149,7 +1154,6 @@ void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_no
              const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
              void* q8) {
     if (w_down.h || w_up.h) {
-        if (!w_down.h || !w_up.h) throw std::runtime_error("hc_read: one matrix f16 and the other Q8_0");
         cudaStream_t s = (cudaStream_t) st;
         switch (T) {
 #define FNX_T(t) case t: hc_read16_t<t>(R, bo, inj_prev, w_norm, w_down, w_up, w_inj, inj_q8, eps, mixed, inject, scratch, s, q8); break;

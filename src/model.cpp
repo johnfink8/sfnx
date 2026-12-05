@@ -827,12 +827,6 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 }
 #endif
 
-// the hc read runs on the Q8_0 split or on f16 (hc.cuh, hc16.cuh), its down and up matrices both one or the other
-static void hc_pair(const Q8S& down, const Q8S& up, const std::string& what) {
-    if (!down.h != !up.h)
-        throw std::runtime_error("fnx: " + what + ": the hc read takes its down and up matrices both Q8_0 or both 16-bit (F16, BF16), not one of each");
-}
-
 // The tensors come from st: group l is layer l's, group NL the output head's (stage_groups); each group is given back
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
@@ -910,7 +904,6 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
                 w.hc_inj[h] = up.bf16(inj);
             }
             w.hc_up[h] = up.hc_mat(L(l, (pre + "up.weight").c_str()), D, LR);
-            hc_pair(w.hc_down[h], w.hc_up[h], blk + pre + "*");
         }
         const Tensor& gi = L(l, "ffn_gate_inp.weight");
         const Tensor& gs = L(l, "ffn_gate_inp_shexp.weight");
@@ -1011,7 +1004,6 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_norm = up.f32(st.t(NL, "output_hc_norm.weight"), D);
     c.head_down = up.hc_mat(st.t(NL, "output_hc_down.weight"), LR, D);
     c.head_up = up.hc_mat(st.t(NL, "output_hc_up.weight"), D, LR);
-    hc_pair(c.head_down, c.head_up, "output_hc_*");
     c.out = up.drows(st.t(NL, "output.weight"), N, range(c.v0, c.v1));
     st.done(NL);
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
