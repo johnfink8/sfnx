@@ -1,8 +1,8 @@
 # Sourced by the lab's GPU scripts (`. "$(dirname "$0")/labenv.sh"`), which live in tools/: the checkout is found from the
 # calling script's own path, so a worktree's scripts run that worktree's build and references. It changes to the checkout
 # (relative paths in arguments are taken from there) and sets:
-#   FNX  the checkout       M   the models' directory (models, a link)        G   the Q4 model's first shard (UD-Q4_K_XL)
-#   Q8   the Q8_0 model's first shard                        P   tools/trace (the cupti tracer and its readers)
+#   FNX  the checkout       M   the models' directory (models, a link)        G   the build's model (tools/model_path.sh)
+#   Q8   the Q8_0 model's first shard (Flash-Next's; the 35B's is G)   P   tools/trace (the cupti tracer and its readers)
 #   PY   a python with numpy for ref/*.py: .venv's, or in a worktree (no venv of its own) the main checkout's
 # G, Q8 and PY can be set by the caller. Functions:
 #   unit ENVS... -- COMMAND...   one GPU program as a transient unit: memlock unlimited (the engine pins host memory),
@@ -22,8 +22,9 @@
 FNX=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 cd "$FNX" || exit 1
 M=$FNX/models
-G=${G:-$M/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf}
-Q8=${Q8:-$M/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}
+. "$FNX/tools/model_path.sh"
+G=${G:-$(default_model "$FNX")} || exit 1
+if [ "$(cat "$FNX/build/model")" = 35b ]; then Q8=${Q8:-$G}; else Q8=${Q8:-$M/Q8_0/Qwen3.8-Flash-Next-Q8_0-00001-of-00006.gguf}; fi
 # shellcheck disable=SC2034   # used by the scripts that source this
 P=$FNX/tools/trace
 if [ -z "${PY:-}" ]; then

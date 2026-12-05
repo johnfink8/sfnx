@@ -299,7 +299,7 @@ experts ~1.3 ms, the output head 0.29 ms. Small kernels' latency, not bandwidth,
 **Several conversations at once** (`tools/lab.sh batch`, six lanes): 464 tok/s combined with one row a lane, 408 with
 lookup and draft-layer drafts.
 
-**Through the front end** (`serve/sfnx-35b.json` as shipped, one request): new code, greedy, thinking off, 1,024
+**Through the front end** (`serve/sfnx.json` as shipped, one request): new code, greedy, thinking off, 1,024
 tokens: 244–255 tok/s, the request's whole time. Cold 21k-token prompts (`serve/prompt_read.py 3 20000`): first
 token after 3.7–3.9 s, 5,538–5,722 tok/s.
 

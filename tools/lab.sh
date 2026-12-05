@@ -3,7 +3,7 @@
 # by a worker attached to it (bin/fnx_lab --attach, unit fnx-lab) from build/libfnx_lab.so. A worker that dies (a fault
 # in a kernel) is replaced by the next command in seconds; the model is loaded again only by `unload` + `start` or a new
 # MODEL. Both run prod's settings, the engine's defaults; variables override them.
-#   tools/lab.sh start [MODEL.gguf] ["-E VAR=value ..."]   the holder if it is not holding MODEL (default Q4), then a
+#   tools/lab.sh start [MODEL.gguf] ["-E VAR=value ..."]   the holder if it is not holding MODEL (default: the build's), then a
 #                                                          worker with these variables (kept for its replacements)
 #   tools/lab.sh cmd "read 30720"     a fnx_run command, or set/unset VAR (an engine setting: a new worker
 #                                     starts with it, ~seconds; it places the experts by FNX_ARENA and the rest), reload
@@ -29,7 +29,7 @@ FIFO=$DIR/cmd.fifo
 LOG=$DIR/out.log
 HLOG=$DIR/hold.log
 SOCK=$DIR/hold.sock
-Q4=$(pwd)/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+. tools/model_path.sh
 active() { [ "$(systemctl is-active "$1")" = active ]; }
 env_record() {   # a set/unset the worker took, kept in worker.env: a replacement worker and trace's start with it too
     var=${1#* }
@@ -111,7 +111,9 @@ case "$1" in
 start)
     mkdir -p "$DIR"
     echo "${3:-}" > "$DIR/worker.env"
-    hold "${2:-$Q4}" && worker
+    m=${2:-}
+    [ -n "$m" ] || m=$(default_model "$(pwd)") || exit 1
+    hold "$m" && worker
     ;;
 cmd)
     active fnx-hold || { echo "the lab is not started (tools/lab.sh start)"; exit 1; }

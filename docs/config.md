@@ -8,20 +8,21 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 
 | File | What it is |
 | --- | --- |
-| `serve/sfnx.json` | prod: UD-Q4_K_XL, 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080 |
-| `serve/sfnx-q8.json` | the Q8_0 build: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
+| `serve/sfnx.json` | prod: Qwen4-35B-A3B Q8_0, for the default build ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2. The unit runs it on port 8080. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-fnx.json` | Qwen3.8-Flash-Next UD-Q4_K_XL, for an engine built with `make FNX_MODEL=fnx`: 262,144 context, 6 lanes, int8 K/V and the arena, conversation cache 131072 MiB, vision on card 2, port 8095. `models` must point at the folder holding Flash-Next's `UD-Q4_K_XL/` and its `mmproj-F16.gguf`. The configs below up to the 27B's are Flash-Next's too, for the same build |
+| `serve/sfnx-q8.json` | Flash-Next's Q8_0: 58 GiB of experts in RAM, int8 K/V, a 64 GiB conversation cache ([docs/memory.md](memory.md)) |
 | `serve/sfnx-gap.json` | a check config: prod's 262k context with a 440-page own pool (`FNX_ARENA_BASE_PAGES`), so reads and decodes lend |
 | `serve/sfnx-pool.json` | a check config: 32k context, `--spec 4`, `--lookup 7`, no env of its own — the arena is on, only the context is small |
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
-| `serve/sfnx-35b.json` | Qwen4-35B-A3B Q8_0, for an engine built with `make FNX_MODEL=35b` ([Model](#model)): 262,144 context, 6 lanes, int8 K/V and the arena, every expert in VRAM, its own draft layer (`--mtp nextn`), `--spec 6`, `--lookup 15`, conversation cache 131072 MiB, vision on card 2, port 8098. `models` must point at the folder holding `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` and its `mmproj-F16.gguf` |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
 Every path in these configs is relative to the checkout — `cwd` is `.`, the engine is `bin/sfnx`, the log is
 `serve/sfnx.log` — so a second worktree serves from its own tree. The GGUFs come through a `models` link in the
-checkout, pointing at the folder holding `UD-Q4_K_XL/`, `Q8_0/` and `mmproj-F16.gguf`.
+checkout, pointing at the model's folder (its quants' folders, `Q8_0/` and the others, and its `mmproj-F16.gguf`):
+one model a checkout, the one it was built for.
 
 **Your own config.** Keep it outside the checkout (`/etc/sfnx/sfnx.json` or `~/sfnx.json`, any path the service's
 user can read), starting from a copy of `serve/sfnx.json`: its relative paths still resolve against the checkout,
@@ -74,8 +75,8 @@ Validating a count: [docs/verification.md](verification.md#other-card-counts).
 
 ## Model
 
-`FNX_MODEL` is a build setting like `FNX_NCARD`: `make FNX_MODEL=fnx` (the default, prod) builds for Flash-Next,
-`make FNX_MODEL=35b` for Qwen4-35B-A3B (below), `make FNX_MODEL=27b` for Qwen3.8-27B, the dense model of the same family (64 layers, 48 recurrent and 16 attention,
+`FNX_MODEL` is a build setting like `FNX_NCARD`: `make` (`FNX_MODEL=35b`, the default, prod) builds for
+Qwen4-35B-A3B (below), `make FNX_MODEL=fnx` for Qwen3.8-Flash-Next, `make FNX_MODEL=27b` for Qwen3.8-27B, the dense model of the same family (64 layers, 48 recurrent and 16 attention,
 width 5120, a 17,408-wide FFN, Q8_0 only). `build/model` records which `build/` was made for; another rebuilds
 everything. Every model runs on one Engine (`src/engine_common.cu` for what they share, `src/engine_parts.hpp` for what
 each brings); the 27B's layers and prompt path are `src/s27_engine.cu` and `src/s27_prefill.cu`, and its differences
@@ -103,7 +104,7 @@ default 256), `FNX_PF_SCORES` (those scores as `f16`, the default, or `f32`: [do
 K/V is f16 (llama.cpp's default): `FNX_KV8=1` is refused, as is any of Flash-Next's settings for what the 27B has
 not (experts, the arena, hyper-connections, QSA, that prompt path's knobs).
 
-**The 35B** (`make FNX_MODEL=35b`, `serve/sfnx-35b.json`) is Qwen4-35B-A3B at Q8_0: Flash-Next's layers at
+**The 35B** (`make`, `serve/sfnx.json`; prod) is Qwen4-35B-A3B at Q8_0: Flash-Next's layers at
 smaller shapes (40 layers, width 2048, 256 experts a layer of FF 512, top 8; 32 value heads in the recurrent layers,
 16 query heads in attention). It is Flash-Next's engine and lab, with its differences behind `#if FNX_35B`; every
 Flash-Next setting applies. What differs:

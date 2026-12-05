@@ -211,7 +211,7 @@ moved to that llama.cpp, under `FNX_CUBLAS_ONLY=1`), and for `long64` its q8_0 K
 both take the widest. The model's llama.cpp backends sit far further apart than Flash-Next's: code KL 9.23e-3 between
 CPU and CUDA, 19x Flash-Next's.
 
-`bin/fnx_run MODEL exact` (or `tools/lab.sh exact`; the lab holds the 35B), as `serve/sfnx-35b.json` runs it: int8
+`bin/fnx_run MODEL exact` (or `tools/lab.sh exact`; the lab holds the 35B), as `serve/sfnx.json` runs it: int8
 K/V, every expert in VRAM, the prompt through the prompt path, windows of 5. UD-Q4_K_XL, all against llama.cpp's
 default CUDA run:
 
@@ -319,7 +319,7 @@ Checked on the 35B as on Flash-Next, at UD-Q4_K_XL (the other quants as their ow
 - **The speculative sampler** matches plain sampling through three batched lanes with drafts (`SAMPLE_TEST_LANES=3
   bin/sample_test`, open1, 24 positions): 600 seeds gave a lowest p of 0.002 at one position, so it was run again at
   1,200 seeds, where every p >= 0.036.
-- **The API and pictures through the front end** (`serve/sfnx-35b.json` as shipped: the arena on, the routing
+- **The API and pictures through the front end** (`serve/sfnx.json` as shipped: the arena on, the routing
   profile loaded): `serve/api_smoke.py` 10 of 10, `serve/image_test.py` 6 of 6, and `pytest front/` 614 passed.
 - **The front end's tokenizer** packs the GGUF's own (`tools/tokenizer_pack.py`, checked by
   `tools/tokenizer_check.py`), with its six tags as control tokens. The front end refuses a pack whose special ids

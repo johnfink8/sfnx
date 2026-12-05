@@ -1,5 +1,6 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
 #   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
+#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
@@ -80,11 +81,11 @@ override FNX_NCARD := $(strip $(FNX_NCARD))
 $(if $(word 2,$(FNX_NCARD)),$(error FNX_NCARD: one value, not '$(FNX_NCARD)'))
 $(if $(filter 2 3 4 6 8,$(FNX_NCARD)),,$(error FNX_NCARD: 2, 3, 4, 6 or 8 (src/card_split.hpp; at most 8 for CUDA's peers a card), not '$(FNX_NCARD)'))
 NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
-# the model (src/model.hpp): fnx (Flash-Next, prod), 35b (Qwen4-35B-A3B: Flash-Next's architecture at smaller shapes,
-# the same engine) or 27b (Qwen3.8-27B: src/s27_*, bin/s27_run). build/model holds it as build/ncard holds the count;
-# the 27B is built for two, three or four cards (src/s27_attn.cuh: every card reads as many KV heads), other counts
-# refused
-FNX_MODEL ?= fnx
+# the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
+# engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
+# bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
+# (src/s27_attn.cuh: every card reads as many KV heads), other counts refused
+FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
 $(if $(filter fnx 35b 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b or 27b, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))

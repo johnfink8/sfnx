@@ -1,7 +1,8 @@
 # sFNX development
 
-sFNX is a from-scratch CUDA inference engine for one model (Qwen3.8-Flash-Next) on one kind of box: three Tesla
-V100-32GB cards on PCIe Gen3 with no NVLink (sm_70, CUDA 12.9, gcc 14). It splits **every layer** across all three
+sFNX is a from-scratch CUDA inference engine for one family of models (Qwen4-35B-A3B at Q8_0 in prod, the default
+build; Qwen3.8-Flash-Next, the engine's first; Qwen3.8-27B) on one kind of box: three Tesla V100-32GB cards on PCIe
+Gen3 with no NVLink (sm_70, CUDA 12.9, gcc 14). It splits **every layer** across all three
 cards (experts by FF width, recurrent heads, K/V by position, the vocabulary) so one request uses all three cards'
 memory bandwidth at once, with a PCIe ring in place of NVLink, and serves the model through its own OpenAI/Anthropic
 front end. `README.md` is the short version; `docs/` holds the design, the memory layout, the measurements,
@@ -23,7 +24,7 @@ the verification and the settings.
   `s27_engine.cu`) and its prompt path (`prefill.cu`, `s27_prefill.cu`; their shared checks and ring conversions in
   `pf_common.cuh`). `owned.hpp` is the release list every engine registers on. A third model is a third header and
   engine file.
-- **The 35B** (`make FNX_MODEL=35b`, Qwen4-35B-A3B, docs/config.md "Model"): Flash-Next's engine and lab at the
+- **The 35B** (`make`, the default and prod; Qwen4-35B-A3B, docs/config.md "Model"): Flash-Next's engine and lab at the
   35B's shapes, its differences in `#if FNX_35B` blocks (its draft layer from the GGUF, uneven splits on three cards,
   the Q5_K / Q6_K down matrices repacked at load: `quant_host.hpp`, checked by `ks_check`). Its references come from
   llama.cpp a274a3948 (`llama.cpp-qwen4/`, `LLAMA_REF`), its front-end tokenizer from `tokenizer_pack.py`.
@@ -69,8 +70,10 @@ make trace                                             # the CUPTI tracer (tools
 ```
 
 - Every path in `serve/*.json`, the scripts and the unit is the checkout's (a config's relative `cwd` is the
-  checkout, its other paths are `cwd`'s). The GGUFs come through `models`, a link to the folder holding
-  `UD-Q4_K_XL/`, `Q8_0/` and `mmproj-F16.gguf`.
+  checkout, its other paths are `cwd`'s). The GGUFs come through `models`, a link to the built model's folder (its
+  quants' folders and `mmproj-F16.gguf`). `tools/model_path.sh` names the build's default GGUF (`build/model`): the
+  lab, `labenv.sh` and `solo_decode.sh` load it unless told another. Flash-Next is `make FNX_MODEL=fnx` with
+  `serve/sfnx-fnx.json` and the other Flash-Next configs.
 - llama.cpp at a37cc46 lives in `llama.cpp/` (a checkout or a link; `make LLAMA=path` for elsewhere), built with
   CUDA for the build's `ARCH` by the Makefile on first use. It supplies ggml headers, the picture encoder's libraries and the
   reference tools.

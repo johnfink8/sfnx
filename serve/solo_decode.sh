@@ -11,7 +11,8 @@ F=$(dirname "$HERE")
 PY=$F/.venv/bin/python
 URL=${1:-http://127.0.0.1:8080/v1}
 L=${2:-$HERE/sfnx.log}
-G=$F/models/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+. "$F/tools/model_path.sh"
+G=$(default_model "$F") || exit 1
 curl -sf -m 5 "$URL/models" > /dev/null || { echo "no server at $URL"; exit 1; }
 stream() {   # prompt tokens [greedy|served]
     PYTHONPATH=$F/llama.cpp/gguf-py $PY "$F/tools/strata_stream.py" "$G" "$F/ref/$1.bin" "$URL/chat/completions" "$2" "${3:-greedy}"
