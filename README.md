@@ -173,8 +173,11 @@ within its bar on all four prompts. At UD-Q4_K_XL code, the edit and the picture
 1.19x its KL, and sits closest to llama.cpp's own f16-activation path. Q8_0's 13 GB of weights a card (UD-Q4_K_XL's:
 8) cost it up to 11% of the decode speed (the code edit; new code is within the spread). UD-Q6_K_XL is within its bar
 on code, the picture and the 62k prompt; its code edit is at 2.4x its KL, sitting by llama.cpp's own f16-activation
-path (`FNX_PF_MOE_Q8=1` brings it within, at 2.6x slower prompt reading). Unsloth's other quants are refused as they
-load: their embeddings, shared experts or draft layer are not Q8_0, or their experts are in types the kernels lack.
+path (`FNX_PF_MOE_Q8=1` brings it within, at 2.6x slower prompt reading). A GGUF whose dense matrices are F16 or BF16
+(UD-Q8_K_XL, reported by FearL0rd) runs them as stored, BF16 held as F16 (exact in F16's normal range): Unsloth's
+UD-Q8_K_XL is within Q8_0's bars against llama.cpp on that file on all four prompts, at 26-31% less decode speed
+([docs/config.md](docs/config.md#model)). Other quants are refused as they load, naming the tensor and the type the
+kernels lack.
 Two cards need the fp32 sums (`FNX_RING_F32=1`, 25% slower) for UD-Q4_K_XL's edit to pass, as Flash-Next's two-card
 build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b),
 [docs/verification.md](docs/verification.md#the-35b).

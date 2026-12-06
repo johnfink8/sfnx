@@ -226,9 +226,10 @@ __global__ void __launch_bounds__(256) k_gemv_f32(const float* __restrict__ W, c
     }
 }
 
-// y[t][row] = W[row] . x[t] for bf16 W [rows][n], f32 x (the 35B's ple_key / ple_value: llama.cpp's CUDA multiplies
-// a BF16 matrix on f32 activations, not q8_1): a warp per row, 8 values a lane a chunk
-template <int T>
+// y[t][row] = W[row] . x[t] for bf16 (BF) or f16 W [rows][n], f32 x (the 35B's ple_key / ple_value, a 16-bit GGUF's
+// dense matrices: llama.cpp's CUDA multiplies a BF16 or F16 matrix on f32 activations, not q8_1): a warp per row, 8
+// values a lane a chunk. A row's sums take the same steps whatever T is
+template <int T, bool BF = true>
 __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ y,
                                                   int rows, int n) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -241,7 +242,7 @@ __global__ void __launch_bounds__(256) k_gemv_bf16(const uint16_t* __restrict__ 
         const uint16_t* h = reinterpret_cast<const uint16_t*>(&u);
         float w[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) w[j] = __uint_as_float((unsigned) h[j] << 16);
+        for (int j = 0; j < 8; ++j) w[j] = BF ? __uint_as_float((unsigned) h[j] << 16) : __half2float(__ushort_as_half(h[j]));
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4 a = *reinterpret_cast<const float4*>(x + (size_t) t * n + c * 8);
@@ -302,6 +303,7 @@ __global__ void __launch_bounds__(Q8S_THREADS) k_q8s_ab(const Q8Segs g, int rows
 
 // ---------------------------------------------------------------- hyper-connection read
 #include "hc.cuh"
+#include "hc16.cuh"
 
 // ---------------------------------------------------------------- MoE routing, swiglu, combine
 __global__ void k_topk(const float* logits, int* topi, float* topw) {
@@ -1051,9 +1053,56 @@ void gemv_bf16(const uint16_t* W, const float* x, float* y, int rows, int n, int
     ck_launch("gemv_bf16");
 }
 
+void gemv_f16(const uint16_t* W, const float* x, float* y, int rows, int n, int T, void* st) {
+    if (n % 8 || (uintptr_t) W % 16 || (uintptr_t) x % 16) throw std::runtime_error("gemv_f16: rows of a multiple of 8 values, 16-byte aligned");
+    cudaStream_t s = (cudaStream_t) st;
+    const int grid = (rows + 7) / 8;
+    switch (T) {
+#define FNX_T(t) case t: k_gemv_bf16<t, false><<<grid, 256, 0, s>>>(W, x, y, rows, n); break;
+        FNX_T(1) FNX_T(2) FNX_T(3) FNX_T(4) FNX_T(5) FNX_T(6) FNX_T(7) FNX_T(8)
+        FNX_T(9) FNX_T(10) FNX_T(11) FNX_T(12) FNX_T(13) FNX_T(14) FNX_T(15) FNX_T(16)
+#undef FNX_T
+        default: throw std::runtime_error("gemv_f16: T out of range");
+    }
+    ck_launch("gemv_f16");
+}
+
 #endif
 #if FNX_KPART == 3
-size_t hc_scratch_floats(int T) { return (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32 + 1; }
+// k_hc's partials, square sums and lo, or the 16-bit read's xs (then g), rs and lo; then the barrier counter
+size_t hc_scratch_floats(int T) {
+    const size_t q8 = (size_t) H_NS * T * H_ROWS + (size_t) T * H_NS + (size_t) T * LR / 4 + (size_t) T * LR / 32;
+    const size_t f16 = (size_t) T * (D + HC + LR);
+    return std::max(q8, f16) + 1;
+}
+
+// hc_read with an f16 matrix (hc16.cuh), the other f16 or the Q8_0 split; scratch as hc_read's, its barrier counter untouched
+template <int T>
+void hc_read16_t(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
+                 const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, cudaStream_t s, void* q8) {
+    float* xs = scratch;   // then g
+    float* rs = scratch + (size_t) T * D;
+    float* lo = rs + (size_t) T * HC;
+    if (!w_down.h && !w_up.h) throw std::runtime_error("hc_read: the unfused read without an f16 matrix (hc.cuh's is for two Q8_0)");
+    for (const Q8S* m : {&w_down, &w_up})
+        if (!m->h && (!m->q || !m->d)) throw std::runtime_error("hc_read: a matrix neither f16 nor the Q8_0 split");
+    if (inj_q8 && w_inj) throw std::runtime_error("hc_read: inject rows both in the down matrix and apart");
+    for (const void* m : {(const void*) w_down.h, (const void*) w_up.h, (const void*) w_inj})
+        if ((uintptr_t) m % 16) throw std::runtime_error("hc_read: a 16-bit matrix not 16-byte aligned (its reads are uint4)");
+    for (const void* m : {(const void*) w_down.q, (const void*) w_up.q})
+        if ((uintptr_t) m % 8) throw std::runtime_error("hc_read: a Q8_0 matrix's values not 8-byte aligned (its reads are uint2)");
+    const bool has_inj = w_inj || inj_q8;
+    if (has_inj && !inject) throw std::runtime_error("hc_read: inject rows and nowhere to put them");
+    const int nrows = has_inj ? LR + HC : LR;
+    k_hc16_prep<<<dim3(HC, T), H16_PREP, 0, s>>>(R, bo, inj_prev, w_norm, xs, rs, eps);
+    k_hc16_down<T><<<(nrows + 7) / 8, 256, 0, s>>>(w_down.h, w_down.q, w_down.d, w_inj, inj_q8, nrows, xs, rs, lo, inject);
+    if (w_up.h) k_gemv_bf16<T, false><<<(D + 7) / 8, 256, 0, s>>>(w_up.h, lo, xs, D, LR);
+    else k_hc16_up_q8<T><<<(D + 7) / 8, 256, 0, s>>>(w_up.q, w_up.d, lo, xs);
+    int8_t* tq = nullptr;
+    float* td = nullptr;
+    if (q8) twin_of(q8, N, tq, td);
+    k_hc16_mix<<<dim3(N / 32, T), 32, 0, s>>>(R, w_norm, rs, xs, mixed, (block_q8_1*) q8, tq, td);
+}
 
 // FNX_HC1=R: windows of up to R rows (at most 8) take k_hc's one-barrier form (default 3: kbench 1-2 us faster a read at
 // 1-3 rows, the same at 4-5, slower at 8). Read once; the engine reads it when made, so a bad value fails at start
@@ -1104,6 +1153,18 @@ int hc_prepare(float* scratch, int cap) {
 void hc_read(float* R, const float* bo, const float* inj_prev, const float* w_norm, const Q8S& w_down, const Q8S& w_up,
              const uint16_t* w_inj, bool inj_q8, float eps, float* mixed, float* inject, float* scratch, unsigned* err, int T, void* st,
              void* q8) {
+    if (w_down.h || w_up.h) {
+        cudaStream_t s = (cudaStream_t) st;
+        switch (T) {
+#define FNX_T(t) case t: hc_read16_t<t>(R, bo, inj_prev, w_norm, w_down, w_up, w_inj, inj_q8, eps, mixed, inject, scratch, s, q8); break;
+            FNX_T(1) FNX_T(2) FNX_T(3) FNX_T(4) FNX_T(5) FNX_T(6) FNX_T(7) FNX_T(8)
+            FNX_T(9) FNX_T(10) FNX_T(11) FNX_T(12) FNX_T(13) FNX_T(14) FNX_T(15) FNX_T(16)
+#undef FNX_T
+            default: throw std::runtime_error("hc_read: T out of range");
+        }
+        ck_launch("hc_read (f16)");
+        return;
+    }
     HcArgs a{R, bo, inj_prev, w_norm, w_down, w_up, w_inj, inj_q8, eps, mixed, inject, nullptr, nullptr, nullptr, nullptr, nullptr, err,
              (block_q8_1*) q8};
     a.part = scratch;
@@ -1819,7 +1880,7 @@ void gdn_core(const float* qkvz, const float* ab, float* hist, const float* conv
 }
 
 void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st) {
+                    float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int T, float eps, void* st, float* y32) {
     if (T < 1 || T > MAXT) throw std::runtime_error("gdn_core_lanes: T out of range");
     if (!gl.S || !gl.hist || !gl.ctl) throw std::runtime_error("gdn_core_lanes: no lane rows");
     int8_t* tq;
@@ -1827,12 +1888,12 @@ void gdn_core_lanes(const float* qkvz, const float* ab, const float* convw, cons
     twin_of(yq, nv * HS, tq, td);
     k_gdn_core<1><<<dim3(nv * GDN_Q, T), GDN_THREADS, 0, (cudaStream_t) st>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq,
                                                                               nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td,
-                                                                              nullptr, gl);
+                                                                              y32, gl);
     ck_launch("gdn_core_lanes");
 }
 
 void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const float* dt, const float* a, const float* nw, void* yq,
-                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st) {
+                   float* scratch, int nk, int nv, const int* vmap, const GdnLanes& gl, int nseg, int T, float eps, void* st, float* y32) {
     if (nseg < 1 || T < 1 || nseg * T > MAXT) throw std::runtime_error("gdn_core_segs: segments out of range");
     if (!gl.S || !gl.hist || !gl.ctl || !gl.row0 || !gl.snap || !gl.hsnap) throw std::runtime_error("gdn_core_segs: no segment rows");
     cudaStream_t s = (cudaStream_t) st;
@@ -1840,7 +1901,7 @@ void gdn_core_segs(const float* qkvz, const float* ab, const float* convw, const
     float* td;
     twin_of(yq, nv * HS, tq, td);
 #define FNX_GDN(t) k_gdn_core<t><<<dim3(nv * GDN_Q, nseg), GDN_THREADS, 0, s>>>(qkvz, ab, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, \
-                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, nullptr, gl)
+                                                                          nullptr, scratch, nullptr, nullptr, nk, nv, vmap, eps, tq, td, y32, gl)
     switch (T) {
         case 1: FNX_GDN(1); break;
         case 2: FNX_GDN(2); break;
@@ -2014,6 +2075,13 @@ __global__ void k_swiglu_stacked(const float* gu, block_q8_1* hq, int ffs, int8_
         if (lane == 0) td[(size_t) t * (ffs / 32) + b] = __half2float(__float2half(d));
     }
 }
+// k_swiglu_stacked's values as f32 (the input of a 16-bit shared expert's down)
+__global__ void k_swiglu_stacked_f32(const float* gu, float* h, int ffs) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ffs) return;
+    const float* g = gu + (size_t) t * 2 * ffs;
+    h[(size_t) t * ffs + i] = silu_(g[i]) * g[ffs + i];
+}
 }  // namespace
 
 void moe_gate_up(const DW& A, size_t sa, const Job* jobs, const int* njobs, int njobs_max, const void* xq, float* gu, void* st,
@@ -2077,6 +2145,11 @@ void swiglu_stacked_q8_1(const float* gu, void* hq, int ffs, int T, void* st) {
     twin_of(hq, ffs, tq, td);
     k_swiglu_stacked<<<dim3((ffs / 32 + 7) / 8, T), 256, 0, (cudaStream_t) st>>>(gu, (block_q8_1*) hq, ffs, tq, td);
     ck_launch("swiglu_stacked_q8_1");
+}
+
+void swiglu_stacked_f32(const float* gu, float* h, int ffs, int T, void* st) {
+    k_swiglu_stacked_f32<<<dim3((ffs + 255) / 256, T), 256, 0, (cudaStream_t) st>>>(gu, h, ffs);
+    ck_launch("swiglu_stacked_f32");
 }
 #endif
 }  // namespace fnx

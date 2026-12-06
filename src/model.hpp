@@ -76,10 +76,13 @@ constexpr int SH_MAXF = FF_CARD_MAX > 256 ? FF_CARD_MAX : 256;
 
 inline bool is_attn(int l) { return (l + 1) % 4 == 0; }
 
-// Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]
+// Q8_0 split for kernels that read 8 values at a time: int8 values [rows][n], f16 scale bits [rows][n / 32]. A 16-bit
+// GGUF's matrix (F16, or BF16 rounded to F16: exact in F16's normal range; Up::f16_all) is h, f16 [rows][n], with q and
+// d null
 struct Q8S {
     int8_t* q = nullptr;
     uint16_t* d = nullptr;
+    uint16_t* h = nullptr;
 };
 
 // device weight slice: raw ggml blocks, row-major over output rows
@@ -88,7 +91,7 @@ struct DW {
     uint32_t type = 0;
     int n_in = 0, n_out = 0;   // the slice's shape
     size_t row_bytes = 0;
-    Q8S s;                     // dense Q8_0 matrices: the split layout instead of p (see Up::dense)
+    Q8S s;                     // dense Q8_0 matrices: the split layout instead of p (see Up::dense); T_F16: f16 rows at p
     // routed experts with some kept in RAM: a device table of where each expert's matrix is now, a VRAM slot of the
     // card's ExpertCache or its copy in mapped page-locked host memory; null: expert e at p + e * stride
     const char* const* ep = nullptr;
@@ -130,7 +133,7 @@ struct LayerW {
     Q8S hc_down[2];                    // [LR][D], or [LR + HC][D] with the inject rows (hc_inj_q8)
     Q8S hc_up[2];                      // [D][LR]
     uint16_t* hc_inj[2] = {};          // bf16 [HC][D], or null with hc_inj_q8
-    bool hc_inj_q8[2] = {};            // the GGUF's hc_*_down_inject: the inject rows are hc_down's last HC, Q8_0
+    bool hc_inj_q8[2] = {};            // the GGUF's hc_*_down_inject: the inject rows are hc_down's last HC (Q8_0 or 16-bit)
     float* router = nullptr;           // f32 [NEXP + 1][N]: the router's rows, then the shared expert's gate
     // recurrent slice: this card's key heads and their value heads
     DW qkv, z, ssm_out;                // qkv rows: q (nk*HS), k (nk*HS), v (nv*HS); ssm_out: [N][nv*HS]

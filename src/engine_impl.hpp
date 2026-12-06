@@ -44,6 +44,8 @@ struct CardBuf {
     float *gu, *part;
     float* sh_gu;                     // the shared expert: [T][gate | up]
     void* sh_hq;                      // its h as q8_1
+    float* sh_hf;                     // its h as f32 (a 16-bit GGUF's down)
+    float* y32;                       // the recurrent core's output as f32 (a 16-bit GGUF's ssm_out)
     float *ple_emb, *ple_key, *ple_val;
     float* head_logits;
     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()

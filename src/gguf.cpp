@@ -37,6 +37,28 @@ TypeInfo type_info(uint32_t t) {
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
 
+std::string type_name(uint32_t t) {
+    switch (t) {
+        case T_F32: return "F32";
+        case T_F16: return "F16";
+        case T_BF16: return "BF16";
+        case T_Q4_0: return "Q4_0";
+        case T_Q4_1: return "Q4_1";
+        case T_Q5_0: return "Q5_0";
+        case T_Q5_1: return "Q5_1";
+        case T_Q8_0: return "Q8_0";
+        case T_Q8_1: return "Q8_1";
+        case T_Q2_K: return "Q2_K";
+        case T_Q3_K: return "Q3_K";
+        case T_Q4_K: return "Q4_K";
+        case T_Q5_K: return "Q5_K";
+        case T_Q6_K: return "Q6_K";
+        case T_Q8_K: return "Q8_K";
+        case T_IQ4_NL: return "IQ4_NL";
+    }
+    return "type " + std::to_string(t);
+}
+
 size_t Tensor::row_bytes() const {
     const TypeInfo ti = type_info(type);
     return (size_t) (ne[0] / ti.block) * ti.bytes;

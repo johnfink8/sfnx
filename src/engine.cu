@@ -199,6 +199,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->part = dalloc<float>((size_t) (P + MAXT) * N);
         b->sh_gu = dalloc<float>((size_t) MAXT * 2 * ffs);
         b->sh_hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(ffs));
+        b->sh_hf = dalloc<float>((size_t) MAXT * ffs);
+        b->y32 = dalloc<float>((size_t) MAXT * w.nv() * HS);
         if (!std::getenv("FNX_NO_TWIN")) {
             // the split twins: xq's rows of n <= N columns sit at r q8_1_bytes(n), so r n < P N
             q8_twin(b->xq, (size_t) P * q8_1_bytes(N), dalloc<int8_t>((size_t) P * N), dalloc<float>((size_t) P * N / 32));
@@ -896,10 +898,17 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
     return v;
 }
 
-// out[t][r] = W[r] . y[t]: the split Q8_0 kernel, or mmvq for other types
-void Engine::dense(const DW& W, const void* y, float* out, CardBuf& b, int T) {
-    if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, y, out, W.n_out, T, b.st);
-    else mmvq(W, 0, b.dense[T], nullptr, 1, y, out, W.n_out, b.st);
+// where the recurrent core writes its output as f32 for ssm_out, null when ssm_out reads q8_1: the same pointer goes
+// to the core and to dense(), whose null check then catches the two disagreeing
+static float* y32_for(const LayerW& L, CardBuf& b) { return L.ssm_out.type == T_F16 ? b.y32 : nullptr; }
+
+// out[t][r] = W[r] . x[t]: the split Q8_0 kernel on xq, an F16 matrix's gemv on xf, or mmvq on xq for other types
+void Engine::dense(const DW& W, const float* xf, const void* xq, float* out, CardBuf& b, int T) {
+    if (W.s.q) q8s_gemv(W.s, W.n_out, W.n_in, xq, out, W.n_out, T, b.st);
+    else if (W.type == T_F16) {
+        if (!xf) throw std::runtime_error("dense: an F16 matrix where only Q8_0 activations are made");
+        gemv_f16((const uint16_t*) W.p, xf, out, W.n_out, W.n_in, T, b.st);
+    } else mmvq(W, 0, b.dense[T], nullptr, 1, xq, out, W.n_out, b.st);
 }
 
 // the PLE layer's key and value projections of b.ple_emb: on its f32 rows when the GGUF's matrices are BF16 (the
@@ -912,8 +921,8 @@ void Engine::ple_dense(const CardW& w, CardBuf& b, int T) {
         return;
     }
     quantize_q8_1(b.ple_emb, b.xq, N, T, b.st);
-    dense(w.ple_key, b.xq, b.ple_key, b, T);
-    dense(w.ple_value, b.xq, b.ple_val, b, T);
+    dense(w.ple_key, b.ple_emb, b.xq, b.ple_key, b, T);
+    dense(w.ple_value, b.ple_emb, b.xq, b.ple_val, b, T);
 }
 
 // an attention layer's mixer after its hc read (mixed in b.xq): q/k/v, the window's K/V into kc/vc at ctl[0], the
@@ -921,7 +930,7 @@ void Engine::ple_dense(const CardW& w, CardBuf& b, int T) {
 void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                        uint16_t* qsa_ring, uint16_t* qsa_pooled, int call) {
     // the indexer first (it reads mixed / its q8 copy, which the projections below leave as they are)
-    if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+    if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
     qsa(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, L.idx_qn, L.idx_kn, qsa_ring, qsa_pooled, b.pg, b.qsa_q, b.qsa_scores, b.qsa_cells,
         b.qsa_ncells, max_ctx_ / 4, ctl, T, m_.eps, rope_of(b.mrope), b.att_ring.card, b.st);
     if (L.wq.s.q && L.wk.s.q && L.wv.s.q && L.wq.n_in == L.wk.n_in && L.wq.n_in == L.wv.n_in &&
@@ -931,14 +940,14 @@ void Engine::attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint1
         float* const outs[3] = {b.qg, b.k, b.v};
         q8s_gemv_segs(ws, rows, outs, rows, 3, L.wq.n_in, b.xq, T, b.st);
     } else {
-        dense(L.wq, b.xq, b.qg, b, T);
-        dense(L.wk, b.xq, b.k, b, T);
-        dense(L.wv, b.xq, b.v, b, T);
+        dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+        dense(L.wk, b.mixed, b.xq, b.k, b, T);
+        dense(L.wv, b.mixed, b.xq, b.v, b, T);
     }
     attn_prep_append(b.qg, b.k, b.v, L.q_norm, L.k_norm, kc, vc, b.pg, b.att_ring.card, T, ctl, m_.eps, rope_of(b.mrope), b.st);
     attn(b.qg, kc, vc, b.pg, b.att, b.att_ring, (const unsigned*) (ctl + 1), call, ctl, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
-    dense(L.wo, b.xq, b.bo_a, b, T);
+    dense(L.wo, b.att, b.xq, b.bo_a, b, T);
 }
 
 // the FFN half: the hc read with the attention half's write folded in, the shared expert (in the router's and the
@@ -953,9 +962,16 @@ void Engine::ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW&
     if (!sh_in) {
         ck(cudaEventRecord(b.fork, b.st), "fork");
         ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
-        q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
-        swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st2);
-        q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
+        // a 16-bit GGUF's (F16) on the f32 rows: mixed, and swiglu's as f32
+        if (L.sh_gu.s.q) q8s_gemv(L.sh_gu.s, 2 * ffs, N, b.xq, b.sh_gu, 2 * ffs, T, b.st2);
+        else gemv_f16((const uint16_t*) L.sh_gu.p, b.mixed, b.sh_gu, 2 * ffs, N, T, b.st2);
+        if (L.sh_down.s.q) {
+            swiglu_stacked_q8_1(b.sh_gu, b.sh_hq, ffs, T, b.st2);
+            q8s_gemv(L.sh_down.s, N, ffs, b.sh_hq, b.part + (size_t) P * N, N, T, b.st2);
+        } else {
+            swiglu_stacked_f32(b.sh_gu, b.sh_hf, ffs, T, b.st2);
+            gemv_f16((const uint16_t*) L.sh_down.p, b.sh_hf, b.part + (size_t) P * N, N, ffs, T, b.st2);
+        }
         ck(cudaEventRecord(b.join, b.st2), "join");
     }
     const int lyr = (int) (&L - w.L.data());
@@ -1034,12 +1050,12 @@ void Engine::enqueue(int T, bool dumps) {
                     ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork wait");
                     gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st2);
                     ck(cudaEventRecord(b.join, b.st2), "join");
-                    dense(L.qkvz, b.xq, b.qkvz, b, T);
+                    dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
                     ck(cudaStreamWaitEvent(b.st, b.join, 0), "join wait");
                 }
                 gdn_core(b.qkvz, b.ab, b.chist[l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[l], b.xq, b.ctl, b.gdn_scratch, b.snap[l],
-                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                         b.hsnap[l], w.nk, nv, w.vmap, T, eps, b.st, y32_for(L, b));
+                dense(L.ssm_out, y32_for(L, b), b.xq, b.bo_a, b, T);
             } else {
                 attention(T, b, w, L, b.kc[l], b.vc[l], b.ctl, b.qsa_ring[l], b.qsa_pooled[l], 128 + l);
             }
@@ -1059,7 +1075,7 @@ void Engine::enqueue(int T, bool dumps) {
     // ---- head: the final mixer (no injection) with the last write folded in, then this card's vocabulary
     each([&](int c, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
+        dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
     dd("result_norm", -1, cb_[0]->mixed, N);
@@ -1096,17 +1112,17 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
                 float** rec = b.lane_gdn[(size_t) T];
                 const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
-                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st);
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                gdn_core_lanes(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, T, eps, b.st, y32_for(L, b));
+                dense(L.ssm_out, y32_for(L, b), b.xq, b.bo_a, b, T);
             } else {
-                if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+                dense(L.wk, b.mixed, b.xq, b.k, b, T);
+                dense(L.wv, b.mixed, b.xq, b.v, b, T);
                 const int mp = max_ctx_ / 4;
                 for (int r = 0; r < T; ++r) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[r]];
@@ -1125,7 +1141,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
-                dense(L.wo, b.xq, b.bo_a, b, T);
+                dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
@@ -1135,7 +1151,7 @@ void Engine::enqueue_batch(const std::vector<int>& lanes) {
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
+        dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
 }
@@ -1175,21 +1191,21 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
             if (!is_attn(l)) {
                 const int nv = w.nv();
                 gemv_f32(L.ab, b.mixed, b.ab, 2 * nv, N, T, b.st);
-                dense(L.qkvz, b.xq, b.qkvz, b, T);
+                dense(L.qkvz, b.mixed, b.xq, b.qkvz, b, T);
                 float** rec = b.lane_gdn[(size_t) T];
                 for (const RowGroup& g : sg.groups) {
                     const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) T] + g.s0,
                                       b.seg_row0[(size_t) T] + g.s0, b.snap[l], b.hsnap[l]};
                     gdn_core_segs(b.qkvz, b.ab, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.gdn_scratch, w.nk, nv, w.vmap, gl, g.n,
-                                  g.count, eps, b.st);
+                                  g.count, eps, b.st, y32_for(L, b));
                 }
-                dense(L.ssm_out, b.xq, b.bo_a, b, T);
+                dense(L.ssm_out, y32_for(L, b), b.xq, b.bo_a, b, T);
             } else {
-                if (!L.idx_wq) dense(L.idx_qk, b.xq, b.qsa_y, b, T);
+                if (!L.idx_wq) dense(L.idx_qk, b.mixed, b.xq, b.qsa_y, b, T);
                 else qsa_proj(L.idx_wq, L.idx_wk, b.mixed, b.qsa_y, T, b.st);
-                dense(L.wq, b.xq, b.qg, b, T);
-                dense(L.wk, b.xq, b.k, b, T);
-                dense(L.wv, b.xq, b.v, b, T);
+                dense(L.wq, b.mixed, b.xq, b.qg, b, T);
+                dense(L.wk, b.mixed, b.xq, b.k, b, T);
+                dense(L.wv, b.mixed, b.xq, b.v, b, T);
                 const int mp = max_ctx_ / 4;
                 for (int i = 0; i < nl; ++i) {
                     const LaneDev& LD = b.lanes[(size_t) lanes[i]];
@@ -1208,7 +1224,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
                 attn_part_lanes(b.qg, b.kc[l], b.vc[l], b.pg, lr, T, b.att_part, b.st, b.qsa_cells, b.qsa_ncells, b.att_ring.card);
                 attn_finish(b.qg, b.att, b.att_ring, (const unsigned*) (b.ctl + 1), 128 + l, T, b.att_part, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
-                dense(L.wo, b.xq, b.bo_a, b, T);
+                dense(L.wo, b.att, b.xq, b.bo_a, b, T);
             }
             ring_sum(b.ring, b.bo_a, T, (const unsigned*) (b.ctl + 1), call, b.st);
         });
@@ -1218,7 +1234,7 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
     }
     each([&](int, CardBuf& b, const CardW& w) {
         hc_read(b.R, b.bo_f, b.inj_f, w.head_norm, w.head_down, w.head_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(w.out, b.xq, b.head_logits, b, T);
+        dense(w.out, b.mixed, b.xq, b.head_logits, b, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.ring.err, b.st);
     });
 }
@@ -1290,7 +1306,7 @@ void Engine::mtp_enqueue(int T) {
         ck(cudaSetDevice(b.dev), "set");
         rms_norm_rows(b.mtp_emb, mc.norm_emb, b.mtp_en, T, N, eps, b.st);
         quantize_q8_1(b.mtp_en, b.xq, N, T, b.st);
-        dense(mc.fc_emb, b.xq, b.mtp_e2, b, T);
+        dense(mc.fc_emb, nullptr, b.xq, b.mtp_e2, b, T);
 #if FNX_35B
         rms_norm_streams(b.mtp_src, mc.norm_hid, b.mtp_hn, T, eps, b.st);
 #else
@@ -1316,7 +1332,7 @@ void Engine::mtp_enqueue(int T) {
         const MtpCard& mc = mtp_->cards[c];
         ck(cudaSetDevice(b.dev), "set");
         hc_read(b.mtp_R, b.bo_f, b.inj_f, mc.mix_norm, mc.mix_down, mc.mix_up, nullptr, false, eps, b.mixed, b.inj_a, b.hcs, b.ring.err, T, b.st, b.xq);
-        dense(mc.head, b.xq, b.mtp_logits, b, T);
+        dense(mc.head, b.mixed, b.xq, b.mtp_logits, b, T);
         penalize_row(b.mtp_logits + (size_t) (T - 1) * (mc.dv1 - mc.dv0), mc.dv1 - mc.dv0, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.ring.err, b.st);
     }

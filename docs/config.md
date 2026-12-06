@@ -118,8 +118,17 @@ Flash-Next setting applies. What differs:
   decode), UD-Q6_K_XL and UD-Q4_K_XL (point `--native` and the vision `model` at the other's GGUF, e.g.
   `models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`), each with its own exactness bar. On two cards
   only UD-Q4_K_XL has run: Q8_0's 56 GB would leave ~2 GB a card for K/V and scratch with every expert in
-  VRAM (an estimate), so it likely needs some in RAM (`FNX_EXPERT_RAM_GIB`) or a shorter context; unmeasured. Unsloth's others are refused as
-  they load, naming what they hold that the engine cannot run (`src/moe_types.hpp` lists the experts' types).
+  VRAM (an estimate), so it likely needs some in RAM (`FNX_EXPERT_RAM_GIB`) or a shorter context; unmeasured.
+  A GGUF that stores its dense matrices (the hc reads, the mixers' projections, the shared expert, the head) in 16 bits,
+  such as Unsloth's UD-Q8_K_XL, runs them as stored: F16 as is, BF16 held as F16 (exact for every value in F16's normal
+  range; a value past 65504 refuses the file, values under 2^-14 round to F16's subnormals and the load line counts
+  them), read on f32 activations in decode and on f16 in prompt reading (as llama.cpp's cuBLAS path); each matrix by its
+  own type, so a Q8_0 hc down beside a BF16 hc up (as in the UD-Q8_K_XL) runs too. Those matrices are read in full every
+  token, so such a file decodes slower than Q8_0 (the UD-Q8_K_XL: 356 / 167 / 138 tok/s on the edit, code and prose,
+  against Q8_0's 487 / 244 / 187). Its draft layer's experts, if 16-bit, are rounded to Q8_0 (the draft only picks which
+  tokens are tried; the main layers check them). F32 dense matrices are refused. Other types are refused as they load,
+  naming what they hold that the engine cannot run (`src/moe_types.hpp` lists the experts' types). The 27B runs Q8_0
+  only.
 - **Its experts' down matrices** (Q5_K and Q6_K in the UD-Q4_K_XL) are repacked at load into split-friendly layouts of
   the same values (`tools/ks_check.cpp` checks the repack against the GGUF's own dequantization).
 - **Every expert sits in VRAM by default** (`FNX_EXPERT_RAM_GIB` defaults to 0 here: Q8_0 takes ~11 GiB of experts a card
