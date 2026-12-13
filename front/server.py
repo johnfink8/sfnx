@@ -4,9 +4,9 @@
     python -m front.server --engine sfnx --config serve/sfnx.json          (sFNX, resident)
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
-non-stream), POST /v1/messages/count_tokens, POST /v1/responses, GET /v1/models, GET /models, GET /props, GET /slots,
-GET /health, GET /v1/status, GET /metrics, and the web app.  With --batch N in the engine's args up to N requests
-decode at once in its batch slots; more wait their turn.
+non-stream), POST /v1/messages/count_tokens, POST /tokenize (vLLM's raw prompt count), POST /v1/responses,
+GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /v1/status, GET /metrics, and the web app.
+With --batch N in the engine's args up to N requests decode at once in its batch slots; more wait their turn.
 Images (optional, when the config has a "vision" entry): OpenAI image_url parts and Anthropic image blocks (base64
 data, http(s) URLs or local file paths) go through `bin/sfnx-vision` (the model's mmproj file) and reach the engine as
 embeddings (`GENI`).  JPEG/PNG/BMP/GIF go straight in; WebP, TIFF, AVIF, ... (agents like omp send WebP) are
@@ -4139,6 +4139,8 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path in ("/tokenize", "/v1/tokenize"):
+                    self._tokenize(req)
 
                 else:
                     self._json(404, {"error": {"message": "not found"}})
@@ -4516,6 +4518,24 @@ def make_handler(svc: Service):
             stop_strings(req)                                 # the same 400 as the request itself would get
             check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw, store=False))})
+
+        def _tokenize(self, req):
+            """vLLM's POST /tokenize: what a raw prompt costs in tokens - no chat template, no engine run.  "prompt"
+            (vLLM) or "content" (llama.cpp): text, or a list of ids to count as sent.  Special markers in the text
+            count as the one token the engine reads them as; this pack adds no specials of its own, so
+            add_special_tokens changes nothing."""
+            prompt = req.get("prompt")
+            if prompt is None:
+                prompt = req.get("content")
+            if isinstance(prompt, str):
+                ids = svc.tok.encode(prompt, parse_special=True)
+            elif isinstance(prompt, list):
+                if any(isinstance(x, bool) or not isinstance(x, int) for x in prompt):
+                    raise ValueError("a list prompt must hold whole token ids")
+                ids = prompt
+            else:
+                raise ValueError('send a "prompt": text, or a list of token ids')
+            self._json(200, {"count": len(ids), "tokens": ids})
 
         def _anthropic(self, req):
             svc.load()
