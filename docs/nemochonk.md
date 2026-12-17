@@ -1,0 +1,113 @@
+# NemoChonk (Mistral 5 Nano) — port notes
+
+`FNX_MODEL=chonk` is planned for **Mistral 5 Nano Preview**, released 2026-12-17 as
+`mistralai/NemoChonk-Nano-95B-A7B-Preview` (95.2B total, 6.7B active, 1M context). This page is the
+evidence gathered before any engine code, so the port starts from the GGUF and not the model card.
+
+Sources: the release's `params.json`; the GGUF metadata and tensor list of
+`AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`, `MXFP4_MOE` shard 1 (read over HTTP ranges,
+2026-12-17); llama.cpp's merged support, `ggml-org/llama.cpp#35028` at `80ca635`.
+
+## The geometry the GGUF carries
+
+| | |
+| --- | --- |
+| architecture | `nemochonk` |
+| blocks | **40** |
+| layer kinds | 4 dense (FF 12288), 28 MoE, 8 attention, 8 mixer-only |
+| attention layers | 3, 7, 12, 17, 22, 27, 32, 36 (8 of 40) |
+| dense FFN layers | 0, 1, 38, 39 |
+| embedding | 3072 |
+| experts | 512 a layer, top-10, expert FF 4096, **latent 768**, one shared expert |
+| routing | sigmoid, normalized, scale 3.16, score-space bias |
+| attention | 16 q heads, **1 KV head**, 256-dim |
+| indexer | 4 heads × 128, top-2048 |
+| recurrent | Gated Delta Product, 3 Householder updates, 24 groups × state 128, conv 4, value 64 |
+| residual | 3 wide-residual streams (read/mix/write) |
+| activation | squared ReLU, tanh clamp 16 |
+| vocab | 262,144 (tekken) |
+| context | 1,048,576 |
+| MTP | 1 MoE block, separate GGUF |
+| vision | 30-layer ViT, separate mmproj |
+
+`params.json` says `n_layers: 72`; the converter folds `hybrid_layer_pattern` into 40 compute blocks.
+The GGUF is authoritative for the engine.
+
+## Why it is not a constants change
+
+The 35B was Flash-Next's engine with smaller constants (nine `FNX_35B` sites in five files). NemoChonk
+differs in the math:
+
+- **Layer kinds are not uniform.** `is_attn()` (`src/model.hpp:69`) is "every 4th layer"; here 4 of 40
+  block kinds differ, 8 layers have no FFN, and 8 of 40 have attention.
+- **The recurrent core is not GDN.** Gated Delta Product applies three Householder/delta updates a
+  token with one decay on the first and the read on the last; `gdn_core.cuh` runs one delta rule.
+- **The residual is not the 4-stream low-rank HC.** Three streams, a 3×3 mix, read/write vectors, and
+  `hc_head_read` at the output (`hc.cuh` has the other shape).
+- **The experts are latent.** A layer-wide 3072→768 down, 768→4096→768 experts, a routed norm, then
+  768→3072 up; the shared expert runs 3072→4096→3072 from the FFN input. `moe.cuh` reads direct
+  gate/up matrices.
+- **Quantization.** The release is MXFP4 (32-value blocks, e8m0 scale), absent from
+  `src/gguf.hpp:22`. Q4_K_M is not a way around it: its expert-down tensors are Q6_K, which the down
+  dispatch does not take (`docs/design.md`, "Quants"). The Q8_0 build is ~98 GB.
+- **Tokenizer and front.** tekken (262,144) and the `[INST]` / `[MODEL_SETTINGS]` template, against
+  the Qwen pack and stops the front assumes.
+
+The loader refuses the file at `src/model.cpp:1212` before any of this matters.
+
+## What the port reuses
+
+| Piece | Reuse |
+| --- | --- |
+| 35B attention path | 16 q heads, 256-dim; K/V split by position still works with 1 KV head |
+| `qsa.cuh` | same indexer shape: 4 × 128, top-2048; new q/k norms and projections |
+| `dense.cuh` / cuBLAS GEMMs | latent down/up and the shared expert are dense matrices |
+| `moe.cuh` split | expert FF 4096 in 32-value blocks splits over cards; 768 latent splits too |
+| 27B engine shape | a model with no PLE, its own `engine`/`prefill` and loader branch |
+| fp16 sums, ring, windows, conversation cache | model-independent (`engine_common.cu`) |
+
+New code: GDP-3 in `gdn_core.cuh`/`gdn_prompt.cuh`, a 3-stream wide residual, latent MoE with squared
+ReLU and normalized-sigmoid routing, MXFP4 expert dequant, and per-layer-kind dispatch in the window
+and prompt planners.
+
+## Memory, two cards
+
+This box's usable budget is two V100-32GB cards: the 16 GB card cannot join an equal split, and
+`sfnx-q4` holds both 32 GB cards while it serves. The 1M context is not reachable at these sizes.
+
+| quant | weights | 256k KV (int8) + draft + buffers | on 2×32 GB |
+| --- | --- | --- | --- |
+| MXFP4 | 53 GB | ~5 GB | fits, tight; ~256k |
+| Q4_K_M | 56 GB | ~5 GB | ~61 GB, and needs a Q6_K expert-down kernel |
+| Q3_K_M | 47 GB | ~5 GB | comfortable, quality loss |
+| Q8_0 | 98 GB | — | no |
+
+Attention K/V (8 layers, 1 KV head, 256-dim) plus the indexer's K is ~10 KiB a token at f16, ~6 KiB
+at int8; 1M tokens is 6–10 GB before weights. The GDP state is ~50 MB a lane.
+
+## Plan
+
+1. **Reference.** llama.cpp `80ca635` built for sm_70, MXFP4 + MTP + mmproj on two cards. Gives the
+   logits oracle and a stopgap server. Needs `sfnx-q4` stopped.
+2. **Loader.** `FNX_MODEL=chonk`, the constants above, per-layer `ff`/`eff`/`kvh` arrays from the GGUF,
+   tensor map, type whitelist (Q8_0, F32, F16, MXFP4), no PLE. Tokenizer export from tekken.
+3. **Math.** GDP-3, wide residual, latent MoE (latent down/up, routed norm, squared ReLU, routing),
+   MXFP4 experts. Gate: per-layer logits against llama.cpp.
+4. **Attention/indexer.** 16 q / 1 KV, DSA mask; gate: 62k prompt top-1.
+5. **Draft and vision.** MTP layer from its GGUF, quantized experts; rebuild mtmd at `80ca635` for the
+   ViT.
+6. **Bar.** `lab.sh exact`, `batch`, `decode`, `serve/api_smoke.py`; numbers into `docs/benchmarks.md`.
+
+Estimates, not measurements: the 27B engine is ~1,200 lines plus shared `#if` blocks, and this is that
+size plus four new math paths. Weeks of focused work; the two risks are GDP-3 exactness and the latent
+MoE's routing/normalization.
+
+## Open questions
+
+- MXFP4 CUDA on sm_70: llama.cpp has the type in `ggml-cuda`; not run on these cards yet.
+- Whether the indexer's per-layer sharing (the release's `sharing` pattern) is already folded into the
+  GGUF tensors or needs engine logic.
+- Draft-layer q4_0 build: the provided MTP file is f16 (5 GB); sfnx's draft path wants its own
+  quantized expert file.
+- 3- and 4-card splits: 16 q heads divide by 2 and 4, not 3; 1 KV head aside, the attention split
+  already refuses a count the query heads do not divide.
