@@ -66,10 +66,63 @@
 //   * both of a lane's blocks are loaded before either is decoded, so five loads an iteration are in flight under the
 //     previous one's sixteen multiply-adds rather than behind them;
 //   * a packed arena (chonk_moe_pack.hpp, CHONK_MOE_PACK) reads a block as one 16-byte load and a scale byte at the
-//     warp's 512 contiguous bytes, against five unaligned 32-bit loads and four PRMT gathers. What it costs is depth:
-//     one load a block against five, so two blocks in flight is two requests where the 17-byte layout has ten. It is
-//     faster on the down pass (592.6 against 615.1 us at T = 64) and slower on the up (632.4 against 586.8).
+//     warp's 512 contiguous bytes, against five unaligned 32-bit loads and four PRMT gathers. What it cost was depth:
+//     one load a block against five, so two blocks in flight was two requests where the 17-byte layout had ten -- which
+//     is why it used to lose on the up (632.4 against 586.8 us at T = 64) and win on the down. With the p-grouped tile
+//     below it wins on both, by 6-7 % (T = 64: up 485.0 against 518.5, down 481.7 against 495.2): the sixteen register
+//     words a width-16 tile no longer pins are what the deeper request stream was competing for.
+//   * the staged activation is p-grouped: xs[((p >> 2) * nb + kb) * 4 + (p & 3)], so a lane's sixteen half2 for a block
+//     are four 16-byte shared loads instead of sixteen 32-bit ones. For a warp whose lanes hold blocks t = 0..7 the
+//     four banks a load spans are disjoint across the eight lanes (4 x 16 bytes is the 32 banks, no padding needed), so
+//     it is the same shared bandwidth in four instructions: ~12 fewer instructions a block, and 16 registers fewer live
+//     at once, which is what let the up shape go from 80 registers and three CTAs an SM to 64 and four.
 //
+// What limits the pass now, measured rather than assumed. Three numbers fix it at T = 64 (305 MB up, blk.10's real
+// experts, GPU1):
+//   * a coalesced 16-byte stream over the same experts' slices: 347.5 us = 879 GB/s (972 at T = 128), against a 900
+//     GB/s card;
+//   * the same bytes through the up pass's own lane map with the decode and the dot removed: 357.8 us = 852 GB/s. So
+//     the access pattern is not what costs: the 17-byte rows and the four rows a warp leave the load side within 3 % of
+//     a perfect stream;
+//   * the pass itself: 518.5 us. The difference is instruction issue, and the pass is at ~4 warp instructions an SM
+//     cycle while it runs, i.e. issue-saturated: the whole pass is 31.5 M block-dots, each ~100 lane instructions (60
+//     decode amortized over the expert's 1.77 pairs, 16 __hfma2, the 16-instruction f32 close, 16 shared loads, ~12
+//     for the loads and addressing). Time decomposes as bytes/840 GB/s + block-dots x 6.6 ps, and that form predicts
+//     T = 16/64/128/256 within 1-2 % (196 and 586 and 966 and 1712 us measured before this change, 143+52 and
+//     382+209 and 548+418 and 875+836 predicted).
+//
+// So the levers are instructions per block-dot and lanes, not bytes, and the two that paid are above. What was tried
+// and lost, with the numbers at T = 64 (all in the same session, same bytes):
+//   * eight rows a warp (192 blocks over 32 lanes, six a lane): 116-127 registers, 16 warps an SM against 24, 746.2 us
+//     against 586.9. More work a stall does not pay for a third fewer warps;
+//   * the tile loop software-pipelined (two tiles' six blocks loaded before either tile's dots, so the second tile's
+//     loads are in flight under the first's arithmetic): 127 registers, 16 warps, 690.3 us against 586.9 -- same
+//     finding;
+//   * a 48-warp shape (40 registers, six CTAs): 681.8 us, spills;
+//   * a wider pair tile at the wide end, where it halves the bytes read: at T = 256 mt8 reads 922 MB against mt4's
+//     1397 and runs 2974 us against 2813; the pass is issue-bound there, so fewer bytes buy nothing. mt16 needs 16 x
+//     4160 B of shared for its down tile, above this header's 48 KB ceiling.
+//   * __ldcs on the weights is already there (moe_load_block), the tanh clamp is 2 % of the pass (a float relu in its
+//     place, same kernel: 774.5 against 789.5 us at MT = 1 on the same bytes), and the down pass wants one row a warp
+//     rather than two (RPW=2 at 4 CTAs: 604.3 us; RPW=1 at 4 CTAs: 518.1).
+//
+// Measured (blk.10's real MXFP4 experts in the plan's card slice, 10 distinct of 512 experts a row as the router picks
+// them, per layer and card, min of five blocks; tools/chonk_moe_chunk_test.cu). "before" is the header this change
+// started from: both columns are the same test binary pair, interleaved, on GPU0 (the idle SXM2 card) at loadavg 3.4,
+// two rounds, spread under 1 us:
+//
+//   T    pairs  experts   up us before  up GB/s   after  up GB/s   down us before  GB/s   after  GB/s   after packed
+//   16     160      137           190.5      601   175.6      652            202.3   566   174.7   655   175.7/175.5
+//   32     320      235           332.0      591   304.8      644            349.5   562   296.8   662   297.3/297.0
+//   64     640      362           577.1      529   518.5      588            595.8   512   495.2   616   485.0/481.7
+//   128   1280      471           965.2      454   828.0      528           1000.8   437   766.3   571   782.3/753.5
+//   256   2560      511             -         -  1467.6      476                -     -  1346.2   519  1395.9/1325.1
+//
+//   On GPU1 alone (the card the earlier table was taken on) the same pair of binaries at T = 64 gives up 585.9 -> 536.7
+//   and down 603.8 -> 536.4 with another agent's job on both cards (loadavg 5.96, so the ratio is understated; the
+//   probe on the same card alone says 529.5 and 518.1).
+//
+// The earlier tables, for the arithmetic's sake (the same test, "before" being the header before the four-row up pass):
 // Measured (GPU1 alone, blk.10's real MXFP4 experts in the plan's card slice, 10 distinct of 512 experts a row as the
 // router picks them, per layer and card, min of five blocks; tools/chonk_moe_chunk_test.cu, mt4 rpw2 w8, rt above).
 // "before" is the header this change started from, and both tables come from the same test in the same session:
@@ -236,18 +289,61 @@ __device__ __forceinline__ void chunk_stage_rows(__half2 * __restrict__ xs, cons
     }
 }
 
+// The staged activation, p-grouped: xs[((p >> 2) * nb + kb) * 4 + (p & 3)], i.e. each block's sixteen half2 in four
+// consecutive p-groups of four. A lane's sixteen words for a block are then four 16-byte loads instead of sixteen
+// 32-bit ones, and for a warp whose lanes hold blocks t = 0..7 the four banks a load spans are disjoint across the
+// eight lanes: 4 * 16 bytes = the 32 banks, no padding, no conflict. Same values, same order, so every dot below is
+// the same computation whichever layout the tile is in.
+__host__ __device__ constexpr int pgrp_word(int pg, int nb, int kb) { return (pg * nb + kb) * 4; }
+
+__device__ __forceinline__ void chunk_stage_pair(__half2 * __restrict__ xsr, const float * __restrict__ xr, int n_in,
+                                                int nb) {
+    const int n4 = n_in >> 2;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = ((const float4 *) xr)[i];
+        const int kb = i >> 3;      // 8 float4 per 32-value block
+        const int p = 2 * (i & 7);  // half2 p holds elements 2p, 2p + 1
+        __half2 * const d = xsr + pgrp_word(p >> 2, nb, kb) + (p & 3);
+        d[0] = __floats2half2_rn(v.x, v.y);
+        d[1] = __floats2half2_rn(v.z, v.w);
+    }
+}
+
+// The up pass's flat shape launches with its own bound: 4 CTAs of 8 warps at 64 registers, against the 3 the
+// unbounded 80-register form fits. 24 warps read the pass at 520 GB/s and 32 at 546, and the p-grouped tile is what
+// fits in 64 without spilling.
+constexpr int MOE_CHUNK_MINB_FLAT = 4;
+
+// The down pass's two-block shape, same story: one row a warp and the p-grouped tile fit 4 CTAs of 8 warps at 64
+// registers (24 warps of the unbounded form read it at 505 GB/s, 32 at 589).
+constexpr int MOE_CHUNK_MINB_DOWN = 4;
+
+// One block's 16 half2 for block kb of one pair's row, from the p-grouped tile: four 16-byte loads.
+__device__ __forceinline__ void chunk_xv4(const __half2 * __restrict__ xs, int nb, int kb,
+                                          __half2 * __restrict__ xv) {
+    const uint4 * const q = reinterpret_cast<const uint4 *>(xs);
+#pragma unroll
+    for (int pg = 0; pg < 4; ++pg) {
+        const uint4 v = q[pgrp_word(pg, nb, kb) >> 2];
+        xv[4 * pg + 0] = *reinterpret_cast<const __half2 *>(&v.x);
+        xv[4 * pg + 1] = *reinterpret_cast<const __half2 *>(&v.y);
+        xv[4 * pg + 2] = *reinterpret_cast<const __half2 *>(&v.z);
+        xv[4 * pg + 3] = *reinterpret_cast<const __half2 *>(&v.w);
+    }
+}
+
 // One block's MT pair leaves added into v, v[r] += fmaf(s, scale, 0): moe_block_dot with a zero accumulator, so the
 // caller can fold the leaves in the order the reference's shuffle tree folds them.
 template <int MT>
-__device__ __forceinline__ void chunk_leaf_add(const moe_blk17 & b, const __half2 * __restrict__ xs, int stride,
-                                               int stage, int kb, int R, float * __restrict__ v) {
+__device__ __forceinline__ void chunk_leaf_add(const moe_blk17 & b, const __half2 * __restrict__ xs, int nb, int stage,
+                                               int kb, int R, float * __restrict__ v) {
     __half2 w[16];
     chunk_decode(b, w);
 #pragma unroll
     for (int r = 0; r < MT; ++r) {
         if (r >= R) break;  // uniform across the warp, R and not the lane
         __half2 xv[16];
-        chunk_xv(xs + r * stage, stride, kb, xv);
+        chunk_xv4(xs + r * stage, nb, kb, xv);
         v[r] += fmaf(chunk_chain_sum(w, xv), b.sc, 0.0f);
     }
 }
@@ -424,7 +520,7 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_up_flat_kernel(
         // the pairs' activation rows, staged once for this tile
         for (int r = 0; r < R; ++r) {
             const int64_t row = (int64_t) (pair_t[base + p0 + r] / topk);
-            chunk_stage_rows(xs + r * stage, x + row * lat, lat, 0, stride, stage, 1);
+            chunk_stage_pair(xs + r * stage, x + row * lat, lat, nb);
         }
         __syncthreads();
 
@@ -442,9 +538,9 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_up_flat_kernel(
             float v[MT];
 #pragma unroll
             for (int r = 0; r < MT; ++r) v[r] = 0.0f;
-            chunk_leaf_add<MT>(b0, xs, stride, stage, kb0, R, v);
-            if (has2) chunk_leaf_add<MT>(b2, xs, stride, stage, kb2, R, v);
-            chunk_leaf_add<MT>(b1, xs, stride, stage, kb1, R, v);
+            chunk_leaf_add<MT>(b0, xs, nb, stage, kb0, R, v);
+            if (has2) chunk_leaf_add<MT>(b2, xs, nb, stage, kb2, R, v);
+            chunk_leaf_add<MT>(b1, xs, nb, stage, kb1, R, v);
 
             // B_t on lane 8g + t -> the row's total on lane 8g, three shuffles: C_t = B_t + B_{t+4}, D_t = C_t + C_{t+2},
             // E = D_0 + D_1.
@@ -457,27 +553,31 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_up_flat_kernel(
                 s += __shfl_down_sync(0xffffffffu, s, 1);
                 v[r] = s;
             }
-            // ... then one lane a (row, pair) for the clamp: the warp's four rows by R pairs, at most 4 * MT lanes.
+            // ... then one lane a (row, pair) for the clamp: the warp's four rows by R pairs, eight pairs a round (a
+            // wider tile than 8 pairs takes more than one round).
             {
-                static_assert(4 * MT <= 32, "one result a lane");
+                constexpr int PR = MT < 8 ? MT : 8;
                 const int rows = n_ff - row0;
-                float mine = 0.0f;
-                int qg = 0, qr = 0;
 #pragma unroll
-                for (int gg = 0; gg < 4; ++gg) {
+                for (int r0 = 0; r0 < MT; r0 += 8) {
+                    float mine = 0.0f;
+                    int qg = 0, qr = 0;
 #pragma unroll
-                    for (int r = 0; r < MT; ++r) {
-                        if (r >= R) break;
-                        const float tv = __shfl_sync(0xffffffffu, v[r], 8 * gg);
-                        if (lane == gg * MT + r) {
-                            mine = tv;
-                            qg = gg;
-                            qr = r;
+                    for (int gg = 0; gg < 4; ++gg) {
+#pragma unroll
+                        for (int r = 0; r < PR; ++r) {
+                            if (r0 + r >= R) break;
+                            const float tv = __shfl_sync(0xffffffffu, v[r0 + r], 8 * gg);
+                            if (lane == gg * PR + r) {
+                                mine = tv;
+                                qg = gg;
+                                qr = r0 + r;
+                            }
                         }
                     }
-                }
-                if (lane < 4 * MT && lane / MT < rows && lane % MT < R) {
-                    gu[(size_t) (base + p0 + qr) * n_ff + row0 + qg] = elem_sqrelu_clamp(mine);
+                    if (lane < 4 * PR && lane / PR < rows && r0 + lane % PR < R) {
+                        gu[(size_t) (base + p0 + qr) * n_ff + row0 + qg] = elem_sqrelu_clamp(mine);
+                    }
                 }
             }
         }
@@ -647,7 +747,9 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_down_pf_kernel(
 
     for (int p0 = 0; p0 < np; p0 += MT) {
         const int R = (np - p0 < MT) ? np - p0 : MT;
-        chunk_stage_rows(xs, gu + (size_t) (base + p0) * n_ff, n_ff, n_ff, stride, stage, R);
+        for (int r = 0; r < R; ++r) {
+            chunk_stage_pair(xs + r * stage, gu + (size_t) (base + p0 + r) * n_ff, n_ff, nb);
+        }
         __syncthreads();
 
         for (int tile = blockIdx.x; tile < ntile; tile += rt) {
@@ -678,7 +780,7 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_down_pf_kernel(
                     for (int r = 0; r < MT; ++r) {
                         if (r >= R) break;
                         __half2 xv[16];
-                        chunk_xv(xs + r * stage, stride, lane, xv);
+                        chunk_xv4(xs + r * stage, nb, lane, xv);
                         acc[a][r] = chunk_dot_decoded(w, b0[a].sc, xv, acc[a][r]);
                     }
                     if (kb1 < nb) {  // the chain's second block, after the first
@@ -687,7 +789,7 @@ __global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_down_pf_kernel(
                         for (int r = 0; r < MT; ++r) {
                             if (r >= R) break;
                             __half2 xv[16];
-                            chunk_xv(xs + r * stage, stride, kb1, xv);
+                            chunk_xv4(xs + r * stage, nb, kb1, xv);
                             acc[a][r] = chunk_dot_decoded(w, b1[a].sc, xv, acc[a][r]);
                         }
                     }
@@ -726,8 +828,9 @@ inline void moe_chunk_up_t(const void * up_w, int64_t up_stride, const int * his
     // is worth 20-25 % there and nothing at nb >= 32, where the generic map is already full.
     const int nb = lat >> 5;
     if (nb >= 16 && nb <= 24) {
-        moe_chunk_up_flat_kernel<MT, WARPS, MINB, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
-                                                          (size_t) MT * mxfp4_half2_smem(lat), stream>>>(
+        moe_chunk_up_flat_kernel<MT, WARPS, MOE_CHUNK_MINB_FLAT, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
+                                                                             (size_t) MT * mxfp4_half2_smem(lat),
+                                                                             stream>>>(
                 static_cast<const uint8_t *>(up_w), up_stride, hist, n_pairs, x, lat, topk, gu, n_ff, tickets, rt, rt);
         return;
     }
@@ -750,7 +853,9 @@ inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int
     // mapping.
     const int nb = n_ff >> 5;
     if (nb <= 64) {
-        moe_chunk_down_pf_kernel<MT, RPW, WARPS, MINB, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
+        // One row a warp: a 64-block down row is two blocks a lane either way, and the narrower shape's registers are
+        // what let four CTAs an SM hold the p-grouped tile.
+        moe_chunk_down_pf_kernel<MT, 1, WARPS, MOE_CHUNK_MINB_DOWN, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
                                                                (size_t) MT * mxfp4_half2_smem(n_ff), stream>>>(
                 static_cast<const uint8_t *>(down_w), down_stride, hist, n_pairs, gu, n_ff, wts, y, accum,
                 accum_stride, lat, topk, n_tok, tickets, rt);
@@ -781,9 +886,11 @@ constexpr int MOE_CHUNK_MINB_848 = 1;
 constexpr int MOE_CHUNK_MINB_844 = 1;
 
 // CTAs per expert for a chunk of n_tok rows: the union is n_jobs ~= 512 * (1 - (1 - 1/512)^(n_tok * topk)) experts,
-// so pick rt to keep at least ~4 CTAs an SM at T = 16 and 1 (the union alone fills the machine) at T >= 64.
+// so pick rt to keep at least ~4 CTAs an SM at T = 16 and 1 (the union alone fills the machine) at T >= 64. At the wide
+// end the experts stop being the unit of parallelism (T = 256 is 511 experts for 2560 pairs, so 20 CTAs an expert is
+// all the resolution there is) and rt = 4 is what the sweep measures: 2813 us against rt 2's 2984 and rt 1's 3521.
 inline int moe_chunk_rt(int n_tok) {
-    return n_tok <= 64 ? 16 : 8;
+    return n_tok <= 64 ? 16 : (n_tok <= 128 ? 8 : 4);
 }
 
 inline bool moe_chunk_enabled() {
@@ -858,6 +965,8 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
         return false;
     }
     if (cfg.rt <= 0) return false;
+    // The down tile is mt * 4160 B at n_ff = 2048 (mt8 33 KB, mt16 65 KB): 48 KB is the ceiling the shape search
+    // settled on, and a wider tile than 8 reads fewer bytes and runs no faster (measured at T = 256 below).
     if ((size_t) cfg.mt * mxfp4_half2_smem(n_ff) > 48u * 1024u) return false;
 
     moe_rows_hist(ids, n_pairs, n_exp, hist, stream);
