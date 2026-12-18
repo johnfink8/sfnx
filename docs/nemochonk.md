@@ -234,7 +234,29 @@ this forward keeps them F32; a CPU llama.cpp run differs from its own GPU run by
 Two bugs found by the layer dumps: GDN conv/state and the K/V caches were shared across all layers
 (now per layer).
 
-Next: Engine integration (lanes/windows/batch, DSA above 2048, 262k serve, MTP).
+## Stage 3: DSA and 262k
+
+Past 2048 positions each attention layer runs the indexer: its key is appended (f32, 128 wide), the
+scores see every cached position, the top 2048 by the deterministic radix select are gathered into a
+compact f16 K/V cache, and `chonk_attn_selected` attends over exactly those. Checked with a 2050-token
+prompt against llama.cpp (`ref/fnx_logref`, MXFP4): 4/4 greedy steps agree, top-64 63/64, lse within
+0.03, 127.3 ms/token. A 262144-token `--max-context` allocates 2.15 GB of K/V + 1.07 GB of indexer
+state per card beside the 26.83 GB of weights and loads.
+
+## Stage 4: serve
+
+`bin/chonk_serve MODEL --gpus 0,1 --max-context N` speaks front/server.py's protocol
+(INFO/READY/GEN/T/DONE/STOP). `serve/nemochonk-2card.json` runs it on GPUs 1,2, port 8098, 262k:
+
+    /home/joe/sfnx-q4/.venv/bin/python -m front.server --engine sfnx --config serve/nemochonk-2card.json
+
+Measured through the OpenAI endpoint: 8.2 tok/s decode, 124 ms/token prompt, correct answer to "the
+capital of France" (after the model's reasoning). The pack's template starts with a literal `<s>` (the
+front renders `bos_token` as empty) and `[THINK]`/`[/THINK]` are hidden ids, as llama.cpp's detokenizer
+drops its control tokens. The model reasons before answering at the template's default low effort; that
+is the model, not the port (llama.cpp gives the same text).
+
+Next: the Engine integration (lanes/windows/batch, ring sums, MTP), speed (scalar matvecs now).
 
 ## Open questions
 
