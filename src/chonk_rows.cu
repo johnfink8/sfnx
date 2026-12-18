@@ -1000,11 +1000,13 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                         rows_mm(w.ffn_down, rb.xq_gu, rb.upd, T, N, b.stream);
                     }
                 } else {
-                    // the router over the chunk, then the latent down projection and the ten experts per row
-                    const int warps = 8;
+                    // the router over the chunk, then the latent down projection and the ten experts per row.
+                    // The scores are one launch over all T rows (chonk_router_scores_chunk, src/chonk_router.cuh):
+                    // a T-row GEMM over the 512 x 3072 f32 matrix which loads it once a chunk into the warps'
+                    // registers instead of once a row (229 -> 94 ms of the 2418-token pass, bit-identical).
                     ++rows_launches;
-                    chonk_router_scores_kernel<<<dim3((geo_.n_exp + warps - 1) / warps, T), 256, 0, b.stream>>>(
-                        (const float*) w.router.w, rb.sc, w.router_bias, geo_.n_exp, N, rb.prob, rb.sel);
+                    chonk_router_scores_chunk((const float*) w.router.w, rb.sc, w.router_bias, T, geo_.n_exp, N,
+                                              rb.prob, rb.sel, b.stream);
                     ++rows_launches;
                     chonk_router_select_kernel<<<T, CHONK_ROUTER_MAX, 0, b.stream>>>(
                         rb.prob, rb.sel, geo_.n_exp, geo_.n_topk, CHONK_ROUTER_SCALE, rb.ids, rb.wts);

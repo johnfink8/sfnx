@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -212,6 +213,171 @@ __global__ __launch_bounds__(32 * chonk_router_warps) void chonk_router_scores_k
         int n_exp, int n_embd, float * __restrict__ prob, float * __restrict__ sel) {
     __shared__ float sx[CHONK_ROUTER_EMBD];
     chonk_router_scores_body(w, x, bias, n_exp, n_embd, prob, sel, sx);
+}
+
+// Chunk-width scores (prefill): a T-row GEMM over the matrix the row kernel read once per row. At chunk width the
+// row kernel's grid was (64 expert blocks x T rows), so the 6.29 MB matrix was streamed T times a layer -- 426 GB
+// of L2 traffic for 0.21 GB of HBM, 228.8 ms of a 2059 ms pass. Here a warp is still one expert and a lane still
+// owns blocks k = lane*4 + 128*i (the row kernel's mapping), but the warp loads its expert's whole row into
+// registers once (24 float4 = 96 registers a lane at 3072) and sweeps the CTA's activation rows, which the CTA
+// stages in shared one coalesced sweep each; the matrix is thus read once per chunk (times the row splits, each a
+// negligible 6.3 MB). Every logit is the same sequence of fmaf calls in the same order (blocks ascending, x/y/z/w
+// to s0..s3) reduced by the same 32-lane shuffle tree, so prob, sel, ids and wts are bit-identical to the row
+// kernel; tools/chonk_router_chunk_test holds both to the bit over the model's real fields at chunk width.
+//
+// grid = (ceil(n_exp / (WARPS * M)), ceil(n_tok / rows_per_cta)): blockIdx.x is a block of WARPS * M experts, whose
+// rows stay in registers for the CTA's whole row range (blockIdx.y), and rows_per_cta splits the chunk over the
+// cards' SMs at the cost of one weight read per split. Each expert block reads the whole chunk's rows, so the
+// activation traffic is n_exp/(WARPS * M) times the chunk's activation.
+//
+// M experts a lane is what makes the stage's rate: a lane reads one activation float4 from shared per 4 fma per
+// expert, and the shared pipe is 128 B a clock against 64 fma a clock, so one expert a lane spends two clocks on
+// shared per clock of fma. Two experts a lane (M = 2, 192 registers of weight, 255 registers a thread at 8 warps)
+// halves that: the same activation block feeds eight fma. Measured at 2418 rows (tools/chonk_router_chunk_test):
+// the row kernel 7.0 ms, M = 1 2.1-3.3 ms depending on blocks, M = 2 1.99 ms; the kernel's own fma is ~1.0 ms of
+// that (8.3 TFLOPS of the cards' 15.7) and the chunk's activation re-read 32 times (one per expert block) is the
+// rest, so M is what the stage's clocks go to, and n_exp/(WARPS * M) the traffic.
+template <int WARPS, int NB, int M>
+__global__ __launch_bounds__(32 * WARPS) void chonk_router_scores_chunk_kernel(
+        const float * __restrict__ w, const float * __restrict__ x, const float * __restrict__ bias,
+        int n_exp, int n_tok, int rows_per_cta, float * __restrict__ prob, float * __restrict__ sel) {
+    __shared__ float sx[2][CHONK_ROUTER_EMBD];
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int eb = (int) blockIdx.x * (WARPS * M);   // this block's first expert; warp + j * WARPS is the jth row
+    const int r0 = (int) blockIdx.y * rows_per_cta;
+    const int r1 = min(r0 + rows_per_cta, n_tok);
+    int e[M];
+    float4 a[M][NB];
+#pragma unroll
+    for (int j = 0; j < M; ++j) {
+        e[j] = eb + j * WARPS + warp;
+        if (e[j] < n_exp) {
+            const float * wr = w + (size_t) e[j] * CHONK_ROUTER_EMBD;
+#pragma unroll
+            for (int i = 0; i < NB; ++i) {   // streaming: a row is read once a CTA and must not evict the rows it sweeps
+                a[j][i] = __ldcs(reinterpret_cast<const float4 *>(wr + i * 128 + lane * 4));
+            }
+        }
+    }
+    auto stage = [&](int buf, int t) {
+        const float * xr = x + (size_t) t * CHONK_ROUTER_EMBD;
+        float * dst = sx[buf];
+        for (int i = tid * 4; i < CHONK_ROUTER_EMBD; i += 32 * WARPS * 4) {
+            *reinterpret_cast<float4 *>(dst + i) = *reinterpret_cast<const float4 *>(xr + i);
+        }
+    };
+    auto compute_row = [&](const float * sxp, int t) {
+        float s0[M], s1[M], s2[M], s3[M];
+#pragma unroll
+        for (int j = 0; j < M; ++j) {
+            s0[j] = s1[j] = s2[j] = s3[j] = 0.0f;
+        }
+        // One activation block in flight beyond the fma that consumes it: the shared read's latency is 30 clocks
+        // against the eight-fma block's.
+        float4 xv[2];
+        xv[0] = *reinterpret_cast<const float4 *>(sxp + lane * 4);   // block 0's activation word
+#pragma unroll
+        for (int i = 0; i < NB; ++i) {
+            const int c = i & 1, al = 1 - c;
+            const int nxt = i + 1 < NB ? i + 1 : NB - 1;
+            xv[al] = *reinterpret_cast<const float4 *>(sxp + nxt * 128 + lane * 4);   // the next block, early
+#pragma unroll
+            for (int j = 0; j < M; ++j) {   // block order, x/y/z/w to s0..s3: the row kernel's fmafs
+                s0[j] = fmaf(a[j][i].x, xv[c].x, s0[j]);
+                s1[j] = fmaf(a[j][i].y, xv[c].y, s1[j]);
+                s2[j] = fmaf(a[j][i].z, xv[c].z, s2[j]);
+                s3[j] = fmaf(a[j][i].w, xv[c].w, s3[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < M; ++j) {
+            const int ej = e[j];   // warp-uniform, so the shuffles below stay warp-wide
+            const float be = ej < n_exp ? bias[ej] : 0.0f;
+            float s = (s0[j] + s1[j]) + (s2[j] + s3[j]);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s += __shfl_down_sync(0xffffffffu, s, off);
+            }
+            if (lane == 0 && ej < n_exp) {
+                const float p = chonk_router_sigmoid(s);
+                const size_t o = (size_t) t * n_exp + ej;
+                prob[o] = p;
+                sel[o] = p + be;
+            }
+        }
+    };
+    // Two rows a round: the second row's 12 KB is staged (and in the DRAM miss's shadow) while the first is in the
+    // fma, and the barriers amortise over two rows instead of one. Deeper rounds were tried and do not pay: the
+    // stage is 0.4 ms of the 1.9 at 2418 rows, the fma 1.0.
+    for (int t = r0; t < r1; t += 2) {
+        stage(0, t);
+        if (t + 1 < r1) {
+            stage(1, t + 1);
+        }
+        __syncthreads();
+        compute_row(sx[0], t);
+        if (t + 1 < r1) {
+            compute_row(sx[1], t + 1);
+        }
+        __syncthreads();
+    }
+}
+
+// The chunk-width scores' launcher: the register-resident form when n_embd is the router's 3072 (the shape that
+// ships; anything else takes the row kernel), with the row split chosen to fill the card's SMs. warps/m/nr/ctas are
+// the tuning knobs tools/chonk_router_chunk_test sweeps; 0 in any of them means the row kernel.
+constexpr int CHONK_ROUTER_CHUNK_WARPS = 8;    // warps a block (256 threads)
+constexpr int CHONK_ROUTER_CHUNK_M     = 2;    // experts a lane (see the kernel: this is the rate, not the traffic)
+constexpr int CHONK_ROUTER_CHUNK_CTAS  = 160;  // CTAs the row split aims for (2 a V100 SM at 256 threads)
+
+template <int WARPS, int M>
+inline void chonk_router_scores_chunk_launch(const float * w, const float * x, const float * bias, int n_tok,
+                                             int n_exp, int rows_per_cta, float * prob, float * sel,
+                                             cudaStream_t stream) {
+    const int per = WARPS * M;
+    const dim3 grid((unsigned) ((n_exp + per - 1) / per), (unsigned) ((n_tok + rows_per_cta - 1) / rows_per_cta));
+    chonk_router_scores_chunk_kernel<WARPS, CHONK_ROUTER_EMBD / 128, M><<<grid, 32 * WARPS, 0, stream>>>(
+            w, x, bias, n_exp, n_tok, rows_per_cta, prob, sel);
+}
+
+inline void chonk_router_scores_chunk(const float * w, const float * x, const float * bias, int n_tok,
+                                      int n_exp, int n_embd, int warps, int m, int ctas, float * prob,
+                                      float * sel, cudaStream_t stream = nullptr) {
+    if (n_tok <= 0 || n_exp <= 0) {
+        return;
+    }
+    if (n_embd != CHONK_ROUTER_EMBD || warps == 0 || m == 0 || ctas == 0) {
+        const dim3 grid((n_exp + chonk_router_warps - 1) / chonk_router_warps, n_tok);
+        chonk_router_scores_kernel<<<grid, 32 * chonk_router_warps, 0, stream>>>(w, x, bias, n_exp, n_embd, prob,
+                                                                                sel);
+        chonk_router_launches += 1;
+        return;
+    }
+    const int ex_blocks = (n_exp + warps * m - 1) / (warps * m);
+    const int splits = std::max(1, (ctas + ex_blocks - 1) / ex_blocks);
+    const int rows_per_cta = std::max(1, (n_tok + splits - 1) / splits);
+    chonk_router_launches += 1;
+#define CHONK_ROUTER_CHUNK_CASE(W, MM)                                                              \
+    if (warps == (W) && m == (MM)) {                                                                \
+        chonk_router_scores_chunk_launch<W, MM>(w, x, bias, n_tok, n_exp, rows_per_cta, prob, sel,  \
+                                                stream);                                            \
+        return;                                                                                     \
+    }
+    CHONK_ROUTER_CHUNK_CASE(8, 1)
+    CHONK_ROUTER_CHUNK_CASE(8, 2)
+    CHONK_ROUTER_CHUNK_CASE(16, 1)
+#undef CHONK_ROUTER_CHUNK_CASE
+    chonk_router_scores_chunk_launch<CHONK_ROUTER_CHUNK_WARPS, CHONK_ROUTER_CHUNK_M>(
+            w, x, bias, n_tok, n_exp, rows_per_cta, prob, sel, stream);
+}
+
+inline void chonk_router_scores_chunk(const float * w, const float * x, const float * bias, int n_tok,
+                                      int n_exp, int n_embd, float * prob, float * sel,
+                                      cudaStream_t stream = nullptr) {
+    chonk_router_scores_chunk(w, x, bias, n_tok, n_exp, n_embd, CHONK_ROUTER_CHUNK_WARPS, CHONK_ROUTER_CHUNK_M,
+                              CHONK_ROUTER_CHUNK_CTAS, prob, sel, stream);
 }
 
 // Selection: top-k by (sel descending, id ascending), the same total order the old rank rule defined
