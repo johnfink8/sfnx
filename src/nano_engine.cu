@@ -101,10 +101,12 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
         mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
         mv32(b, L.idx_proj, b.x, b.iw, nano::IDX_H, T);
         stage_mark(c, b, "mqa idx proj");
-        for (int g = 0; g < ng; ++g)
+        for (int g = 0; g < ng; ++g) {
             nano_idx_select(b.iq + (size_t) g * MAXT * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g * MAXT * nano::IDX_H, (const uint16_t*) b.pool,
-                            slot, gpos(g), b.pt, lr, b.iscore, b.iscore_w, b.isel + (size_t) g * MAXT * nano::IDX_TOP, grows(g), b.st);
-        stage_mark(c, b, "mqa idx select");
+                            slot, gpos(g), b.pt, lr, b.iscore, b.iscore_w, b.isel + (size_t) g * MAXT * nano::IDX_TOP, grows(g), b.st,
+                            [&] { stage_mark(c, b, "mqa idx score"); });
+            stage_mark(c, b, "mqa idx top");
+        }
     }
     for (int g = 0; g < ng; ++g)
         nano_attn(b.aq + (size_t) g * MAXT * w.nq * HD, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, gpos(g), b.pt, lr,

@@ -124,11 +124,14 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft block needs the token after the last row");
     const int base = pos_;
-    // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows)
+    // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
+    // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them
+    const bool lone = env_int("FNX_NANO_STAGES", 0) == 1;
     for (size_t i = 0, e = 0; i < nt; i = e) {
         const size_t left = nt - i;
         size_t ca, cb;
-        if (left >= (size_t) 2 * NANO_PFR) ca = cb = NANO_PFR;
+        if (lone) ca = std::min(left, (size_t) NANO_PFR), cb = 0;
+        else if (left >= (size_t) 2 * NANO_PFR) ca = cb = NANO_PFR;
         else if (left < (size_t) 2 * MAXT) ca = left, cb = 0;
         else ca = (left + 1) / 2, cb = left - ca;
         e = i + ca + cb;

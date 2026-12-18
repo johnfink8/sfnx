@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 #include "kernels.hpp"
 #include "model.hpp"
@@ -102,7 +103,7 @@ void nano_ln(const float* x, const float* w, const float* b, float* y, int n, in
 // keys the pool holds at slot), into scores [T][smax], then the IDX_TOP highest into sel [T][IDX_TOP] in position order
 // (ties: the lowest positions)
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
-                     float* scores, int smax, int* sel, int T, cudaStream_t st);
+                     float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {});
 
 // the router: lg rows (stride ls) hold the 512 logits; sigmoid scores, the bias for the selection, the top 10, their
 // scores normalized and scaled: topi, topw [T][TOPK]

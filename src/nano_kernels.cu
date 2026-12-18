@@ -995,10 +995,11 @@ void nano_ln(const float* x, const float* w, const float* b, float* y, int n, in
 }
 
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
-                     float* scores, int smax, int* sel, int T, cudaStream_t st) {
+                     float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark) {
     need(T >= 1 && T <= MAXT && slot >= 0 && slot < NANO_SLOTS && smax > nano::IDX_TOP, "nano_idx_select: rows, slot or width out of range");
     k_nano_idx_score<<<dim3(IDX_SCORE_BLOCKS, lr.pt ? T : 1), 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T);
     ck("nano_idx_score");
+    if (mark) mark();
     k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, lr, sel);
     ck("nano_idx_top");
 }
