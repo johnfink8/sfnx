@@ -56,7 +56,7 @@
 //
 //   baseline k_ring_sum 1x1024                 15.70     the profile's 15.3 us, reproduced
 //   memcpyPeerAsync + add                       9.51     not graph-capturable (part 6: refused in a capture)
-//   RING_SUM_CFG  1x1024 rel pull/push          9.30     recommended: -41% vs the baseline, -0.2 vs memcpy
+//   1x1024 rel pull/push                        9.30     the best here, and not the best in place (below)
 //   1x512  rel push/push                        9.34
 //   1x256  rel push/push                        9.41
 //   1x512  rel push/pull                        9.56
@@ -69,11 +69,31 @@
 // i.e. one block is not the problem -- fences and polls are, and the link's round trip for the tag is what the
 // 15.3 us was made of (the same exchange with nothing crossing the link costs ~1.0 us).  Fence form on the winner:
 // __threadfence_system by every thread 11.86, one per block 11.06, nothing at all (Once, unsound) 11.06,
-// release/acquire 9.30.  Direction on the winner: pull/push 9.30 (local publish, tag pushed into the peer's flag, its own slot read
-// over the link -- the baseline's data path, unchanged), push/push 10.47, pull/pull 9.74, push/pull 10.62.
+// release/acquire 9.30.  Directions at 1x1024 with the release/acquire fence: pull/push 9.30 (local publish, the tag
+// pushed into the peer's flag, the peer's slot read over the link -- the baseline's data path, unchanged),
+// pull/pull 9.74, push/push 10.47, push/pull 10.62.
 //
-// Per forward that is 200 exchanges x 5.4 us = 1.1 ms off the 11.44 ms token at the same bit-identical output
-// (97.8 -> 100.5 tok/s [INFERENCE: scaled from the per-exchange measurement, not measured end to end here]).
+// The microbenchmark's tidy loop is not the forward's regime: there both cards reach the sum together, so the poll's
+// latency dominates and a LOCAL publish wins.  In the forward the cards arrive apart, the wait is the peer's arrival,
+// and what has to be local is the read after the wake -- so the pick is the push/push shape.  In situ, on the same
+// tree, top-1 8/8 in every row (chonk_bench, --gen 128, two runs each):
+//
+//   unpatched k_ring_sum 1x1024                91.48 91.46 tok/s   10.93 ms/token
+//   RING_SUM_CFG 1x512 push/push               97.17 97.07         10.29       +6.2%, -0.64 ms
+//
+// and the shapes that earned that pick, each with the release/acquire fence on the older tree whose unpatched baselines
+// were 87.95-88.06 tok/s:
+//
+//   1x512  push/push   91.5    (91.36 / 91.53 / 91.48)
+//   1x256  push/push   91.1
+//   1x1024 push/push   90.8
+//   1x1024 pull/push   89.7    the microbenchmark's own pick, for the reason above
+//   1x1024 pull/pull   89.1
+//   12x256 all pull/push 87.9
+//
+// sum_across's own share of the profile was 3.07 ms of a 11.4 ms token; what is left of the exchange's cost after
+// this is the other card's arrival, which the sum k+1 cannot start without.
+
 #pragma once
 
 #include <cstdint>
@@ -86,7 +106,7 @@ enum class RingFence { AllThreads, Thread0, RelAcq, Once };
 
 struct RingCfg {
     int blocks = 1;
-    int threads = 1024;
+    int threads = 512;
     RingFence fence = RingFence::RelAcq;
     bool data_push = true;
     bool flag_push = true;
@@ -291,6 +311,6 @@ inline void ring_exchange(const RingCfg& c, float* upd, float* my_send, const fl
 }
 
 // sum_across's shape: the numbers behind this pick are in tools/chonk_ring_test.cu's part 3 table.
-constexpr RingCfg RING_SUM_CFG = {1, 1024, RingFence::RelAcq, false, true, true};
+constexpr RingCfg RING_SUM_CFG = {1, 512, RingFence::RelAcq, true, true, true};
 
 }  // namespace fnx::chonk

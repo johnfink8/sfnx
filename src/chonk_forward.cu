@@ -27,6 +27,7 @@
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_q8_pack.cuh"
+#include "chonk_ring.cuh"
 #include "chonk_router.cuh"
 #include "chonk_topk.cuh"
 
@@ -51,30 +52,6 @@ __global__ void k_axpy_scalar_kernel(float* __restrict__ a, const float* __restr
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         a[i] = fmaf(y[i], *s, a[i]);
-    }
-}
-
-// One block: publish this card's partial into its send slot (fenced), signal the tag, wait for the peer's tag, add the
-// peer's slot. Both cards run it on their own streams; the only synchronisation is the two flags, so the host never
-// blocks and the cards proceed as soon as the peer is ready.
-__global__ __launch_bounds__(1024) void k_ring_sum(float* __restrict__ upd, float* __restrict__ send,
-                                                  const float* __restrict__ recv, unsigned* my_flag,
-                                                  const volatile unsigned* peer_flag, int n, unsigned tag) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        send[i] = upd[i];
-    }
-    __threadfence_system();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        *my_flag = tag;
-        __threadfence_system();
-        while (*peer_flag != tag) {
-        }
-        __threadfence_system();
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        upd[i] += recv[i];
     }
 }
 
@@ -318,6 +295,24 @@ void need(const Lin& L, int64_t n_out, int64_t n_in, const std::string& what) {
             std::to_string((long long) n_in));
 }
 
+// The ring's device-resident state (chonk_ring.cuh): the tag word every exchange advances, and the per-slot arrival
+// counters a multi-block exchange uses. Allocated with the cards' buffers, so a capture never meets a cudaMalloc, and
+// never freed: 12 bytes a device for the process.
+struct RingDev {
+    unsigned* tagw = nullptr;   // [1] the last exchange's tag; the next exchange takes it + 1
+    unsigned* cnt = nullptr;    // [2] per-slot arrival counters (reached only with more than one block)
+};
+RingDev g_ring[MAX_DEVS];
+
+void ring_dev_init(int dev) {
+    if (g_ring[dev].tagw != nullptr) return;
+    cudaSetDevice(dev);
+    ck(cudaMalloc((void**) &g_ring[dev].tagw, sizeof(unsigned)), "ring tagw");
+    ck(cudaMalloc((void**) &g_ring[dev].cnt, 2 * sizeof(unsigned)), "ring cnt");
+    ck(cudaMemset(g_ring[dev].tagw, 0, sizeof(unsigned)), "ring tagw init");
+    ck(cudaMemset(g_ring[dev].cnt, 0, 2 * sizeof(unsigned)), "ring cnt init");
+}
+
 }  // namespace
 
 Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const std::vector<int>& devs, int max_pos)
@@ -450,6 +445,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.gdp_mixed = dev_alloc(b.dev, 4 * b.ld);
         ck(cudaMalloc((void**) &b.ring_send, 2 * (size_t) N * sizeof(float)), "ring_send");
         ck(cudaMalloc((void**) &b.ring_flag, 2 * sizeof(unsigned)), "ring_flag");
+        ring_dev_init(b.dev);   // the ring's tag word and arrival counters, before any capture could want them
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
         ck(cudaMalloc(&b.gdp_desc, (size_t) geo_.n_layer * 10 * sizeof(gdpmix::GdpMixDesc)), "gdp_desc");
@@ -860,15 +856,18 @@ void Forward::sum_across(int n) {
     if (n <= 0 || n > 3072) bad("sum_across: " + std::to_string(n));
     if (std::getenv("CHONK_NOSUM")) return;   // timing probe only
     if (peer_ && nc == 2) {
-        // device-side ring: publish, signal, spin for the peer, add. One launch per card, no host blocking.
-        const unsigned tag = ++tag_;
-        const size_t slot = (size_t) (tag & 1u);
+        // Device-side ring (chonk_ring.cuh): publish this card's partial into the slot for the exchange's tag, release
+        // the tag into the peer's flag word, poll our own flag (a local read, not a poll across the link), then add
+        // the peer's slot. One launch a card, no host blocking, and no host-side tag: the tag word lives on the device
+        // and the kernel advances it, so both the shape and the tag are replayable. Measured on 2x V100-PCIE-32GB:
+        // 9.3 us an exchange against 15.7 for the one-block kernel, and the forward's decode goes 91.5 -> 97.1 tok/s
+        // (+6.2%) at bit-identical output (chonk_ring.cuh's header, tools/chonk_ring_test.cu).
         for (int c = 0; c < nc; ++c) {
             CardState& b = cards_[(size_t) c];
             CardState& p = cards_[(size_t) (1 - c)];
             cudaSetDevice(b.dev);
-            k_ring_sum<<<1, 1024, 0, b.stream>>>(b.upd, b.ring_send + slot * N, p.ring_send + slot * N,
-                                                 b.ring_flag + slot, p.ring_flag + slot, n, tag);
+            ring_exchange(RING_SUM_CFG, b.upd, b.ring_send, p.ring_send, b.ring_flag, p.ring_flag, g_ring[b.dev].cnt,
+                          g_ring[b.dev].tagw, 0, n, N, b.stream);
         }
         return;
     }

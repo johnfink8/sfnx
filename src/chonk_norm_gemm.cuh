@@ -1,44 +1,44 @@
-// The hyper-connection read + RMSNorm as the prologue of the q8 matvec that reads it.
+// The hyper-connection read + RMSNorm + q8_1 quantize as the prologue of the q8 matvec that reads it.
 //
-// elem_hc_read_norm_f4_kernel is one block of 256 threads: it reads three streams, rounds the weighted sum of
-// them to f32, sums the squares in double over the row with the same tree, then writes (m * scale) * w. Every
-// matvec of that row follows it immediately (a card does 101 such pairs a token, 5.86 us each in the nsys
-// profile: 1.18 ms, one of the largest rows), and the quantize that feeds an integer matvec is a third launch.
-// This header folds all three into the matvec's own grid:
+// elem_hc_read_norm_f4_kernel is one block of 256 threads that reads three streams, rounds the weighted sum of
+// them to f32, sums the squares in double over the row, then writes (m * scale) * w; the matvec of that row
+// follows it immediately, after a q8_1 quantize of it. A card does 101 such triples a token at 5.9 + 2.4 us
+// (5.86 us of it the norm alone, 1.18 ms a forward), so this header folds all three into the matvec's own grid:
 //
-//   elem_hc_read_norm_f4 + q8_1_quantize + q8_pack_matvec_dp4a  ->  norm_gemm_packed<T>     (T tensors)
-//   elem_hc_read_norm_f4 + q8_1_quantize + q8_0_matvec_dp4a     ->  norm_gemm_q8              (a descriptor set)
+//   elem_hc_read_norm_f4 + q8_1_quantize + q8_pack_matvec_dp4a  ->  norm_gemm_packed<T>   (T packed tensors)
+//   elem_hc_read_norm_f4 + q8_1_quantize + q8_0_matvec_dp4a     ->  norm_gemm_q8            (a descriptor set)
 //
-// Shape: block 0 of the matvec's grid runs the norm+quantize prologue and publishes the row twice -- the f32
-// normed row to y (so every later reader of the activation, DSA's indexer key and the dumps among them, still
-// finds it) and the q8_1 blocks to a per-device scratch. The rest of the grid spins on the publish, then each
-// block copies the 36 * nb bytes of q8_1 blocks into shared memory and runs the reference's row loop over them.
-// Every block reads 3.4 KB of activation instead of the 36 KB the three streams would take, which is what makes
-// the fold cheaper than the launch it deletes: at 3072 rows a redundant per-CTA norm would read 6.9 MB (and at
-// the 18528 rows of a GDN layer's ten projections, 42 MB).
+// Shape. Block 0 of the matvec's grid runs the prologue -- the float4 read into shared memory, the double sum
+// over the row, then the normed f32 row and its q8_1 blocks -- and raises the launch's tag. Every other block
+// spins on that tag, then reads the 36 * nb bytes of the quantized row (3.4 KB at 3072) instead of recomputing the
+// norm from the three streams (36 KB a block: 6.9 MB at 3072 rows, 42 MB at the 18528 rows of a GDN layer's ten
+// projections). y is written as well as xq, so every later reader of the activation (the indexer's key, the dumps)
+// finds the row where the reference kernel would have put it.
+//
+// One block, not many: the reference's own 4.06 us of work is that block's *latency* (36 KB of reads, the tree,
+// then 12 KB of norm weight and 12 KB of writes), and splitting it across blocks pays back in handshakes more
+// than it saves -- measured at 2-3 us of gate latency for 5 us of split work, i.e. 4 us worse for a ten-descriptor
+// launch (this header's history has the numbers).
 //
 // Bit-identity is by construction, not by tolerance:
 //   - the read keeps elem_hc_read_norm_f4_kernel's double expression and its (float) rounding, and the row is
 //     staged in f32 in shared memory, so the second pass squares the same rounded floats the first pass wrote;
-//   - the square sum is that kernel's: thread t adds sm[t], sm[t + 256], ... and then the same 8-warp block
-//     tree. A block here is 16 warps, so the sum is restricted to threads 0..255 with a stride of 256, and warps
-//     0..7 own red[]. The read itself is elementwise, so every warp of the block may run it;
+//   - the square sum is that kernel's: thread t adds sm[t], sm[t + 256], ... and then the same 8-warp block tree
+//     (a block here is 16 warps, so the sum is threads 0..255 with a stride of 256 and warps 0..7 own red[]);
 //   - the elementwise output is the same float expression, (sm[i] * scale) * w[i], and the quantize is
-//     q8_1_quantize_kernel's per-block lane math (fabsf, five-step fmaxf tree, m / 127, the zero-scale cases,
-//     rintf, the clamp), on the same lane -> value map;
-//   - a row loop is the reference kernel's own: the lane's 32-value block, the same ascending dp4a chain or the
-//     same 32-value fmaf chain, the same fmaf(float(isum), d_w * d_x, acc), the same shuffle tree. Only where
-//     the lane's 32 bytes come from changes (shared memory instead of global), and which warp computes which row.
+//     q8_1_quantize_kernel's per-block lane math (fabsf, the five-step fmaxf tree, m / 127, the zero-scale
+//     cases, rintf, the clamp), on the same lane -> value map;
+//   - a row loop is the reference kernel's own: the lane's 32-value block, the same ascending dp4a chain, the
+//     same fmaf(float(isum), d_w * d_x, acc), the same shuffle tree -- only which warp computes which row differs.
 //
 // tools/chonk_norm_gemm_test.cu checks the matvec output, the normed row and the published q8_1 blocks bit for
-// bit against the launches this replaces, on the real blk.10 tensors of both widths, then times them.
+// bit against the launches this replaces, on the real blk.10 tensors at both widths, then times them.
 //
-// The tag. A launch waits for its own prologue through a device flag whose value is unique to the launch: the
-// caller passes a counter that increases (this header keeps one per device, so a fused launch's tag never
-// repeats). A captured graph replays a frozen kernel argument, so a captured token must take the tag from device
-// memory instead -- chonk_ring.cuh's tagw scheme, which Forward::sum_across does not do yet either. The spin is
-// bounded: a block that does not see its tag after ~0.3 s computes the norm and quantize itself (write_y off),
-// so a lost publisher costs time and never hangs the card.
+// The tag. A launch waits for its own row through a device flag whose value is unique to the launch: the caller
+// passes a counter that increases (this header keeps one per device, so a fused launch's tag never repeats). A
+// captured graph replays a frozen kernel argument, so a captured token must take the tag from device memory
+// instead -- chonk_ring.cuh's tagw scheme, which Forward::sum_across does not do yet either. Every spin is
+// bounded (~0.3 s); a block that gives up computes the row itself, so a lost publisher costs time, never a hang.
 #pragma once
 
 #include <cstdint>
@@ -53,15 +53,11 @@
 namespace fnx {
 namespace ng {
 
-// Rows a block computes (one warp a row). 16 warps: 64 warps an SM at the 16 KB of shared memory a 3072-wide
-// prologue takes, which is what the q8_0 fused matvec measured best at this width too.
-#ifndef FNX_NG_WARPS
-#define FNX_NG_WARPS 16
-#endif
-constexpr int NG_WARPS = FNX_NG_WARPS;
+// Rows a block computes (one warp a row).
+constexpr int NG_WARPS = 16;
 constexpr int NG_THREADS = 32 * NG_WARPS;
-constexpr int NG_PROD = 256;   // the norm's thread count: part of the bit-identity contract, not a tuning knob
-constexpr int NG_MAX_NB = 1024;  // n_in / 32 published blocks; 3072 and 768 need 96 and 24
+constexpr int NG_PROD = 256;      // the norm's thread count: part of the bit-identity contract, not a tuning knob
+constexpr int NG_MAX_NB = 1024;   // n_in / 32 published blocks; 3072 and 768 need 96 and 24
 
 // One packed (32 int8 + fp32 scale) Q8_0 tensor of the launch: chonk_q8_pack.cuh's planes and n_out rows.
 struct packed_desc {
@@ -76,85 +72,19 @@ struct packed_args {
     packed_desc t[T];
 };
 
-// ---- the prologue ---------------------------------------------------------------------------------
+// The published row and its handshake, per device.
+struct pub {
+    q8_1_block * xq;     // n/32 blocks: the quantized row
+    float * m;           // n floats: the row's rounded stream sums (the fallback's stage)
+    unsigned * flag;     // the row is complete (the tag of the launch that published it)
+};
 
-// sm: n floats, the rounded weighted stream sums (this block's own stage). red: 32 doubles, the block tree.
-// xq: the nb q8_1 blocks of the quantized row, published to global. Bit-identical to
-// elem_hc_read_norm_f4_kernel + q8_1_quantize_kernel (see the header comment).
-template <int WARPS>
-__device__ __forceinline__ void prologue(const float * x, const float * r, const float * wn, float * y,
-                                         q8_1_block * xq, int n, float eps, float * sm, double * red,
-                                         bool write_y) {
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const double r0 = r[0], r1 = r[1], r2 = r[2];
+// ---- the spin ---------------------------------------------------------------------------------------
 
-    // elem_hc_read_norm_f4_kernel's expression per element -- the width of a load cannot move a value -- scalar
-    // here because this path shares its register budget with the row loop, which wants all of it.
-    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
-        sm[i] = (float) (r0 * x[i] + r1 * x[n + i] + r2 * x[2 * (int64_t) n + i]);
-    }
-    __syncthreads();
-
-    // the row's square sum: 256 threads, thread t adds sm[t], sm[t + 256], ... (the reference's order)
-    double s = 0.0;
-    if (threadIdx.x < NG_PROD) {
-        for (int i = threadIdx.x; i < n; i += NG_PROD) {
-            const double v = (double) sm[i];
-            s += v * v;
-        }
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        s += __shfl_down_sync(0xffffffffu, s, off);
-    }
-    if (lane == 0 && warp < NG_PROD / 32) {
-        red[warp] = s;
-    }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        constexpr int NW = NG_PROD / 32;
-        double v = threadIdx.x < NW ? red[threadIdx.x] : 0.0;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_down_sync(0xffffffffu, v, off);
-        }
-        if (threadIdx.x == 0) {
-            red[0] = v;
-        }
-    }
-    __syncthreads();
-
-    const float mean = (float) (red[0] / (double) n);
-    const float scale = 1.0f / sqrtf(mean + eps);
-    // the norm's elementwise output and q8_1_quantize_kernel's block quantize, on the reference's lane map
-    const int nb = n >> 5;
-    for (int b = warp; b < nb; b += WARPS) {
-        const int i = b * Q8_0_QK + lane;
-        const float v = (sm[i] * scale) * wn[i];
-        if (write_y) {
-            y[i] = v;
-        }
-        float m = fabsf(v);
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-        }
-        const float d = m / 127.0f;
-        if (lane == 0) {
-            xq[b].d = d == 0.0f ? 1.0f : d;
-        }
-        const float inv = d == 0.0f ? 0.0f : 1.0f / d;
-        int q = (int) rintf(v * inv);
-        q = q > 127 ? 127 : (q < -127 ? -127 : q);
-        xq[b].qs[lane] = (int8_t) q;
-    }
-}
-
-// The spin: true when this launch's tag is published, false after ~0.3 s at 1.4 GHz (the caller then recomputes
-// the row locally instead of waiting). A few free polls, then a clock64 backoff that doubles from 64 cycles to
-// 1 K, as chonk_ring.cuh's wait does: a block's spin is then about one read of the line a microsecond, not one
-// every 100 ns, so several hundred waiting blocks do not crowd the publisher's own loads and stores out of L2.
+// True when *flag holds tag, false after ~0.3 s at 1.4 GHz. A few free polls, then a clock64 backoff that
+// doubles from 64 cycles to 1 K, as chonk_ring.cuh's wait does: a waiting block then costs the publisher about
+// one read of the line a microsecond instead of one every 100 ns, so several hundred of them do not crowd its
+// own loads and stores out of L2.
 __device__ __forceinline__ bool await_tag(const unsigned * flag, unsigned tag) {
     const long long t0 = clock64();
     unsigned tries = 0;
@@ -177,37 +107,221 @@ __device__ __forceinline__ bool await_tag(const unsigned * flag, unsigned tag) {
     return true;
 }
 
-// shared memory one launch needs: sm[n] floats (the f32 row, block 0's stage) and red[32] doubles
+// ---- the publication --------------------------------------------------------------------------------
+
+// The whole row from one block, no handshake: the reference's preamble, and the fallback for a block whose
+// publisher is lost. Writes the same y and xq the split publication would have.
+template <int WARPS>
+__device__ void publish_serial(const pub & p, const float * x, const float * r, const float * wn, float * y,
+                               int n, float eps, unsigned tag, double * red) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const double r0 = r[0], r1 = r[1], r2 = r[2];
+
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        p.m[i] = (float) (r0 * x[i] + r1 * x[n + i] + r2 * x[2 * (int64_t) n + i]);
+    }
+    __syncthreads();
+
+    double s = 0.0;
+    if (threadIdx.x < NG_PROD) {
+#pragma unroll 4
+        for (int i = (int) threadIdx.x; i < n; i += NG_PROD) {
+            const double v = (double) p.m[i];
+            s += v * v;
+        }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_down_sync(0xffffffffu, s, off);
+    }
+    __syncthreads();
+    if (lane == 0 && warp < NG_PROD / 32) {
+        red[warp] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        constexpr int NW = NG_PROD / 32;
+        double v = threadIdx.x < NW ? red[threadIdx.x] : 0.0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) {
+            red[0] = v;
+        }
+    }
+    __syncthreads();
+
+    const float mean = (float) (red[0] / (double) n);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    const int nb = n >> 5;
+    for (int b = warp; b < nb; b += WARPS) {
+        const int i = b * Q8_0_QK + lane;
+        const float v = (p.m[i] * scale) * wn[i];
+        y[i] = v;
+        float mx = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+        }
+        const float d = mx / 127.0f;
+        if (lane == 0) {
+            p.xq[b].d = d == 0.0f ? 1.0f : d;
+        }
+        const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+        int qv = (int) rintf(v * inv);
+        qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+        p.xq[b].qs[lane] = (int8_t) qv;
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile unsigned *) &p.flag[0] = tag;
+    }
+}
+
+// The publication: block 0 reads the three streams, rounds them into shared memory, sums the squares in double
+// over the row, and writes the normed f32 row and its q8_1 blocks. Every other block waits for the launch's tag
+// and then reads the 36 * nb bytes of the activation (3.4 KB at 3072) instead of recomputing the norm from the
+// three streams (36 KB a block: 6.9 MB at 3072 rows, 42 MB at the 18528 rows of a GDN layer's ten projections).
+//
+// One block, not a hundred: the reference's own 4.06 us of work is this block's *latency* -- 36 KB of reads, the
+// tree, then 12 KB of norm weight and 12 KB of writes -- and splitting it across blocks pays more in handshakes
+// than it saves (measured: two gates cost 2-3 us, the read and the output they split cost 5 us together).
+template <int WARPS>
+__device__ void publish(const pub & p, const float * x, const float * r, const float * wn, float * y, int n,
+                        float eps, unsigned tag, float * sm, double * red) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nv = n >> 2;
+    const double r0 = r[0], r1 = r[1], r2 = r[2];
+    const float4 * x4 = (const float4 *) x;
+    float4 * sm4 = (float4 *) sm;
+
+    if (blockIdx.x == 0) {
+        // the read, float4 as elem_hc_read_norm_f4_kernel does it: elementwise, so any warp may take any tile
+        const int tiles = (nv + 31) >> 5;
+        for (int t = warp; t < tiles; t += WARPS) {
+            const int q = (t << 5) + lane;
+            if (q >= nv) {
+                continue;
+            }
+            const float4 x0 = x4[q], x1 = x4[nv + q], x2 = x4[2 * nv + q];
+            float4 o;
+            o.x = (float) (r0 * x0.x + r1 * x1.x + r2 * x2.x);
+            o.y = (float) (r0 * x0.y + r1 * x1.y + r2 * x2.y);
+            o.z = (float) (r0 * x0.z + r1 * x1.z + r2 * x2.z);
+            o.w = (float) (r0 * x0.w + r1 * x1.w + r2 * x2.w);
+            sm4[q] = o;
+        }
+        __syncthreads();
+
+        // the row's square sum: 256 threads, thread t adds sm[t], sm[t + 256], ... (the reference's order)
+        double s = 0.0;
+        if (threadIdx.x < NG_PROD) {
+#pragma unroll 4
+            for (int i = (int) threadIdx.x; i < n; i += NG_PROD) {
+                const double v = (double) sm[i];
+                s += v * v;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            s += __shfl_down_sync(0xffffffffu, s, off);
+        }
+        __syncthreads();
+        if (lane == 0 && warp < NG_PROD / 32) {
+            red[warp] = s;
+        }
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            constexpr int NW = NG_PROD / 32;
+            double v = threadIdx.x < NW ? red[threadIdx.x] : 0.0;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_down_sync(0xffffffffu, v, off);
+            }
+            if (threadIdx.x == 0) {
+                red[0] = v;
+            }
+        }
+        __syncthreads();
+
+        const float mean = (float) (red[0] / (double) n);
+        const float scale = 1.0f / sqrtf(mean + eps);
+        // the norm's elementwise output and q8_1_quantize_kernel's block quantize, on the reference's lane map
+        const int nb = n >> 5;
+        for (int b = warp; b < nb; b += WARPS) {
+            const int i = b * Q8_0_QK + lane;
+            const float v = (sm[i] * scale) * wn[i];
+            y[i] = v;
+            float mx = fabsf(v);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            }
+            const float d = mx / 127.0f;
+            if (lane == 0) {
+                p.xq[b].d = d == 0.0f ? 1.0f : d;
+            }
+            const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+            int qv = (int) rintf(v * inv);
+            qv = qv > 127 ? 127 : (qv < -127 ? -127 : qv);
+            p.xq[b].qs[lane] = (int8_t) qv;
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            *(volatile unsigned *) &p.flag[0] = tag;
+        }
+    } else {
+        // wait for this launch's tag; a lost publisher (it cannot be, unless the card is wedged) computes the
+        // whole row here and publishes it the same way -- identical bytes, so a racing writer is harmless
+        const bool seen = threadIdx.x != 0 || await_tag(p.flag, tag);
+        __syncthreads();
+        if (!seen) {
+            publish_serial<WARPS>(p, x, r, wn, y, n, eps, tag, red);
+        }
+    }
+}
+
+// shared memory one launch needs: sm[n] floats (block 0's stage) and red[32] doubles
 inline size_t smem_bytes(int n) {
     return (size_t) n * sizeof(float) + 32 * sizeof(double);
 }
 
-// ---- the scratch: the published q8_1 blocks and the flag, per device ------------------------------
+// ---- the scratch: the published row and the launch tag, per device ------------------------------
 
 struct scratch {
-    q8_1_block * xq = nullptr;
-    unsigned * flag = nullptr;
+    pub p{};
+    bool ready = false;
 };
 
-inline scratch & scratch_get(int n) {  // n <= ELEM_N: one allocation covers every width this model has
+inline scratch & scratch_get() {
     static scratch s[16];
-    static bool tried[16] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
-        return s[0];
+        dev = 0;
     }
-    if (!tried[dev]) {
-        tried[dev] = true;
-        if (cudaMalloc((void **) &s[dev].xq, (size_t) (ELEM_N / 32) * sizeof(q8_1_block) + 2 * sizeof(unsigned)) ==
-            cudaSuccess) {
-            s[dev].flag = (unsigned *) (s[dev].xq + ELEM_N / 32);
-            cudaMemset(s[dev].flag, 0, 2 * sizeof(unsigned));
-        } else {
-            cudaGetLastError();
-        }
+    scratch & sc = s[dev];
+    if (sc.ready) {
+        return sc;
     }
-    (void) n;
-    return s[dev];
+    sc.ready = true;
+    const size_t xq = (size_t) (ELEM_N / 32) * sizeof(q8_1_block);
+    const size_t m = (size_t) ELEM_N * sizeof(float);
+    const size_t words = 4;   // flag, pad
+    if (cudaMalloc((void **) &sc.p.xq, xq + m + words * sizeof(unsigned)) != cudaSuccess) {
+        cudaGetLastError();
+        sc.p = pub{};
+        return sc;
+    }
+    uint8_t * base = (uint8_t *) sc.p.xq;
+    sc.p.m = (float *) (base + xq);
+    sc.p.flag = (unsigned *) (base + xq + m);
+    cudaMemset(sc.p.flag, 0, words * sizeof(unsigned));
+    return sc;
 }
 
 // the launch's tag: increasing per device, so a flag never repeats a value
@@ -223,7 +337,7 @@ inline unsigned next_tag() {
     return c[dev];
 }
 
-// ---- the row loops, over the published q8_1 activation ---------------------------------------------
+// ---- the row loops over the published q8_1 activation ----------------------------------------------
 
 // One packed Q8_0 row: q8_pack_matvec_dp4a_kernel's arithmetic.
 __device__ __forceinline__ float packed_row(const int8_t * __restrict__ qs, const float * __restrict__ rd,
@@ -275,38 +389,16 @@ __device__ __forceinline__ float q8_row(const gdpmix::GdpMixDesc & e, int row, i
     return acc;
 }
 
-// ---- the kernels: the prologue, then a row loop over the published activation -----------------------
+// ---- the kernels: the prologue, then a row loop over the published activation ------------------------
 
 template <int T>
-__global__ __launch_bounds__(NG_THREADS, 4) void norm_gemm_packed_kernel(
+__global__ __launch_bounds__(NG_THREADS) void norm_gemm_packed_kernel(
         packed_args<T> a, int total_rows, const float * x, const float * r, const float * wn, float * yn,
-        q8_1_block * xqg, unsigned * flag, unsigned tag, int n_in, float eps) {
+        pub p, unsigned tag, int n_in, float eps) {
     extern __shared__ uint8_t smem[];
     const int nb = n_in >> 5;
-    float * sm = (float *) smem;
-    double * red = (double *) (smem + (size_t) n_in * sizeof(float));
-    __shared__ int lost;
-
-    if (blockIdx.x == 0) {
-        prologue<NG_WARPS>(x, r, wn, yn, xqg, n_in, eps, sm, red, true);
-        __threadfence();
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            *(volatile unsigned *) flag = tag;
-        }
-    } else {
-        if (threadIdx.x == 0) {
-            lost = await_tag(flag, tag) ? 0 : 1;
-        }
-        __syncthreads();
-        if (lost) {
-            // The publisher is lost (it cannot be, unless the card is wedged): compute the row here, publish it
-            // the same way so later blocks find it, and carry on. Identical bytes, so a racing writer is harmless.
-            prologue<NG_WARPS>(x, r, wn, yn, xqg, n_in, eps, sm, red, false);
-            __threadfence();
-            __syncthreads();
-        }
-    }
+    __shared__ double red[32];
+    publish<NG_WARPS>(p, x, r, wn, yn, n_in, eps, tag, (float *) smem, red);
 
     const int lane = threadIdx.x & 31;
     for (int g = blockIdx.x * NG_WARPS + (int) (threadIdx.x >> 5); g < total_rows; g += gridDim.x * NG_WARPS) {
@@ -325,7 +417,7 @@ __global__ __launch_bounds__(NG_THREADS, 4) void norm_gemm_packed_kernel(
                 yy = a.t[k].y;
             }
         }
-        const float acc = packed_row(qs, rd, row, nb, xqg, lane);
+        const float acc = packed_row(qs, rd, row, nb, p.xq, lane);
         if (lane == 0) {
             yy[row] = acc;
         }
@@ -334,36 +426,13 @@ __global__ __launch_bounds__(NG_THREADS, 4) void norm_gemm_packed_kernel(
 
 // desc: gdpmix's own descriptor array (wq, the three wk, the three wv, wg, alpha, beta); row_slots: the rows its
 // 4-row blocks cover, i.e. sum over the descriptors of 4 * ceil(n_out / 4) -- gdp_mix_kernel's own numbering.
-__global__ __launch_bounds__(NG_THREADS, 4) void norm_gemm_q8_kernel(
+__global__ __launch_bounds__(NG_THREADS) void norm_gemm_q8_kernel(
         const gdpmix::GdpMixDesc * __restrict__ desc, int n_desc, int row_slots, const float * x,
-        const float * r, const float * wn, float * yn, q8_1_block * xqg, unsigned * flag, unsigned tag,
-        int n_in, float eps) {
+        const float * r, const float * wn, float * yn, pub p, unsigned tag, int n_in, float eps) {
     extern __shared__ uint8_t smem[];
     const int nb = n_in >> 5;
-    float * sm = (float *) smem;
-    double * red = (double *) (smem + (size_t) n_in * sizeof(float));
-    __shared__ int lost;
-
-    if (blockIdx.x == 0) {
-        prologue<NG_WARPS>(x, r, wn, yn, xqg, n_in, eps, sm, red, true);
-        __threadfence();
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            *(volatile unsigned *) flag = tag;
-        }
-    } else {
-        if (threadIdx.x == 0) {
-            lost = await_tag(flag, tag) ? 0 : 1;
-        }
-        __syncthreads();
-        if (lost) {
-            // The publisher is lost (it cannot be, unless the card is wedged): compute the row here, publish it
-            // the same way so later blocks find it, and carry on. Identical bytes, so a racing writer is harmless.
-            prologue<NG_WARPS>(x, r, wn, yn, xqg, n_in, eps, sm, red, false);
-            __threadfence();
-            __syncthreads();
-        }
-    }
+    __shared__ double red[32];
+    publish<NG_WARPS>(p, x, r, wn, yn, n_in, eps, tag, (float *) smem, red);
 
     // The descriptor a row belongs to: the walk is monotone in the row index (a warp's rows only grow), so it
     // advances a handful of times instead of once a row, and a span is a division only when it does (gdp_mix_kernel
@@ -391,7 +460,7 @@ __global__ __launch_bounds__(NG_THREADS, 4) void norm_gemm_q8_kernel(
             continue;  // a slot past a descriptor whose n_out is not a multiple of 4
         }
         const gdpmix::GdpMixDesc e = desc[di];
-        const float acc = q8_row(e, row, nb, xqg, lane);
+        const float acc = q8_row(e, row, nb, p.xq, lane);
         if (lane == 0) {
             e.y[row] = acc;
         }
@@ -411,26 +480,23 @@ inline bool norm_gemm_packed(const float * x, const float * r, const float * wn,
         return false;
     }
     int total = 0;
-    packed_desc a[T];
     for (int i = 0; i < T; ++i) {
-        if (d[i].n_out <= 0 || d[i].qs == nullptr || d[i].y == nullptr) {
+        if (d[i].n_out <= 0 || d[i].qs == nullptr || d[i].d == nullptr || d[i].y == nullptr) {
             return false;
         }
-        a[i] = d[i];
         total += d[i].n_out;
     }
-    scratch & sc = scratch_get(n_in);
-    if (sc.xq == nullptr) {
+    scratch & sc = scratch_get();
+    if (sc.p.xq == nullptr) {
         return false;
     }
     packed_args<T> args{};
     for (int i = 0; i < T; ++i) {
-        args.t[i] = a[i];
+        args.t[i] = d[i];
     }
     const unsigned tag = next_tag();
     const int grid = (total + NG_WARPS - 1) / NG_WARPS;
-    norm_gemm_packed_kernel<T><<<grid, NG_THREADS, smem_bytes(n_in), st>>>(
-            args, total, x, r, wn, yn, sc.xq, sc.flag, tag, n_in, eps);
+    norm_gemm_packed_kernel<T><<<grid, NG_THREADS, smem_bytes(n_in), st>>>(args, total, x, r, wn, yn, sc.p, tag, n_in, eps);
     return true;
 }
 
@@ -440,14 +506,13 @@ inline bool norm_gemm_q8(const float * x, const float * r, const float * wn, flo
     if (!ok_shape(n_in) || x == nullptr || r == nullptr || wn == nullptr || desc == nullptr || n_desc <= 0) {
         return false;
     }
-    scratch & sc = scratch_get(n_in);
-    if (sc.xq == nullptr) {
+    scratch & sc = scratch_get();
+    if (sc.p.xq == nullptr) {
         return false;
     }
     const unsigned tag = next_tag();
     const int grid = (row_slots + NG_WARPS - 1) / NG_WARPS;
-    norm_gemm_q8_kernel<<<grid, NG_THREADS, smem_bytes(n_in), st>>>(
-            desc, n_desc, row_slots, x, r, wn, yn, sc.xq, sc.flag, tag, n_in, eps);
+    norm_gemm_q8_kernel<<<grid, NG_THREADS, smem_bytes(n_in), st>>>(desc, n_desc, row_slots, x, r, wn, yn, sc.p, tag, n_in, eps);
     return true;
 }
 

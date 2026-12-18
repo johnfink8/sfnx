@@ -2,13 +2,15 @@
 // video memory, and the top-1 match against a reference's greedy logits.
 //
 //   bin/chonk_bench MODEL.gguf --gpus 1,2 --prompt 10 --gen 8 --ref data/chonk-ref/mxfp4-greedy.lgr
-//                    [--tokens FILE] [--max-pos N]
+//                    [--tokens FILE] [--max-pos N] [--rows]
 //
 // The prompt is the reference's own prompt (with --ref) or --tokens' (default data/chonk-ref/prompt-instr.bin),
-// truncated to --prompt ids. TTFT is the prompt's forwards plus the first logits fetch; each --gen decode step is one
-// forward and one fetch, so the decode rate is --gen tokens over that window. Video memory is each card's used total
-// and this run's own footprint: every buffer the forward makes is in its constructor, so one sample once the card's
-// context exists (the baseline) and one when the load ends (the peak) separate ours from CUDA's own memory and other
+// truncated to --prompt ids. It is fed the way the server feeds one: --rows in 16-token chunks through Forward::rows,
+// without it one token at a time through Forward::token. TTFT is the prompt's forwards plus the first logits fetch;
+// each --gen decode step is one forward and one fetch, so the decode rate is --gen tokens over that window. Video
+// memory is each card's used total and this run's own footprint: every buffer the forward makes is in its
+// constructor, so one sample once the card's context exists (the baseline) and one when the load ends (the peak)
+// separate ours from CUDA's own memory and other
 // processes'. With --ref the continuation tokens are the reference's (every step compares the same prefix) and the
 // match counts the steps whose top-1 agrees; the last line starts with "JSON " for scripts.
 #include "../src/chonk_forward.hpp"
@@ -109,6 +111,7 @@ int main(int argc, char** argv) {
     std::string model, tokens = "data/chonk-ref/prompt-instr.bin", ref;
     std::vector<int> devs = {1, 2};
     int n_prompt = -1, gen = 8, max_pos = 2048;
+    bool use_rows = false;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
@@ -118,6 +121,7 @@ int main(int argc, char** argv) {
             else if (a == "--ref" && i + 1 < argc) ref = argv[++i];
             else if (a == "--tokens" && i + 1 < argc) tokens = argv[++i];
             else if (a == "--max-pos" && i + 1 < argc) max_pos = std::stoi(argv[++i]);
+            else if (a == "--rows") use_rows = true;
             else if (!a.empty() && a[0] == '-') throw std::runtime_error("unknown option " + a);
             else if (model.empty()) model = a;
             else throw std::runtime_error("unexpected argument " + a);
@@ -125,7 +129,7 @@ int main(int argc, char** argv) {
         if (model.empty()) {
             std::fprintf(stderr,
                          "usage: %s MODEL.gguf --gpus 1,2 --prompt N --gen M [--ref REF.lgr] [--tokens FILE]\n"
-                         "                  [--max-pos N]\n",
+                         "                  [--max-pos N] [--rows]\n",
                          argv[0]);
             return 2;
         }
@@ -161,7 +165,8 @@ int main(int argc, char** argv) {
         std::printf("chonk_bench: %s\n%s", model.c_str(), fnx::chonk::describe(geo).c_str());
         std::printf("  %d card(s) on gpu", cards);
         for (int d : devs) std::printf(" %d", d);
-        std::printf("; %d prompt tokens; %d decode steps; max_pos %d\n", n_prompt, gen, max_pos);
+        std::printf("; %d prompt tokens; %d decode steps; max_pos %d; prompt by %s\n", n_prompt, gen, max_pos,
+                    use_rows ? "rows (16 a chunk)" : "token");
 
         // contexts exist before the baseline, so the footprint is this run's allocations, not CUDA's own
         std::vector<double> base((size_t) cards);
@@ -179,7 +184,15 @@ int main(int argc, char** argv) {
 
         std::vector<float> lg;
         const clock::time_point tp0 = clock::now();
-        for (int i = 0; i < n_prompt; ++i) fwd.token(prompt[(size_t) i], i);
+        if (use_rows) {
+            for (int i = 0; i < n_prompt;) {
+                const int k = std::min(16, n_prompt - i);
+                fwd.rows(prompt.data() + i, k);
+                i += k;
+            }
+        } else {
+            for (int i = 0; i < n_prompt; ++i) fwd.token(prompt[(size_t) i], i);
+        }
         const double prefill_s = since(tp0);
         fwd.logits(lg);
         std::vector<int> out(1, argmax(lg));

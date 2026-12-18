@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "chonk_attn.cuh"
+#include "chonk_attn_gather_fused.cuh"
 #include "chonk_attn_mma.cuh"
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
@@ -232,10 +233,13 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
 
 // One attention layer's q/k/v projections over T rows, one append and one attend per row, then attn_output. The
 // attend is a one-token call per row (n_tok = 1), so a row's split count -- and therefore its rounding -- is the
-// decode path's; the Q/K/V projection matmuls are the ones a chunk shares. Below CHONK_ATTN_MAXPOS a long-context
-// model also writes each row's indexer key (attn_mix's chonk_dsa_key on the normed activation, per row); from
-// CHONK_ATTN_MAXPOS up rows() hands the rest of the prompt to token(), whose selected attention this pass does not
-// reproduce.
+// decode path's; the Q/K/V projection matmuls are the ones a chunk shares. Each row attends as token()'s attn_mix
+// does at its position: dense, and the indexer's key for the row written (chonk_dsa_key on the normed activation),
+// below CHONK_ATTN_MAXPOS; from there up the indexer's selected attention -- chonk_dsa_step_fused (which also writes
+// the row's key) into the card's ids, then chonk_attn_gather_mma over the kept K/V columns, the decode path's own two
+// calls. A chunk that straddles CHONK_ATTN_MAXPOS takes the dense path for its rows below it and the selected path
+// for the rest, which is the split at the boundary and needs no second pass: the rows are append-then-attend in row
+// order either way, and no row reads a position after its own.
 void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, bool dsa,
                cudaStream_t st) {
     rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
@@ -254,13 +258,28 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
         iw.bq = w.idx.bq;
         iw.wproj = w.idx.wproj;
     }
+    // The kept count is the constant the top-k returns once a position reaches CHONK_ATTN_MAXPOS, exactly as
+    // attn_mix's selected branch states it; a chunk that takes this path has pos >= CHONK_ATTN_MAXPOS, so
+    // min(pos + 1, TOPK) is TOPK and the ids list is full.
+    static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
     for (int t = 0; t < T; ++t) {
-        chonk_attn_append(kc, vc, rb.k + (int64_t) t * kHd, rb.v + (int64_t) t * kHd, pos0 + t, max_pos, st);
-        chonk_attn_mma(rb.q + (int64_t) t * kAttRow, kc, vc, pos0 + t, pos0 + t + 1, max_pos, 1,
-                       rb.att + (int64_t) t * kAttRow, b.att_ws, st);
-        if (dsa)
-            chonk_dsa_key(rb.cur + (int64_t) t * N, iw, w.idx_kc + (size_t) (pos0 + t) * CHONK_DSA_KEYDIM, b.dsa_work,
-                          st);
+        const int pos = pos0 + t;
+        chonk_attn_append(kc, vc, rb.k + (int64_t) t * kHd, rb.v + (int64_t) t * kHd, pos, max_pos, st);
+        if (dsa && pos >= CHONK_ATTN_MAXPOS) {
+            // the row's indexer query, its scores over the keys so far and its top-k into the card's ids, then the
+            // kept cache columns read by id: dependent launches, so the rows of a chunk run one after another while
+            // every stage around them stays batched
+            chonk_dsa_step_fused(rb.cur + (int64_t) t * N, w.idx_kc, max_pos, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
+                                 b.dsa_work, st);
+            chonk_attn_gather_mma(rb.q + (int64_t) t * kAttRow, kc, vc, max_pos, b.dsa_ids, CHONK_DSA_TOPK,
+                                  rb.att + (int64_t) t * kAttRow, b.att_ws, st);
+        } else {
+            chonk_attn_mma(rb.q + (int64_t) t * kAttRow, kc, vc, pos, pos + 1, max_pos, 1,
+                           rb.att + (int64_t) t * kAttRow, b.att_ws, st);
+            if (dsa)
+                chonk_dsa_key(rb.cur + (int64_t) t * N, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work,
+                              st);
+        }
     }
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
@@ -354,12 +373,6 @@ void Forward::rows(const int* toks, int n) {
     while (off < n) {
         int T = std::min(kRowsMax, n - off);
         const int pos0 = cur_pos_ + 1;
-        if (dsa && pos0 >= CHONK_ATTN_MAXPOS) {
-            // past the dense attention this pass covers: the indexer's selected attention is a one-token stage
-            for (; off < n; ++off) token(toks[off], cur_pos_ + 1);
-            return;
-        }
-        if (dsa && pos0 + T > CHONK_ATTN_MAXPOS) T = CHONK_ATTN_MAXPOS - pos0;
         if (pos0 + T > max_pos_) {
             T = max_pos_ - pos0;
             if (T <= 0)

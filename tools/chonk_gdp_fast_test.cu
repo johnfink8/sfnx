@@ -2,10 +2,23 @@
 //   "12 CTA reg"      gdp_groups_step_reg<1>       12 CTAs x 128 thr, live state column in registers
 //   "12 CTA fastreg"  gdp_groups_step_fast_reg     the same, prologue first (whole register file for the norms)
 //   "12 CTA fast_st"  gdp_groups_step_fast_st      the same, state staged through a 33 KB smem stair: coalesced I/O
-//   "12 CTA prod"     gdp_groups_step_fast         the production dispatch (gdp_fast_use_staged ? fast_st : _reg)
+//   "12 CTA prod"     gdp_groups_step_fast         the production dispatch (gdp_fast_use_staged ? st3 : _reg)
 //   "6 CTA reg"       gdp_groups_step_reg<2>       2 groups per CTA (packing probe)
 //   "3 CTA reg"       gdp_groups_step_reg<4>       4 groups per CTA (packing probe)
 //   "12 CTA reg4ac"   gdp_groups_step_reg4acc      4 accumulators per delta dot (probe, reassociated)
+//
+// second round, the column-split and layout probes (all bit-identical, see src/chonk_gdp_fast.cuh's note):
+//   "12 CTA fast_st2" gdp_groups_step_fast_st2<false>  float4 stair load, block-wide q/k rescale + y store
+//   "12 CTA st2c"     gdp_groups_step_fast_st2<true>   the same with the 8-wide norm prefetch
+//   "12 CTA st3"      gdp_groups_step_fast_st3<true>   production: the state loaded into the column's registers,
+//   "12 CTA st3i"     gdp_groups_step_fast_st3<false>  only the store staged (i: no norm prefetch)
+//   "12 CTA st3b"     gdp_groups_step_fast_st3b<true>  the conv's loads issued unconditionally (clamped tail)
+//   "24 CTA split2"   gdp_groups_step_fast_split<2>    one group over 2 CTAs by state column + a y-epilogue launch
+//   "48 CTA split4"   gdp_groups_step_fast_split<4>    the same over 4 CTAs
+//   "6 CTA pack2"     gdp_groups_step_pack2           two groups per CTA, two warps per group
+//   "12 CTA warpc"    gdp_groups_step_fast_warp       one warp per two state columns
+//
+// The last block also times the isolated prologue, the isolated epilogue, and each staged kernel's phases.
 //
 // Every variant is checked bit-for-bit against 12 separate gdp_group_step launches (src/chonk_gdp.cuh), both with a
 // separate output buffer and with state_in == state_out as the forward runs it. The oracle keeps all 128 state

@@ -63,17 +63,23 @@ constexpr int MOE_FUSED_UP_WARPS = 8;
 constexpr int MOE_FUSED_DOWN_WARPS = 16;
 
 // Rows a warp, and the width x rows sweep that picks them (tools/chonk_moe_fused2_test.cu -sweep, blk.10's real
-// weights, the plan's two-card split, min of 100 round-robin rounds on two V100s, us a call):
+// weights, the plan's two-card split, min of 400 round-robin rounds on two V100s, us a call, GB/s in brackets):
 //
-//   kernel                       w8/r1   w4/r1   w16/r1   w8/r2   w16/r2   w32/r1
-//   moe_up_act   ( 8.36 MB)       23.6    23.6    24.6    22.5     23.6      -
-//   moe_down_mix (+ shared up)    43.1     -      37.9    38.9     33.8     37.9
+//   kernel                  w8/r1      w4/r1   w16/r1   w8/r2   w16/r2      w16/r4   w16/r6   w32/r3
+//   moe_up_act (8.36 MB)  23.6 [355]  23.6    24.6     22.5    23.6        -        -        -
+//   moe_down   (15.0 MB)  36.9 [408]   -      32.9     38.9    29.6 [508]  30.7     29.7     29.7
 //
-// The up matvec's rows are 24 blocks wide, so a warp's block is one 32-lane load of 24 lanes: two rows a warp is the
-// shape that keeps every warp's second row of loads in flight while the first is decoded, and it halves the staging a
-// row pays for. The down matvec stages twice the activation for half as many rows, so it wants both the width (16) and
-// two rows a warp (33.8 against 37.9). The tail (q8, moe_shared_tail_kernel) keeps one row a warp: its quantize is
-// already amortized over 16 warps, and two rows a warp measured 29.7 against 25.6.
+// Both matvecs read their weights at 355-508 GB/s of a card's ~725, and the sweep says that is not the load pattern's
+// doing: reading these matrices with the same 17-byte-stride loads and nothing else comes out at 705-717 GB/s, and the
+// up kernel takes 22.3 us on its 8.36 MB against 21.5 us on a 0.84 MB working set that stays in L2. What is left is the
+// staged activation and the decode's integer work, which is why the two levers here are the ones that cut both per
+// row: rows a warp (the staging is amortized over more rows, and a warp has a second row's loads in flight while the
+// first decodes) and the width (16 warps amortize the down matvec's 8 KB stage over 32 rows instead of 16). The up
+// matvec's rows are 24 blocks wide, so a warp already covers a row's whole block list: two rows a warp, 22.5 us. The
+// down matvec's 768 rows reach a block 32 at a time at 16 warps and two rows a warp, 29.6 us against 32.9 for one;
+// four and six rows measure 30.7 and 29.7, so two keeps the smaller grid step. The tail (q8) keeps one row a warp --
+// at 16 warps its quantize is already amortized over 16 rows, and two rows only halves the block count (21.5 against
+// 19.4 us).
 constexpr int MOE_FUSED_UP_ROWS = 2;
 constexpr int MOE_FUSED_DOWN_ROWS = 2;
 
@@ -314,7 +320,7 @@ constexpr int moe_down_blocks(int lat) {
 
 // The same for the launches that pass ROWS. moe_up_blocks and moe_down_blocks stay the one-row-a-warp counts above:
 // they size the tickets (a count that is only ever slack) and chonk_moe_sort.cuh's grid, whose kernels are one row a
-// warp.
+// warp. Two rows a warp halves both, so the ticket count these launches need is met by the one-row count.
 constexpr int moe_up_row_blocks(int n_ff) {
     return (n_ff + MOE_FUSED_UP_WARPS * MOE_FUSED_UP_ROWS - 1) / (MOE_FUSED_UP_WARPS * MOE_FUSED_UP_ROWS);
 }

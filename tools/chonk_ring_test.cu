@@ -384,7 +384,8 @@ int main() {
         for (int k = 0; k < 2; ++k) {
             CK(cudaSetDevice(k));
             if (memcpy_engine) {
-                CK(cudaMemcpyPeerAsync(c[1 - k].inbox + slot * N, 1 - k, c[k].upd, k, (size_t) n * sizeof(float), c[k].s));
+                CK(cudaMemcpyPeerAsync(c[1 - k].inbox + slot * N, 1 - k, c[k].upd, k, (size_t) n * sizeof(float),
+                                       c[k].s));
                 CK(cudaEventRecord(cev[k], c[k].s));
             } else if (cfg == nullptr) {
                 k_ring_sum_ref<<<1, 1024, 0, c[k].s>>>(c[k].upd, c[k].send + slot * N, c[1 - k].send + slot * N,
@@ -487,10 +488,11 @@ int main() {
         for (int i = 0; i < NC; ++i) order[(size_t) i] = i;
         std::sort(order.begin(), order.end(), [&](int a, int b) { return cost[(size_t) a] < cost[(size_t) b]; });
 
-        std::printf("\npart 3: two cards, real spins and peer reads, %d exchanges a round, min of %d rounds, us:\n", ITERS,
-                    ROUNDS);
+        std::printf("\npart 3: two cards, real spins and peer reads, %d exchanges a round, min of %d rounds, us:\n",
+                    ITERS, ROUNDS);
         std::printf("  %-30s %8s %9s %9s\n", "config", "us", "vs base", "1-card");
-        std::printf("  %-30s %8.2f %9s %9.2f\n", "baseline k_ring_sum 1x1024", base_cost, "-", floor_of({1, 1024, RingFence::AllThreads, false, false}));
+        std::printf("  %-30s %8.2f %9s %9.2f\n", "baseline k_ring_sum 1x1024", base_cost, "-",
+                    floor_of({1, 1024, RingFence::AllThreads, false, false}));
         std::printf("  %-30s %8.2f %+9.2f\n", "memcpyPeerAsync + add", mc_cost, mc_cost - base_cost);
         for (int idx : order) {
             std::printf("  %-30s %8.2f %+9.2f %9.2f\n", cname(cfgs[(size_t) idx]).c_str(), cost[(size_t) idx],
@@ -527,7 +529,8 @@ int main() {
 
         // ---- part 4: 40 consecutive tags on the best config --------------------------------------------
         {
-            const RingCfg& best = cfgs[(size_t) picked];
+            // the header's own recommendation (the in-situ pick), whatever this run's bake-off ranked first
+            const RingCfg& best = RING_SUM_CFG;
             reset_pair();
             const int tags = 40;
             int bad = 0;
@@ -587,7 +590,8 @@ int main() {
             if (std::find(pick.begin(), pick.end(), 0) == pick.end()) {
                 // the 1x1024 t0 push/push default, if the sweep did not already rank it
                 for (int i = 0; i < NC; ++i)
-                    if (cfgs[(size_t) i].blocks == RING_SUM_CFG.blocks && cfgs[(size_t) i].threads == RING_SUM_CFG.threads &&
+                    if (cfgs[(size_t) i].blocks == RING_SUM_CFG.blocks &&
+                        cfgs[(size_t) i].threads == RING_SUM_CFG.threads &&
                         cfgs[(size_t) i].fence == RING_SUM_CFG.fence &&
                         cfgs[(size_t) i].data_push == RING_SUM_CFG.data_push &&
                         cfgs[(size_t) i].flag_push == RING_SUM_CFG.flag_push && pick.size() < 4)

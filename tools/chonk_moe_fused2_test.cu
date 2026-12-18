@@ -345,7 +345,7 @@ struct card_fixture {
 // One (warps, rows a warp) shape of one kernel: the sweep's timing and its check both go through these.
 struct shape {
     const char * name;
-    int w, r;
+    int w, r;  // warps a block, rows a warp
 };
 
 template <int W, int R>
@@ -391,9 +391,10 @@ void run_down(const shape & c, const card_fixture & f, const MoeSharedSlice & s,
         case 82: launch_down<8, 2>(f, s, y, accum, tickets, sh_gu); break;
         case 161: launch_down<16, 1>(f, s, y, accum, tickets, sh_gu); break;
         case 162: launch_down<16, 2>(f, s, y, accum, tickets, sh_gu); break;
-        case 321: launch_down<32, 1>(f, s, y, accum, tickets, sh_gu); break;
-        case 322: launch_down<32, 2>(f, s, y, accum, tickets, sh_gu); break;
         case 163: launch_down<16, 3>(f, s, y, accum, tickets, sh_gu); break;
+        case 164: launch_down<16, 4>(f, s, y, accum, tickets, sh_gu); break;
+        case 166: launch_down<16, 6>(f, s, y, accum, tickets, sh_gu); break;
+        case 323: launch_down<32, 3>(f, s, y, accum, tickets, sh_gu); break;
     }
 }
 
@@ -406,6 +407,7 @@ void run_tail(const shape & c, const card_fixture & f, const MoeSharedSlice & s,
         case 321: launch_tail<32, 1>(f, s, upd); break;
         case 322: launch_tail<32, 2>(f, s, upd); break;
         case 163: launch_tail<16, 3>(f, s, upd); break;
+        case 164: launch_tail<16, 4>(f, s, upd); break;
     }
 }
 
@@ -565,9 +567,8 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
         // launch 2: the routed down with the shared up appended. The up launch that zeroes the tickets is outside the
         // timing (a repeated down launch leaves the counters stale, which skips only the last block's ten fma a row).
         {
-            const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w8/r1", 8, 1},  {"w32/r1", 32, 1},
-                                              {"w16/r2", 16, 2}, {"w8/r2", 8, 2},  {"w32/r2", 32, 2},
-                                              {"w16/r3", 16, 3}};
+            const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w16/r2", 16, 2}, {"w16/r4", 16, 4},
+                                              {"w16/r6", 16, 6}, {"w32/r3", 32, 3}, {"w8/r1", 8, 1}};
             rr_timer t;
             for (const shape & c : cases)
                 t.add(c.name, [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var, c] {
@@ -593,7 +594,7 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
         {
             const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w8/r1", 8, 1}, {"w32/r1", 32, 1},
                                               {"w16/r2", 16, 2}, {"w8/r2", 8, 2}, {"w32/r2", 32, 2},
-                                              {"w16/r3", 16, 3}};
+                                              {"w16/r3", 16, 3}, {"w16/r4", 16, 4}};
             rr_timer t;
             for (const shape & c : cases) t.add(c.name, [&f, &s, &upd_var, c] { run_tail(c, f, s, upd_var.as<float>()); });
             t.run(rounds);

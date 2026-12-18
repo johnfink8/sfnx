@@ -303,10 +303,10 @@ int main(int argc, char ** argv) {
             report(name, a, b2);
             std::snprintf(name, sizeof name, "blk.10's normed f32 row, n_in %d (34-byte path)", N);
             report(name, fetch(dync.as<float>(), (size_t) N), fetch(dync.as<float>(), (size_t) N));
-            ng::scratch & sc = ng::scratch_get(N);
+            ng::scratch & sc = ng::scratch_get();
             std::snprintf(name, sizeof name, "blk.10's published q8_1 activation, n_in %d", N);
             report(name, fetch(dxq.as<float>(), (size_t) (N / 32) * sizeof(q8_1_block) / 4),
-                   fetch((const float *) sc.xq, (size_t) (N / 32) * sizeof(q8_1_block) / 4));
+                   fetch((const float *) sc.p.xq, (size_t) (N / 32) * sizeof(q8_1_block) / 4));
         }
     }
 
@@ -338,10 +338,10 @@ int main(int argc, char ** argv) {
                    fetch(dy_ref.as<float>(), (size_t) wq.n_out), fetch(dy_f.as<float>(), (size_t) wq.n_out));
             report("blk.10.attn_q (packed): the normed f32 row", fetch(dync.as<float>(), (size_t) N),
                    fetch(dync.as<float>(), (size_t) N));
-            ng::scratch & sc = ng::scratch_get(N);
+            ng::scratch & sc = ng::scratch_get();
             report("blk.10.attn_q (packed): the published q8_1 activation",
                    fetch(dxq.as<float>(), (size_t) (N / 32) * sizeof(q8_1_block) / 4),
-                   fetch((const float *) sc.xq, (size_t) (N / 32) * sizeof(q8_1_block) / 4));
+                   fetch((const float *) sc.p.xq, (size_t) (N / 32) * sizeof(q8_1_block) / 4));
         }
 
         // three tensors: the q / k / v shape of an attention layer
@@ -459,7 +459,7 @@ int main(int argc, char ** argv) {
         const int gdp_blocks = slots / gdpmix::kGdpMixWarps;
 
         double t_launch = 1e30, t_norm = 1e30, t_q = 1e30, t_mv = 1e30, t_pair = 1e30, t_fused = 1e30,
-               t_gdp_mv = 1e30, t_gdp = 1e30, t_gdp_f = 1e30, t_rows = 1e30;
+               t_gdp_mv = 1e30, t_gdp = 1e30, t_gdp_f = 1e30, t_rows = 1e30, t_pro = 1e30;
         const int iters = 30, rounds = 5, alts = 5;
         for (int k = 0; k < alts; ++k) {
             t_launch = std::min(t_launch, time_us([&] { elem_sqrelu_clamp(dx.as<float>(), dyn.as<float>(), 1); },
@@ -489,6 +489,10 @@ int main(int argc, char ** argv) {
                 q8_1_quantize(dync.as<float>(), dxq.as<q8_1_block>(), N);
                 gdpmix::gdp_mix(pdesc, 10, gdp_blocks, dxq.as<q8_1_block>(), N);
             }, iters, rounds));
+            t_pro = std::min(t_pro, time_us([&] {   // one block: the prologue and 16 rows
+                ng::norm_gemm_q8(dx.as<float>(), dr.as<float>(), dwn.as<float>(), dync.as<float>(), N, pdesc, 10,
+                                 ng::NG_WARPS);
+            }, iters, rounds));
             t_rows = std::min(t_rows, time_us([&] {
                 rows_only_kernel<<<(slots + ng::NG_WARPS - 1) / ng::NG_WARPS, ng::NG_THREADS>>>(
                     pdesc, 10, slots, dxq.as<q8_1_block>(), N);
@@ -500,8 +504,9 @@ int main(int argc, char ** argv) {
         }
         std::printf("\n--- part 2: launch+work time (min of %d interleaved windows of %d x %d, us) ---\n", alts,
                     iters, rounds);
-        std::printf("  %d warps a block, %zu B of shared memory\n", ng::NG_WARPS, ng::smem_bytes(N));
+        std::printf("  %d warps a block, %zu B of dynamic shared memory\n", ng::NG_WARPS, ng::smem_bytes(N));
         std::printf("  one trivial launch                                     %7.3f\n", t_launch);
+        std::printf("  this header's prologue alone (one block, 16 rows)      %7.3f\n", t_pro);
         std::printf("  the preamble alone: read+norm                          %7.3f\n", t_norm);
         std::printf("  the quantize alone                                     %7.3f\n", t_q);
         std::printf("  3072x3072 packed matvec alone                          %7.3f\n", t_mv);

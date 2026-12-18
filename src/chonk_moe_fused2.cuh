@@ -88,7 +88,8 @@
 namespace fnx {
 
 // A card's slice of the shared expert and of the latent up projection, all Q8_0, rows compacted as chonk_load's ROWS
-// and COLS slices write them (row_bytes = n_in / 32 * 34).
+// and COLS slices write them (row_bytes = n_in / 32 * 34, so a block is 2-byte aligned and moe2_q8_row's 16-bit loads
+// are legal: the arena's slices are 32-byte aligned).
 struct MoeSharedSlice {
     const void * up = nullptr;      // ffn_up_shexp: up_rows rows of up_in values
     int up_rows = 0, up_in = 0;
@@ -100,14 +101,13 @@ struct MoeSharedSlice {
     float * gu = nullptr;           // [up_rows] the up's rows after sqrelu; launch 2 writes, the tail reads
 };
 
-// One warp per row, so a block of 32 * WARPS threads takes WARPS rows. The widths are the test's sweep (min of five
-// blocks of 400 calls, V100, tools/chonk_moe_fused2_test.cu -sweep): the down/mix launch with the shared up came out
-// 80.8 / 81.6 / 85.7 us at 4 / 8 / 16 warps on the shared card, and 57.1 / 56.1 / 55.9 on a quiet one -- the width is
-// noise there -- so the shared up keeps the routed down's 8; the tail's 7.5 MB a call (card split) came out
-// 31.1 / 24.9 / 24.0 us, so it takes 16: its quantization is what the wider block amortizes.
+// One warp per row, so a block of 32 * WARPS threads takes WARPS rows. The shapes are the test's sweep (min of 400
+// round-robin rounds on two V100s, blk.10's weights, the two-card split, tools/chonk_moe_fused2_test.cu -sweep): the
+// tail's 7.94 MB a call came out 21.5 / 19.4 / 19.5 / 19.5 us at 8 / 16 / 32 warps and 16 warps two rows a warp, so 16
+// warps one row (its quantization is what a wider block amortizes); the shared up's half of launch 2 rides the routed
+// down's 16, and two rows a warp for it measured nothing (29.6 against 29.7 a call) so it keeps one.
 constexpr int MOE2_SHARED_WARPS = MOE_FUSED_DOWN_WARPS;  // the shared up's blocks, appended to launch 2
 constexpr int MOE2_TAIL_WARPS = 16;                      // the tail's blocks, one per WARPS output rows
-
 constexpr int moe2_up_blocks(int up_rows) { return (up_rows + MOE2_SHARED_WARPS - 1) / MOE2_SHARED_WARPS; }
 
 constexpr int moe2_tail_blocks(int n_out) { return (n_out + MOE2_TAIL_WARPS - 1) / MOE2_TAIL_WARPS; }
@@ -134,18 +134,19 @@ __device__ __forceinline__ void moe2_quantize(q8_1_block * __restrict__ dst, con
     }
 }
 
-// A block's 32 codes as the eight 32-bit words dp4a wants, and its scale: the sixteen 2-byte loads and the scale's
-// own (a 34-byte block is 2-byte aligned, so this is the widest load the layout allows).
+// A block's 32 codes as the eight 32-bit words dp4a wants, and its scale. A 34-byte block is 2-byte aligned and no
+// more, so 16-bit is the widest load the layout allows: the bytes go out as sixteen `LDG.E.U16` here rather than the
+// thirty-four `LDG.E.U8` a byte-wise struct copy becomes (a lane's block is 1088 bytes apart from its neighbours', so
+// each of those spreads over the warp's whole span).
 __device__ __forceinline__ void moe2_q8_block(const uint8_t * __restrict__ row_w, int kb, uint32_t wq[8], float & d) {
-    const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
+    const uint16_t * wp = (const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block) + 2);
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        uint16_t a, b;
-        memcpy(&a, wp + 4 * k, 2);
-        memcpy(&b, wp + 4 * k + 2, 2);
-        wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+        wq[k] = (uint32_t) __ldcs(wp + 2 * k) | ((uint32_t) __ldcs(wp + 2 * k + 1) << 16);
     }
-    d = q8_0_scale_kb(row_w, kb);
+    // the block's 2-byte scale: a 34-byte block is 2-byte aligned, so one 16-bit load, not the two byte loads a
+    // struct copy leaves
+    d = q8_0_f16_to_f32(__ldcs((const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block))));
 }
 
 // One row of a Q8_0 matrix times the quantized activation, the value q8_0_matvec_dp4a_kernel writes (and the same
@@ -356,7 +357,9 @@ inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int 
         s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
         return;
     }
-    const int nb_routed = moe_down_row_blocks(lat);
+    // The kernel's WARPS is MOE2_SHARED_WARPS for both halves, so the row groups count off that width.
+    constexpr int rows = MOE2_SHARED_WARPS * MOE_FUSED_DOWN_ROWS;
+    const int nb_routed = (lat + rows - 1) / rows;
     const unsigned blocks = (unsigned) (nb_routed * n_exp + moe2_up_blocks(s.up_rows));
     moe_down_shared_kernel<MOE2_SHARED_WARPS, MOE_FUSED_DOWN_ROWS>
             <<<blocks, 32 * MOE2_SHARED_WARPS, moe2_down_smem(n_ff, s.up_in), stream>>>(

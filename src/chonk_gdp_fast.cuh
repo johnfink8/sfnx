@@ -33,17 +33,20 @@
 // Second round (the 12-CTA shape leaves 68 of 80 SMs idle, so the question was whether the group can be spread):
 // on the same harness and the same window (min of 7 interleaved repeats of 600 launches, one V100-PCIE-32GB):
 //
-//   gdp_groups_step_fast_st   17.85  us/layer   12 CTAs, the previous production kernel, untouched
-//   gdp_groups_step_fast_st2  17.14               + float4 stair load, block-wide q/k rescale + y store, prefetched
+//   gdp_groups_step_fast_st   17.93  us/layer   12 CTAs, the previous production kernel, untouched
+//   gdp_groups_step_fast_st2  17.19               + float4 stair load, block-wide q/k rescale + y store, prefetched
 //                                                 gate scalars, 8-wide norm prefetch (same values, fewer serial cycles)
-//   gdp_groups_step_fast_st3  15.54  best single  + the state loaded straight into the column's registers (the
+//   gdp_groups_step_fast_st3  15.66  best single  + the state loaded straight into the column's registers (the
 //                                                 staged global->smem phase is latency, not bandwidth) with only the
 //                                                 *store* staged, and the drain kept scalar: 15.54 vs 16.80 when the
 //                                                 drain was float4 (4 scalar LDS + 1 float4 STG loses to 1+1)
-//   gdp_groups_step_fast_split<2> 17.66   24 CTAs, 32 state columns each, prologue replicated, + 1 epilogue launch
-//   gdp_groups_step_fast_split<4> 16.58   48 CTAs, 16 columns each, same
-//   gdp_groups_step_pack2     22.96      2 groups/CTA, 2 warps each (6 CTAs): the packing probe
-//   gdp_groups_step_fast_warp 39.00      32 warps, 2 columns per warp: the 128-deep dot must stay serial, so every
+//
+// End to end on the real model (chonk_bench --gen 192, same card pair, same window): 11.52 -> 11.40 ms/token
+// (86.81 -> 87.69 tok/s), i.e. the ~13% of one kernel is ~1% of the token, matching this row's ~10% of GPU time.
+//   gdp_groups_step_fast_split<2> 17.62   24 CTAs, 32 state columns each, prologue replicated, + 1 epilogue launch
+//   gdp_groups_step_fast_split<4> 16.66   48 CTAs, 16 columns each, same
+//   gdp_groups_step_pack2     22.94      2 groups/CTA, 2 warps each (6 CTAs): the packing probe
+//   gdp_groups_step_fast_warp 39.03      32 warps, 2 columns per warp: the 128-deep dot must stay serial, so every
 //                                        lane replays it and the arithmetic gets 8x more instructions
 //
 // So the group does not parallelize by columns: splitting the state over 2 or 4 CTAs only helps the state I/O (the
