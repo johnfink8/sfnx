@@ -108,6 +108,10 @@ void nano_ln(const float* x, const float* w, const float* b, float* y, int n, in
 // (ties: the lowest positions)
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
                      float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {});
+// the same for rows of a prompt chunk (at *pos0 + t, page table pt; scores [T][smax]): the scores on the tensor cores
+// (the query heads as f16), so a pick near the threshold can differ from the f32 scores'
+void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt, float* scores, int smax,
+                        int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {});
 
 // the router: lg rows (stride ls) hold the 512 logits; sigmoid scores, the bias for the selection, the top 10, their
 // scores normalized and scaled: topi, topw [T][TOPK]

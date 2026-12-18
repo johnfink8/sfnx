@@ -89,24 +89,23 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
     mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
     nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, pos0, b.pt, lr, L.idx_kn_w, L.idx_kn_b, eps_ln, T, b.st);
     stage_mark(c, b, "mqa qkv");
-    // past MAXT rows (a prompt chunk, one lane): the picks and the attention a window's rows at a time, each group at its
-    // own first position (b.pf_ctl)
-    const int ng = (T + MAXT - 1) / MAXT;
+    // past MAXT rows: a prompt chunk, one lane's, its rows from *pos0 on; its picks and attention by the prompt kernels
     if (T > MAXT && lr.pt) throw std::runtime_error("mqa_partial: a prompt chunk is one lane's");
-    auto gpos = [&](int g) { return T <= MAXT ? pos0 : b.pf_ctl + 2 * g; };
-    auto grows = [&](int g) { return std::min(MAXT, T - g * MAXT); };
     if (b.iscore) {
         nano_ln(b.x, L.idx_qn_w, L.idx_qn_b, b.iln, N, T, eps_ln, b.st);
         quantize_q8_1(b.iln, b.ilq, N, T, b.st);
         mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
         mv32(b, L.idx_proj, b.x, b.iw, nano::IDX_H, T);
         stage_mark(c, b, "mqa idx proj");
-        for (int g = 0; g < ng; ++g) {
-            nano_idx_select(b.iq + (size_t) g * MAXT * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g * MAXT * nano::IDX_H, (const uint16_t*) b.pool,
-                            slot, gpos(g), b.pt, lr, b.iscore, b.iscore_w, b.isel + (size_t) g * MAXT * nano::IDX_TOP, grows(g), b.st,
-                            [&] { stage_mark(c, b, "mqa idx score"); });
-            stage_mark(c, b, "mqa idx top");
-        }
+        if (T <= MAXT)
+            nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st);
+        else   // groups of iscore_rows rows (whole windows' rows), each at its first window's position
+            for (int g0 = 0; g0 < T; g0 += b.iscore_rows) {
+                nano_idx_select_pf(b.iq + (size_t) g0 * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g0 * nano::IDX_H, (const uint16_t*) b.pool, slot,
+                                   b.pf_ctl + 2 * (g0 / MAXT), b.pt, b.iscore, b.iscore_w, b.isel + (size_t) g0 * nano::IDX_TOP,
+                                   std::min(b.iscore_rows, T - g0), b.st, [&] { stage_mark(c, b, "mqa idx score"); });
+                stage_mark(c, b, "mqa idx top");
+            }
     }
     if (T > MAXT)
         nano_attn_pf(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, b.pf_ctl, b.pt, b.isel, b.att, T, b.st);
@@ -247,8 +246,10 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
             b->ilq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(N));
             b->iq = dalloc<float>((size_t) NANO_PFR * nano::IDX_H * nano::IDX_D);
             b->iw = dalloc<float>((size_t) NANO_PFR * nano::IDX_H);
+            // a prompt chunk's rows score in groups: as many windows' rows as 64 MiB holds at this context, up to a chunk
             b->iscore_w = max_ctx;
-            b->iscore = dalloc<float>((size_t) MAXT * max_ctx);
+            b->iscore_rows = (int) std::clamp<size_t>(((size_t) 64 << 20) / sizeof(float) / (size_t) max_ctx / MAXT * MAXT, MAXT, NANO_PFR);
+            b->iscore = dalloc<float>((size_t) b->iscore_rows * max_ctx);
             b->isel = dalloc<int>((size_t) NANO_PFR * nano::IDX_TOP);
         }
         b->lg = dalloc<float>((size_t) NANO_PFR * NEXP);

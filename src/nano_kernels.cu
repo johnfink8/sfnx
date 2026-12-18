@@ -716,6 +716,66 @@ __global__ void __launch_bounds__(256) k_nano_idx_score(const float* iq, const f
     }
 }
 
+constexpr int ISC_POS = 64, ISC_ROWS = 16;   // a prompt score block: positions a tile, rows
+
+// the scores of a prompt chunk's rows (at *pos0 + t, one page table) on the tensor cores: a block ISC_ROWS rows, their
+// IDX_H heads as 64 query columns (f16), against tiles of ISC_POS positions' keys (wmma m16n16k16, f32 sums; the sums
+// laid over the tile's keys once read), then Σ_h relu(·) iw_h / sqrt(512) as k_nano_idx_score
+__global__ void __launch_bounds__(128) k_nano_idx_score_pf(const float* iq, const float* iw, const __half* pool, int slot, const int* pos0,
+                                                           const int* pt, float* scores, int smax, int T) {
+    using namespace nvcuda;
+    constexpr int H = nano::IDX_H, D = nano::IDX_D, Q = ISC_ROWS * H;
+    static_assert(ISC_POS * D * sizeof(__half) == ISC_POS * Q * sizeof(float), "the sums take the key tile's place");
+    __shared__ __align__(32) __half qh[Q * D];
+    __shared__ __align__(32) __half kh[ISC_POS * D];
+    __shared__ float ws[Q];
+    float* cs = reinterpret_cast<float*>(kh);
+    const int tid = threadIdx.x, warp = tid >> 5, r0 = blockIdx.y * ISC_ROWS, nr = min(ISC_ROWS, T - r0);
+    const int first = *pos0 + r0;            // the block's first row's position
+    const int lmax = first + nr;             // its last row's length
+    if (lmax <= nano::IDX_TOP) return;
+    for (int i = tid; i < Q * D; i += blockDim.x) qh[i] = __float2half_rn(i / (H * D) < nr ? iq[(size_t) r0 * H * D + i] : 0.f);
+    for (int i = tid; i < Q; i += blockDim.x) ws[i] = i / H < nr ? iw[(size_t) r0 * H + i] * (1.0f / sqrtf((float) (H * D))) : 0.f;
+    for (int p0 = blockIdx.x * ISC_POS; p0 < lmax; p0 += gridDim.x * ISC_POS) {
+        __syncthreads();
+        for (int i = tid; i < ISC_POS * D / 8; i += blockDim.x) {
+            const int k = i / (D / 8), c = i % (D / 8), p = p0 + k;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (p < lmax) v = *reinterpret_cast<const uint4*>(pool + nano_kv_at(pt, slot, p) + 2 * HD + c * 8);
+            reinterpret_cast<uint4*>(kh)[i] = v;
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[Q / 16];
+        {   // warp w: positions 16 w .. 16 w + 15 against every query column
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+#pragma unroll
+            for (int n = 0; n < Q / 16; ++n) wmma::fill_fragment(acc[n], 0.f);
+#pragma unroll
+            for (int kk = 0; kk < D; kk += 16) {
+                wmma::load_matrix_sync(a, kh + warp * 16 * D + kk, D);
+#pragma unroll
+                for (int n = 0; n < Q / 16; ++n) {
+                    wmma::load_matrix_sync(b, qh + n * 16 * D + kk, D);
+                    wmma::mma_sync(acc[n], a, b, acc[n]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int n = 0; n < Q / 16; ++n) wmma::store_matrix_sync(cs + warp * 16 * Q + n * 16, acc[n], Q, wmma::mem_row_major);
+        __syncthreads();
+        for (int i = tid; i < ISC_POS * ISC_ROWS; i += blockDim.x) {
+            const int k = i % ISC_POS, r = i / ISC_POS, p = p0 + k, len = first + r + 1;
+            if (r >= nr || len <= nano::IDX_TOP || p >= len) continue;
+            float sc = 0.f;
+#pragma unroll
+            for (int h = 0; h < H; ++h) sc += fmaxf(cs[k * Q + r * H + h], 0.f) * ws[r * H + h];
+            scores[(size_t) (r0 + r) * smax + p] = sc;
+        }
+    }
+}
+
 // a float's bits as an unsigned that orders as the float does
 __device__ __forceinline__ unsigned idx_key(float f) {
     const unsigned u = __float_as_uint(f);
@@ -1117,6 +1177,18 @@ void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int
     ck("nano_idx_score");
     if (mark) mark();
     k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, lr, sel);
+    ck("nano_idx_top");
+}
+
+void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt, float* scores, int smax,
+                        int* sel, int T, cudaStream_t st, const std::function<void()>& mark) {
+    need(T >= 1 && T <= NANO_PFR && slot >= 0 && slot < NANO_SLOTS && smax > nano::IDX_TOP, "nano_idx_select_pf: rows, slot or width out of range");
+    const int gy = (T + ISC_ROWS - 1) / ISC_ROWS, tiles = (smax + ISC_POS - 1) / ISC_POS;
+    k_nano_idx_score_pf<<<dim3(std::min(tiles, std::max(4, 1280 / gy)), gy), 128, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt, scores,
+                                                                                         smax, T);
+    ck("nano_idx_score_pf");
+    if (mark) mark();
+    k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, LaneRows{}, sel);
     ck("nano_idx_top");
 }
 
