@@ -23,15 +23,16 @@
 // there; within the k-th key the first positions in index order are kept, which the bitmask
 // compaction reproduces because ids come out of it ascending.
 //
-// The passes read the scores as float4 and the block-wide selections are scanned in parallel: on
-// V100 a single block's serial loop over 256 or 2048 bins costs more than the pass it belongs to,
-// and a warp's 128-element step keeps four loads in flight. The gather slot comes from one global
-// counter that pass 2 zeroes, so the candidates land in one dense array and the resolve walks them
-// with a single strided loop. Nothing in the workspace has to be initialised by the caller.
+// The passes read the scores as float4 (a warp moves 128 scores per instruction) and the block-wide
+// selections are scanned in parallel: on V100 a single block's serial loop over 256 or 2048 bins
+// costs more than the pass it belongs to. The gather slot comes from one global counter that pass 2
+// zeroes, so the candidates land in one dense array and the resolve walks them with a single
+// strided loop instead of one 32-block region after another. Nothing in the workspace has to be
+// initialised by the caller.
 //
-// The one distribution that costs this path more than the reference is one whose scores are all
-// equal: the whole array becomes the boundary bucket, so the resolve walks n gathered pairs in one
-// block. Everything else narrows to a few hundred or thousand candidates.
+// The one shape that narrows least is all-equal scores: the whole array becomes the boundary
+// bucket, so the resolve walks n gathered pairs in one block and the win over the reference falls
+// to about 1.5x. Real indexer scores leave a few hundred to a few thousand candidates.
 
 #pragma once
 
@@ -51,7 +52,6 @@ constexpr int TF_GRID    = 32;   // blocks over the full score array
 constexpr int TF_THREADS = 512;
 constexpr int TF_WARPS   = TF_THREADS / 32;
 constexpr int TF_CACHE   = 4096;  // gathered keys the resolve stages in shared memory
-constexpr int TF_REPL    = 4;     // shared histogram copies: one per group of TF_WARPS/TF_REPL warps
 
 // Workspace words, then the two histogram row sets, the gathered pairs and the kept bitmask.
 enum {
@@ -219,20 +219,19 @@ __device__ __forceinline__ void tf_select_rows(const int * __restrict__ rows, in
 // Pass 1: the key's top 8 bits over all n scores.
 __global__ __launch_bounds__(TF_THREADS) void tf_hist1_kernel(const float * __restrict__ score, int n,
                                                              int * __restrict__ gh) {
-    __shared__ unsigned sh[TF_REPL][TF_BINS + 1];
+    __shared__ unsigned sh[TF_BINS + 1];
     const int tid = threadIdx.x;
-    for (int i = tid; i < TF_REPL * (TF_BINS + 1); i += TF_THREADS) {
-        sh[0][i] = 0u;
+    for (int i = tid; i <= TF_BINS; i += TF_THREADS) {
+        sh[i] = 0u;
     }
     __syncthreads();
     const int chunk = (int) tf_chunk((size_t) n);
     const int lo = blockIdx.x * chunk;
     const int hi = lo < n ? (lo + chunk < n ? lo + chunk : n) : lo;
-    tf_block_hist<false, 24>(score, lo, hi, 0u, sh[(tid >> 5) % TF_REPL], tid & 31, tid >> 5);
+    tf_block_hist<false, 24>(score, lo, hi, 0u, sh, tid & 31, tid >> 5);
     __syncthreads();
     for (int i = tid; i < TF_BINS; i += TF_THREADS) {
-        const int s = (int) (sh[0][i] + sh[1][i] + sh[2][i] + sh[3][i]);
-        gh[blockIdx.x * TF_BINS + i] = s;
+        gh[blockIdx.x * TF_BINS + i] = (int) sh[i];
     }
 }
 
@@ -242,12 +241,12 @@ __global__ __launch_bounds__(TF_THREADS) void tf_hist2_kernel(const float * __re
                                                              int k, const int * __restrict__ gh1,
                                                              int * __restrict__ gh2,
                                                              int * __restrict__ ws) {
-    __shared__ unsigned sh[TF_REPL][TF_BINS + 1];
+    __shared__ unsigned sh[TF_BINS + 1];
     __shared__ int sscan[TF_WARPS + 1];
     __shared__ int out[4];
     const int tid = threadIdx.x;
 
-    tf_select_rows(gh1, k, (int *) sh[0], out, sscan);
+    tf_select_rows(gh1, k, (int *) sh, out, sscan);
     const unsigned pfx1 = (unsigned) out[0] << 24;
     const int rank1 = k - out[1];
     if (blockIdx.x == 0 && tid == 0) {
@@ -257,18 +256,17 @@ __global__ __launch_bounds__(TF_THREADS) void tf_hist2_kernel(const float * __re
         ws[TF_S_NCAND] = 0;
     }
 
-    for (int i = tid; i < TF_REPL * (TF_BINS + 1); i += TF_THREADS) {
-        sh[0][i] = 0u;
+    for (int i = tid; i <= TF_BINS; i += TF_THREADS) {
+        sh[i] = 0u;
     }
     __syncthreads();
     const int chunk = (int) tf_chunk((size_t) n);
     const int lo = blockIdx.x * chunk;
     const int hi = lo < n ? (lo + chunk < n ? lo + chunk : n) : lo;
-    tf_block_hist<true, 16>(score, lo, hi, pfx1 >> 24, sh[(tid >> 5) % TF_REPL], tid & 31, tid >> 5);
+    tf_block_hist<true, 16>(score, lo, hi, pfx1 >> 24, sh, tid & 31, tid >> 5);
     __syncthreads();
     for (int i = tid; i < TF_BINS; i += TF_THREADS) {
-        const int s = (int) (sh[0][i] + sh[1][i] + sh[2][i] + sh[3][i]);
-        gh2[blockIdx.x * TF_BINS + i] = s;
+        gh2[blockIdx.x * TF_BINS + i] = (int) sh[i];
     }
 }
 

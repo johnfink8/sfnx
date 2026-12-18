@@ -119,7 +119,12 @@ void fill(case_buf & b, int kind, unsigned seed) {
                "H2D score");
 }
 
-bool run_both(case_buf & b, int k, int * ncand) {
+struct match {
+    int ids = 0, ids_want = 0, mask = 0, mask_want = 0;
+    bool ok() const { return ids == ids_want && mask == mask_want; }
+};
+
+match run_both(case_buf & b, int k, int * ncand) {
     fnx::chonk_dsa_topk(b.score, b.n, k, b.mask_ref, b.ids_ref, b.nk_ref);
     fnx::chonk_dsa_topk_fast(b.score, b.n, k, b.ws, b.mask_fast, b.ids_fast, b.nk_fast);
     check_cuda(cudaDeviceSynchronize(), "sync");
@@ -144,6 +149,7 @@ bool run_both(case_buf & b, int k, int * ncand) {
                    "D2H candidates");
     }
 
+    match m;
     bool ok = nr == nf;
     if (!ok) {
         std::printf("  n_kept %d vs %d\n", nr, nf);
@@ -170,7 +176,11 @@ bool run_both(case_buf & b, int k, int * ncand) {
     if (bad_id || bad_mask) {
         std::printf("  %d id mismatches, %d mask mismatches\n", bad_id, bad_mask);
     }
-    return ok && !bad_id && !bad_mask;
+    m.ids = cmpn - bad_id;
+    m.ids_want = cmpn;
+    m.mask = b.n - bad_mask;
+    m.mask_want = b.n;
+    return m;
 }
 
 
@@ -213,6 +223,9 @@ void breakdown(case_buf & b, int k) {
     unsigned * ck = (unsigned *) (gh2 + TF_GRID * TF_BINS);
     int * cid = (int *) (ck + (size_t) b.n);
     unsigned * bits = (unsigned *) (cid + (size_t) b.n);
+    // Marginal cost: 16 launches inside one event pair. A single launch measured on its own is
+    // inflated by the idle card's wake-up and would not add up to the pipeline's total.
+    constexpr int R = 16;
     auto t = [&](const char * name, auto && fn) {
         cudaEvent_t a, e;
         cudaEventCreate(&a);
@@ -220,9 +233,11 @@ void breakdown(case_buf & b, int k) {
         float best = 1e9f;
         fn();
         check_cuda(cudaDeviceSynchronize(), "bd warm");
-        for (int r = 0; r < 40; ++r) {
+        for (int r = 0; r < 12; ++r) {
             cudaEventRecord(a);
-            fn();
+            for (int i = 0; i < R; ++i) {
+                fn();
+            }
             cudaEventRecord(e);
             cudaEventSynchronize(e);
             float ms = 0.0f;
@@ -231,7 +246,7 @@ void breakdown(case_buf & b, int k) {
         }
         cudaEventDestroy(a);
         cudaEventDestroy(e);
-        std::printf("    %-10s %7.3f us\n", name, best * 1000.0f);
+        std::printf("    %-10s %7.3f us\n", name, best * 1000.0f / R);
     };
     fnx::chonk_dsa_topk_fast(b.score, b.n, k, b.ws, b.mask_fast, b.ids_fast, b.nk_fast);
     check_cuda(cudaDeviceSynchronize(), "bd primes ws");
@@ -245,13 +260,7 @@ void breakdown(case_buf & b, int k) {
         tf_resolve_kernel<<<1, TF_THREADS>>>(ck, cid, b.n, b.ws, bits, b.mask_fast, b.ids_fast,
                                              b.nk_fast);
     });
-    t("resolve x4", [&] {
-        for (int r = 0; r < 4; ++r) {
-            tf_resolve_kernel<<<1, TF_THREADS>>>(ck, cid, b.n, b.ws, bits, b.mask_fast,
-                                                 b.ids_fast, b.nk_fast);
-        }
-    });
-    t("all four", [&] {
+    t("pipeline", [&] {
         fnx::chonk_dsa_topk_fast(b.score, b.n, k, b.ws, b.mask_fast, b.ids_fast, b.nk_fast);
     });
 }
@@ -270,7 +279,6 @@ int main() {
             {"uniform", 0}, {"tail", 1}, {"indexer", 2}, {"plateaus", 3},
             {"equal", 4},   {"edges", 5}, {"nan", 6},
     };
-    const bool bench_sizes[] = {true, false, true, false, false, false, false};
     const int sizes[] = {2048, 32768, 262144};
 
     int failures = 0;
@@ -279,24 +287,21 @@ int main() {
         case_buf b;
         alloc(b, n);
         const int k = n < K ? n : K;
-        std::printf("\nn = %d, k = %d\n", n, k);
+        std::printf("\nn = %d, k = %d, workspace %zu KB\n", n, k,
+                    fnx::chonk_dsa_topk_fast_workspace_ints(n) * sizeof(int) / 1024);
         for (int d = 0; d < (int) (sizeof(dists) / sizeof(dists[0])); ++d) {
             fill(b, dists[d].kind, 1234u + (unsigned) d * 7919u + (unsigned) n);
             int ncand = -1;
-            const bool ok = run_both(b, k, &ncand);
-            if (!ok) {
+            const match m = run_both(b, k, &ncand);
+            if (!m.ok()) {
                 ++failures;
-            }
-            if (!bench_sizes[d]) {
-                std::printf("  %-9s %s (candidates %d)\n", dists[d].name, ok ? "exact" : "MISMATCH",
-                            ncand);
-                continue;
             }
             float ref_us = 0.0f, fast_us = 0.0f;
             bench(b, k, ref_us, fast_us);
-            std::printf("  %-9s %s ref %9.2f us  fast %7.3f us  %6.1fx  candidates %d\n",
-                        dists[d].name, ok ? "exact" : "MISMATCH", ref_us, fast_us,
-                        ref_us / fast_us, ncand);
+            std::printf("  %-9s %s ids %d/%d mask %d/%d  ref %9.2f us  fast %7.3f us  %6.1fx"
+                        "  candidates %d\n",
+                        dists[d].name, m.ok() ? "exact" : "MISMATCH", m.ids, m.ids_want, m.mask,
+                        m.mask_want, ref_us, fast_us, ref_us / fast_us, ncand);
         }
         std::printf("  breakdown, uniform:\n");
         fill(b, 0, 999u);
@@ -319,8 +324,7 @@ int main() {
                     continue;
                 }
                 int ncand = -1;
-                const bool ok = run_both(b, k, &ncand);
-                if (!ok) {
+                if (!run_both(b, k, &ncand).ok()) {
                     ++failures;
                     std::printf("  FAIL n=%d k=%d dist=%s\n", b.n, k, dists[d].name);
                 }
@@ -341,8 +345,7 @@ int main() {
             for (int d = 0; d < 4; ++d) {
                 fill(b, d, 91u + (unsigned) n * 13u + (unsigned) d);
                 int ncand = -1;
-                const bool ok = run_both(b, 2048, &ncand);
-                if (!ok) {
+                if (!run_both(b, 2048, &ncand).ok()) {
                     ++failures;
                     std::printf("  FAIL n=%d dist=%s\n", n, dists[d].name);
                 }

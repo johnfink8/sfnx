@@ -269,7 +269,12 @@ The 17-position run is now **58.6 ms/token (17.1 tok/s)**, 8/8 top-1 unchanged, 
 | async cross-card sum transfers | 58.6 |
 | device-side GDP gates (no blocking alpha/beta copies) | 51.4 |
 | fused two-launch MoE with device ids (no 28 D2H, no 1120 launches) | 43.7 |
-| one-launch batch GDP, 12 groups in 12 CTAs (12.3x the serial calls) | **18.6** |
+| one-launch batch GDP, 12 groups in 12 CTAs (12.3x the serial calls) | 18.6 |
+| 16-bit Q8 weight loads (`__ldg` + `__byte_perm`; 1.9x the dp4a kernel, bit-identical) | 15.7 |
+| register-state GDP step (3.2x/layer), head kernel, persistent GDN mixer (10 matvecs -> 1 launch) | **15.6 (64 tok/s)** |
+
+Served through the front end: **74.7 tok/s** on a short prompt, 262k context, 8/8 top-1.
+Load time: the pinned per-card loader cuts it from ~12 s to **6.7 s**.
 
 The cross-card sums are 100 per token (40 mixer + 28 latent + 32 FF) and now cost ~11 ms; the rest is
 ~4,000 kernel launches and the kernels themselves. The measured roofline on 2x V100 is 162 tok/s
