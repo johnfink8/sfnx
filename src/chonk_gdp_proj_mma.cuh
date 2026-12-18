@@ -78,6 +78,7 @@
 #include <cuda_runtime.h>
 
 #include "chonk_q8.cuh"
+#include "chonk_proj_f16_stage.cuh"
 #include "chonk_rows_mm.cuh"
 
 namespace fnx {
@@ -125,6 +126,10 @@ struct GdpProjDesc {
     float * y;
     int n_out;
     int ystride;
+    // Pre-converted f16 plane and f32 block-scale plane (chonk_proj_f16_stage.cuh): both set = stage f16 directly,
+    // null = stage from the source Q8_0 rows (the original path).
+    const __half * w16 = nullptr;
+    const float * d = nullptr;
 };
 
 constexpr int kPjMaxDesc = 16;
@@ -255,6 +260,27 @@ __device__ __forceinline__ void pj_load_x(PjWords & r, const q8_1_block * __rest
     }
 }
 
+// The pre-converted plane's staging: a k-step's 128 rows x 64 halves are 1024 16-byte chunks; four a thread, 8
+// chunks (one row's k-step) to a row, 8 consecutive threads covering a row's 128 bytes. The scale plane is row-major
+// [row][block] like the packed arena's d: thread tid owns row (tid & 127)'s block (tid >> 7).
+__device__ __forceinline__ void pj_stage_w16(PjSmem & sm, const __half * __restrict__ w16, const float * __restrict__ d,
+                                             int n_in, int nb, int row0, int n_out, int kb0, int tid) {
+    const int k0 = kb0 * Q8_0_QK;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * kPjThreads;
+        const int rr = idx >> 3, kg = idx & 7;
+        const int gr = row0 + rr;
+        const int grow = gr < n_out ? gr : n_out - 1;
+        const uint4 v = __ldg(reinterpret_cast<const uint4 *>(w16 + (size_t) grow * (size_t) n_in + k0 + kg * 8));
+        *reinterpret_cast<uint4 *>(sm.w + rr * kPjLD + kg * 8) = v;
+    }
+    const int hf = tid >> 7, rs = tid & 127;
+    const int gr = row0 + rs;
+    const int grow = gr < n_out ? gr : n_out - 1;
+    sm.wd[rs * kPjNB + hf] = __ldg(d + (size_t) grow * (size_t) nb + kb0 + hf);
+}
+
 __device__ __forceinline__ void pj_put_x(PjSmem & sm, const PjWords & r, int tid) {
     const int warp = tid >> 5, lane = tid & 31;
     const int sel = lane >> 4, p = lane & 15;
@@ -331,6 +357,7 @@ __device__ __forceinline__ void pj_block(PjSmem & sm, int blk, int warp_row0, in
 // projection's column offset inside a chunk row already in y). blockIdx.x is the slot inside a kPjSR x kPjST
 // super-tile (row tile fastest, then token tile, so a super-tile's CTAs launch together), blockIdx.y the super-tile;
 // the row tile walks the descriptors' row-tile prefix to find its projection.
+template <bool F16W>
 __global__ __launch_bounds__(kPjThreads, 2) void k_gdp_proj_mma(GdpProjDescs desc, int n_desc,
                                                              const q8_1_block * __restrict__ xq, int n_in,
                                                              int n_rows) {
@@ -397,11 +424,18 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_gdp_proj_mma(GdpProjDescs des
 
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
-        PjWords t;
-        pj_load_w(t, w, nb, row0, n_out, kb0, tid);
-        pj_load_x(t, xq, nb, t0, nt, kb0, tid);
-        pj_put_w(sm, t, tid);
-        pj_put_x(sm, t, tid);
+        PjWords tx;
+        if constexpr (F16W) {
+            pj_stage_w16(sm, e.w16, e.d, n_in, nb, row0, n_out, kb0, tid);
+            pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            pj_put_x(sm, tx, tid);
+        } else {
+            PjWords t;
+            pj_load_w(t, w, nb, row0, n_out, kb0, tid);
+            pj_load_x(t, xq, nb, t0, nt, kb0, tid);
+            pj_put_w(sm, t, tid);
+            pj_put_x(sm, t, tid);
+        }
         __syncthreads();
 #pragma unroll
         for (int b = 0; b < kPjNB; ++b) pj_block(sm, b, warp_row0, warp_tok0, arow, bcol, acc, tmp, q, r0, cb, sw4);
@@ -439,12 +473,26 @@ inline void gdp_proj_mma(const GdpProjDesc * d, int n_desc, const q8_1_block * x
     for (int i = 0; i < n_desc; ++i) n_rt += (d[i].n_out + kPjRows - 1) / kPjRows;
     if (n_rt <= 0) return;
     GdpProjDescs pack;
-    for (int i = 0; i < n_desc; ++i) pack.d[i] = d[i];
+    bool all16 = true;
+    for (int i = 0; i < n_desc; ++i) {
+        pack.d[i] = d[i];
+        if (pack.d[i].w16 == nullptr) {
+            const projf16::Slice * v = projf16::find(pack.d[i].w);
+            if (v != nullptr) {
+                pack.d[i].w16 = v->w;
+                pack.d[i].d = v->d;
+            }
+        }
+        all16 = all16 && pack.d[i].w16 != nullptr;
+    }
     const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
     const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-    k_gdp_proj_mma<<<grid, kPjThreads, 0, stream>>>(pack, n_desc, xq, n_in, n_rows);
+    if (all16)
+        k_gdp_proj_mma<true><<<grid, kPjThreads, 0, stream>>>(pack, n_desc, xq, n_in, n_rows);
+    else
+        k_gdp_proj_mma<false><<<grid, kPjThreads, 0, stream>>>(pack, n_desc, xq, n_in, n_rows);
 }
 
 // CHONK_GDP_PROJ_MMA=0 keeps the dp4a tile at every width.

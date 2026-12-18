@@ -153,7 +153,9 @@ __device__ __forceinline__ void qp_block_d(PjSmem & sm, int blk, int warp_row0, 
 
 // One projection: each CTA computes one 128-row x 64-token tile, with the GDN kernel's super-tile order (row tile
 // fastest, then token tile) so a wave's CTAs read their weight and activation tiles through L2.
-__global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma(q8_pack_view w, const q8_1_block * __restrict__ xq,
+template <bool F16W>
+__global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma(q8_pack_view w, const __half * __restrict__ w16,
+                                                             const q8_1_block * __restrict__ xq,
                                                              float * __restrict__ y, int n_out, int n_in, int n_rows,
                                                              int ystride) {
     __shared__ PjSmem sm;
@@ -207,12 +209,18 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma(q8_pack_view w, 
 
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
-        uint32_t wv[8];
-        qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
         PjWords tx;
-        gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
-        qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
-        gdpproj::pj_put_x(sm, tx, tid);
+        if constexpr (F16W) {
+            gdpproj::pj_stage_w16(sm, w16, w.d, n_in, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        } else {
+            uint32_t wv[8];
+            qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        }
         __syncthreads();
 #pragma unroll
         for (int b = 0; b < kPjNB; ++b)
@@ -237,7 +245,9 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma(q8_pack_view w, 
 
 // The same tile with the per-block scale accumulate in double (one CTA an SM at 255 registers): the host fp64 dot's
 // arithmetic, for the dense FFN projections where the router-sensitive row path wants that rounding class.
-__global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w, const q8_1_block * __restrict__ xq,
+template <bool F16W>
+__global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w, const __half * __restrict__ w16,
+                                                               const q8_1_block * __restrict__ xq,
                                                                float * __restrict__ y, int n_out, int n_in,
                                                                int n_rows, int ystride) {
     __shared__ PjSmem sm;
@@ -285,12 +295,18 @@ __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w
 
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
-        uint32_t wv[8];
-        qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
         PjWords tx;
-        gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
-        qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
-        gdpproj::pj_put_x(sm, tx, tid);
+        if constexpr (F16W) {
+            gdpproj::pj_stage_w16(sm, w16, w.d, n_in, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        } else {
+            uint32_t wv[8];
+            qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        }
         __syncthreads();
 #pragma unroll
         for (int b = 0; b < kPjNB; ++b)
@@ -325,7 +341,9 @@ constexpr int kProjMinT = 512;
 // [own_lo, own_hi) and overwrites it elsewhere (a packed shared-expert down projection on top of its latent up:
 // the card's latent slice is the sum, the other card's is zero -- the ownership rules of the cross-card sum,
 // without the memset and the separate add).
+template <bool F16W>
 __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma_add(q8_pack_view w,
+                                                                   const __half * __restrict__ w16,
                                                                    const q8_1_block * __restrict__ xq,
                                                                    float * __restrict__ y, int n_out, int n_in,
                                                                    int n_rows, int ystride, int own_lo, int own_hi) {
@@ -377,12 +395,18 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma_add(q8_pack_view
 
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
-        uint32_t wv[8];
-        qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
         PjWords tx;
-        gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
-        qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
-        gdpproj::pj_put_x(sm, tx, tid);
+        if constexpr (F16W) {
+            gdpproj::pj_stage_w16(sm, w16, w.d, n_in, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        } else {
+            uint32_t wv[8];
+            qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+            qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_put_x(sm, tx, tid);
+        }
         __syncthreads();
 #pragma unroll
         for (int b = 0; b < kPjNB; ++b)
@@ -413,8 +437,10 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma_add(q8_pack_view
 // its owner-add epilogue runs on the same kernel k_gdp_proj_mma is (one descriptor, pj_load_w/pj_put_w's 2-byte word
 // map). It adds into y for the row slice [own_lo, own_hi) and overwrites elsewhere, bitwise the memset + down +
 // rows_add sequence.
-template <int EP>
+template <int EP, bool F16W>
 __global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_ep34(const q8_0_block * __restrict__ w,
+                                                                    const __half * __restrict__ w16,
+                                                                    const float * __restrict__ d16,
                                                                     const q8_1_block * __restrict__ xq,
                                                                     float * __restrict__ y, int n_out, int n_in,
                                                                     int n_rows, int ystride, int own_lo,
@@ -457,9 +483,13 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_ep34(const q8_0_b
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
         gdpproj::PjWords t;
-        gdpproj::pj_load_w(t, w, nb, row0, n_out, kb0, tid);
+        if constexpr (F16W) {
+            gdpproj::pj_stage_w16(sm, w16, d16, n_in, nb, row0, n_out, kb0, tid);
+        } else {
+            gdpproj::pj_load_w(t, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_put_w(sm, t, tid);
+        }
         gdpproj::pj_load_x(t, xq, nb, t0, nt, kb0, tid);
-        gdpproj::pj_put_w(sm, t, tid);
         gdpproj::pj_put_x(sm, t, tid);
         __syncthreads();
 #pragma unroll
@@ -511,8 +541,10 @@ __device__ __forceinline__ void pj_load_w_al(gdpproj::PjWords & r, const q8_0_bl
     }
 }
 
-template <int EP>
+template <int EP, bool F16W>
 __global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_34a(const q8_0_block * __restrict__ w,
+                                                                    const __half * __restrict__ w16,
+                                                                    const float * __restrict__ d16,
                                                                     const q8_1_block * __restrict__ xq,
                                                                     float * __restrict__ y, int n_out, int n_in,
                                                                     int n_rows, int ystride, int own_lo,
@@ -553,9 +585,13 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_34a(const q8_0_bl
     for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
         __syncthreads();
         gdpproj::PjWords t;
-        pj_load_w_al(t, w, nb, row0, n_out, kb0, tid);
+        if constexpr (F16W) {
+            gdpproj::pj_stage_w16(sm, w16, d16, n_in, nb, row0, n_out, kb0, tid);
+        } else {
+            pj_load_w_al(t, w, nb, row0, n_out, kb0, tid);
+            gdpproj::pj_put_w(sm, t, tid);
+        }
         gdpproj::pj_load_x(t, xq, nb, t0, nt, kb0, tid);
-        gdpproj::pj_put_w(sm, t, tid);
         gdpproj::pj_put_x(sm, t, tid);
         __syncthreads();
 #pragma unroll
@@ -597,11 +633,15 @@ inline void q8_proj_mma_add_owner(const q8_0_block * w, const q8_1_block * xq, f
     const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-    if (q8_proj_mma_aligned(w))
-        k_q8_proj_mma_34a<1><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo, own_hi);
+    if (const projf16::Slice * v = projf16::find(w)) {
+        k_q8_proj_mma_34a<1, true><<<grid, kPjThreads, 0, stream>>>(w, v->w, v->d, xq, y, n_out, n_in, n_rows, ystride,
+                                                                    own_lo, own_hi);
+    } else if (q8_proj_mma_aligned(w))
+        k_q8_proj_mma_34a<1, false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, nullptr, xq, y, n_out, n_in, n_rows,
+                                                                     ystride, own_lo, own_hi);
     else
-        k_q8_proj_mma_ep34<1><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo,
-                                                              own_hi);
+        k_q8_proj_mma_ep34<1, false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, nullptr, xq, y, n_out, n_in, n_rows,
+                                                                      ystride, own_lo, own_hi);
 }
 
 inline void q8p_proj_mma_add_owner(const q8_pack_view & w, const q8_1_block * xq, float * y, int n_out, int n_in,
@@ -613,7 +653,12 @@ inline void q8p_proj_mma_add_owner(const q8_pack_view & w, const q8_1_block * xq
     const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-    k_q8p_proj_mma_add<<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo, own_hi);
+    if (const projf16::Slice * v = projf16::find(w.qs))
+        k_q8p_proj_mma_add<true><<<grid, kPjThreads, 0, stream>>>(w, v->w, xq, y, n_out, n_in, n_rows, ystride, own_lo,
+                                                                  own_hi);
+    else
+        k_q8p_proj_mma_add<false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, xq, y, n_out, n_in, n_rows, ystride,
+                                                                   own_lo, own_hi);
 }
 
 // ---------------------------------------------------------------- fused shared-expert elementwise
@@ -785,7 +830,10 @@ inline void q8p_proj_mma(const q8_pack_view & w, const q8_1_block * xq, float * 
     const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-    k_q8p_proj_mma<<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride);
+    if (const projf16::Slice * v = projf16::find(w.qs))
+        k_q8p_proj_mma<true><<<grid, kPjThreads, 0, stream>>>(w, v->w, xq, y, n_out, n_in, n_rows, ystride);
+    else
+        k_q8p_proj_mma<false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, xq, y, n_out, n_in, n_rows, ystride);
 }
 
 inline void q8p_proj_mma_d(const q8_pack_view & w, const q8_1_block * xq, float * y, int n_out, int n_in, int n_rows,
@@ -796,7 +844,10 @@ inline void q8p_proj_mma_d(const q8_pack_view & w, const q8_1_block * xq, float 
     const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-    k_q8p_proj_mma_d<<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride);
+    if (const projf16::Slice * v = projf16::find(w.qs))
+        k_q8p_proj_mma_d<true><<<grid, kPjThreads, 0, stream>>>(w, v->w, xq, y, n_out, n_in, n_rows, ystride);
+    else
+        k_q8p_proj_mma_d<false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, xq, y, n_out, n_in, n_rows, ystride);
 }
 
 // One 34-byte Q8_0 projection is the GDN tile's descriptor launch with a one-entry set: arbitrary n_out and ystride,
@@ -807,14 +858,20 @@ inline bool q8_proj_mma_shape(int n_in, int n_rows) {
 
 inline void q8_proj_mma(const q8_0_block * w, const q8_1_block * xq, float * y, int n_out, int n_in, int n_rows,
                         int ystride, cudaStream_t stream = nullptr) {
-    if (q8_proj_mma_aligned(w)) {
+    const projf16::Slice * v = projf16::find(w);
+    if (v != nullptr || q8_proj_mma_aligned(w)) {
         if (n_out <= 0 || n_in <= 0 || n_rows <= 0) return;
         const int n_rt = (n_out + kPjRows - 1) / kPjRows;
         const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
         const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
         const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
         const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
-        k_q8_proj_mma_34a<0><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, 0, 0);
+        if (v != nullptr)
+            k_q8_proj_mma_34a<0, true><<<grid, kPjThreads, 0, stream>>>(w, v->w, v->d, xq, y, n_out, n_in, n_rows,
+                                                                       ystride, 0, 0);
+        else
+            k_q8_proj_mma_34a<0, false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, nullptr, xq, y, n_out, n_in,
+                                                                         n_rows, ystride, 0, 0);
         return;
     }
     gdpproj::GdpProjDesc d{w, y, n_out, ystride};

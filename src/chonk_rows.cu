@@ -109,11 +109,11 @@ void rck(cudaError_t e, const char* what) {
 // unless the variable is set.
 enum RPhase {
     P_EMB, P_PREP, P_APROJ, P_AAPP, P_AKEY, P_AIDX, P_ASEL, P_ACORE, P_GDN, P_RING, P_MOE, P_SH, P_DENSE, P_WRITE,
-    P_HEAD, P_COUNT
+    P_HEAD, P_CONV, P_COUNT
 };
 const char* const kPhaseName[P_COUNT] = {"embed",  "prep",   "at.prj", "at.app", "at.key", "at.idx",
                                          "at.sel", "at.core", "gdn",   "ring",   "moe",    "shared",
-                                         "dense",  "write",  "head"};
+                                         "dense",  "write",  "head",   "conv"};
 
 struct RProf {
     bool on = false;
@@ -271,6 +271,9 @@ struct RowsBuf {
     int dsa_sel_maxpos = 0;        // the max_pos they were sized for
     int dsa_sel_stride = 0;        // a score row's stride in floats (a multiple of four, for float4 reads)
     int dsa_sel_tws = 0;           // a workspace row's stride in ints
+    __half* p16v = nullptr;        // the current layer's pre-converted f16 weight planes (chonk_proj_f16_stage.cuh)
+    float* p16d = nullptr;         // and the 34-byte slices' f32 block scale planes
+    size_t p16v_cap = 0, p16d_cap = 0;
 };
 
 void rows_free(RowsBuf& b) {
@@ -284,11 +287,14 @@ void rows_free(RowsBuf& b) {
                     (void**) &b.sel,      (void**) &b.att_ws, (void**) &b.ring_tag, (void**) &b.ring_cnt,
                     (void**) &b.moe_u_gu, (void**) &b.moe_u_y, (void**) &b.moe_u_hist,
                     (void**) &b.dsa_ids_chunk, (void**) &b.dsa_kraw, (void**) &b.dsa_q,
-                    (void**) &b.dsa_w, (void**) &b.dsa_score, (void**) &b.dsa_tws};
+                    (void**) &b.dsa_w, (void**) &b.dsa_score, (void**) &b.dsa_tws,
+                    (void**) &b.p16v, (void**) &b.p16d};
     for (void** p : all) {
         if (*p != nullptr) cudaFree(*p);
         *p = nullptr;
     }
+    b.p16v_cap = 0;
+    b.p16d_cap = 0;
     b.cap = 0;
     b.pass = 0;
     b.ld = 0;
@@ -407,6 +413,123 @@ RowsBuf* rows_buf(int dev, int ld) {
 // A packed slice's two planes (chonk_q8_pack.cuh), the same carve the forward's pack_view does.
 q8_pack_view pack_view(const Lin& L) {
     return q8_pack_carve(const_cast<void*>(L.w), L.n_out * (L.n_in / Q8P_QK));
+}
+
+// CHONK_PROJ_F16=0 keeps the tiles staging from the source Q8 rows (the A/B switch).
+bool proj_f16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("CHONK_PROJ_F16");
+        return v == nullptr || *v == '\0' || *v != '0';
+    }();
+    return on;
+}
+
+// Pre-convert this layer's Q8 slices the chunk tiles read into the card's f16 arena and register them with the
+// projection launchers (chonk_proj_f16_stage.cuh). One pass over the layer, reused by every chunk of the pass; the
+// arena is kept across layers and freed with the row scratch. The scales stay the exact f32 values the source
+// staging reads, so the tile's arithmetic is unchanged.
+void proj_f16_prepare(RowsBuf& rb, const LayerW& w, cudaStream_t st) {
+    if (!proj_f16_on()) return;
+    const bool gdp_on = gdpproj::gdp_proj_mma_on(), q8_on = q8proj::q8_proj_mma_on();
+    if (!gdp_on && !q8_on) return;
+    struct Sl {
+        const Lin* L;
+        int n_out, n_in;
+        bool packed;
+    };
+    Sl sl[24];
+    int ns = 0;
+    auto add = [&](const Lin& L) {
+        if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0 || ns >= (int) (sizeof(sl) / sizeof(sl[0]))) return;
+        if (L.type != T_Q8_0 && L.type != T_Q8_PACK) return;
+        if ((L.n_in % (2 * Q8_0_QK)) != 0) return;   // the tiles stage two-block k-steps
+        for (int i = 0; i < ns; ++i)
+            if (sl[i].L->w == L.w) return;
+        sl[ns++] = {&L, (int) L.n_out, (int) L.n_in, L.type == T_Q8_PACK};
+    };
+    if (w.is_attn) {
+        if (q8_on) add(w.wq);
+    } else if (gdp_on) {
+        add(w.wq);
+        for (int r = 0; r < 3; ++r) {
+            add(w.wk_seg[r]);
+            add(w.wv_seg[r]);
+        }
+        add(w.wg);
+        add(w.alpha_w);
+        add(w.beta_w);
+    }
+    if (q8_on) {
+        add(w.wk);
+        add(w.wv);
+        add(w.wo);
+        // The dense FF's up/down take the double-scale packed tile, where f16 staging measured 0.98-1.01x (the
+        // weight bytes double and the double flush dominates): keep those on the source layout.
+        if ((w.kind & DENSE) == 0) {
+            add(w.ffn_up);
+            if ((int) w.ffn_down.n_in <= N) add(w.ffn_down);
+        }
+        add(w.latent_down);
+        add(w.latent_up);
+        add(w.up_sh);
+        add(w.down_sh);
+    }
+    if (ns == 0) return;
+    size_t vtot = 0, dtot = 0;
+    for (int i = 0; i < ns; ++i) {
+        vtot += projf16::value_bytes(sl[i].n_out, sl[i].n_in);
+        if (!sl[i].packed) dtot += projf16::scale_bytes(sl[i].n_out, sl[i].n_in);
+    }
+    auto alloc = [&](void** p, size_t& cap, size_t need) -> bool {
+        if (need == 0 || (*p != nullptr && cap >= need)) return true;
+        if (*p != nullptr) {
+            cudaFree(*p);
+            *p = nullptr;
+            cap = 0;
+        }
+        if (cudaMalloc(p, need) != cudaSuccess) {
+            *p = nullptr;
+            cudaGetLastError();
+            return false;
+        }
+        cap = need;
+        return true;
+    };
+    if (!alloc((void**) &rb.p16v, rb.p16v_cap, vtot) || !alloc((void**) &rb.p16d, rb.p16d_cap, dtot)) {
+        projf16::clear();
+        return;
+    }
+    if (const char* v = std::getenv("CHONK_ROWS_VERBOSE"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+        int n4 = 0, n2 = 0;
+        for (int i = 0; i < ns; ++i)
+            if (!sl[i].packed) {
+                if ((((uintptr_t) sl[i].L->w) & 3u) == 0) ++n4;
+                else ++n2;
+            }
+        std::fprintf(stderr, "proj f16 arena: %.1f MiB values + %.1f MiB scales, %d slices (34B aligned4 %d, aligned2 %d)\n",
+                     (double) vtot / (1024.0 * 1024.0), (double) dtot / (1024.0 * 1024.0), ns, n4, n2);
+        std::fflush(stderr);
+    }
+    __half* const vp = rb.p16v;
+    float* const dp = rb.p16d;
+    projf16::SliceJob jobs[24];
+    int nj = 0;
+    size_t voff = 0, doff = 0;
+    for (int i = 0; i < ns; ++i) {
+        const Lin& L = *sl[i].L;
+        __half* const dst = (__half*) ((uint8_t*) vp + voff);
+        voff += projf16::value_bytes(sl[i].n_out, sl[i].n_in);
+        float* d;
+        if (sl[i].packed) {
+            d = pack_view(L).d;   // the packed plane is already the tile's exact f32 scale plane
+        } else {
+            d = (float*) ((uint8_t*) dp + doff);
+            doff += projf16::scale_bytes(sl[i].n_out, sl[i].n_in);
+        }
+        jobs[nj++] = {L.w, dst, d, sl[i].n_out, sl[i].n_in, sl[i].packed};
+        projf16::add(L.w, dst, d, sl[i].n_out, sl[i].n_in);
+    }
+    projf16::convert_slices(jobs, nj, st);
 }
 
 // One Q8 slice times n_rows quantized activation rows, written at the pointer's offset inside each output row
@@ -1318,6 +1441,18 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         // chunks run in row order, so the GDN state chain, the attention cache and the indexer's keys see rows in the
         // order token() would.
         for (int l = 0; l < geo_.n_layer; ++l) {
+            // Pre-convert this layer's Q8 weights to f16 once for the pass's chunks; the tiles stage them directly.
+            projf16::clear();
+            if (proj_f16_on() && std::min(cap, P) >= q8proj::kProjMinT) {
+                for (CardState& b : cards_) {
+                    RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                    const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                    cudaSetDevice(b.dev);
+                    prof.begin(b.dev, P_CONV, b.stream);
+                    proj_f16_prepare(rb, w, b.stream);
+                    prof.end(b.dev, P_CONV, b.stream);
+                }
+            }
             for (int c0 = 0; c0 < P; c0 += cap) layer_chunk(l, c0, std::min(cap, P - c0));
             if ((geo_.kinds[(size_t) l] & ATTN) != 0) ++attn_slot;
         }
@@ -1380,6 +1515,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         cur_pos_ = spec != nullptr ? pos0 - 1 : pos0 + P - 1;
         off += P;
     }
+    projf16::clear();
     if (prof.on) prof.report();
     if (ring_prof.on) ring_prof.finish("chunk");
     if (ring_diag) {

@@ -270,6 +270,50 @@ int main(int argc, char** argv) {
         fnx::gdpproj::gdp_proj_mma(d, 10, xq, N, T, nullptr);
     };
 
+    // ---- f16 preconversion arena for the ten slices (the loader's 2-byte aligned pointers exercise the 2-mod-4
+    // conversion path), and a switch to arm/disarm the registry the launchers look weights up in
+    size_t vtot = 0, dtot = 0;
+    for (const Proj& p : proj) {
+        vtot += fnx::projf16::value_bytes(p.n_out, N);
+        dtot += fnx::projf16::scale_bytes(p.n_out, N);
+    }
+    __half* f16arena = nullptr;
+    float* f16scale = nullptr;
+    CUDA_TRY(cudaMalloc((void**) &f16arena, vtot));
+    CUDA_TRY(cudaMalloc((void**) &f16scale, dtot));
+    __half* f16dst[10];
+    float* f16d[10];
+    fnx::projf16::SliceJob jobs[10];
+    {
+        size_t voff = 0, doff = 0;
+        for (int i = 0; i < 10; ++i) {
+            f16dst[i] = (__half*) ((uint8_t*) f16arena + voff);
+            voff += fnx::projf16::value_bytes(proj[i].n_out, N);
+            f16d[i] = (float*) ((uint8_t*) f16scale + doff);
+            doff += fnx::projf16::scale_bytes(proj[i].n_out, N);
+            jobs[i] = {proj[i].dw, f16dst[i], f16d[i], proj[i].n_out, N, false};
+        }
+    }
+    auto enable_f16 = [&](bool on) {
+        fnx::projf16::clear();
+        if (!on) return;
+        for (int i = 0; i < 10; ++i) fnx::projf16::add(proj[i].dw, f16dst[i], f16d[i], proj[i].n_out, N);
+    };
+    Timer tm;
+    double conv_us = 1e30;
+    for (int w = 0; w < 8; ++w) {
+        CUDA_TRY(cudaEventRecord(tm.a));
+        fnx::projf16::convert_slices(jobs, 10, nullptr);
+        CUDA_TRY(cudaEventRecord(tm.b));
+        CUDA_TRY(cudaEventSynchronize(tm.b));
+        float ms = 0;
+        CUDA_TRY(cudaEventElapsedTime(&ms, tm.a, tm.b));
+        conv_us = std::min(conv_us, (double) ms * 1000.0);
+    }
+    std::printf("\nf16 arena: %.1f MB values + %.1f MB scales, convert %.1f us (%.0f GB/s src+dst)\n",
+                (double) vtot / (1024.0 * 1024.0), (double) dtot / (1024.0 * 1024.0), conv_us,
+                (double) (vtot + dtot + 10.0 * 9312.0 * nb * 34.0) / conv_us / 1e3);
+
     // ---- exactness: the tile against the dp4a chain over every row, both against fp64 on a sample
     for (int ti = 0; ti < 3; ++ti) {
         const int T = ts[ti];
@@ -291,7 +335,28 @@ int main(int argc, char** argv) {
             CUDA_TRY(cudaMemcpy(ar[b].data(), y_ref[b], n * sizeof(float), cudaMemcpyDeviceToHost));
             CUDA_TRY(cudaMemcpy(am[b].data(), y_mma[b], n * sizeof(float), cudaMemcpyDeviceToHost));
         }
+        // the f16-staged tile against the source-staged tile: every float's bits must agree
+        enable_f16(true);
+        run_mma(T);
+        CUDA_TRY(cudaDeviceSynchronize());
+        long long bits_diff = 0, bits_total = 0;
+        for (int b = 0; b < 4; ++b) {
+            const size_t n = (size_t) T * (size_t) yw[b];
+            std::vector<float> af(n);
+            CUDA_TRY(cudaMemcpy(af.data(), y_mma[b], n * sizeof(float), cudaMemcpyDeviceToHost));
+            for (size_t k = 0; k < n; ++k) {
+                if (std::memcmp(&am[b][k], &af[k], sizeof(float)) != 0) ++bits_diff;
+                ++bits_total;
+            }
+        }
+        enable_f16(false);
         std::printf("\nT=%d:\n", T);
+        std::printf("  f16-stage tile vs source-stage tile: %lld of %lld floats differ bitwise\n", bits_diff,
+                    bits_total);
+        if (bits_diff != 0) {
+            std::printf("  FAIL: f16 staging changed the tile's arithmetic\n");
+            ++g_fail;
+        }
         for (int i = 0; i < 10; ++i) {
             const int yb = proj[i].ybuf;   // this projection's region of its output buffer
             const int yc = proj[i].ycol, yst = proj[i].ystride;
@@ -341,25 +406,30 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- cost: the ten projections, both paths, min of interleaved windows
-    Timer tm;
+    // ---- cost: the ten projections, both paths plus f16-staged tile, min of interleaved windows
     std::printf("\nten projections, one card's 9312 rows:\n");
-    std::printf("  %6s %14s %10s %12s %10s %7s\n", "T", "dp4a (us)", "TFLOPS", "tile (us)", "TFLOPS", "speedup");
+    std::printf("  %6s %14s %10s %12s %10s %12s %10s %7s\n", "T", "dp4a (us)", "TFLOPS", "tile (us)", "TFLOPS",
+                "f16 (us)", "TFLOPS", "speedup");
     for (int ti = 0; ti < 3; ++ti) {
         const int T = ts[ti];
         const int iters = std::max(1, (reps_scale * 1024) / T);
         const int windows = 8;
         run_ref(T);
+        enable_f16(false);
         run_mma(T);
         CUDA_TRY(cudaDeviceSynchronize());
-        double best_ref = 1e30, best_mma = 1e30;
+        double best_ref = 1e30, best_mma = 1e30, best_f16 = 1e30;
         for (int w = 0; w < windows; ++w) {
             best_ref = std::min(best_ref, tm.us([&] { run_ref(T); }, iters));
+            enable_f16(false);
             best_mma = std::min(best_mma, tm.us([&] { run_mma(T); }, iters));
+            enable_f16(true);
+            best_f16 = std::min(best_f16, tm.us([&] { run_mma(T); }, iters));
+            enable_f16(false);
         }
-        const double ms_ref = best_ref / 1e3, ms_mma = best_mma / 1e3;
-        std::printf("  %6d %14.1f %10.1f %12.1f %10.1f %6.2fx\n", T, best_ref, tflops(T, ms_ref), best_mma,
-                    tflops(T, ms_mma), best_ref / best_mma);
+        const double ms_ref = best_ref / 1e3, ms_mma = best_mma / 1e3, ms_f16 = best_f16 / 1e3;
+        std::printf("  %6d %14.1f %10.1f %12.1f %10.1f %12.1f %10.1f %6.2fx\n", T, best_ref, tflops(T, ms_ref),
+                    best_mma, tflops(T, ms_mma), best_f16, tflops(T, ms_f16), best_mma / best_f16);
     }
     std::printf("\n%s\n", g_fail == 0 ? "PASS" : "FAIL");
     return g_fail == 0 ? 0 : 1;

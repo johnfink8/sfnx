@@ -274,7 +274,6 @@ int main(int argc, char** argv) {
 
     const int ts[2] = {64, 1024};
     const int maxT = ts[1];
-    Timer tm;
     std::printf("shapes: %zu projections, outputs with the chunk pass's strides/offsets (packed = 32+4 arena, else 34-byte)\n",
                 projs.size());
     for (Proj& p : projs) {
@@ -296,6 +295,46 @@ int main(int argc, char** argv) {
         CUDA_TRY(cudaMemset(p.y_ref, 0, ybytes));
         CUDA_TRY(cudaMemset(p.y_mma, 0, ybytes));
     }
+
+    // ---- f16 preconversion planes for every shape (packed slices keep their own d plane; 34-byte ones get a
+    // converted f32 scale plane), and a switch to arm the registry per projection
+    std::vector<__half*> f16w(projs.size(), nullptr);
+    std::vector<float*> f16d(projs.size(), nullptr);
+    std::vector<fnx::projf16::SliceJob> jobs(projs.size());
+    std::vector<double> conv_us(projs.size(), 1e30);
+    size_t f16_vbytes = 0, f16_dbytes = 0;
+    for (size_t i = 0; i < projs.size(); ++i) {
+        Proj& p = projs[i];
+        const size_t vb = fnx::projf16::value_bytes(p.n_out, p.n_in);
+        const size_t db = p.packed ? 0 : fnx::projf16::scale_bytes(p.n_out, p.n_in);
+        f16_vbytes += vb;
+        f16_dbytes += db;
+        CUDA_TRY(cudaMalloc((void**) &f16w[i], vb));
+        if (db > 0) CUDA_TRY(cudaMalloc((void**) &f16d[i], db));
+        const void* key = p.packed ? (const void*) p.wp.qs : (const void*) p.w34;
+        jobs[i] = {key, f16w[i], p.packed ? p.wp.d : f16d[i], p.n_out, p.n_in, p.packed};
+    }
+    auto enable_one = [&](int idx, bool on) {
+        fnx::projf16::clear();
+        if (!on) return;
+        const Proj& p = projs[(size_t) idx];
+        const void* key = p.packed ? (const void*) p.wp.qs : (const void*) p.w34;
+        fnx::projf16::add(key, f16w[(size_t) idx], jobs[(size_t) idx].d, p.n_out, p.n_in);
+    };
+    Timer tm;
+    for (size_t i = 0; i < projs.size(); ++i) {
+        for (int w = 0; w < 8; ++w) {
+            CUDA_TRY(cudaEventRecord(tm.a));
+            fnx::projf16::convert_slices(&jobs[i], 1, nullptr);
+            CUDA_TRY(cudaEventRecord(tm.b));
+            CUDA_TRY(cudaEventSynchronize(tm.b));
+            float ms = 0;
+            CUDA_TRY(cudaEventElapsedTime(&ms, tm.a, tm.b));
+            conv_us[i] = std::min(conv_us[i], (double) ms * 1000.0);
+        }
+    }
+    std::printf("f16 arena: %.1f MB values + %.1f MB scales for all %zu shapes; conversion us per shape below\n",
+                (double) f16_vbytes / (1024.0 * 1024.0), (double) f16_dbytes / (1024.0 * 1024.0), projs.size());
 
     auto run_ref = [&](Proj& p, int T) {
         if (p.packed)
@@ -321,7 +360,8 @@ int main(int argc, char** argv) {
         double all_tile = 0.0;
         long long all_diff = 0;
         double all_dp_rel = 0.0, all_mma_rel = 0.0;
-        for (Proj& p : projs) {
+        for (size_t pi = 0; pi < projs.size(); ++pi) {
+            Proj& p = projs[pi];
             run_ref(p, T);
             CUDA_TRY(cudaDeviceSynchronize());
             const size_t nbuf = (size_t) T * (size_t) p.ystride;
@@ -339,6 +379,21 @@ int main(int argc, char** argv) {
                 CUDA_TRY(cudaDeviceSynchronize());
                 std::vector<float> am(nbuf);
                 CUDA_TRY(cudaMemcpy(am.data(), p.y_mma, nbuf * sizeof(float), cudaMemcpyDeviceToHost));
+                // the f16-staged tile against the source-staged tile: every float's bits must agree
+                enable_one((int) pi, true);
+                run_mma(p, T, dbl);
+                CUDA_TRY(cudaDeviceSynchronize());
+                std::vector<float> af(nbuf);
+                CUDA_TRY(cudaMemcpy(af.data(), p.y_mma, nbuf * sizeof(float), cudaMemcpyDeviceToHost));
+                enable_one((int) pi, false);
+                long long nd16 = 0;
+                for (size_t k = 0; k < nbuf; ++k)
+                    if (std::memcmp(&am[k], &af[k], sizeof(float)) != 0) ++nd16;
+                if (nd16 != 0) {
+                    std::printf("  FAIL: %s %s f16-stage differs bitwise in %lld floats\n", p.name.c_str(),
+                                dbl ? "dbl" : "flt", nd16);
+                    ++g_fail;
+                }
                 float mx = 0.0f;
                 long long nd = 0;
                 const size_t n = (size_t) T * (size_t) p.n_out;
@@ -369,10 +424,10 @@ int main(int argc, char** argv) {
                 }
                 all_dp_rel = std::max(all_dp_rel, dp_l1);
                 all_mma_rel = std::max(all_mma_rel, mma_l1);
-                std::printf("  %-9s %-4s %-6s %5d x %4d: tile-dp4a max |diff| %.4g (%lld of %zu differ); "
-                            "fp64 dp4a %.3g (%.2g L1), tile %.3g (%.2g L1)\n",
+                std::printf("  %-9s %-4s %-6s %5d x %4d: tile-dp4a max |diff| %.4g (%lld of %zu differ), "
+                            "f16 bitwise %lld differ; fp64 dp4a %.3g (%.2g L1), tile %.3g (%.2g L1)\n",
                             p.name.c_str(), dbl ? "dbl" : "flt", p.packed ? "packed" : "34B", p.n_out, p.n_in,
-                            (double) mx, nd, n, dp_abs, dp_l1, mma_abs, mma_l1);
+                            (double) mx, nd, n, nd16, dp_abs, dp_l1, mma_abs, mma_l1);
             }
         }
         std::printf("  all shapes: tile-dp4a max |diff| %.4g (%lld elements differ), fp64 dp4a up to %.2g of L1, "
@@ -384,19 +439,22 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- cost: both paths, min of interleaved windows
-    std::printf("\ncost (dp4a -> tile), min of 8 interleaved windows (packed shapes: float and double scale acc):\n");
-    std::printf("  %-9s %-5s %6s %14s %9s %12s %9s %7s\n", "shape", "tile", "T", "dp4a (us)", "TFLOPS", "tile (us)",
-                "TFLOPS", "speedup");
-    for (Proj& p : projs) {
+    // ---- cost: both paths plus f16-staged tile, min of interleaved windows
+    std::printf("\ncost (dp4a -> source tile -> f16 tile), min of 8 interleaved windows (packed: float and double):\n");
+    std::printf("  %-9s %-5s %6s %14s %9s %12s %9s %12s %9s %7s %9s\n", "shape", "tile", "T", "dp4a (us)", "TFLOPS",
+                "tile (us)", "TFLOPS", "f16 (us)", "TFLOPS", "speedup", "conv (us)");
+    for (size_t pi = 0; pi < projs.size(); ++pi) {
+        Proj& p = projs[pi];
         for (int ti = 0; ti < 2; ++ti) {
             const int T = ts[ti];
             const int iters = std::max(1, (reps_scale * 1024) / T);
             const int windows = 8;
             run_ref(p, T);
+            enable_one((int) pi, false);
             CUDA_TRY(cudaDeviceSynchronize());
             double best_ref = 1e30;
             for (int w = 0; w < windows; ++w) {
+                enable_one((int) pi, false);
                 if (p.packed) {
                     run_mma(p, T, false);
                     run_mma(p, T, true);
@@ -408,21 +466,30 @@ int main(int argc, char** argv) {
             }
             for (int vi = 0; vi < (p.packed ? 2 : 1); ++vi) {
                 const bool dbl = vi == 1;
-                double best_mma = 1e30;
+                double best_mma = 1e30, best_f16 = 1e30;
                 for (int w = 0; w < windows; ++w) {
+                    enable_one((int) pi, w & 1);
                     if (w & 1) {
+                        best_f16 = std::min(best_f16, tm.us([&] { run_mma(p, T, dbl); }, iters));
+                        enable_one((int) pi, false);
                         best_mma = std::min(best_mma, tm.us([&] { run_mma(p, T, dbl); }, iters));
                         best_ref = std::min(best_ref, tm.us([&] { run_ref(p, T); }, iters));
                     } else {
-                        best_ref = std::min(best_ref, tm.us([&] { run_ref(p, T); }, iters));
                         best_mma = std::min(best_mma, tm.us([&] { run_mma(p, T, dbl); }, iters));
+                        enable_one((int) pi, true);
+                        best_f16 = std::min(best_f16, tm.us([&] { run_mma(p, T, dbl); }, iters));
+                        enable_one((int) pi, false);
+                        best_ref = std::min(best_ref, tm.us([&] { run_ref(p, T); }, iters));
                     }
                 }
+                enable_one((int) pi, false);
                 const double flop = 2.0 * (double) T * (double) p.n_out * (double) p.n_in;
                 const double tf_ref = flop / (best_ref * 1e6);
                 const double tf_mma = flop / (best_mma * 1e6);
-                std::printf("  %-9s %-5s %6d %14.1f %9.1f %12.1f %9.1f %6.2fx\n", p.name.c_str(),
-                            dbl ? "dbl" : "flt", T, best_ref, tf_ref, best_mma, tf_mma, best_ref / best_mma);
+                const double tf_f16 = flop / (best_f16 * 1e6);
+                std::printf("  %-9s %-5s %6d %14.1f %9.1f %12.1f %9.1f %12.1f %9.1f %6.2fx %9.1f\n", p.name.c_str(),
+                            dbl ? "dbl" : "flt", T, best_ref, tf_ref, best_mma, tf_mma, best_f16, tf_f16,
+                            best_mma / best_f16, conv_us[pi]);
             }
         }
     }
