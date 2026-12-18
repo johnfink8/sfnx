@@ -1570,15 +1570,16 @@ class MistralOutputParser(OutputParser):
                         out += self._not_call(raw)
                         continue
                     self.cname, self.buf = name, self.buf[a + len(M_ARGS):]
-                    if self.stream_tools:
-                        self.scall = ToolCall(name=name, arguments={})
-                        out.append(Event("tool_start", call=self.scall))
                 end = json_end(self.buf)
                 if end == -2:                   # arguments that are not an object: never a call
-                    raw = (self.buf if self.scall is not None else M_CALLS + self.cname + M_ARGS + self.buf)
-                    self.buf = ""
-                    out += self._not_call(raw)  # an announced one stays unfinished, as a cut call (#211)
+                    raw, self.buf = M_CALLS + self.cname + M_ARGS + self.buf, ""
+                    out += self._not_call(raw)
                     continue
+                if not self.buf.strip():        # announced once its object opens
+                    return out
+                if self.stream_tools and self.scall is None:
+                    self.scall = ToolCall(name=self.cname, arguments={})
+                    out.append(Event("tool_start", call=self.scall))
                 upto = len(self.buf) if end < 0 else end
                 if self.stream_tools and self.scall is not None and upto > self.csent:
                     piece = self.buf[self.csent:upto]
