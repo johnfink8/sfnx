@@ -42,7 +42,6 @@ std::string type_list(std::initializer_list<uint32_t> set) {
 struct Checker {
     const Gguf& g;
     const Geometry& geo;
-    std::vector<size_t>* layer_bytes;
     std::set<std::string> seen;
     size_t bytes = 0;
     int n = 0, mx = 0;
@@ -61,12 +60,6 @@ struct Checker {
         bytes += t->nbytes;
         ++n;
         mx += t->type == T_MXFP4;
-        if (layer_bytes && name.rfind("blk.", 0) == 0) {
-            size_t p = 4;
-            int l = 0;
-            while (p < name.size() && std::isdigit((unsigned char) name[p])) l = l * 10 + (name[p++] - '0');
-            if (p < name.size() && name[p] == '.' && l >= 0 && l < geo.n_layer) (*layer_bytes)[(size_t) l] += t->nbytes;
-        }
         seen.insert(name);
         return *t;
     }
@@ -174,8 +167,8 @@ Geometry read_geometry(const Gguf& g) {
     return x;
 }
 
-size_t check_tensors(const Gguf& g, const Geometry& geo, std::vector<size_t>* layer_bytes) {
-    Checker c{g, geo, layer_bytes};
+size_t check_tensors(const Gguf& g, const Geometry& geo) {
+    Checker c{g, geo};
     const int N = geo.n_embd, NH = geo.n_head, HD = geo.n_key, NVH = geo.n_ssm_inner;
     const int NF = geo.n_ff_exp, NLAT = geo.n_latent, NE = geo.n_exp;
 
@@ -248,40 +241,6 @@ size_t check_tensors(const Gguf& g, const Geometry& geo, std::vector<size_t>* la
     if (c.n != (int) g.tensors().size())
         bad("checked " + std::to_string(c.n) + " tensors, the file holds " + std::to_string(g.tensors().size()));
     return c.bytes;
-}
-
-std::vector<std::pair<int, int>> layer_ranges(const Geometry& geo, const std::vector<size_t>& layer_bytes, int ncard,
-                                              const std::vector<int>& weights) {
-    if (ncard < 1 || ncard > geo.n_layer) bad("cards: " + std::to_string(ncard) + ", the model has " + std::to_string(geo.n_layer) + " layers");
-    if ((int) layer_bytes.size() != geo.n_layer) bad("layer_ranges: " + std::to_string(layer_bytes.size()) + " layer sizes for " + std::to_string(geo.n_layer) + " layers");
-    if (!weights.empty() && (int) weights.size() != ncard) bad("layer_ranges: " + std::to_string(weights.size()) + " weights for " + std::to_string(ncard) + " cards");
-    std::vector<size_t> cum((size_t) ncard + 1, 0);
-    for (int c = 0; c < ncard; ++c) {
-        const int w = weights.empty() ? 1 : weights[(size_t) c];
-        if (w <= 0) bad("layer_ranges: card " + std::to_string(c) + " has weight " + std::to_string(w));
-        cum[(size_t) c + 1] = cum[(size_t) c] + (size_t) w;
-    }
-    std::vector<size_t> pre((size_t) geo.n_layer + 1, 0);
-    for (int l = 0; l < geo.n_layer; ++l) pre[(size_t) l + 1] = pre[(size_t) l] + layer_bytes[(size_t) l];
-    std::vector<std::pair<int, int>> r;
-    r.reserve((size_t) ncard);
-    int s = 0;
-    for (int c = 0; c < ncard; ++c) {
-        int e = c + 1 == ncard ? geo.n_layer : s + 1;
-        const size_t target = pre.back() * cum[(size_t) c + 1] / cum.back();
-        // the boundary nearest the byte target: a layer is the granularity, so the first one past it is not the
-        // closest split
-        for (int j = s + 1; j <= geo.n_layer; ++j) {
-            const size_t a = pre[(size_t) e] > target ? pre[(size_t) e] - target : target - pre[(size_t) e];
-            const size_t b = pre[(size_t) j] > target ? pre[(size_t) j] - target : target - pre[(size_t) j];
-            if (b < a) e = j;
-        }
-        if (e > geo.n_layer) e = geo.n_layer;
-        if (e <= s) e = s + 1;
-        r.emplace_back(s, e);
-        s = e;
-    }
-    return r;
 }
 
 std::string describe(const Geometry& x) {

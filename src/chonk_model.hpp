@@ -35,13 +35,9 @@ struct Geometry {
 
 // the GGUF's keys, checked against the one geometry the engine implements (throws, naming the key or tensor)
 Geometry read_geometry(const Gguf& g);
-// every tensor of the trunk, its type and shape; returns the tensor bytes, and each layer's if layer_bytes is given.
+// every tensor of the trunk, its type and shape; returns the tensor bytes.
 // Throws on the first one that differs, and on a blk.* tensor the contract does not name.
-size_t check_tensors(const Gguf& g, const Geometry& geo, std::vector<size_t>* layer_bytes = nullptr);
-// a contiguous, byte-balanced layer range per card: boundaries at the model's byte prefix total * cumulative weight /
-// total weight. Empty weights: equal cards. The box's 16 + 32 + 32 GB is 16,32,32.
-std::vector<std::pair<int, int>> layer_ranges(const Geometry& geo, const std::vector<size_t>& layer_bytes, int ncard,
-                                              const std::vector<int>& weights = {});
+size_t check_tensors(const Gguf& g, const Geometry& geo);
 std::string describe(const Geometry& geo);
 
 }  // namespace fnx::chonk

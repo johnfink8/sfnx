@@ -1,5 +1,5 @@
 // Host-only check of a NemoChonk GGUF against the geometry the engine will be written for: metadata, every trunk
-// tensor's type and shape, and a contiguous layer range per card. No CUDA, no weights copied.
+// tensor's type and shape, and the per-card width split. No CUDA, no weights copied.
 //
 //   make FNX_MODEL=chonk bin/chonk_probe
 //   bin/chonk_probe MODEL.gguf [--cards N]
@@ -7,6 +7,7 @@
 // --cards defaults to the build's FNX_NCARD. A tensor or key outside the contract is an error, not a warning: a
 // kernel reading a shape it was not written for is the failure this exists to catch.
 #include "../src/chonk_model.hpp"
+#include "../src/chonk_plan.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -17,7 +18,6 @@
 int main(int argc, char** argv) {
     std::string model;
     int cards = FNX_NCARD;
-    std::vector<int> split;   // card weights (the box: 16,32,32); empty: equal
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cards") == 0) {
             if (i + 1 >= argc) {
@@ -25,19 +25,6 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cards = std::stoi(argv[++i]);
-        } else if (std::strcmp(argv[i], "--split") == 0) {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "chonk_probe: --split needs weights, e.g. 16,32,32\n");
-                return 2;
-            }
-            const std::string v = argv[++i];
-            for (size_t p = 0; p <= v.size();) {
-                const size_t q = v.find(',', p);
-                split.push_back(std::stoi(v.substr(p, q == std::string::npos ? std::string::npos : q - p)));
-                if (q == std::string::npos) break;
-                p = q + 1;
-            }
-            cards = (int) split.size();
         } else if (argv[i][0] == '-') {
             std::fprintf(stderr, "chonk_probe: unknown option %s\n", argv[i]);
             return 2;
@@ -56,8 +43,7 @@ int main(int argc, char** argv) {
     try {
         fnx::Gguf g(model);
         const fnx::chonk::Geometry geo = fnx::chonk::read_geometry(g);
-        std::vector<size_t> layer_bytes((size_t) geo.n_layer, 0);
-        const size_t bytes = fnx::chonk::check_tensors(g, geo, &layer_bytes);
+        const size_t bytes = fnx::chonk::check_tensors(g, geo);
         int mx = 0;
         for (const auto& [name, t] : g.tensors()) {
             (void) name;
@@ -67,13 +53,9 @@ int main(int argc, char** argv) {
         std::fputs(fnx::chonk::describe(geo).c_str(), stdout);
         std::printf("  tensors: %d checked, %.2f GB, %d MXFP4\n", (int) g.tensors().size(), (double) bytes / 1e9, mx);
 
-        const auto ranges = fnx::chonk::layer_ranges(geo, layer_bytes, cards, split);
-        for (int c = 0; c < cards; ++c) {
-            size_t card_bytes = 0;
-            for (int l = ranges[(size_t) c].first; l < ranges[(size_t) c].second; ++l) card_bytes += layer_bytes[(size_t) l];
-            std::printf("  card %d: layers [%d,%d), %.2f GB\n", c, ranges[(size_t) c].first, ranges[(size_t) c].second,
-                        (double) card_bytes / 1e9);
-        }
+        const fnx::chonk::CardPlan plan = fnx::chonk::plan_cards(g, geo, cards);
+        std::printf("  width split, %d cards (weights only):\n", cards);
+        for (int c = 0; c < cards; ++c) std::printf("  card %d: %.2f GB\n", c, (double) plan.bytes[(size_t) c] / 1e9);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "chonk_probe: %s\n", e.what());
         return 1;
