@@ -256,7 +256,19 @@ front renders `bos_token` as empty) and `[THINK]`/`[/THINK]` are hidden ids, as 
 drops its control tokens. The model reasons before answering at the template's default low effort; that
 is the model, not the port (llama.cpp gives the same text).
 
-Next: the Engine integration (lanes/windows/batch, ring sums, MTP), speed (scalar matvecs now).
+## Speed
+
+The Q8_0 matvecs now quantize the activation once per call and use `__dp4a` int8 dots (llama.cpp's
+CUDA path), which took the 17-position run from 124.3 to **93.2 ms/token (8.0 -> 10.7 tok/s)** with 8/8
+top-1 unchanged. A peer-access cross-card sum (reading the other card's partial in place) was tried and
+removed: it raced with the source overwriting `upd` and is not faster than the host path, since each sum
+is a barrier (31 of the 93 ms). The remaining costs are the 68 host-staged sums per token (~31 ms), the
+MXFP4 expert matvecs (~30 ms) and kernel launches; the fix for the first is the Engine's ring sums and
+graph replay, not a standalone tweak.
+
+Next: the Engine integration (lanes/windows/batch, ring sums, lookup/MTP speculation, graph replay).
+Flash-Next's own 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the
+single-stream target is its per-request rate (~40-60 tok/s), not 250.
 
 ## Open questions
 

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -21,7 +22,8 @@
 namespace fnx::chonk {
 namespace {
 
-constexpr int N = ELEM_N;             // 3072: the embedding, the streams, every residual width
+constexpr int N = ELEM_N;
+constexpr int MAX_DEVS = 16;   // the quantized-activation scratch, one per device ordinal             // 3072: the embedding, the streams, every residual width
 constexpr int LAT = 768;              // the MoE latent
 constexpr int S = kGdpS;              // 128: the GDN state's dim
 constexpr int GS = kGdpS * kGdpS;     // one group's state
@@ -64,6 +66,18 @@ void k_axpy(float* a, const float* y, const float* s, int n, cudaStream_t st) {
 void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec on an empty slice");
     if (L.type == T_Q8_0) {
+        // one quantized copy of the activation per card, then int8 dots (llama.cpp's CUDA path)
+        static q8_1_block* xq[MAX_DEVS];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < MAX_DEVS) {
+            if (xq[dev] == nullptr) cudaMalloc((void**) &xq[dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block));
+            if (xq[dev] != nullptr && L.n_in <= N) {
+                q8_1_quantize(x, xq[dev], (int) L.n_in, st);
+                q8_0_matvec_dp4a((const q8_0_block*) L.w, xq[dev], y, (int) L.n_out, (int) L.n_in, st);
+                return;
+            }
+        }
         q8_0_matvec((const q8_0_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_MXFP4) {
         mxfp4_matvec((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);

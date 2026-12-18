@@ -90,6 +90,73 @@ __host__ __device__ __forceinline__ void q8_0_dequant_row(const q8_0_block * row
     }
 }
 
+// Q8_1 activations for the integer path (llama.cpp's CUDA Q8_0 vec_dot): one f32 scale and 32 int8 values.
+struct q8_1_block {
+    float d;
+    int8_t qs[Q8_0_QK];
+};
+
+__global__ __launch_bounds__(32) void q8_1_quantize_kernel(const float * __restrict__ x, q8_1_block * __restrict__ y,
+                                                           int n) {
+    const int b = blockIdx.x, lane = threadIdx.x;
+    const int i = b * Q8_0_QK + lane;
+    const float v = x[i];
+    float m = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    }
+    const float d = m / 127.0f;
+    if (lane == 0) {
+        y[b].d = d == 0.0f ? 1.0f : d;
+    }
+    const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+    int q = (int) rintf(v * inv);
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    y[b].qs[lane] = (int8_t) q;
+}
+
+// The row's kb-th block scale without a struct load (the blocks are 34 bytes, unaligned).
+__device__ __forceinline__ float q8_0_scale_kb(const uint8_t * row, int kb) {
+    uint16_t d;
+    memcpy(&d, row + (size_t) kb * sizeof(q8_0_block), sizeof d);
+    return q8_0_f16_to_f32(d);
+}
+
+// One warp per output row, integer dots: 32 int8 products per dp4a, the block scales applied once.
+__global__ __launch_bounds__(32) void q8_0_matvec_dp4a_kernel(
+        const q8_0_block * __restrict__ w, const q8_1_block * __restrict__ xq, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8_0_QK;
+    const uint8_t *row_w = (const uint8_t *) w + (size_t) row * nb * sizeof(q8_0_block);
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        uint32_t wq[8];
+        memcpy(wq, row_w + (size_t) kb * sizeof(q8_0_block) + 2, sizeof wq);
+        uint32_t xq4[8];
+        memcpy(xq4, xq[kb].qs, sizeof xq4);
+        int isum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            isum = __dp4a((int) wq[k], (int) xq4[k], isum);
+        }
+        const float d = q8_0_scale_kb(row_w, kb) * xq[kb].d;
+        acc = fmaf((float) isum, d, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
 // One warp per output row; a lane takes every 32nd block of the row and sums its 32 products,
 // then a shuffle tree reduces the warp. Matrix rows are n_in / 32 contiguous blocks.
 constexpr int Q8_0_MATVEC_WARPS = 8;
@@ -128,6 +195,18 @@ __global__ __launch_bounds__(32 * Q8_0_MATVEC_WARPS) void q8_0_matvec_kernel(
 }
 
 // y[n_out] = w[n_out][n_in] * x[n_in], n_in a multiple of 32.
+// llama.cpp's integer path: quantize the activation once, then int8 dots.
+inline void q8_0_matvec_dp4a(const q8_0_block * w, q8_1_block * xq, float * y, int n_out, int n_in,
+                             cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0) return;
+    q8_0_matvec_dp4a_kernel<<<n_out, 32, 0, stream>>>(w, xq, y, n_out, n_in);
+}
+
+inline void q8_1_quantize(const float * x, q8_1_block * y, int n, cudaStream_t stream = nullptr) {
+    const int nb = n / Q8_0_QK;
+    if (nb > 0) q8_1_quantize_kernel<<<nb, 32, 0, stream>>>(x, y, n);
+}
+
 inline void q8_0_matvec(const q8_0_block * w, const float * x, float * y, int n_out, int n_in,
                         cudaStream_t stream = nullptr) {
     if (n_out <= 0 || n_in <= 0 || (n_in % Q8_0_QK) != 0) {
