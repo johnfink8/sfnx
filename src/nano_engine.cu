@@ -118,6 +118,25 @@ void stage_mark(int c, CardBuf& b, const char* name) {
     ck(cudaEventRecordWithFlags(s.ev[s.k++], b.st, cudaEventRecordExternal), "stage mark");   // a node of the graph
 }
 
+// work on the card's second stream beside its main one: side_begin(b) forks it (b.st is then the second stream),
+// side_end(b) returns to the main stream, side_join(b) makes the main stream wait for it. With FNX_NANO_STAGES=1 all of
+// it stays on the main stream, so the stage marks time each stage alone
+void side_begin(CardBuf& b) {
+    if (stage_marks().on) return;
+    ck(cudaEventRecord(b.fork, b.st), "fork");
+    ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
+    std::swap(b.st, b.st2);
+}
+void side_end(CardBuf& b) {
+    if (stage_marks().on) return;
+    ck(cudaEventRecord(b.join, b.st), "join");
+    std::swap(b.st, b.st2);
+}
+void side_join(CardBuf& b) {
+    if (stage_marks().on) return;
+    ck(cudaStreamWaitEvent(b.st, b.join, 0), "join");
+}
+
 // the summed latent (b.bo + N) normed and through latent_up into b.lato (every card the whole width)
 void latent_up(CardBuf& b, const LayerW& L, int T, float eps) {
     nano_rms(b.bo + N, NANO_BO, L.routed_norm, b.lat, LAT, LAT, T, eps, b.st);
@@ -515,12 +534,9 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
             stage_mark(c, b, "streams");
             if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
-                ck(cudaEventRecord(b.fork, b.st), "fork");
-                ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
-                std::swap(b.st, b.st2);
+                side_begin(b);
                 routed_partial(b, w, L, m_.expert_scale, T, c);
-                ck(cudaEventRecord(b.join, b.st), "join");
-                std::swap(b.st, b.st2);
+                side_end(b);
             }
             if (nano_mqa(l)) {
                 mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
@@ -534,7 +550,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 stage_mark(c, b, "gdp out");
             }
             if (moe) {
-                ck(cudaStreamWaitEvent(b.st, b.join, 0), "join");
+                side_join(b);
                 stage_mark(c, b, "routed experts (wait)");
             }
             sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
@@ -551,15 +567,12 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
             stage_mark(c, b, "streams");
             if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
-                ck(cudaEventRecord(b.fork, b.st), "fork");
-                ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
-                std::swap(b.st, b.st2);
+                side_begin(b);
                 latent_up(b, L, T, eps);
-                ck(cudaEventRecord(b.join, b.st), "join");
-                std::swap(b.st, b.st2);
+                side_end(b);
                 ffn_slice(b, L.sh_up, L.sh_dn, T);
                 stage_mark(c, b, "shared expert");
-                ck(cudaStreamWaitEvent(b.st, b.join, 0), "join");
+                side_join(b);
                 stage_mark(c, b, "latent up (wait)");
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
