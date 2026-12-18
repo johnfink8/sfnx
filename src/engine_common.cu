@@ -65,6 +65,19 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
     ck(cudaGraphDestroy(g), "graph destroy");
 }
 
+// FNX_PAR_LAUNCH=1: step() and verify_rows() upload, launch and download on every card at once (CardPool), as verify()
+// does, the graph captured before the uploads when the layout has none. Off (0, the default): one card after another,
+// as before - which started the last card ~2.3 ms after the first on three cards (engine.hpp, pool_), every other card
+// waiting at its first ring sum. The same graphs and inputs either way: byte for byte the same windows
+static bool par_launch() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_PAR_LAUNCH", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_PAR_LAUNCH: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
 long host_available_mib() {
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
@@ -857,14 +870,22 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    const bool par = par_launch();
+    auto upload = [&](CardBuf& b) {
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
         for (int r = 0; r < T; ++r)
             ck(cudaMemcpyAsync(b.lanes[(size_t) lanes[r]].ctl, &lane_ctl[(size_t) 2 * r], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st),
                "lane ctl");
-    });
+    };
+    auto download = [&](int c, CardBuf& b) {
+        ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+        ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+    };
+    if (!par) each([&](int, CardBuf& b, const CardW&) { upload(b); });
     const std::vector<int> bkey = graph_key(lanes);
     if (cb_[0]->batch_graphs[T].key != bkey || !cb_[0]->batch_graphs[T].exec) {
         each([&](int, CardBuf& b, const CardW&) {
@@ -894,13 +915,19 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
             install_graph(b.batch_graphs[T], g, bkey);
         });
     }
-    each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
-    each([&](int c, CardBuf& b, const CardW&) {
-        ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-        ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
-        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
-        ck(cudaEventRecord(b.ev1, b.st), "event");
-    });
+    const auto l0 = std::chrono::steady_clock::now();
+    if (par) {
+        on_cards([&](int c) {
+            CardBuf& b = *cb_[c];
+            upload(b);
+            ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
+            download(c, b);
+        });
+    } else {
+        each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
+        each([&](int c, CardBuf& b, const CardW&) { download(c, b); });
+    }
+    last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
@@ -1045,7 +1072,8 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             f(c, *cb_[c], m_.cards[c]);
         }
     };
-    each([&](int, CardBuf& b, const CardW&) {
+    const bool par = par_launch();
+    auto upload = [&](CardBuf& b) {
         ck(cudaEventRecord(b.ev0, b.st), "event");
         rows_upload(b, T);
         ck(cudaMemcpyAsync(b.ctl, h_.ctl, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "ctl");
@@ -1053,7 +1081,14 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             ck(cudaMemcpyAsync(b.lanes[(size_t) lanes[i]].ctl, &lane_ctl[(size_t) 2 * i], 2 * sizeof(int), cudaMemcpyHostToDevice, b.st),
                "lane ctl");
         ck(cudaMemcpyAsync(b.row_pos, row_pos.data(), (size_t) T * sizeof(int), cudaMemcpyHostToDevice, b.st), "row positions");
-    });
+    };
+    auto download = [&](int c, CardBuf& b) {
+        ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
+        ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
+        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
+        ck(cudaEventRecord(b.ev1, b.st), "event");
+    };
+    if (!par) each([&](int, CardBuf& b, const CardW&) { upload(b); });
     // the graph slot step() uses for T rows; the layout (each lane's count) is part of the key, and -1 tells it from step()'s
     std::vector<int> key = graph_key(lanes);
     key.push_back(-1);
@@ -1100,13 +1135,19 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         });
         last_capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
     }
-    each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
-    each([&](int c, CardBuf& b, const CardW&) {
-        ck(cudaMemcpyAsync(&h_.bv[c * T], b.best_v, T * 4, cudaMemcpyDeviceToHost, b.st), "best v");
-        ck(cudaMemcpyAsync(&h_.bi[c * T], b.best_i, T * 4, cudaMemcpyDeviceToHost, b.st), "best i");
-        ck(cudaMemcpyAsync(&h_.err[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "window err");
-        ck(cudaEventRecord(b.ev1, b.st), "event");
-    });
+    const auto l0 = std::chrono::steady_clock::now();
+    if (par) {
+        on_cards([&](int c) {
+            CardBuf& b = *cb_[c];
+            upload(b);
+            ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch");
+            download(c, b);
+        });
+    } else {
+        each([&](int, CardBuf& b, const CardW&) { ck(cudaGraphLaunch(b.batch_graphs[T].exec, b.st), "graph launch"); });
+        each([&](int c, CardBuf& b, const CardW&) { download(c, b); });
+    }
+    last_launch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - l0).count();
     unsigned err = 0;
     float gpu_ms = 0.f;
     each([&](int c, CardBuf& b, const CardW&) {
