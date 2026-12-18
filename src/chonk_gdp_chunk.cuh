@@ -778,9 +778,6 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     if (ngroups <= 0 || ra.T <= 0) {
         return cudaSuccess;
     }
-    if (ra.T > kChunkMax) {
-        return cudaErrorInvalidValue;
-    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         return cudaGetLastError();
@@ -806,7 +803,6 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
         return cudaSuccess;
     }
     GdpChunkArgs a{};
-    a.conv_win = r.conv_win;
     a.conv_w = r.conv_w;
     a.ldw = r.ldw;
     a.ld = ra.conv_row;
@@ -830,7 +826,6 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     a.a = r.a;
     a.a_stride = r.a_stride;
     a.state = r.state;
-    a.z = r.z;
     a.z_row = ra.z_row;
     a.nw = r.nw;
     a.eps_norm = r.eps_norm;
@@ -840,18 +835,25 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     a.mixed = r.mixed;
     a.mixed_row = 0;   // the per-row loop writes one row's dump block a call; every row lands in the same buffer
     a.scr = scr;
-    a.T = ra.T;
+    // kChunkMax is a performance knob, not a ceiling: a wider chunk is sliced, each slice starting from the state the
+    // last one left (the rows path never exceeds it today, but nothing here should have to know kRowsMax)
     const bool check = gdp_wy_check();
     static float* st_cpy[16] = {};
     static float* y_ref[16] = {};
     static float* h_ref[16] = {};
-    if (check && (st_cpy[dev] == nullptr || y_ref[dev] == nullptr || h_ref[dev] == nullptr)) {
+    static int y_rows[16] = {};
+    if (check && (st_cpy[dev] == nullptr || y_ref[dev] == nullptr || h_ref[dev] == nullptr || y_rows[dev] < ra.T)) {
+        if (y_ref[dev] != nullptr) {
+            cudaFree(y_ref[dev]);
+            y_ref[dev] = nullptr;
+        }
         if (cudaMalloc((void**) &st_cpy[dev], (size_t) ngroups * kGdpState * sizeof(float)) != cudaSuccess ||
-            cudaMalloc((void**) &y_ref[dev], (size_t) kChunkMax * ngroups * kV * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &y_ref[dev], (size_t) ra.T * ngroups * kV * sizeof(float)) != cudaSuccess ||
             cudaMalloc((void**) &h_ref[dev], (size_t) 3 * ra.conv_row * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             return cudaErrorMemoryAllocation;
         }
+        y_rows[dev] = ra.T;
     }
     if (check) {
         if (cudaMemcpyAsync(st_cpy[dev], r.state, (size_t) ngroups * kGdpState * sizeof(float),
@@ -859,7 +861,20 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
             return cudaGetLastError();
         }
     }
-    const cudaError_t err = gdp_groups_chunk(a, ngroups, stream);
+    for (int t0 = 0; t0 < ra.T; t0 += kChunkMax) {
+        const int n = ra.T - t0 < kChunkMax ? ra.T - t0 : kChunkMax;
+        a.conv_win = r.conv_win + (std::size_t) t0 * ra.conv_row;
+        a.alpha = r.alpha + (std::size_t) t0 * ra.alpha_row;
+        a.beta = r.beta + (std::size_t) t0 * ra.beta_row;
+        a.z = r.z + (std::size_t) t0 * ra.z_row;
+        a.y = r.y + (std::size_t) t0 * ra.y_row;
+        a.T = n;
+        const cudaError_t e = gdp_groups_chunk(a, ngroups, stream);
+        if (e != cudaSuccess) {
+            return e;
+        }
+    }
+    const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess || !check) {
         return err;
     }
@@ -886,8 +901,9 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     cudaMemcpy(h_yr.data(), y_ref[dev], h_yr.size() * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_s.data(), r.state_out, h_s.size() * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_sr.data(), st_cpy[dev], h_sr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    // one screen a device: the 32 layers of a pass print in full, a second pass into the same process is quiet
     static int printed[16] = {};
-    if (printed[dev] >= 64) {   // the first two layers say whether the wiring feeds the same data
+    if (printed[dev] >= 64) {
         return err;
     }
     ++printed[dev];

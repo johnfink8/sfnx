@@ -21,6 +21,13 @@
 
 #include "chonk_gdp_chunk.cuh"
 
+// The per-row oracle: the staged production kernel, called directly. gdp_groups_step_fast (what production dispatches)
+// gained a column-split probe whose definitions live in another agent's in-flight tree, so calling st3 keeps this tool
+// linkable on its own; st3 is the arithmetic production ran at 16.6 us a row and is bit-identical to the register path.
+static inline cudaError_t row_step(const fnx::chonk::GdpGroupsArgs& a, int ng, cudaStream_t st) {
+    return fnx::chonk::gdpfast::gdp_groups_step_fast_st3<true>(a, ng, st);
+}
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -75,7 +82,7 @@ struct Dev {
     float* yref = nullptr;   // [rows][kNg * kV]
     float* ychunk = nullptr;
     float* scr = nullptr;    // gdp_chunk_scratch_floats(kTmax, kNg)
-    int nrows = kRows + kTmax;
+    int nrows = kRows + 128;   // the rows-entry check below runs 100 rows past the warmup
 };
 
 void up(float** p, const std::vector<float>& v) {
@@ -227,7 +234,7 @@ int main(int argc, char** argv) {
 
     // a realistic state: the sequential path over kRows rows from zero
     for (int t = 0; t < kRows; ++t) {
-        CUDA_TRY(gdpfast::gdp_groups_step_fast(row_args(d, t), kNg, nullptr));
+        CUDA_TRY(row_step(row_args(d, t), kNg, nullptr));
     }
     CUDA_TRY(cudaMemcpy(d.st_ref, d.state, (size_t) kNg * kGdpState * sizeof(float), cudaMemcpyDeviceToDevice));
     std::vector<float> st_h((size_t) kNg * kGdpState), st2_h((size_t) kNg * kGdpState);
@@ -254,7 +261,7 @@ int main(int argc, char** argv) {
         // reference: T rows from st_ref, writing yref
         CUDA_TRY(cudaMemcpy(d.state, d.st_ref, (size_t) kNg * kGdpState * sizeof(float), cudaMemcpyDeviceToDevice));
         for (int t = 0; t < T; ++t) {
-            CUDA_TRY(gdpfast::gdp_groups_step_fast(row_args(d, kRows + t), kNg, nullptr));
+            CUDA_TRY(row_step(row_args(d, kRows + t), kNg, nullptr));
         }
         std::vector<float> yr((size_t) T * kNg * kGdpV), yc((size_t) T * kNg * kGdpV);
         CUDA_TRY(cudaMemcpy(yr.data(), d.yref + (size_t) kRows * kNg * kGdpV, yr.size() * sizeof(float),
@@ -291,7 +298,7 @@ int main(int argc, char** argv) {
         }
         // timing: min of `iters` interleaved repeats
         for (int w = 0; w < 2; ++w) {
-            for (int t = 0; t < T; ++t) CUDA_TRY(gdpfast::gdp_groups_step_fast(row_args(d, kRows + t), kNg, nullptr));
+            for (int t = 0; t < T; ++t) CUDA_TRY(row_step(row_args(d, kRows + t), kNg, nullptr));
             CUDA_TRY(gdpchunk::gdp_groups_chunk(chunk_args(d, kRows, T), kNg, nullptr));
         }
         CUDA_TRY(cudaDeviceSynchronize());
@@ -300,7 +307,7 @@ int main(int argc, char** argv) {
         CUDA_TRY(cudaEventCreate(&e1));
         for (int r = 0; r < iters; ++r) {
             CUDA_TRY(cudaEventRecord(e0));
-            for (int t = 0; t < T; ++t) CUDA_TRY(gdpfast::gdp_groups_step_fast(row_args(d, kRows + t), kNg, nullptr));
+            for (int t = 0; t < T; ++t) CUDA_TRY(row_step(row_args(d, kRows + t), kNg, nullptr));
             CUDA_TRY(cudaEventRecord(e1));
             CUDA_TRY(cudaEventSynchronize(e1));
             float ms = 0.0f;
@@ -332,6 +339,39 @@ int main(int argc, char** argv) {
                     us_chunk[(size_t) it][0], us_chunk[(size_t) it][1], us_chunk[(size_t) it][2], us_chunk[(size_t) it][3], best / T, us_seq[(size_t) it] / best,
                     seq_bytes / 1048576.0, ch_bytes / 1048576.0);
     }
+    // ---- the rows entry, over a width the chunk cannot hold: T = 100 must flow through gdp_groups_rows_wy as
+    // 64 + 36 slices, each starting from the state the last one left, and still land on the per-row path's values
+    {
+        const int T = 100;
+        std::vector<float> yr((size_t) T * kNg * kGdpV), yc((size_t) T * kNg * kGdpV);
+        CUDA_TRY(cudaMemcpy(d.state, d.st_ref, (size_t) kNg * kGdpState * sizeof(float), cudaMemcpyDeviceToDevice));
+        for (int t = 0; t < T; ++t) CUDA_TRY(row_step(row_args(d, kRows + t), kNg, nullptr));
+        CUDA_TRY(cudaMemcpy(yr.data(), d.yref + (size_t) kRows * kNg * kGdpV, yr.size() * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+        CUDA_TRY(cudaMemcpy(st2_h.data(), d.state, st2_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        gdpchunk::GdpRowsArgs ra{};
+        ra.row = row_args(d, kRows);
+        ra.row.state = ra.row.state_out = d.st_chunk;
+        ra.row.y = d.ychunk;
+        ra.T = T;
+        ra.conv_row = kLd;
+        ra.alpha_row = 24;
+        ra.beta_row = 72;
+        ra.z_row = kNg * kGdpV;
+        ra.y_row = kNg * kGdpV;
+        CUDA_TRY(cudaMemcpy(d.st_chunk, d.st_ref, (size_t) kNg * kGdpState * sizeof(float),
+                            cudaMemcpyDeviceToDevice));
+        CUDA_TRY(gdpchunk::gdp_groups_rows_wy(ra, kNg, nullptr));
+        CUDA_TRY(cudaMemcpy(yc.data(), d.ychunk, yc.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_TRY(cudaMemcpy(st_h.data(), d.st_chunk, st_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        float ey = 0.0f, es = 0.0f;
+        for (size_t i = 0; i < yc.size(); ++i) ey = std::max(ey, std::fabs(yc[i] - yr[i]));
+        for (size_t i = 0; i < st_h.size(); ++i) es = std::max(es, std::fabs(st_h[i] - st2_h[i]));
+        std::printf("  rows entry T=%d (%d slices of %d): y max abs %.3e   state max abs %.3e\n", T,
+                    (T + gdpchunk::kChunkMax - 1) / gdpchunk::kChunkMax, gdpchunk::kChunkMax, ey, es);
+        bad += (ey > 1e-4f || es > 1e-4f) ? 1 : 0;
+    }
+
     std::printf("\nphases of the chunk path (us): prep a / prep b / rec / epilogue\n");
     for (int it = 0; it < NT; ++it) {
         double ph[4], ph1[4], ph8[4];
