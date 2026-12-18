@@ -843,36 +843,74 @@ __device__ __forceinline__ int idx_rank(bool f, int* wsum_sh, int& total) {
     return r;
 }
 
-// a row's IDX_TOP highest scores (a radix select on the keys, 8 bits a pass), their positions into sel in position
+// a row's IDX_TOP highest scores (a radix select on the keys: digits of 12, 12 and 8 bits, the first already past the
+// sign and exponent; each histogram's adds aggregated over a warp's equal digits), their positions into sel in position
 // order; ties at the threshold go to the lowest positions
 __global__ void __launch_bounds__(1024) k_nano_idx_top(const float* scores, int smax, const int* pos0, LaneRows lr, int* sel) {
-    __shared__ int hist[256];
+    constexpr int NB = 4096;   // bins of the widest digit
+    __shared__ int hist[NB];
     __shared__ int ws[65];
     __shared__ unsigned s_prefix;
     __shared__ int s_want;
-    const int t = blockIdx.x, tid = threadIdx.x;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int len = row_pos(lr, pos0, t) + 1;
     if (len <= nano::IDX_TOP) return;
     const float* s = scores + (size_t) t * smax;
     unsigned prefix = 0, mask = 0;
     int want = nano::IDX_TOP;   // how many of the keys under the prefix are still to take
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+    for (int d = 0; d < 3; ++d) {
+        const int bits = d < 2 ? 12 : 8, shift = d == 0 ? 20 : d == 1 ? 8 : 0, nb = 1 << bits;
+        for (int i = tid; i < nb; i += blockDim.x) hist[i] = 0;
         __syncthreads();
-        for (int p = tid; p < len; p += blockDim.x) {
-            const unsigned k = idx_key(s[p]);
-            if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255], 1);
+        for (int base = 0; base < len; base += blockDim.x) {   // every lane of a warp in each round
+            const int p = base + tid;
+            const unsigned k = p < len ? idx_key(s[p]) : 0u;
+            const bool in = p < len && (k & mask) == prefix;
+            const unsigned bin = in ? (k >> shift) & (unsigned) (nb - 1) : 0xffffffffu;
+            const unsigned peers = __match_any_sync(0xffffffffu, bin);
+            if (in && lane == __ffs(peers) - 1) atomicAdd(&hist[bin], __popc(peers));
         }
         __syncthreads();
-        if (tid == 0) {
-            int c = 0, bin = 0;
-            for (bin = 255; bin > 0 && c + hist[bin] < want; --bin) c += hist[bin];
-            s_prefix = prefix | (unsigned) bin << shift;
-            s_want = want - c;
+        // the bin where the count from the top reaches want: a thread c bins (highest first), a block scan of their sums
+        const int c = nb >= (int) blockDim.x ? nb / (int) blockDim.x : 1, act = nb / c;
+        int mine = 0;
+        if (tid < act)
+            for (int j = 0; j < c; ++j) mine += hist[nb - 1 - (tid * c + j)];
+        int inc = mine;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int u = __shfl_up_sync(0xffffffffu, inc, o);
+            if (lane >= o) inc += u;
+        }
+        if (lane == 31) ws[warp] = inc;
+        __syncthreads();
+        if (warp == 0) {
+            const int v = ws[lane];
+            int wi = v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, wi, o);
+                if (lane >= o) wi += u;
+            }
+            ws[32 + lane] = wi - v;
+        }
+        __syncthreads();
+        const int before = ws[32 + warp] + inc - mine;   // the counts of the higher threads' bins
+        if (tid < act && before < want && before + mine >= want) {
+            int acc = before;
+            for (int j = 0; j < c; ++j) {
+                const int bin = nb - 1 - (tid * c + j);
+                if (acc + hist[bin] >= want) {
+                    s_prefix = prefix | (unsigned) bin << shift;
+                    s_want = want - acc;
+                    break;
+                }
+                acc += hist[bin];
+            }
         }
         __syncthreads();
         prefix = s_prefix, want = s_want;
-        mask |= 255u << shift;
+        mask |= (unsigned) (nb - 1) << shift;
         __syncthreads();
     }
     // prefix is the threshold key: every key above it is taken, and the first want keys equal to it
