@@ -143,7 +143,7 @@ MoE's routing/normalization.
 - The pack tokenizes like llama.cpp: `llama-tokenize -m shard1 --ids --no-bos` with
   `CUDA_VISIBLE_DEVICES=""` (vocab only, no GPU context) agreed on all 16 probes — prose, code,
   digits from the right, accented and CJK text, emoji, controls, `[INST]`, `<|endoftext|>`, and
-  runs of spaces. Nothing has been run on the GPUs yet.
+  runs of spaces.
 - `src/gguf.hpp` now parses MXFP4 (39, 32 values / 17 bytes). Checked against the shards: 1048
   tensors, 53.363 GB of tensor bytes against 53.383 GB of files; 56 MXFP4 tensors, 28 MoE layers ×
   up/down, 47.92 GB of the total.
@@ -151,6 +151,28 @@ MoE's routing/normalization.
   experts, plus `nextn.eh_proj` (6144→3072) and the four nextn norms. Its name says f16; the experts
   are MXFP4.
 - The mmproj is `clip`/`pixtral`: 30 blocks, 1540 px, 2048 hidden, 6144 FF, 16 heads, `use_silu`.
+
+## Measured on the box (2026-12-17)
+
+llama.cpp `80ca635`, sm_70, no draft, greedy, 32 tokens, one request. `-ngl 999`, `-fit off`.
+
+| quant | cards | ctx | VRAM | decode tok/s |
+| --- | --- | --- | --- | --- |
+| MXFP4 (AtomicChat, 53.4 GB) | 2 × 32 GB | 8,192 | 51.7 GB | 58.6 |
+| MXFP4 | 2 × 32 GB | 262,144 | 56.8 GB | — |
+| Q4_K_M (59.1 GB) | 2 × 32 GB | 262,144 | 61.0 GB | 69.2 |
+| Q6_K (78.3 GB) | 16 + 32 + 32 GB | 4,096 | — | OOM |
+
+- MXFP4 loads and answers; 512k context is refused by llama.cpp's fit check (`-fit off` was not
+  tried there), and 262k leaves ~7 GB free.
+- Q4_K_M at 262k needs one compute-buffer retry and leaves ~3 GB free. It decoded faster than
+  MXFP4 here, but the two runs are one request each, not a benchmark.
+- Q6_K on all three cards with `-ts 0.18,0.41,0.41` asks 36.4 GiB on a 32 GiB card and fails; it is
+  ~73 GiB of weights against 80 GiB with per-card rounding, before compute buffers. Not tried with
+  layers on the CPU.
+- Q8_0 is 98 GB, above the three cards' 80 GiB, and was not tried.
+- The 16 GB card's services (ASR, TTS, ComfyUI, its dashboard llama-server) were stopped for the Q6
+  attempt and started again after.
 
 ## Open questions
 
