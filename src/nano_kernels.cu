@@ -281,6 +281,136 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
     }
 }
 
+// ---------------------------------------------------------------- GDP over a prompt chunk
+// k_gdp's arithmetic in three passes: every row and head's conv, SiLU, L2 norms and gates at once (prep: q [128],
+// k [3][128], v [3][64], exp(g), the three betas); the delta steps, a warp per head and GDP_PF_CG of its value columns
+// walking the rows (a column's state is its own: the k . S sums and updates touch only it); the gate, norm and q8_1 rows
+// at once. The history left: the chunk's last three conv inputs (before it, the history read)
+constexpr int GDP_PF_CG = 8;   // value columns a warp: 8 columns x 4 parts of the 128 key rows
+static_assert(GDP_PF_CG * 4 == 32 && GV % GDP_PF_CG == 0, "a warp's columns and parts");
+
+__global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __restrict__ gin, const float* __restrict__ hist0,
+                                                            const float* __restrict__ convw, const float* __restrict__ dt,
+                                                            const float* __restrict__ ssm_a, const int* __restrict__ ctl, float* __restrict__ prep,
+                                                            int g) {
+    const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int ch = gdp_ch(g), gs = gdp_gin(g);
+    const float* hin = hist0 + (size_t) (((const unsigned*) ctl)[1] & 1u) * 3 * ch;
+    auto xin = [&](int r, int c) { return r < 0 ? hin[(size_t) (3 + r) * ch + c] : gin[(size_t) r * gs + c]; };
+    __shared__ float y[GDP_HCH], red[GDP_THREADS / 32];
+    for (int c = tid; c < GDP_HCH; c += GDP_THREADS) {
+        const int cc = gdp_card_ch(c, h, g);
+        const float* w = convw + (size_t) cc * 4;
+        y[c] = silu__(w[0] * xin(t - 3, cc) + w[1] * xin(t - 2, cc) + w[2] * xin(t - 1, cc) + w[3] * xin(t, cc));
+    }
+    __syncthreads();
+    // q and the three k: x * rsqrt(Σx² / 128 + 1e-6 / 128) / sqrt(128), a vector two warps (as k_gdp)
+    const int v = warp >> 1, half = warp & 1;
+    const float a = y[v * GK_ + half * 64 + lane], b = y[v * GK_ + half * 64 + 32 + lane];
+    const float ss = wsum(a * a + b * b);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    const float sc = rsqrtf((red[2 * v] + red[2 * v + 1]) / (float) GK_ + 1e-6f / (float) GK_) * (1.0f / sqrtf((float) GK_));
+    float* out = prep + ((size_t) t * g + h) * GDP_PREP;
+    out[v * GK_ + half * 64 + lane] = a * sc;
+    out[v * GK_ + half * 64 + 32 + lane] = b * sc;
+    for (int c = GK_ * (1 + GR) + tid; c < GDP_HCH; c += GDP_THREADS) out[c] = y[c];
+    if (tid == 0) {
+        const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
+        const float sp = x > 20.0f ? x : log1pf(expf(x));
+        out[GDP_HCH] = expf(sp * ssm_a[h]);
+    } else if (tid <= GR) {
+        out[GDP_HCH + tid] = sigmoid_(gin[(size_t) t * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
+    }
+}
+
+// grid (g, GV / GDP_PF_CG), a warp: lane = 4 j + part, column cg * GDP_PF_CG + j, key rows [32 part, 32 part + 32)
+__global__ void __launch_bounds__(32) k_gdp_pf_rec(const float* __restrict__ prep, float* __restrict__ S, float* __restrict__ o, int g, int T) {
+    const int h = blockIdx.x, lane = threadIdx.x, j = lane >> 2, part = lane & 3, col = blockIdx.y * GDP_PF_CG + j;
+    float* st = S + (size_t) h * GK_ * GV + (size_t) part * 32 * GV + col;
+    float s[32];
+#pragma unroll
+    for (int r = 0; r < 32; ++r) s[r] = st[(size_t) r * GV];
+    const float oscale = 1.0f / sqrtf((float) GK_);
+    __shared__ float4 buf[2][GDP_PREP / 4];
+    auto load = [&](int t, int k) {
+        const float4* src = reinterpret_cast<const float4*>(prep + ((size_t) t * g + h) * GDP_PREP);
+        for (int i = lane; i < GDP_PREP / 4; i += 32) buf[k][i] = src[i];
+    };
+    load(0, 0);
+    __syncwarp();
+    for (int t = 0; t < T; ++t) {
+        const int cur = t & 1;
+        if (t + 1 < T) load(t + 1, cur ^ 1);
+        const float* p = reinterpret_cast<const float*>(buf[cur]);
+        const float* q = p + part * 32;
+        const float gate = p[GDP_HCH];
+#pragma unroll
+        for (int r = 0; r < 32; ++r) s[r] *= gate;
+#pragma unroll
+        for (int s3 = 0; s3 < GR; ++s3) {
+            const float* k = p + GK_ + s3 * GK_ + part * 32;
+            float kv0 = 0.f, kv1 = 0.f, kv2 = 0.f, kv3 = 0.f;
+#pragma unroll
+            for (int r = 0; r < 32; r += 4) {
+                kv0 += s[r] * k[r];
+                kv1 += s[r + 1] * k[r + 1];
+                kv2 += s[r + 2] * k[r + 2];
+                kv3 += s[r + 3] * k[r + 3];
+            }
+            float kv = (kv0 + kv1) + (kv2 + kv3);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 1);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+            const float delta = (p[GK_ * (1 + GR) + s3 * GV + col] - kv) * p[GDP_HCH + 1 + s3];
+#pragma unroll
+            for (int r = 0; r < 32; ++r) s[r] += k[r] * delta;
+        }
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+        for (int r = 0; r < 32; r += 4) {
+            a0 += s[r] * q[r];
+            a1 += s[r + 1] * q[r + 1];
+            a2 += s[r + 2] * q[r + 2];
+            a3 += s[r + 3] * q[r + 3];
+        }
+        float ov = (a0 + a1) + (a2 + a3);
+        ov += __shfl_xor_sync(0xffffffffu, ov, 1);
+        ov += __shfl_xor_sync(0xffffffffu, ov, 2);
+        if (part == 0) o[(size_t) t * g * GV + h * GV + col] = ov * oscale;
+        __syncwarp();
+    }
+#pragma unroll
+    for (int r = 0; r < 32; ++r) st[(size_t) r * GV] = s[r];
+}
+
+// grid T, g * 64 threads: a head two warps; o * silu(gate), RMS-normed over the head's 64, times the norm, as q8_1
+__global__ void k_gdp_pf_out(const float* __restrict__ o, const float* __restrict__ gin, const float* __restrict__ nw, block_q8_1* __restrict__ yq,
+                             int8_t* __restrict__ tq, float* __restrict__ td, int g, float eps) {
+    __shared__ float red[2 * nano::GH];
+    const int t = blockIdx.x, i = threadIdx.x, h = i / GV, w = (i >> 5) & 1, lane = i & 31;
+    const float y = o[(size_t) t * g * GV + i] * silu__(gin[(size_t) t * gdp_gin(g) + gdp_gate_off(g) + i]);
+    const float ss = wsum(y * y);
+    if (lane == 0) red[2 * h + w] = ss;
+    __syncthreads();
+    const float sc = rsqrtf((red[2 * h] + red[2 * h + 1]) / (float) GV + eps);
+    const size_t b = (size_t) t * (g * GV / 32) + h * 2 + w;
+    q8_put(y * sc * nw[i], yq + b, tq ? tq + b * 32 : nullptr, td ? td + b : nullptr);
+}
+
+// the history the chunk leaves: its last three conv inputs (fewer than three rows: the history read before them)
+__global__ void k_gdp_pf_hist(const float* __restrict__ gin, float* __restrict__ hist, const int* __restrict__ ctl, int g, int T) {
+    const int ch = gdp_ch(g), gs = gdp_gin(g), c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ch) return;
+    const unsigned par = ((const unsigned*) ctl)[1] & 1u;
+    const float* hin = hist + (size_t) par * 3 * ch;
+    float* hout = hist + (size_t) (par ^ 1u) * 3 * ch;
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int r = T - 3 + k;
+        hout[(size_t) k * ch + c] = r < 0 ? hin[(size_t) (3 + r) * ch + c] : gin[(size_t) r * gs + c];
+    }
+}
+
 // ---------------------------------------------------------------- MQA
 __device__ __forceinline__ size_t nano_kv_at(const int* pt, int slot, int p) {
     return (size_t) pt[p / NANO_PP] * NANO_PAGE + (size_t) slot * NANO_SLOT + (size_t) (p % NANO_PP) * NANO_KVW;
@@ -792,6 +922,19 @@ void gdp_core(const float* gin, float* hist, const float* convw, const float* dt
     need(!snap || T <= MAXT, "gdp_core: snapshots for a window of at most " + std::to_string(MAXT) + " rows");
     k_gdp<<<g, GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, nw, S, (block_q8_1*) yq, tq, td, ctl, GdnLanes{}, snap, hsnap, g, T, eps);
     ck("gdp_core");
+}
+
+void gdp_core_pf(const float* gin, float* hist, const float* convw, const float* dt, const float* a, const float* nw, float* S, void* yq,
+                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st) {
+    need(g >= 1 && g <= nano::GH && T >= 1 && T <= NANO_PFR && prep && o, "gdp_core_pf: heads or rows out of range, or no scratch");
+    k_gdp_pf_prep<<<dim3(T, g), GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, ctl, prep, g);
+    ck("gdp_pf_prep");
+    k_gdp_pf_rec<<<dim3(g, GV / GDP_PF_CG), 32, 0, st>>>(prep, S, o, g, T);
+    ck("gdp_pf_rec");
+    k_gdp_pf_out<<<T, g * GV, 0, st>>>(o, gin, nw, (block_q8_1*) yq, tq, td, g, eps);
+    ck("gdp_pf_out");
+    k_gdp_pf_hist<<<(gdp_ch(g) + 255) / 256, 256, 0, st>>>(gin, hist, ctl, g, T);
+    ck("gdp_pf_hist");
 }
 
 void gdp_core_lanes(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,

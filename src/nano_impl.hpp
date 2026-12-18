@@ -39,6 +39,7 @@ struct CardBuf {
     // a prompt chunk (rows past MAXT): its groups' (position, tag) pairs, the experts' grouping, the f16 staging of a
     // GEMM's rows (xh) and of a matrix slice (wh)
     int* pf_ctl = nullptr;
+    float *gdp_prep = nullptr, *gdp_o = nullptr;   // gdp_core_pf's scratch
     NanoGroup grp;
     cublasHandle_t blas = nullptr;
     __half *xh = nullptr, *wh = nullptr;

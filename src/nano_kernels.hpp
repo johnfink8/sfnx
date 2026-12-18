@@ -62,6 +62,11 @@ void nano_streams_init(const float* emb, float* R, int T, cudaStream_t st);
 void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u1s, const float* u2, const NanoRead& r0,
              const NanoRead& r1, int nreads, int T, float eps, cudaStream_t st);
 
+// gdp_core's arithmetic over a prompt chunk (no snapshots), its rows' conv and norms in parallel and each value
+// column's delta steps apart: prep [NANO_PFR][g][GDP_PREP] and o [NANO_PFR][g * 64] scratch
+constexpr int GDP_PREP = 712;   // a row and head's q, three k, three v, exp(g), three betas (708), in float4s
+void gdp_core_pf(const float* gin, float* hist, const float* convw, const float* dt, const float* a, const float* nw, float* S, void* yq,
+                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st);
 // the GDP core of a card's g heads over T rows of gin (gdp_gin(g) wide): conv (history [2][3][ch], ch = gdp_ch(g): the
 // parity ctl[1] & 1 read, the other written), SiLU, L2 norms, three delta steps a row on S [g][128][64], the output gated
 // by silu(gate), normed per head (nw: the card's g * 64), quantized into yq (q8_1 rows of g * 64, its split twin tq/td

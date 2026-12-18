@@ -65,8 +65,8 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
         nano_layers(
             C, false,
             [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
-                gdp_core(b.gin, b.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[(size_t) l], b.xq, b.xtq, b.xtd, b.ctl,
-                         nullptr, nullptr, w.ngh, C, m_.eps, b.st);
+                gdp_core_pf(b.gin, b.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[(size_t) l], b.xq, b.xtq, b.xtd, b.ctl,
+                            b.gdp_prep, b.gdp_o, w.ngh, C, m_.eps, b.st);
             },
             false, false);
         for (CardBuf* b : cb_) {

@@ -300,6 +300,8 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             }
         b->ctl = dalloc<int>(2);
         b->pf_ctl = dalloc<int>(2 * (NANO_PFR / MAXT));
+        b->gdp_prep = dalloc<float>((size_t) NANO_PFR * w.ngh * GDP_PREP);
+        b->gdp_o = dalloc<float>((size_t) NANO_PFR * w.ngh * GV);
         b->grp.off = dalloc<int>(NEXP + 1);
         b->grp.list = dalloc<int>((size_t) NANO_PFR * TOPK);
         b->grp.part = dalloc<float>((size_t) NANO_PFR * TOPK * LAT);
