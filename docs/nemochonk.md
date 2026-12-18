@@ -211,8 +211,9 @@ Checked on both published trunks:
 
 `src/chonk_plan.{hpp,cpp}` splits output rows (attention query heads 8/8, GDN groups 12/12, FF
 2048/2048, vocabulary 131072/131072), input columns (attention output by head, GDN output by group,
-FF down by 32-value blocks) and copies the small tensors, the 1-KV-head attention weights, the
-indexer and the 768-wide latent. That is the sfnx scheme, not llama.cpp's layer pipeline.
+FF down by 32-value blocks), the latent up projection by output rows, and copies the small tensors,
+the 1-KV-head attention weights, the indexer and the latent down projection. That is the sfnx scheme,
+not llama.cpp's layer pipeline.
 
 The Q4 trunk's linears are Q4_K and its expert downs Q6_K; the probe accepts both and MXFP4, but the
 device kernels so far are planned for MXFP4 and Q8_0 only.

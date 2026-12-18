@@ -43,6 +43,8 @@ Spec spec_for(const std::string& name, const Geometry& geo) {
     if (s == "ffn_down.weight") return {Split::COLS, 1, 32, geo.ff_dense[(size_t) l] / 32};
     if (s == "ffn_up_exps.weight" || s == "ffn_up_shexp.weight") return {Split::ROWS, 1, 32, geo.n_ff_exp / 32};
     if (s == "ffn_down_exps.weight" || s == "ffn_down_shexp.weight") return {Split::COLS, 1, 32, geo.n_ff_exp / 32};
+    // the latent up projection's output rows (N): each card computes its half, the layer's N-wide sum carries both
+    if (s == "ffn_latent_up.weight") return {Split::ROWS, 1, 32, geo.n_embd / 32};
     return {};
 }
 

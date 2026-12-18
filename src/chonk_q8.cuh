@@ -1,0 +1,154 @@
+// Q8_0 (ggml type 8) dequantization and f32-activation matvec for sm_70.
+//
+// Block layout, byte-identical to ggml's block_q8_0 (34 bytes, 32 values):
+//   uint16_t d;       // f16 scale, IEEE half bit pattern
+//   int8_t   qs[32];  // one int8 per value
+//
+// ggml's dequantize_row_q8_0 and ggml-cuda's dequantize_block_q8_0 agree on:
+//   value = (float) qs[j] * fp16_to_fp32(d)
+// Rows are n_in / 32 contiguous blocks (row-major, no padding).
+
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+#include <cuda_runtime.h>
+
+namespace fnx {
+
+constexpr int Q8_0_QK = 32;  // values per block
+
+struct q8_0_block {
+    uint16_t d;
+    int8_t qs[Q8_0_QK];
+};
+static_assert(sizeof(q8_0_block) == 2 + Q8_0_QK, "q8_0 block must be 34 bytes");
+
+// IEEE half -> float, exact for all 65536 bit patterns (subnormals, +-0, inf, NaN), with the
+// same NaN handling as ggml's GGML_COMPUTE_FP16_TO_FP32: sign and payload preserved, quiet bit
+// set (matching x86 _cvtsh_ss and the device's cvt.f32.f16).
+__host__ __device__ __forceinline__ float q8_0_f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t man = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (man == 0) {
+            bits = sign;  // +-0
+        } else {
+            // Subnormal: value = man * 2^-24. Normalize mantissa to bit 10, then
+            // value = mantissa * 2^(10 - 24 - shift) = 1.f * 2^(-14 - shift).
+            uint32_t m = man;
+            int shift = 0;
+            while ((m & 0x400u) == 0) {
+                m <<= 1;
+                ++shift;
+            }
+            bits = sign | ((uint32_t) (113 - shift) << 23) | ((m & 0x3FFu) << 13);
+        }
+    } else if (exp == 0x1Fu) {
+        // inf, or NaN quieted exactly like ggml's conversion.
+        bits = sign | 0x7F800000u | (man ? (0x400000u | (man << 13)) : 0u);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (man << 13);
+    }
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+#endif
+}
+
+// The block scale as f32.
+__host__ __device__ __forceinline__ float q8_0_scale(const q8_0_block & b) {
+    return q8_0_f16_to_f32(b.d);
+}
+
+// Dequantize one block into out[0..31].
+__host__ __device__ __forceinline__ void q8_0_dequant_block(const q8_0_block & b, float * out) {
+    const float d = q8_0_scale(b);
+#pragma unroll
+    for (int j = 0; j < Q8_0_QK; ++j) {
+        out[j] = (float) b.qs[j] * d;
+    }
+}
+
+// Dequantize one row of n_in values (n_in a multiple of 32), e.g. an embedding or norm row.
+__host__ __device__ __forceinline__ void q8_0_dequant_row(const q8_0_block * row, float * out,
+                                                          int n_in) {
+    const int nb = n_in / Q8_0_QK;
+    for (int kb = 0; kb < nb; ++kb) {
+        q8_0_dequant_block(row[kb], out + (size_t) kb * Q8_0_QK);
+    }
+}
+
+// One warp per output row; a lane takes every 32nd block of the row and sums its 32 products,
+// then a shuffle tree reduces the warp. Matrix rows are n_in / 32 contiguous blocks.
+constexpr int Q8_0_MATVEC_WARPS = 8;
+
+__global__ __launch_bounds__(32 * Q8_0_MATVEC_WARPS) void q8_0_matvec_kernel(
+        const q8_0_block * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * Q8_0_MATVEC_WARPS + (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8_0_QK;
+    const q8_0_block * row_w = w + (size_t) row * nb;
+
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const q8_0_block b = row_w[kb];
+        const float * xb = x + (size_t) kb * Q8_0_QK;
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < Q8_0_QK; ++j) {
+            s = fmaf((float) b.qs[j], xb[j], s);
+        }
+        acc = fmaf(s, q8_0_scale(b), acc);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// y[n_out] = w[n_out][n_in] * x[n_in], n_in a multiple of 32.
+inline void q8_0_matvec(const q8_0_block * w, const float * x, float * y, int n_out, int n_in,
+                        cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % Q8_0_QK) != 0) {
+        return;
+    }
+    const int threads = 32 * Q8_0_MATVEC_WARPS;
+    const int blocks = (n_out + Q8_0_MATVEC_WARPS - 1) / Q8_0_MATVEC_WARPS;
+    q8_0_matvec_kernel<<<blocks, threads, 0, stream>>>(w, x, y, n_out, n_in);
+}
+
+// Dequantize nblocks contiguous blocks into y[nblocks * 32] (one thread per block).
+__global__ void q8_0_dequant_kernel(const q8_0_block * __restrict__ w, float * __restrict__ y,
+                                    int64_t nblocks) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < nblocks) {
+        q8_0_dequant_block(w[i], y + (i << 5));
+    }
+}
+
+inline void q8_0_dequant(const q8_0_block * w, float * y, int64_t nblocks,
+                         cudaStream_t stream = nullptr) {
+    if (nblocks <= 0) {
+        return;
+    }
+    const int threads = 256;
+    const int64_t blocks = (nblocks + threads - 1) / threads;
+    q8_0_dequant_kernel<<<(unsigned) blocks, threads, 0, stream>>>(w, y, nblocks);
+}
+
+}  // namespace fnx
