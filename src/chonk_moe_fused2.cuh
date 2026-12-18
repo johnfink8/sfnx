@@ -1,5 +1,13 @@
 // The MoE layer's shared expert folded into the fused MoE's kernels.
 //
+// The structure is a port from ninfer-volta (https://github.com/drcain1/ninfer-volta, Apache License 2.0, Copyright
+// the ninfer-volta authors): src/ops/moe/routed_swiglu/cuda/nvfp4/v100/softcap.cu -- group_small's grouped counters
+// that need no cudaMemsetAsync (:255), vector_gate (:112), the grouped decode pair (:349, :570) and the partitioned
+// down epilogue (:164, :236) -- and the same structure in src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/
+// h2048_i512_e256_k8.cu (:256, :406, :487, :686, :844): one launch for the router and the shared expert's gate|up, the
+// down epilogue writing its own sum instead of a partition buffer, and no memset of the counters. The kernels below are
+// chonk's own; see NOTICE for the attribution.
+//
 // chonk_moe_fused.cuh runs the ten routed experts in two launches. What the forward does around it, per card and per
 // MoE layer, is fifteen launches:
 //
@@ -26,31 +34,30 @@
 // card's down columns and the shared up's activation must stay within ELEM_N values, which every two-card-and-up
 // split of this model's 4096-value FF does (see moe2_shapes_ok).
 //
-// Measured (tools/chonk_moe_fused2_test.cu, blk.10's real weights, ten real experts, min of five blocks, V100 -- the
-// shared expert and the latent up are this header's, the routed pair chonk_moe_fused.cuh's, both as they are above):
+// Measured (tools/chonk_moe_fused2_test.cu -reps 60, blk.10's real weights, ten real experts, min of five blocks, V100
+// -- the shared expert and the latent up are this header's, the routed pair chonk_moe_fused.cuh's, both as they are):
 //
 //   per card, per MoE layer      part 1          part 2 (10 -> 2 launches)   layer
-//     two cards (plan's split)   62.6 -> 79.6     50.0 -> 28.7               112.6 -> 108.3 us
-//     four cards                 37.6 -> 52.6     39.9 -> 17.0                77.6 ->  69.5 us
+//     two cards (plan's split)   40.2 -> 50.6     50.2 -> 22.7               90.1 -> 73.1 us  (-17.0)
+//     four cards                 25.6 -> 33.8     39.4 -> 15.2               64.7 -> 49.0 us  (-15.7)
 //
-// The same run on a quiet card reads two cards 39.5 -> 55.6 and 50.0 -> 29.2, 89.6 -> 84.8 a layer, and four cards
-// 24.3 -> 38.5 and 39.2 -> 17.0, 63.5 -> 55.5. The table above was taken while GPU0 was shared, so its absolutes are
-// high; its deltas (+17 part 1, -21 part 2) are the quiet card's own.
-//
-// Part 2's 49-50 us is the reference's ten launches: its norm is 3.5 us and its three q8 matvecs (13.8 MB of weights)
-// run at 280 GB/s, which is not bandwidth but the 34-byte blocks' sixteen 2-byte loads a block -- matvec's shape, not
-// this fold's (a whole 2048-wide q8 row takes that path at the same rate). The tail is 23.8 us for the same rows from
-// two launches. The shared up costs 17.0 us inside launch 2 against 17.3 us as the three launches it replaces, so the
-// fold's gain is the launches: 8 a MoE layer a card (15 -> 7), 3.0-4.3 us a layer on the two-card split and 7-9 us on
-// the four-card one (28 MoE layers: ~0.1 ms a token on two cards).
+// The run was taken while GPU0 was shared (46% in use), so the absolutes are high; the deltas are the card's own, and
+// they are the same shape on a quiet card (part 1 grows by the shared up, part 2 falls by the eight launches it folds).
+// Part 1 grows by the shared up's 18.1 us, which is what its own three launches cost, so the shared up is free of
+// overhead inside the routed launch. Part 2's 39-50 us is the reference's ten launches: its norm is 3.5 us and its
+// three q8 matvecs (13.8 MB of weights on two cards) run at 270-280 GB/s, which is not bandwidth but the 34-byte
+// blocks' sixteen 2-byte loads a block -- matvec's shape, not this fold's (a whole 2048-wide q8 row takes that path at
+// the same rate). The tail is 18.9 us for the same rows from two launches. The fold's gain is the launches: 8 a MoE
+// layer a card (15 -> 7), so 8 x 28 MoE layers = 224 launches a token on two cards, 17-18 us a layer.
 //
 // Placement. The shared up needs `cur` (ready before moe_part1) and writes gu (2048 floats a card) that only the
 // shared down reads, so it can join the down/mix launch: same stream, later launch, no dependency between the two
-// halves. It cannot join the up launch: that launch runs four warps to a block (its rows are 24 blocks wide) and a
-// shared up block quantizes its whole 3072-wide activation first, which is the one cost here that wants eight warps to
-// amortize. The latent up is the opposite: its input is ln, the norm of the cards' summed routed output, so it can
-// only run after the sum and the norm, i.e. after moe_part1's launches -- and the shared down's input gu is produced
-// by that same shared up, so the shared down is in the same post-norm launch with no barrier between them.
+// halves. It cannot join the up launch: that launch runs eight warps to a block, two rows a warp, and a shared up block
+// quantizes its whole 3072-wide activation first, which is the one cost here that wants eight warps to amortize (that
+// launch's rows are 24 blocks wide, so a block per activation costs it nothing). The latent up is the opposite: its
+// input is ln, the norm of the cards' summed routed output, so it can only run after the sum and the norm, i.e. after
+// moe_part1's launches -- and the shared down's input gu is produced by that same shared up, so the shared down is in
+// the same post-norm launch with no barrier between them.
 //
 // Exactness. Every value here is the reference's, not merely close to it:
 //   * the q8_1 blocks are q8_1_quantize_kernel's: one warp to a 32-value block, the same five xor-shuffled fmaxf

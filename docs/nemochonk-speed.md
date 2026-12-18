@@ -135,7 +135,7 @@ attention's absolute bar (measured 2.4e-7 at 2048 positions), `exact ids` the DS
 | Q8 packed matvec, 3072×12288 | 34-byte blocks 104 µs (383 GB/s) | packed 55 µs (765 GB/s; planar activations 52 µs) | bit | `tools/chonk_q8_pack_test.cu` |
 | Q8 packed matvec, 3072×3072 | 29–63 µs, SM-clock sensitive | 16 µs (650–690 GB/s) | bit | `tools/chonk_q8_pack_test.cu` |
 | MXFP4 fused MoE, routed pair (a card's 2048/2048 slice, 10 experts) | 61.7 µs/layer/card (two kernels, 1-byte block loads) | 39.1 µs (2 launches, 16-byte code loads + PRMT); 4.58× the 40-launch loop's 179.2 µs | bit | `tools/chonk_moe_fused_test.cu` |
-| MoE part 2 (norm, latent up, shared expert, add: 10 stream ops) | 50.0 µs/layer/card | 28.7–29.2 µs (2 launches); the whole layer 112.6 → 108.3 because the shared up joins part 1 | bit | `tools/chonk_moe_fused2_test.cu` |
+| MoE part 2 (norm, latent up, shared expert, add: 10 stream ops) | 50.2 µs/layer/card | 22.7 µs (2 launches); the whole layer 90.1 → 73.1 because the shared up joins the routed down/mix launch (15 → 7 launches a layer) | bit | `tools/chonk_moe_fused2_test.cu` |
 | GDP step, 12 groups | 70.2 µs/layer (state in 66 KB of smem) | 22.1 µs in registers, 21.2 µs staged (registers + a 33 KB stair) | bit | `tools/chonk_gdp_fast_test.cu` |
 | Router select, 512 experts, top-10 | 23.4 µs/launch (rank select) | 11.4 µs (masked select); 10.4 µs warm | bit | `tools/chonk_router_test.cu` |
 | Ring consumer, fused | 11.52 µs/exchange, N=3072 (`k_ring_sum` + consumer) | 9.38 µs (1 launch) | bit | `tools/chonk_elem_ring_test.cu` |
