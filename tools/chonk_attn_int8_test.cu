@@ -565,6 +565,8 @@ int main() {
     cache_dev d(MAXPOS);
 
     run_case(d, "random scores", 2048, 0, 1.0f, 1.0f, 1.0f, true);
+    run_case(d, "single position", 1, 0, 1.0f, 1.0f, 1.0f, false);
+    run_case(d, "random scores, tile tail", 5, 0, 1.0f, 1.0f, 1.0f, false);
     run_case(d, "random scores, small context", 8, 0, 1.0f, 1.0f, 1.0f, false);
     run_case(d, "large logits", 2048, 2, 2.0f, 2.0f, 1.0f, false);
     run_case(d, "all-equal scores", 2048, 1, 0.75f, -1.25f, 1.0f, false);
