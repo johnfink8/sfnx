@@ -4,8 +4,11 @@
 // each chunk's rows through it too, a window's rows at a time.
 #include "engine.hpp"
 #include "engine_parts.hpp"
+#include "env.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -33,6 +36,7 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
     arena_churn();
     ensure_pages(pos_ + C);
     const int p0 = pos_;
+    const auto t0 = std::chrono::steady_clock::now();
     embed_rows(p0, C, [&](int p) { return tokens[(size_t) (p - p0)]; }, pf_emb_[0], nullptr);
     const unsigned tag = take_tags(1);
     int* hc = pf_ctl_[0];
@@ -50,6 +54,7 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(b.ctl, hc, 2 * sizeof(int), cudaMemcpyHostToDevice, b.st), "prompt ctl");
         ck(cudaMemcpyAsync(b.pf_ctl, hc, (size_t) 2 * ng * sizeof(int), cudaMemcpyHostToDevice, b.st), "prompt groups");
     }
+    const auto t1 = std::chrono::steady_clock::now();
     nano_layers(
         C, false,
         [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
@@ -62,11 +67,18 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
         ck(cudaSetDevice(b.dev), "set");
         ck(cudaMemcpyAsync(&herr[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "prompt err");
     }
+    const auto t2 = std::chrono::steady_clock::now();
     unsigned err = 0;
     for (int c = 0; c < NCARD; ++c) {
         ck(cudaSetDevice(cb_[c]->dev), "set");
         ck(cudaStreamSynchronize(cb_[c]->st), "prompt sync");
         err |= herr[c];
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    if (env_int("FNX_NANO_STAGES", 0) == 1) {
+        auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::fprintf(stderr, "prompt chunk of %d rows: embeddings %.2f ms, enqueue %.2f ms, then the cards %.2f ms\n", C, ms(t0, t1), ms(t1, t2),
+                     ms(t2, t3));
     }
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("prefill: ") + e);
     pending_ = tokens;
