@@ -195,6 +195,263 @@ inline void shape(int & blocks, int & threads) {
     threads = t;
 }
 
+// ---- the overlap ring: the pull exchange, issued where the partial is produced and consumed where it is needed ----
+//
+// push() is one launch that publishes, waits for the peer and adds: the link read and the card's own compute are
+// strictly sequential, and in situ that read is 484 ms of a 2059 ms prefill pass (23.5%), 2.23 GB at 4.6 GB/s.  The
+// link has nothing to do with the SMs -- a peer copy is a copy-engine transfer (the isolation floor measured in
+// tools/chonk_ring_overlap_test.cu part 0) -- and a sum does not need the peer's rows until the add.  So the exchange
+// is split in three:
+//
+//   publish  compute stream  pack my rows into my slot, and the block that completes the arrival count writes the
+//                            tag into the peer's flag (a release store after __threadfence_system, the pair push()
+//                            uses).  Local traffic only.
+//   fetch    dma stream      one warp spins on MY flag for the tag, then the peer's slot is a cudaMemcpyPeerAsync into
+//                            recv, then a done event.  Same pull direction as push(): the peer's rows are read, never
+//                            written, which is the only ordering this box makes correct (chonk_ring_dma.cuh's note).
+//   consume  compute stream  wait the done event, then upd += recv (__ldcg: the copy engine puts recv's lines in L2
+//                            and V100's L1 is not coherent with that, as push() says).
+//
+// Between publish and consume the compute stream runs whatever the caller has that does not need the peer's rows --
+// that is the overlap: the link read happens while the card computes, so the exposed cost is the read's tail beyond
+// the caller's independent work instead of the whole read.
+//
+// Two things this deliberately does not do, both measured on this box (chonk_ring_dma.cuh's header and its tool):
+// the tag wait is a *device* spin in a stream kernel, never cuStreamWaitValue32 -- a peer copy queued behind a value
+// wait on one stream never completes, and while any stream is parked in one a kernel launch on the other card blocks
+// the host -- and the flags are never written by the copy engine, so there is no remote-write ordering window to
+// close (CU_STREAM_WAIT_VALUE_FLUSH is unsupported on these V100s).
+//
+// Tag k uses slot k & 1 and receive buffer k & 3, as ring_dma's does, and the same chain of events protects them: my
+// publish for k+2 is behind my consume for k+1, my consume for k+1 waits on the peer's fetch for k+1, and the peer's
+// fetch for k+1 is gated by my flag for k+1 -- written after the peer's fetch for k-1 finished reading that slot.  So
+// a caller must issue exchange k+1's publish after exchange k's consume, which is the order the row path runs them.
+
+// my rows into my slot, then the tag into the peer's flag.  The last block to arrive signals, after a fence of its
+// own (push()'s reasoning: a bump orders nothing, so each block fences before its bump and the signaller fences again
+// before the release store).
+template <int BLOCKS, int THREADS>
+__global__ __launch_bounds__(THREADS) void k_ovl_publish(float * __restrict__ dst, const float * __restrict__ src,
+                                                         int rows, int n, int stride, unsigned * __restrict__ sig_out,
+                                                         unsigned * __restrict__ cnt, unsigned tag) {
+    const int n4 = n / 4;
+    const int tot = rows * n4;
+    const int str = (int) gridDim.x * THREADS;
+    for (int i = (int) (blockIdx.x * THREADS + threadIdx.x); i < tot; i += str) {
+        const int r = i / n4;
+        const int c = i - r * n4;
+        reinterpret_cast<float4 *>(dst + (size_t) r * n)[c] =
+            reinterpret_cast<const float4 *>(src + (size_t) r * stride)[c];
+    }
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        const unsigned arrived = atomicAdd(cnt, 1u);
+        if (arrived == gridDim.x - 1) {
+            __threadfence_system();
+            *cnt = 0u;
+            ring_st_release(sig_out, tag);
+        }
+    }
+}
+
+// one warp spins on my own flag.  The poll is a plain volatile load with a backoff (ring_wait_tag's loop, whose
+// reasoning on the peer's read bandwidth applies here too); one acquire after it orders anything this thread does
+// with the peer's payload.  The copy engine's read is ordered by the stream: the kernel completes, then the DMA
+// transfer is dispatched, and the peer's release store was after its own __threadfence_system.
+__global__ void k_ovl_gate(const volatile unsigned * flag, unsigned tag) {
+    if (threadIdx.x == 0) {
+        ring_wait_tag(flag, tag);
+        (void) ring_ld_acquire(flag);
+    }
+}
+
+template <int BLOCKS, int THREADS>
+__global__ __launch_bounds__(THREADS) void k_ovl_add(float * __restrict__ upd, const float * __restrict__ recv, int rows,
+                                                     int n, int stride) {
+    const int n4 = n / 4;
+    const int tot = rows * n4;
+    const int str = (int) gridDim.x * THREADS;
+    for (int i = (int) (blockIdx.x * THREADS + threadIdx.x); i < tot; i += str) {
+        const int r = i / n4;
+        const int c = i - r * n4;
+        float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
+        const float4 b = __ldcg(reinterpret_cast<const float4 *>(recv + (size_t) r * n) + c);
+        float4 a = u4[c];
+        a.x += b.x;
+        a.y += b.y;
+        a.z += b.z;
+        a.w += b.w;
+        u4[c] = a;
+    }
+}
+
+inline void ovl_publish_launch(float * dst, const float * src, int rows, int n, int stride, unsigned * sig_out,
+                               unsigned * cnt, unsigned tag, int blocks, int threads, cudaStream_t st) {
+#define RING_OVL_PT(B, T)                                                                                          \
+    if (blocks == (B) && threads == (T)) {                                                                         \
+        k_ovl_publish<B, T><<<B, T, 0, st>>>(dst, src, rows, n, stride, sig_out, cnt, tag);                         \
+        return;                                                                                                    \
+    }
+    RING_OVL_PT(1, 512)
+    RING_OVL_PT(4, 512)
+    RING_OVL_PT(8, 512)
+    RING_OVL_PT(12, 512)
+    RING_OVL_PT(16, 512)
+    RING_OVL_PT(8, 256)
+    RING_OVL_PT(16, 256)
+#undef RING_OVL_PT
+    k_ovl_publish<8, 512><<<8, 512, 0, st>>>(dst, src, rows, n, stride, sig_out, cnt, tag);
+}
+
+inline void ovl_add_launch(float * upd, const float * recv, int rows, int n, int stride, int blocks, int threads,
+                           cudaStream_t st) {
+#define RING_OVL_AT(B, T)                                                                                          \
+    if (blocks == (B) && threads == (T)) {                                                                         \
+        k_ovl_add<B, T><<<B, T, 0, st>>>(upd, recv, rows, n, stride);                                              \
+        return;                                                                                                    \
+    }
+    RING_OVL_AT(1, 512)
+    RING_OVL_AT(4, 512)
+    RING_OVL_AT(8, 512)
+    RING_OVL_AT(12, 512)
+    RING_OVL_AT(16, 512)
+    RING_OVL_AT(8, 256)
+    RING_OVL_AT(16, 256)
+#undef RING_OVL_AT
+    k_ovl_add<8, 512><<<8, 512, 0, st>>>(upd, recv, rows, n, stride);
+}
+
+// One card's half of the overlap ring: the slots are the row path's own (RowsBuf::ring_send and the peer's through its
+// RowsBuf), the flags are its ring_flag pair, and recv is this ring's own [4][cap][n].
+struct Pipe {
+    int dev = -1;
+    int cap = 0;
+    int n = 0;
+    cudaStream_t dma = nullptr;    // this card's copy-engine stream: the peer read and nothing else
+    cudaEvent_t done[4] = {};      // dma -> compute: recv's slot for the tag has its rows
+    float * slots = nullptr;       // [2][cap][n] mine
+    float * nslots = nullptr;      // [2][cap][n] the peer's
+    float * recv = nullptr;        // [4][cap][n] the peer's rows, copied locally
+    unsigned * flags = nullptr;    // [2] mine, the peer writes them
+    unsigned * nflags = nullptr;   // [2] the peer's, I write them
+    unsigned * cnt = nullptr;      // [2] the arrival counters (this card's)
+    bool ok = false;
+};
+
+inline int pipe_open(Pipe & p, int dev, int cap, int n, float * slots, float * nslots, float * recv, unsigned * flags,
+                     unsigned * nflags, unsigned * cnt) {
+    p.dev = dev;
+    p.cap = cap;
+    p.n = n;
+    p.slots = slots;
+    p.nslots = nslots;
+    p.recv = recv;
+    p.flags = flags;
+    p.nflags = nflags;
+    p.cnt = cnt;
+    if (p.dma == nullptr) {
+        int saved = -1;
+        cudaGetDevice(&saved);
+        cudaSetDevice(dev);
+        const cudaError_t e = cudaStreamCreateWithFlags(&p.dma, cudaStreamNonBlocking);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(saved);
+            return 1;
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (cudaEventCreateWithFlags(&p.done[s], cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                cudaSetDevice(saved);
+                return 1;
+            }
+        }
+        cudaSetDevice(saved);
+    }
+    p.ok = true;
+    return 0;
+}
+
+inline void pipe_close(Pipe & p) {
+    if (p.dma == nullptr) return;
+    int saved = -1;
+    cudaGetDevice(&saved);
+    cudaSetDevice(p.dev);
+    for (int s = 0; s < 4; ++s) cudaEventDestroy(p.done[s]);
+    cudaStreamDestroy(p.dma);
+    cudaSetDevice(saved);
+    p.dma = nullptr;
+    p.ok = false;
+}
+
+// on the compute stream: my rows into my slot, the tag into the peer's flag
+inline void pipe_publish(Pipe & p, float * upd, int rows, int width, int stride, unsigned tag, cudaStream_t compute,
+                         int blocks, int threads) {
+    if (rows <= 0 || width <= 0) return;
+    const unsigned slot = tag & 1u;
+    ovl_publish_launch(p.slots + (size_t) slot * (size_t) rows * width, upd, rows, width, stride, p.nflags + slot,
+                       p.cnt + slot, tag, blocks, threads, compute);
+}
+
+// on the dma stream: wait for the peer's tag, copy its slot into recv, record the done event
+inline int pipe_fetch(Pipe & p, int rows, int width, unsigned tag) {
+    if (!p.ok) return 1;
+    if (rows <= 0 || width <= 0) return 0;
+    if (rows > p.cap || width > p.n) return 1;
+    const unsigned slot = tag & 1u, rs = tag & 3u;
+    k_ovl_gate<<<1, 32, 0, p.dma>>>(p.flags + slot, tag);
+    if (cudaMemcpyPeerAsync(p.recv + (size_t) rs * (size_t) rows * width, p.dev,
+                            p.nslots + (size_t) slot * (size_t) rows * width, 1 - p.dev,
+                            (size_t) rows * (size_t) width * sizeof(float), p.dma) != cudaSuccess) {
+        cudaGetLastError();
+        return 2;
+    }
+    if (cudaEventRecord(p.done[rs], p.dma) != cudaSuccess) {
+        cudaGetLastError();
+        return 3;
+    }
+    return 0;
+}
+
+// on the compute stream: wait for the fetch's done event (the peer's rows are in recv)
+inline int pipe_wait(Pipe & p, unsigned tag, cudaStream_t compute) {
+    if (!p.ok) return 1;
+    const unsigned rs = tag & 3u;
+    if (cudaStreamWaitEvent(compute, p.done[rs], 0) != cudaSuccess) {
+        cudaGetLastError();
+        return 4;
+    }
+    return 0;
+}
+
+// on the compute stream: add the fetched rows into upd (pipe_wait must have run for this tag)
+inline int pipe_add(Pipe & p, float * upd, int rows, int width, int stride, unsigned tag, cudaStream_t compute,
+                    int blocks, int threads) {
+    if (rows <= 0 || width <= 0) return 0;
+    const unsigned rs = tag & 3u;
+    ovl_add_launch(upd, p.recv + (size_t) rs * (size_t) rows * width, rows, width, stride, blocks, threads, compute);
+    return 0;
+}
+
+// the two in order
+inline int pipe_consume(Pipe & p, float * upd, int rows, int width, int stride, unsigned tag, cudaStream_t compute,
+                        int blocks, int threads) {
+    if (!p.ok) return 1;
+    if (rows <= 0 || width <= 0) return 0;
+    const int e = pipe_wait(p, tag, compute);
+    if (e != 0) return e;
+    return pipe_add(p, upd, rows, width, stride, tag, compute, blocks, threads);
+}
+
+// publish, fetch, consume in order: what a caller with no independent work between them runs
+inline int pipe_exchange(Pipe & p, float * upd, int rows, int width, int stride, unsigned tag, cudaStream_t compute,
+                         int blocks, int threads) {
+    pipe_publish(p, upd, rows, width, stride, tag, compute, blocks, threads);
+    const int e = pipe_fetch(p, rows, width, tag);
+    if (e != 0) return e;
+    return pipe_consume(p, upd, rows, width, stride, tag, compute, blocks, threads);
+}
+
 // ---- the host side of the timing ------------------------------------------------------------------------------
 //
 // One buffer a card, one record an exchange.  With CHONK_RING_CHUNK_PROF unset nothing is allocated and every push()

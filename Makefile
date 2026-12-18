@@ -150,7 +150,11 @@ bin/chonk_router_chunk_test: tools/chonk_router_chunk_test.cu src/chonk_router.c
 # of rows against the per-row kernels, memcmp on the cache and on every ids/count/mask slot, then timings
 bin/chonk_attn_pre_test: tools/chonk_attn_pre_test.cu src/chonk_attn_pre.cuh
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
-	    --expt-relaxed-constexpr -o $@ $<
+		--expt-relaxed-constexpr -o $@ $<
+# the cross-card sum on the copy engines against the SM pull, with the overlap the CE makes possible (chonk_ring_chunk.cuh
+# Pipe): the link floor at the ring's message sizes, bit-identity vs push(), the in-situ shapes, the overlap
+bin/chonk_ring_overlap_test: tools/chonk_ring_overlap_test.cu src/chonk_ring_chunk.cuh
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
