@@ -165,6 +165,13 @@ bin/chonk_dsa_test: tools/chonk_dsa_test.cu src/chonk_dsa.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_attn_long_test: tools/chonk_attn_long_test.cu src/chonk_attn_long.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the wide-chunk routed experts on the tensor cores (src/chonk_moe_tiled.cuh): gu/y/accum against the scalar union at
+# T = 1024..4096, both weight layouts, the CHONK_MOE_TILED dispatch, and us a layer for the scalar union and each
+# tiled stage
+bin/chonk_moe_tiled_test: tools/chonk_moe_tiled_test.cu src/chonk_moe_tiled.cuh src/chonk_moe_chunk.cuh \
+		src/chonk_moe_fused.cuh src/chonk_rows_moe.cuh src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 \
+	    -o $@ tools/chonk_moe_tiled_test.cu src/gguf.cpp
 # one chunk-wide attention grid against T single-row calls: bit identity T = 1..64, then the two timings
 bin/chonk_attn_chunk_test: tools/chonk_attn_chunk_test.cu src/chonk_attn_chunk.cuh src/chonk_attn_gather_fused.cuh src/chonk_attn_mma.cuh src/chonk_attn.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -o $@ $<

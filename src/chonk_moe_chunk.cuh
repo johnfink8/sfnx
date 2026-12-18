@@ -180,6 +180,7 @@
 #include "chonk_elem.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_mxfp4.cuh"
+#include "chonk_moe_tiled.cuh"
 #include "chonk_mxfp4_pack.cuh"
 #include "chonk_rows_moe.cuh"
 
@@ -187,9 +188,16 @@ namespace fnx {
 namespace moe_chunk {
 
 using rows_moe::kHistHead;
-using rows_moe::hist_ints;
 using rows_moe::hist_smem;
 using rows_moe::moe_rows_hist;
+
+// The caller's hist buffer holds the scalar union's 5 * n_pairs + 8 ints, or the tiled path's job tables and h16
+// scratch (chonk_moe_tiled.cuh) when the second is larger. Both paths run one at a time, so the space is shared.
+constexpr size_t hist_ints(int n_pairs) {
+    const size_t base = rows_moe::hist_ints(n_pairs);
+    const size_t tiled = moe_tiled::tiled_hist_ints(n_pairs);
+    return base > tiled ? base : tiled;
+}
 
 constexpr size_t union_gu_floats(int n_ff, int n_pairs) { return (size_t) n_ff * (size_t) n_pairs; }
 
@@ -870,6 +878,19 @@ inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int
 // The default shape. MT is the activation tile (the weight re-read factor is ceil(job_n / MT)); RPW rows a warp gives
 // the block 5 * RPW independent 17-byte block loads in flight and amortizes the register activation tile over them;
 // rt is the row-tile stride, i.e. CTAs per expert.
+constexpr int MOE_TILED_MIN_TOK = 1024;
+
+// Default on since the quality check: at chunk 1024 the tiled path generates the same 64 tokens as the scalar chain
+// and as llama.cpp (64/64) at 1113 tok/s against 833, and at 4096 it is 1164 vs 814 with a coherent stream equal to
+// llama.cpp's after one leading-whitespace top-1 flip ("\n\n\n" vs "[THINK]"). It is not bit-identical to the scalar
+// chain (--check 0/1024 rows, max|dlogit| 5.13) because that chain's f16 __hfma2 rounding differs from the tile's
+// f16 accumulation by 1e-8 of the row's L1 -- and the tile is the closer of the two to a host fp64 reference
+// (8.9e-8 against 1.79e-4). CHONK_MOE_TILED=0 keeps the scalar union for a strict bit-identity A/B.
+inline bool moe_tiled_enabled() {
+    const char * v = std::getenv("CHONK_MOE_TILED");
+    return v == nullptr || *v == '\0' || *v != '0';
+}
+
 constexpr int MOE_CHUNK_MT = 4;
 constexpr int MOE_CHUNK_RPW = 2;
 constexpr int MOE_CHUNK_WARPS = 8;
@@ -970,6 +991,14 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
     if (up_w == nullptr || down_w == nullptr || ids == nullptr || wts == nullptr || x == nullptr || gu == nullptr ||
         y == nullptr || hist == nullptr || tickets == nullptr || accum == nullptr) {
         return false;
+    }
+    // The tensor-core tiled path (chonk_moe_tiled.cuh), opt-in behind CHONK_MOE_TILED and only at a wide chunk (the
+    // wide widths are where an expert has tens of pairs and the tile GEMM's 64-pair jobs pay).
+    if (n_tok >= MOE_TILED_MIN_TOK && moe_tiled_enabled()) {
+        if (moe_tiled::moe_tiled_union(n_exp, up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, topk,
+                                       n_tok, x, gu, y, hist, accum, accum_stride, lay, stream)) {
+            return true;
+        }
     }
     if (cfg.rt <= 0) return false;
     // The down tile is mt * 4160 B at n_ff = 2048 (mt8 33 KB, mt16 65 KB): 48 KB is the ceiling the shape search
