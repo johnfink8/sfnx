@@ -72,6 +72,13 @@ struct CardState {
     float *logits = nullptr;   // this card's vocabulary rows
     float *best_v = nullptr;   // the greedy sampler's answer: this card's best logit and its row
     int *best_i = nullptr;
+    // the sampler's candidate lists (src/chonk_topk.cuh): this card's chunks, and on card 0 the merged list it hands
+    // back, plus every card's lists side by side as the merge's input
+    float *tkv = nullptr;
+    int *tki = nullptr;
+    unsigned *tkerr = nullptr; // [1] bit 16: a non-finite logit in this card's slice
+    float *mgv = nullptr;
+    int *mgi = nullptr;
     float *small = nullptr;    // the gathered conv weights, ssm_norm rows and hc mixes (see Forward's ctor)
     void *q8p = nullptr;       // the packed 32+4 Q8 arena: every T_Q8_PACK Lin's w points into it
     float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
@@ -88,7 +95,6 @@ struct CardState {
     float *idx_w = nullptr;    // the gathered f32 indexer weights of every attention layer
     float *dsa_work = nullptr, *dsa_mask = nullptr;
     int *dsa_ids = nullptr, *dsa_n = nullptr;
-    __half *gk = nullptr, *gv = nullptr;   // [2048][256] the gathered K/V
     // the plan's split of this card: GDN groups and query heads, and the conv row's compact layout
     int ngroup = 0, group0 = 0, nhead = 0, head0 = 0;
     int64_t ld = 0, kbase = 0, vbase = 0;
@@ -144,6 +150,12 @@ public:
     void logits(std::vector<float>& out) const;
     // greedy: the vocabulary's argmax, merged across cards; 8 bytes of D2H instead of the whole vocabulary
     int argmax() const;
+    // The sampler, with the candidates chosen on the devices (src/chonk_topk.cuh): each card's top 64 of its slice by
+    // its radix select, those lists merged into the global top 64 on card 0, and 512 B of D2H. Then the engine's draw
+    // (src/session.cpp's make_dist/draw) over them: the nucleus over untempered probabilities, min_p, top_k (0: no
+    // cut), temperature, and u in [0, 1) from the caller's seeded stream. temp <= 0 is greedy: the argmax, the lowest
+    // id among equals.
+    int sample(float temp, float top_p, int top_k, float min_p, double u);
     // clear every cache and recurrent state: a new sequence can start at position 0
     void reset();
 
@@ -201,6 +213,11 @@ private:
     std::vector<float> host_emb_;
     float *h_bv_ = nullptr;                    // [ncard] the greedy sampler's per-card best logit (pinned)
     int *h_bi_ = nullptr;                      // [ncard] its row
+    float *h_top_v_ = nullptr;                 // [CHONK_TOPK_N] the sampler's merged candidates (pinned)
+    int *h_top_i_ = nullptr;
+    unsigned *h_top_err_ = nullptr;            // [ncard] their topk kernels' error bits
+    float *h_stg_v_ = nullptr;                 // [CHONK_TOPK_MAX_CHUNKS][CHONK_TOPK_N] a card's lists, without peers
+    int *h_stg_i_ = nullptr;
     float *hpart_ = nullptr;                   // [ncard][3072]
     float *hsum_ = nullptr;                    // [3072]
     int64_t hbytes_ = 0;

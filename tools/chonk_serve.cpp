@@ -55,37 +55,9 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
-int sample(const std::vector<float>& lg, float temp, float top_p, int top_k, std::mt19937& rng) {
-    if (temp <= 0.0f) {
-        return (int) (std::max_element(lg.begin(), lg.end()) - lg.begin());
-    }
-    top_k = std::min<int>(top_k <= 0 ? 50 : top_k, 200);
-    std::vector<int> idx((size_t) lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int) i;
-    std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(),
-                      [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
-    idx.resize((size_t) top_k);
-    float mx = lg[(size_t) idx[0]];
-    std::vector<float> pr(idx.size());
-    double sum = 0;
-    for (size_t i = 0; i < idx.size(); ++i) {
-        pr[i] = std::exp((lg[(size_t) idx[i]] - mx) / temp);
-        sum += pr[i];
-    }
-    for (float& p : pr) p = (float) (p / sum);
-    // nucleus: keep the shortest prefix whose mass reaches top_p
-    float acc = 0;
-    size_t n = pr.size();
-    for (size_t i = 0; i < pr.size(); ++i) {
-        acc += pr[i];
-        if (acc >= top_p) {
-            n = i + 1;
-            break;
-        }
-    }
-    std::discrete_distribution<size_t> d(pr.begin(), pr.begin() + (long) n);
-    return idx[d(rng)];
-}
+// The draw from the request's seeded stream that the device sampler (Forward::sample) takes: src/session.cpp's inverse
+// CDF over the candidates, so the same stream names the same tokens as the engine's sampler does.
+double draw_u(std::mt19937& rng) { return std::uniform_real_distribution<double>(0.0, 1.0)(rng); }
 
 std::string command_of(const std::string& line) { return line.substr(0, line.find(' ')); }
 
@@ -368,14 +340,13 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
     int pos = (int) r.ids.size();
     int produced = 0;
     std::string finish = "length";
-    std::vector<float> lg;
     for (int s = 0; s < r.max_new; ++s) {
         halt = halt_of(in, -1);
         if (halt != Halt::none) {
             finish = "cancel";
             break;
         }
-        const int id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
+        const int id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
         std::printf("T %d\n", id);
         std::fflush(stdout);
         ++produced;
@@ -414,8 +385,7 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
         return;
     }
     const auto t1 = std::chrono::steady_clock::now();
-    std::vector<float> lg;
-    int id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
+    int id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
     std::printf("T %d\n", id);
     const double first_ms = ms_since(t1);
     const bool more = id != EOS && r.max_new > 1;
@@ -436,7 +406,7 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
             finish = "cancel";
             break;
         }
-        id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
+        id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
         std::printf("BT %d %d\n", r.slot, id);
         std::fflush(stdout);
         ++produced;

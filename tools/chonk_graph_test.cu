@@ -3,12 +3,11 @@
 //
 // Two parts, because they fail differently and the first one needs no weights:
 //
-//   (1) kernel level, no model.  The three places capture changes the call rather than the math, checked bit for bit:
-//       chonk_attn_append_dev against chonk_attn_append (the same column written through a device position),
+//   (1) kernel level, no model.  The two places capture changes the call rather than the math, checked bit for bit:
+//       chonk_attn_append_dev against chonk_attn_append (the same column written through a device position) and
 //       chonk_attn_mma_dev with nsplit = ATTN_MMA_MAXSPLIT against chonk_attn_mma with its dynamic split count (the
 //       grid is a launch-time constant, so the graph form always pays 16 splits; empty ones must drop out of the fold
-//       exactly), and chonk_embed_row against the host's q8_0_dequant_row (the embedding row index comes from device
-//       memory in the graph, so its dequant moved off the host).
+//       exactly).
 //
 //   (2) whole model.  Loads the GGUF's two-card width split, runs STEPS tokens through Forward::token() eagerly, then
 //       resets every cache and recurrent state and runs the same STEPS tokens with the token body captured (one graph
@@ -16,10 +15,10 @@
 //       reports, per mode, the host submit time and the token's device span (both measured inside token()).
 //
 // Build (the files this owns are src/chonk_graph.cuh and this one; the forward is linked, not modified):
-//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_MODEL_DEFS... -Xcompiler -pthread \
-//       -Xlinker --allow-multiple-definition -o bin/chonk_graph_test tools/chonk_graph_test.cu \
-//       src/chonk_forward.cu src/chonk_rows.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
-//   (the Makefile target bin/chonk_graph_test does exactly this)
+//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 \
+//       -Xcompiler -pthread -Xlinker --allow-multiple-definition -o bin/chonk_graph_test \
+//       tools/chonk_graph_test.cu src/chonk_forward.cu src/chonk_rows.cu src/chonk_load.cu src/chonk_model.cpp \
+//       src/chonk_plan.cpp src/gguf.cpp
 //
 // Run (GPU1,2 are the free cards; 2 x ~25 GB of weights, so both are needed):
 //   CUDA_VISIBLE_DEVICES=1,2 bin/chonk_graph_test MODEL.gguf --steps 32 --kernels
@@ -93,17 +92,6 @@ __global__ void k_fill(float* p, int n, unsigned seed) {
 
 bool same_bits(const void* a, const void* b, size_t bytes) { return std::memcmp(a, b, bytes) == 0; }
 
-// The dequant check runs on random block bytes, so some f16 scales are NaN and two NaNs need not share a payload;
-// "the same value" is therefore bit equality or both NaN (which is what the host reader would also produce).
-bool same_floats(const float* a, const float* b, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (std::memcmp(&a[i], &b[i], sizeof(float)) == 0) continue;
-        if (std::isnan(a[i]) && std::isnan(b[i])) continue;
-        return false;
-    }
-    return true;
-}
-
 // The three kernels whose call a capture changes.  Returns the number of failures.
 int kernel_checks() {
     std::printf("(1) kernel level: the graph form of each call against the eager form, bit for bit\n");
@@ -165,37 +153,6 @@ int kernel_checks() {
     }
     std::printf("  append_dev / mma_dev (nsplit %d) vs eager at %d positions: %s\n", ATTN_MMA_MAXSPLIT, NPV,
                 fails == 0 ? "bit-identical" : "FAILED");
-
-    // the embedding row: the graph reads its index from device memory, so the dequant runs on the device now
-    {
-        const int n = ELEM_N, rows = 4, nb = n / Q8_0_QK;
-        const int64_t row_bytes = (int64_t) nb * (int64_t) sizeof(q8_0_block);
-        std::vector<uint8_t> h((size_t) rows * row_bytes);
-        for (size_t i = 0; i < h.size(); ++i) h[i] = (uint8_t) ((i * 97 + (i >> 5) * 13) & 0xff);
-        std::vector<int> hctl(4, 0);
-        uint8_t* demb = nullptr;
-        ck(cudaMalloc((void**) &demb, h.size()), "emb");
-        ck(cudaMemcpy(demb, h.data(), h.size(), cudaMemcpyHostToDevice), "emb");
-        float* dx = dev_new<float>((size_t) 3 * n);
-        int* dctl = dev_new<int>(4);
-        std::vector<float> got((size_t) 3 * n), want((size_t) n);
-        int emb_fails = 0;
-        for (int id = 0; id < rows; ++id) {
-            hctl[2] = id;
-            ck(cudaMemcpy(dctl, hctl.data(), 4 * sizeof(int), cudaMemcpyHostToDevice), "ctl");
-            chonk_embed_row(demb, dctl, dx, n, row_bytes, st);
-            ck(cudaMemcpy(got.data(), dx, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "x");
-            q8_0_dequant_row((const q8_0_block*) (h.data() + (size_t) id * row_bytes), want.data(), n);
-            for (int s = 0; s < 3; ++s)
-                if (!same_floats(want.data(), got.data() + (size_t) s * n, (size_t) n)) ++emb_fails;
-        }
-        std::printf("  chonk_embed_row vs q8_0_dequant_row, %d rows x 3 streams: %s\n", rows,
-                    emb_fails == 0 ? "bit-identical" : "FAILED");
-        fails += emb_fails;
-        cudaFree(demb);
-        cudaFree(dx);
-        cudaFree(dctl);
-    }
 
     for (int i = 0; i < 2; ++i) {
         cudaFree(kc[i]);
@@ -274,66 +231,58 @@ int model_checks(const char* model, const std::vector<int>& devs, int steps, int
                 fwd.graph_on() ? "on" : "off (refused or CHONK_GRAPH=0)");
     std::fflush(stdout);
 
-    const std::vector<Step> eager = run(fwd, ids, false);
-    std::printf("  eager: %d tokens\n", (int) eager.size());
+    // A/B/A/B: e, g, g, e.  The replay is the mode under test, the eager pass either side of it is the control, so a
+    // drift of the box's clocks or of another job's load shows up as one pass disagreeing with its twin.  Every pass
+    // starts from reset() (a new sequence at position 0) and feeds the same ids at the same positions; the graph is
+    // captured during the first replay pass and reused by the second.
+    const bool mode[4] = {false, true, true, false};
+    const char* label[4] = {"eager", "replay", "replay", "eager"};
+    std::vector<std::vector<Step>> passes;
+    for (int p = 0; p < 4; ++p) {
+        if (p != 0) fwd.reset();
+        passes.push_back(run(fwd, ids, mode[p]));
+        std::printf("  pass %d (%s): %zu tokens, graph %s\n", p, label[p], passes.back().size(),
+                    fwd.graph_ready() ? "captured" : "not captured");
+        std::fflush(stdout);
+    }
 
-    fwd.reset();
-    const std::vector<Step> replay = run(fwd, ids, true);
-    std::printf("  replay: %d tokens, graph %s\n", (int) replay.size(), fwd.graph_ready() ? "captured" : "NOT captured");
-
-    // bit for bit, over the whole vocabulary, every step
-    size_t words = 0;
+    // bit for bit, over the whole vocabulary, every step, every pass against the first eager pass
     int bad_steps = 0;
-    for (size_t i = 0; i < eager.size() && i < replay.size(); ++i) {
-        if (eager[i].logits.size() != replay[i].logits.size() ||
-                !same_bits(eager[i].logits.data(), replay[i].logits.data(),
-                           eager[i].logits.size() * sizeof(float))) {
+    size_t compared = 0;
+    for (int p = 1; p < 4; ++p) {
+        for (size_t i = 0; i < passes[0].size() && i < passes[(size_t) p].size(); ++i) {
+            ++compared;
+            if (same_bits(passes[0][i].logits.data(), passes[(size_t) p][i].logits.data(),
+                          passes[0][i].logits.size() * sizeof(float))) {
+                continue;
+            }
             ++bad_steps;
             float dmax = 0.0f;
             size_t at = 0;
-            for (size_t j = 0; j < std::min(eager[i].logits.size(), replay[i].logits.size()); ++j) {
-                const float d = std::fabs(eager[i].logits[j] - replay[i].logits[j]);
+            for (size_t j = 0; j < passes[0][i].logits.size(); ++j) {
+                const float d = std::fabs(passes[0][i].logits[j] - passes[(size_t) p][i].logits[j]);
                 if (d > dmax) { dmax = d; at = j; }
             }
-            std::printf("  step %zu: logits DIFFER (max|d| %.3g at %zu; best %d vs %d)\n", i, dmax, at, eager[i].best,
-                        replay[i].best);
-        } else {
-            ++words;
+            std::printf("  pass %d step %zu: logits DIFFER (max|d| %.3g at %zu)\n", p, i, dmax, at);
         }
     }
-    int same_best = 0;
-    for (size_t i = 0; i < eager.size() && i < replay.size(); ++i) same_best += eager[i].best == replay[i].best;
-    const bool ok = bad_steps == 0 && replay.size() == eager.size() && fwd.graph_ready();
-    std::printf("  logits: %zu step(s) byte-identical, %d differing; greedy id equal at %d/%zu steps\n", words,
-                bad_steps, same_best, eager.size());
+    std::printf("  logits: %zu of %zu step comparisons byte-identical (%d differing, over %zu values each)\n",
+                compared - (size_t) bad_steps, compared, bad_steps, passes[0][0].logits.size());
 
-    // cost: the first step of the replay includes the capture, so it is reported but left out of the stats
-    std::vector<double> es, ed, ew, rs, rd, rw;
-    for (size_t i = 1; i < eager.size(); ++i) {
-        es.push_back(eager[i].submit_ms);
-        ed.push_back(eager[i].device_ms);
-        ew.push_back(eager[i].wall_ms);
+    // cost: a pass's first step includes the capture, so each pass's stats start at step 1
+    for (int p = 0; p < 4; ++p) {
+        std::vector<double> sub, dev, wall;
+        for (size_t i = 1; i < passes[(size_t) p].size(); ++i) {
+            sub.push_back(passes[(size_t) p][i].submit_ms);
+            dev.push_back(passes[(size_t) p][i].device_ms);
+            wall.push_back(passes[(size_t) p][i].wall_ms);
+        }
+        std::printf("  pass %d (%s), %zu tokens after the first:\n", p, label[p], sub.size());
+        stats("host submit", sub);
+        stats("device span", dev);
+        stats("token wall", wall);
     }
-    for (size_t i = 1; i < replay.size(); ++i) {
-        rs.push_back(replay[i].submit_ms);
-        rd.push_back(replay[i].device_ms);
-        rw.push_back(replay[i].wall_ms);
-    }
-    std::printf("  eager  (host submit / device span / wall, %zu tokens after the first):\n", es.size());
-    stats("submit", es);
-    stats("device", ed);
-    stats("wall", ew);
-    std::printf("  replay (host submit / device span / wall, %zu tokens after the first):\n", rs.size());
-    stats("submit", rs);
-    stats("device", rd);
-    stats("wall", rw);
-    if (!ew.empty() && !rw.empty()) {
-        std::vector<double> a = ew, b = rw;
-        std::sort(a.begin(), a.end());
-        std::sort(b.begin(), b.end());
-        std::printf("  token wall min %.2f -> %.2f ms (%+.2f ms), median %.2f -> %.2f ms\n", a.front(), b.front(),
-                    b.front() - a.front(), a[a.size() / 2], b[b.size() / 2]);
-    }
+    const bool ok = bad_steps == 0 && fwd.graph_ready();
     std::printf("%s\n", ok ? "PASS: the captured token replays bit-identically to the eager one" : "FAIL");
     return ok ? 0 : 1;
 }

@@ -33,6 +33,17 @@ struct CardLoad {
     size_t free_after = 0;  // cudaMemGetInfo, after the copies (arena still live)
     void* base = nullptr;
     std::vector<TensorRef> refs;   // one per slice of this card, in plan order
+
+    // the card thread's own seconds, split so the host fill and the link's stalls are told apart. fill + malloc +
+    // submit + wait is wall_s: the thread is in exactly one of them.
+    double wall_s = 0;      // the whole load, from the thread's start to its stream drained
+    double malloc_s = 0;    // cudaMalloc and the cudaMemGetInfo around it
+    double fill_s = 0;      // memcpy into the staging blocks, gather workers included (= gather_s + put_s + team overhead)
+    double gather_s = 0;    // the COLS gather (its memcpys, the fill threads' wait included)
+    double put_s = 0;       // put()'s contiguous copies: ROWS/COPY slices
+    double submit_s = 0;    // cudaMemcpyAsync + event record
+    double wait_s = 0;      // blocked on a slot's event or the stream
+    int dmas = 0;           // staging blocks handed to the copy engine
 };
 
 struct Loaded {

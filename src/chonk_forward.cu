@@ -21,12 +21,14 @@
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
 #include "chonk_gdp_mixer.cuh"
+#include "chonk_attn_gather_fused.cuh"
 #include "chonk_attn_mma.cuh"
 #include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_q8_pack.cuh"
 #include "chonk_router.cuh"
+#include "chonk_topk.cuh"
 
 namespace fnx::chonk {
 namespace {
@@ -448,6 +450,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc(&b.gdp_desc, (size_t) geo_.n_layer * 10 * sizeof(gdpmix::GdpMixDesc)), "gdp_desc");
         ck(cudaMalloc((void**) &b.att_ws, chonk_attn_mma_workspace(1, CHONK_DSA_TOPK / ATTN_MMA_CH)), "att_ws");
         ck((cudaError_t) chonk_attn_mma_init(), "attn mma smem");   // per device: the header's static init covers only one
+        ck((cudaError_t) chonk_attn_gather_mma_init(), "attn gather smem");
         ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
         ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
         ck(cudaMalloc((void**) &b.moe_tickets, moe_down_blocks(LAT) * sizeof(int)), "moe_tickets");
@@ -481,8 +484,6 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.dsa_mask = dev_alloc(b.dev, max_pos_);
         ck(cudaMalloc((void**) &b.dsa_ids, CHONK_DSA_TOPK * sizeof(int)), "cudaMalloc dsa_ids");
         ck(cudaMalloc((void**) &b.dsa_n, sizeof(int)), "cudaMalloc dsa_n");
-        ck(cudaMalloc((void**) &b.gk, chonk_attn_cache_elems(CHONK_ATTN_MAXPOS) * sizeof(__half)), "cudaMalloc gk");
-        ck(cudaMalloc((void**) &b.gv, chonk_attn_cache_elems(CHONK_ATTN_MAXPOS) * sizeof(__half)), "cudaMalloc gv");
 
         // each GDN layer has its own conv window and recurrent state, kept across tokens
         b.win = dev_alloc(b.dev, (int64_t) geo_.n_layer * 4 * b.ld);
@@ -501,6 +502,14 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
             b.logits = dev_alloc(b.dev, hi - lo);
             b.best_v = dev_alloc(b.dev, 1);
             b.best_i = (int*) dev_alloc(b.dev, 1);
+            // the sampler's lists (src/chonk_topk.cuh): this card's chunks, and on card 0 every card's for the merge
+            b.tkv = dev_alloc(b.dev, (int64_t) CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N);
+            b.tki = (int*) dev_alloc(b.dev, (int64_t) CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N);
+            ck(cudaMalloc((void**) &b.tkerr, sizeof(unsigned)), "cudaMalloc tkerr");
+            if (c == 0) {
+                b.mgv = dev_alloc(b.dev, (int64_t) nc * CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N);
+                b.mgi = (int*) dev_alloc(b.dev, (int64_t) nc * CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N);
+            }
         }
 
         // every layer's tensors, and the gathered small weights
@@ -778,6 +787,14 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     ck(cudaHostAlloc((void**) &hsum_, (size_t) 3072 * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &h_bv_, (size_t) nc * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &h_bi_, (size_t) nc * sizeof(int), cudaHostAllocDefault), "cudaHostAlloc");
+    // the sampler's 512 B, the cards' topk error bits, and (without peer access) one card's lists on their way over
+    ck(cudaHostAlloc((void**) &h_top_v_, CHONK_TOPK_N * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_top_i_, CHONK_TOPK_N * sizeof(int), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_top_err_, (size_t) nc * sizeof(unsigned), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_stg_v_, (size_t) CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N * sizeof(float),
+                     cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_stg_i_, (size_t) CHONK_TOPK_MAX_CHUNKS * CHONK_TOPK_N * sizeof(int),
+                     cudaHostAllocDefault), "cudaHostAlloc");
 }
 
 Forward::~Forward() {
@@ -785,6 +802,11 @@ Forward::~Forward() {
     if (hsum_ != nullptr) cudaFreeHost(hsum_);
     if (h_bv_ != nullptr) cudaFreeHost(h_bv_);
     if (h_bi_ != nullptr) cudaFreeHost(h_bi_);
+    if (h_top_v_ != nullptr) cudaFreeHost(h_top_v_);
+    if (h_top_i_ != nullptr) cudaFreeHost(h_top_i_);
+    if (h_top_err_ != nullptr) cudaFreeHost(h_top_err_);
+    if (h_stg_v_ != nullptr) cudaFreeHost(h_stg_v_);
+    if (h_stg_i_ != nullptr) cudaFreeHost(h_stg_i_);
     for (const std::vector<char*>& ring : ckpt_)
         for (size_t c = 0; c < ring.size() && c < cards_.size(); ++c) {
             if (ring[c] == nullptr) continue;
@@ -796,8 +818,10 @@ Forward::~Forward() {
         cudaSetDevice(b.dev);
         float* bufs[] = {b.x, b.m, b.cur, b.sc, b.upd, b.ln, b.latent, b.accum, b.eout, b.gu, b.q, b.k, b.v,
                          b.att, b.alph, b.bet, b.zg, b.gdp_y, b.gdp_mixed, b.win, b.hist, b.state, b.logits,
-                         b.small, b.routers};
+                         b.small, b.routers, b.tkv, b.mgv};
         for (float* p : bufs)
+            if (p != nullptr) cudaFree(p);
+        for (void* p : {(void*) b.tki, (void*) b.mgi, (void*) b.tkerr})
             if (p != nullptr) cudaFree(p);
         if (b.q8p != nullptr) cudaFree(b.q8p);
         if (b.kc != nullptr) cudaFree(b.kc);
@@ -806,8 +830,6 @@ Forward::~Forward() {
         if (b.wts != nullptr) cudaFree(b.wts);
         for (float* p : {b.idx_kc, b.idx_w, b.dsa_work, b.dsa_mask})
             if (p != nullptr) cudaFree(p);
-        if (b.gk != nullptr) cudaFree(b.gk);
-        if (b.gv != nullptr) cudaFree(b.gv);
         if (b.dsa_ids != nullptr) cudaFree(b.dsa_ids);
         if (b.dsa_n != nullptr) cudaFree(b.dsa_n);
         if (b.stream != nullptr) cudaStreamDestroy(b.stream);
@@ -903,8 +925,8 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
         // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
         static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
         const int n = CHONK_DSA_TOPK;
-        chonk_attn_gather(kc, vc, max_pos_, b.dsa_ids, n, b.gk, b.gv, b.stream);
-        chonk_attn_mma_compact(b.q, b.gk, b.gv, n, b.att, b.att_ws, b.stream);
+        // the kept columns are read out of the cache by id inside the attention kernel: no compact copy
+        chonk_attn_gather_mma(b.q, kc, vc, max_pos_, b.dsa_ids, n, b.att, b.att_ws, b.stream);
     }
     matvec(w.wo, b.att + hd, b.upd, b.stream);
 }
@@ -1255,6 +1277,61 @@ int Forward::argmax() const {
         if (h_bv_[c] > h_bv_[best]) best = (int) c;
     }
     return (int) v0_[best] + h_bi_[best];
+}
+
+int Forward::sample(float temp, float top_p, int top_k, float min_p, double u) {
+    // Each card's slice selects its own lists (blocks of 16 KB of logits, so every candidate the global top 64 can hold
+    // is in one of them); card 0's go straight into the merge's input, the other cards' follow it there.
+    const int nc = (int) cards_.size();
+    CardState& b0 = cards_[0];
+    int nlists = 0;
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        const size_t c = (size_t) b.card;
+        const int chunks = chonk_topk_chunks((int) vn_[c], nc);
+        ck(chonk_topk_card(b.logits, (int) vn_[c], (int) v0_[c], chunks, c == 0 ? b0.mgv : b.tkv,
+                           c == 0 ? b0.mgi : b.tki, b.tkerr, b.stream),
+           "sample topk");
+        if (c > 0) {   // this card's lists beside card 0's; the merge is on card 0, so one of the two must wait
+            const size_t n = (size_t) chunks * CHONK_TOPK_N;
+            if (peer_) {
+                ck(cudaMemcpyPeerAsync(b0.mgv + nlists * CHONK_TOPK_N, b0.dev, b.tkv, b.dev, n * sizeof(float),
+                                       b.stream), "sample lists peer");
+                ck(cudaMemcpyPeerAsync(b0.mgi + nlists * CHONK_TOPK_N, b0.dev, b.tki, b.dev, n * sizeof(int),
+                                       b.stream), "sample lists peer");
+            } else {
+                ck(cudaMemcpyAsync(h_stg_v_, b.tkv, n * sizeof(float), cudaMemcpyDeviceToHost, b.stream),
+                   "sample lists D2H");
+                ck(cudaMemcpyAsync(h_stg_i_, b.tki, n * sizeof(int), cudaMemcpyDeviceToHost, b.stream),
+                   "sample lists D2H");
+                ck(cudaStreamSynchronize(b.stream), "sample lists sync");
+                cudaSetDevice(b0.dev);
+                ck(cudaMemcpyAsync(b0.mgv + nlists * CHONK_TOPK_N, h_stg_v_, n * sizeof(float),
+                                   cudaMemcpyHostToDevice, b0.stream), "sample lists H2D");
+                ck(cudaMemcpyAsync(b0.mgi + nlists * CHONK_TOPK_N, h_stg_i_, n * sizeof(int),
+                                   cudaMemcpyHostToDevice, b0.stream), "sample lists H2D");
+            }
+            if (peer_) ck(cudaStreamSynchronize(b.stream), "sample lists sync");   // the copy is done before the merge
+        }
+        nlists += chunks;
+    }
+    // the merge, the cards' error bits and the merged 512 B: one sync
+    cudaSetDevice(b0.dev);
+    ck(chonk_topk_merge(b0.mgv, b0.mgi, nlists, b0.tkv, b0.tki, b0.stream), "sample merge");
+    ck(cudaMemcpyAsync(h_top_v_, b0.tkv, CHONK_TOPK_N * sizeof(float), cudaMemcpyDeviceToHost, b0.stream),
+       "sample top v");
+    ck(cudaMemcpyAsync(h_top_i_, b0.tki, CHONK_TOPK_N * sizeof(int), cudaMemcpyDeviceToHost, b0.stream), "sample top i");
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        ck(cudaMemcpyAsync(h_top_err_ + b.card, b.tkerr, sizeof(unsigned), cudaMemcpyDeviceToHost, b.stream),
+           "sample err");
+    }
+    sync();
+    for (CardState& b : cards_) {
+        if (h_top_err_[b.card] & CHONK_TOPK_ERR_NONFINITE)
+            bad("sample: card " + std::to_string(b.card) + " has a non-finite logit");
+    }
+    return chonk_sample(h_top_v_, h_top_i_, CHONK_TOPK_N, temp, top_p, top_k, min_p, u);
 }
 
 void Forward::logits(std::vector<float>& out) const {

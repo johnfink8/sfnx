@@ -82,37 +82,7 @@
 
 #include <cuda_runtime.h>
 
-#include "chonk_q8.cuh"
-
 namespace fnx::chonk {
-
-// The token's embedding row, dequantized on the device from the id in device memory: a captured graph cannot see a
-// host argument change, so the row index arrives the way the position does.  One thread per 32-value block runs the
-// same q8_0_dequant_block the host row reader does (chonk_q8.cuh's q8_0_dequant_row), so the values are exactly the
-// bytes that reader produces; the row lands in all three residual streams (x is stream-major, 3 * n floats).
-__global__ void chonk_embed_row_kernel(const uint8_t * __restrict__ emb, const int * __restrict__ ctl,
-                                       float * __restrict__ x, int n, int64_t row_bytes) {
-    const uint8_t * row = emb + (int64_t) ctl[2] * row_bytes;
-    const int nb = n / Q8_0_QK;
-    for (int kb = (int) (blockIdx.x * blockDim.x + threadIdx.x); kb < nb; kb += (int) (gridDim.x * blockDim.x)) {
-        q8_0_block b;
-        memcpy(&b, row + (size_t) kb * sizeof(q8_0_block), sizeof b);
-        float v[Q8_0_QK];
-        q8_0_dequant_block(b, v);
-        for (int j = 0; j < Q8_0_QK; ++j) {
-            const float f = v[j];
-            x[(size_t) kb * Q8_0_QK + j] = f;
-            x[(size_t) n + kb * Q8_0_QK + j] = f;
-            x[(size_t) 2 * n + kb * Q8_0_QK + j] = f;
-        }
-    }
-}
-
-inline void chonk_embed_row(const void * emb, const int * ctl, float * x, int n, int64_t row_bytes,
-                            cudaStream_t stream = nullptr) {
-    if (emb == nullptr || ctl == nullptr || x == nullptr || n <= 0 || row_bytes <= 0) return;
-    chonk_embed_row_kernel<<<1, 96, 0, stream>>>((const uint8_t *) emb, ctl, x, n, row_bytes);
-}
 
 // One stream's whole-token graph: capture a body that issues only kernels/memcpys on `stream`, instantiate it, replay
 // it. The graph owns nothing it was launched with, so every buffer the captured body touched must outlive it.

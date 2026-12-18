@@ -160,11 +160,12 @@ int ids_report(const fnx::Tensor & out, const std::string & dir, int n_in, int n
         std::printf("FAIL: cannot read %s\n", dir.c_str());
         return 1;
     }
+    const std::string prefix = "result_norm-p";   // then the position, then ".bin"
     while (const dirent * e = readdir(d)) {
         const std::string n = e->d_name;
-        if (n.rfind("result_norm-p", 0) != 0) continue;
-        if (n.size() < 5 || n.substr(n.size() - 4) != ".bin") continue;
-        pos.push_back(std::atoi(n.c_str() + 14));
+        if (n.rfind(prefix, 0) != 0) continue;
+        if (n.size() < prefix.size() + 4 || n.substr(n.size() - 4) != ".bin") continue;
+        pos.push_back(std::atoi(n.c_str() + prefix.size()));
         files.push_back(n);
     }
     closedir(d);
