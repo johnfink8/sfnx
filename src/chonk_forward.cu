@@ -16,7 +16,7 @@
 #include "chonk_elem.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_gdp.cuh"
-#include "chonk_gdp_dev.cuh"
+#include "chonk_gdp_batch.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_router.cuh"
@@ -109,8 +109,6 @@ void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec_q on an empty slice");
     if (L.type == T_Q8_0) {
         q8_0_matvec_dp4a((const q8_0_block*) L.w, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
-    } else if (L.type == T_MXFP4) {
-        mxfp4_matvec_dp4a(L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
     } else {
         bad("matvec_q of a " + type_name(L.type) + " tensor");
     }
@@ -140,9 +138,7 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
 // expert matvec with the activation already quantized (the 10 experts share one latent)
 void expert_matvec_q(const Lin& L, int64_t stride, int expert, const q8_1_block* xq, float* y, cudaStream_t st) {
     const uint8_t* base = (const uint8_t*) L.w + (size_t) expert * (size_t) stride;
-    if (L.type == T_MXFP4) {
-        mxfp4_matvec_dp4a(base, xq, y, (int) L.n_out, (int) L.n_in, st);
-    } else if (L.type == T_Q8_0) {
+    if (L.type == T_Q8_0) {
         q8_0_matvec_dp4a((const q8_0_block*) base, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
     } else {
         bad("expert_matvec_q of a " + type_name(L.type) + " tensor");
@@ -157,9 +153,7 @@ void expert_matvec(const Lin& L, int64_t stride, int expert, const float* x, flo
         return;
     }
     q8_1_block* xq = quant_act(x, (int) L.n_in, st);
-    if (L.type == T_MXFP4 && xq != nullptr) {
-        mxfp4_matvec_dp4a(base, xq, y, (int) L.n_out, (int) L.n_in, st);
-    } else if (L.type == T_MXFP4) {
+    if (L.type == T_MXFP4) {
         mxfp4_matvec((const mxfp4_block*) base, x, y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_Q8_0) {
         q8_0_matvec((const q8_0_block*) base, x, y, (int) L.n_out, (int) L.n_in, st);
@@ -313,7 +307,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaStreamCreate(&b.stream), "cudaStreamCreate");
         // the GDN step's 66 KB of shared memory needs the opt-in on every device it runs on (the header's own
         // one-shot setup only covers the device current at its first call)
-        for (const void* fn : {(const void*) gdp_group_step_kernel, (const void*) gdp_group_step_dev_kernel}) {
+        for (const void* fn : {(const void*) gdp_groups_step_kernel}) {
             ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int) ((std::size_t) kGdpS * (kGdpS + 1) * sizeof(float))),
                "gdp shared memory");
@@ -493,6 +487,17 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
                     const int gg = b.group0 + gl;
                     w.a[gl] = a_src[gg];
                     w.dt[gl] = dt_src[gg];
+                }
+                // the batch GDN step reads dt and a from the card, not the host: [layer][2][24], dt then a
+                {
+                    std::vector<float> gdt((size_t) 2 * geo_.n_ssm_groups, 0.f);
+                    for (int gl = 0; gl < b.ngroup; ++gl) {
+                        gdt[(size_t) gl] = w.dt[gl];
+                        gdt[(size_t) geo_.n_ssm_groups + gl] = w.a[gl];
+                    }
+                    ck(cudaMemcpy(b.gdp_gates + (int64_t) l * 2 * geo_.n_ssm_groups, gdt.data(),
+                                  (size_t) 2 * geo_.n_ssm_groups * sizeof(float), cudaMemcpyHostToDevice),
+                       "gdp gates");
                 }
                 // ssm_conv1d and ssm_norm at this card's groups, in the compact [q | k x3 | v x3] row layout
                 const Tensor& cw = g_.t(p + "ssm_conv1d.weight");
@@ -767,34 +772,39 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     matvec_q(w.alpha_w, xq, b.alph, b.stream);
     matvec_q(w.beta_w, xq, b.bet, b.stream);
 
-    for (int gl = 0; gl < ng; ++gl) {
-        const int gg = b.group0 + gl;
-        GdpDevStepArgs a{};
-        a.conv_win = win;
-        a.conv_w = w.conv_w;
-        a.ldw = (int) b.ld;
-        a.ch.q = gl * S;
-        a.ch.k = (int) (b.kbase + (int64_t) gl * S);
-        a.ch.k_step = ng * S;
-        a.ch.v = (int) (b.vbase + (int64_t) gl * kGdpV);
-        a.ch.v_step = ng * kGdpV;
-        a.ch.ld = (int) b.ld;
-        a.alpha_dev = b.alph;
-        a.beta_dev = b.bet;
-        a.group = gg;
-        a.beta_stride = geo_.n_ssm_groups;
-        a.dt = w.dt[gl];
-        a.a = w.a[gl];
-        a.state_in = state + (int64_t) gl * GS;
-        a.z = b.zg + gl * kGdpV;
-        a.nw = w.ssm_norm + gl * kGdpV;
-        a.eps_norm = geo_.eps;
-        a.state_out = state + (int64_t) gl * GS;
-        a.y = b.gdp_y + gl * kGdpV;
-        a.hist_out = hist;
-        a.mixed = (dump_now_) ? b.gdp_mixed + (int64_t) gl * kGdpCh : nullptr;
-        ck(gdp_group_step_dev(a, b.stream), "gdp_group_step_dev");
-    }
+    // one launch for the layer: every group's arguments are the base pointer plus the group strides. The gate
+    // scalars are already device-resident: alph/bet hold every group of the model, so the card's groups start at
+    // group0, and the per-card dt/a rows are [layer][2][24] in gdp_gates (dt, then a), written by the ctor.
+    GdpGroupsArgs a{};
+    a.conv_win = win;
+    a.conv_w = w.conv_w;
+    a.ldw = a.ld = (int) b.ld;
+    a.q = 0;
+    a.q_stride = S;
+    a.k = (int) b.kbase;
+    a.k_stride = S;
+    a.k_step = ng * S;
+    a.v = (int) b.vbase;
+    a.v_stride = kGdpV;
+    a.v_step = ng * kGdpV;
+    a.alpha = b.alph + b.group0;
+    a.alpha_stride = 1;
+    a.dt = b.gdp_gates + (int64_t) L * 2 * geo_.n_ssm_groups;
+    a.dt_stride = 1;
+    a.a = a.dt + geo_.n_ssm_groups;
+    a.a_stride = 1;
+    a.beta = b.bet + b.group0;
+    a.beta_stride = 1;
+    a.beta_step = geo_.n_ssm_groups;
+    a.state = state;
+    a.state_out = state;
+    a.z = b.zg;
+    a.nw = w.ssm_norm;
+    a.eps_norm = geo_.eps;
+    a.y = b.gdp_y;
+    a.hist_out = hist;
+    a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
+    ck(gdp_groups_step_batch(a, ng, b.stream), "gdp_groups_step_batch");
     ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
        "gdp history");
     matvec(w.wo, b.gdp_y, b.upd, b.stream);

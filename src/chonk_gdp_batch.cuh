@@ -14,29 +14,28 @@
 //   mixed      [kGdpCh] at gl*kGdpCh
 //   hist_out   the layer's [3][ld] rows; group gl writes its own channels, so every CTA writes disjoint columns
 //
-// Calling it from the forward pass, replacing the per-group loop of gdp_mix:
-//   GdpGroupsArgs a{};
-//   a.conv_win = win;  a.conv_w = w.conv_w;  a.ldw = a.ld = (int) b.ld;
-//   a.q = 0,  a.q_stride = S;                     // ch.q = gl*S
+// Calling it from the forward pass: see Forward::gdp_mix. What it passes, and why each value is the group's:
+//   a.conv_win = win;  a.conv_w = w.conv_w;  a.ldw = a.ld = (int) b.ld;   // the gathered [4][ld] arena
+//   a.q = 0,  a.q_stride = S;                     // ch.q = gl*S (group 0's q starts the compact row)
 //   a.k = (int) b.kbase, a.k_stride = S;
 //   a.k_step = ng * S;
 //   a.v = (int) b.vbase, a.v_stride = kGdpV;
 //   a.v_step = ng * kGdpV;
-//   a.alpha = b.alph + b.group0; a.alpha_stride = 1;     // device-resident: no host copy needed
-//   a.dt = w.dt; a.dt_stride = 1;
-//   a.a = w.a;   a.a_stride = 1;
+//   a.alpha = b.alph + b.group0; a.alpha_stride = 1;     // alpha/beta rows hold every group of the model
 //   a.beta = b.bet + b.group0; a.beta_stride = 1; a.beta_step = geo_.n_ssm_groups;
+//   a.dt = gdp_gates + L*2*24, a.dt_stride = 1;    // the ctor's [layer][2][24]: dt, then a, at the local gl
+//   a.a  = a.dt + 24, a.a_stride = 1;
 //   a.state = a.state_out = state;  a.z = b.zg;  a.nw = w.ssm_norm;  a.eps_norm = geo_.eps;
 //   a.y = b.gdp_y;  a.hist_out = hist;  a.mixed = dump_now_ ? b.gdp_mixed : nullptr;
 //   ck(gdp_groups_step_batch(a, ng, b.stream), "gdp_groups_step_batch");
 //
-// Notes for the forward pass:
-//  - alpha and the beta logits are activations, already device-resident in b.alph / b.bet, so gdp_mix's two
-//    device->host copies (`ha`, `hb`) go away with the per-group loop.
-//  - dt and a are load-time constants that gdp_mix currently reads from host (w.dt[gl], w.a[gl]); the batch kernel
-//    needs them as device arrays of ngroup floats each (an upload once per layer at load time).
-//  - the shared-memory attribute is set on the first call, as gdp_group_step does: run one step outside CUDA graph
-//    capture before capturing.
+// Notes:
+//  - alpha and the beta logits are the projections' outputs, device-resident in b.alph / b.bet, so the per-group
+//    path's device->host copies go away.
+//  - dt and a are load-time constants (host w.dt[gl], w.a[gl] per card); the forward's ctor writes each card's
+//    [layer][2][24] rows into CardState::gdp_gates so the kernel reads them on the device.
+//  - the shared-memory attribute is set in the forward's ctor on every device (the one-shot setup below covers only
+//    the device current at its first call).
 
 #pragma once
 

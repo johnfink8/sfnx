@@ -110,62 +110,6 @@ __global__ __launch_bounds__(32 * MXFP4_MATVEC_WARPS) void mxfp4_matvec_kernel(
 // The doubled E2M1 values as int8, indexed by nibble (ggml's kvalues_mxfp4 / 2, signed; nibble 8 is +0).
 __device__ __constant__ int8_t MXFP4_VALUES[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-// Integer path: the activation is Q8_1 (q8_1_block from chonk_q8.cuh), the weights' nibbles are the
-// doubled E2M1 integers, so 4 products fit one __dp4a. Values 0..15 (low nibbles) pair with x[0..15],
-// values 16..31 (high nibbles) with x[16..31].
-__global__ __launch_bounds__(32) void mxfp4_matvec_dp4a_kernel(
-        const uint8_t * __restrict__ w, const void * __restrict__ xq_v, float * __restrict__ y,
-        int n_out, int n_in) {
-    struct q8_1 { float d; int8_t qs[32]; };
-    const q8_1 * xq = (const q8_1 *) xq_v;
-    const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x;
-    if (row >= n_out) {
-        return;
-    }
-    const int nb = n_in / 32;
-    const uint8_t * row_w = w + (size_t) row * nb * 17;
-    float acc = 0.0f;
-    for (int kb = lane; kb < nb; kb += 32) {
-        const uint8_t * blk = row_w + (size_t) kb * 17;
-        const uint8_t e = blk[0];
-        uint32_t wlo[4], whi[4];
-        for (int k = 0; k < 4; ++k) {
-            uint32_t v;
-            memcpy(&v, blk + 1 + 4 * k, 4);
-            const int v0 = MXFP4_VALUES[v & 0xF], v1 = MXFP4_VALUES[(v >> 8) & 0xF];
-            const int v2 = MXFP4_VALUES[(v >> 16) & 0xF], v3 = MXFP4_VALUES[(v >> 24) & 0xF];
-            const int h0 = MXFP4_VALUES[(v >> 4) & 0xF], h1 = MXFP4_VALUES[(v >> 12) & 0xF];
-            const int h2 = MXFP4_VALUES[(v >> 20) & 0xF], h3 = MXFP4_VALUES[(v >> 28) & 0xF];
-            wlo[k] = (uint32_t) (uint8_t) v0 | ((uint32_t) (uint8_t) v1 << 8) |
-                     ((uint32_t) (uint8_t) v2 << 16) | ((uint32_t) (uint8_t) v3 << 24);
-            whi[k] = (uint32_t) (uint8_t) h0 | ((uint32_t) (uint8_t) h1 << 8) |
-                     ((uint32_t) (uint8_t) h2 << 16) | ((uint32_t) (uint8_t) h3 << 24);
-        }
-        const uint32_t * qs = (const uint32_t *) xq[kb].qs;
-        int isum = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            isum = __dp4a((int) wlo[k], (int) qs[k], isum);
-            isum = __dp4a((int) whi[k], (int) qs[k + 4], isum);
-        }
-        acc = fmaf((float) isum, mxfp4_scale(e) * xq[kb].d, acc);
-    }
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
-    }
-    if (lane == 0) {
-        y[row] = acc;
-    }
-}
-
-inline void mxfp4_matvec_dp4a(const void * w, const void * xq, float * y, int n_out, int n_in,
-                              cudaStream_t stream = nullptr) {
-    if (n_out <= 0 || n_in <= 0 || (n_in % 32) != 0) return;
-    mxfp4_matvec_dp4a_kernel<<<n_out, 32, 0, stream>>>((const uint8_t *) w, xq, y, n_out, n_in);
-}
-
 // y[n_out] = w[n_out][n_in] * x[n_in], n_in a multiple of 32.
 inline void mxfp4_matvec(const mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
                          cudaStream_t stream = nullptr) {
