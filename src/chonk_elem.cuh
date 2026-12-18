@@ -113,13 +113,12 @@ inline void elem_sqrelu_clamp(const float * x, float * y, int64_t n, cudaStream_
 // m[i] = sum_s r[s] * x[s * n + i]
 __global__ void elem_hc_read_kernel(const float * __restrict__ x, const float * __restrict__ r,
                                     float * __restrict__ m, int n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     for (; i < n; i += stride) {
-        float acc = r[0] * x[i];
-        acc = fmaf(r[1], x[n + i], acc);
-        acc = fmaf(r[2], x[2 * (int64_t) n + i], acc);
-        m[i] = acc;
+        const double acc = (double) r[0] * x[i] + (double) r[1] * x[n + i] +
+                           (double) r[2] * x[2 * (int64_t) n + i];
+        m[i] = (float) acc;
     }
 }
 
@@ -136,18 +135,17 @@ inline void elem_hc_read(const float * x, const float * r, float * m, int n = EL
 __global__ void elem_hc_write_kernel(const float * __restrict__ x, const float * __restrict__ mix,
                                      const float * __restrict__ wr, const float * __restrict__ u,
                                      float * __restrict__ y, int n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     for (; i < n; i += stride) {
-        float x0 = x[i], x1 = x[n + i], x2 = x[2 * (int64_t) n + i];
+        const float x0 = x[i], x1 = x[n + i], x2 = x[2 * (int64_t) n + i];
         const float ui = u[i];
 #pragma unroll
         for (int s = 0; s < ELEM_HC; ++s) {
-            float acc = mix[s * ELEM_HC + 0] * x0;
-            acc = fmaf(mix[s * ELEM_HC + 1], x1, acc);
-            acc = fmaf(mix[s * ELEM_HC + 2], x2, acc);
-            acc = fmaf(wr[s], ui, acc);
-            y[(int64_t) s * n + i] = acc;
+            const double acc = (double) mix[s * ELEM_HC + 0] * x0 +
+                               (double) mix[s * ELEM_HC + 1] * x1 +
+                               (double) mix[s * ELEM_HC + 2] * x2 + (double) wr[s] * ui;
+            y[(int64_t) s * n + i] = (float) acc;
         }
     }
 }

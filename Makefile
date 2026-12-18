@@ -129,8 +129,16 @@ bin/chonk_probe: tools/chonk_probe.cpp src/chonk_model.cpp src/chonk_model.hpp s
 # the MXFP4 block layout and matvec: exact against the ggml table (src/chonk_mxfp4.cuh)
 bin/chonk_mxfp4_test: tools/chonk_mxfp4_test.cu src/chonk_mxfp4.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
-.PHONY: chonk-test
-chonk-test: bin/chonk_probe bin/chonk_mxfp4_test
+bin/chonk_elem_test: tools/chonk_elem_test.cu src/chonk_elem.cuh build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+bin/chonk_router_test: tools/chonk_router_test.cu src/chonk_router.cuh build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the width-split loader: allocates both arenas and copies every slice (MXFP4; K-quant columns refuse by name)
+bin/chonk_load: tools/chonk_load.cpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) $(NVFLAGS) -o $@ tools/chonk_load.cpp src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
+.PHONY: chonk-test chonk-load
+chonk-test: bin/chonk_probe bin/chonk_mxfp4_test bin/chonk_elem_test bin/chonk_router_test
+chonk-load: bin/chonk_load
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
