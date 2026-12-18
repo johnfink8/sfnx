@@ -271,46 +271,115 @@ __global__ __launch_bounds__(32 * Q8P_MATVEC_WARPS) void q8_pack_matvec_dp4a_ker
     }
 }
 
-// y = W * x with x still f32: the slices wider than a q8_1 scratch (chonk_forward.cu's dense FFN down projection
-// is a COLS slice of a 2N-wide FF). Same rounding as q8_0_matvec_kernel, which is what the 34-byte path runs on
-// these: the block's 32 values enter an fmaf chain in ascending order, then fmaf(s, scale, acc) -- the packed
-// scale is q8_0_f16_to_f32 of the same f16 -- so the result is bit-identical. Only the weight loads change, from a
-// 34-byte block's 34 byte loads to two uint4 ones (206 us/call vs 31 for the same bytes on the integer path).
-__global__ __launch_bounds__(32 * Q8P_MATVEC_WARPS) void q8_pack_matvec_f32_kernel(
+// The f32 path's activation is 4 bytes a value and, at decode, one row: 24 KB for n_in = 6144, and its weight slice
+// is 3072 * 6144 * (36/32) = 20.1 MB. The first form of this kernel (one warp per row, a lane taking every 32nd block
+// of the row) re-read the whole activation row for every output row -- 75 MB of activation against 20 MB of weights,
+// and that activation traffic is what pinned it at 115 GB/s (0.740 ms of a 9.47 ms token over the four dense layers).
+//
+// Here a CTA stages one 32-block chunk of the row in shared memory once and Q8P_F32_OUT output rows read it: the
+// activation is read once per CTA, so the weights stream at the card's rate. This is chonk_rows_mm.cuh's staged tile
+// at decode's row count (one staged row, so the tile is the chunk), and bit-identical for the reason that file's
+// header gives: a lane still owns blocks lane, lane + 32, ..., its block's 32 terms still enter an fmaf chain in
+// ascending order, fmaf(s, scale, acc) is the same expression in the same per-block order, and the final 32-lane
+// shuffle tree is untouched. Only where the activation bytes come from changes -- and the rows a lane holds are
+// independent accumulators, so no row's summation order moves either.
+//
+// Measured (tools/chonk_q8p_f32_test.cu, V100-PCIE-32GB, min of 10, loadavg 8.1, all six shapes memcmp-equal against
+// the one-warp-per-row kernel):
+//   3072x6144 (the dense down slice)  185.0 us (115 GB/s)  ->  31.2-31.5 us (680 GB/s), 5.9x
+//   the same bytes read plainly                                   27.4 us (775 GB/s), so 87% of a pure read
+//   in situ (CUPTI, 200 launches a card) 185.0 -> 34.4 us; decode 9.86 -> 9.18 ms/token, same 64 greedy tokens
+// The two output rows a warp holds are what pays for the staging: with one row a warp the same kernel is 34.3 us.
+constexpr int Q8P_F32_WARPS = 8;    // warps a CTA: 256 threads, so 192 CTAs for 3072 rows (a 32 GB card's 80 SMs)
+constexpr int Q8P_F32_ROWS = 2;     // output rows a warp holds in registers across a staged chunk
+constexpr int Q8P_F32_OUT = Q8P_F32_WARPS * Q8P_F32_ROWS;
+constexpr int Q8P_F32_CHUNK = 192;  // activation blocks staged per pass: the whole 6144-wide row, 25 KB of smem
+// A lane's staged block is padded one float, so lane L's value j lands in bank (L + j) % 32 instead of j for all L.
+constexpr int Q8P_F32_SLOT = Q8P_QK + 1;
+
+__global__ __launch_bounds__(32 * Q8P_F32_WARPS) void q8_pack_matvec_f32_kernel(
         const int8_t * __restrict__ wq, const float * __restrict__ wd, const float * __restrict__ x,
         float * __restrict__ y, int n_out, int n_in) {
+    __shared__ float sm[Q8P_F32_CHUNK * Q8P_F32_SLOT];
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x * Q8P_MATVEC_WARPS + (int) (threadIdx.x >> 5);
-    if (row >= n_out) {
-        return;
-    }
     const int nb = n_in / Q8P_QK;
-    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
-    const float * rd = wd + (size_t) row * nb;
-    float acc = 0.0f;
-    for (int kb = lane; kb < nb; kb += 32) {
-        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
-        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
-        const int8_t * qa = reinterpret_cast<const int8_t *>(&wa);
-        const int8_t * qb = reinterpret_cast<const int8_t *>(&wb);
-        const float * xb = x + (size_t) kb * Q8P_QK;
-        float s = 0.0f;
+    const int row0 = (int) blockIdx.x * Q8P_F32_OUT + (int) (threadIdx.x >> 5) * Q8P_F32_ROWS;
+
+    const int8_t * rq[Q8P_F32_ROWS];
+    const float * rd[Q8P_F32_ROWS];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s = fmaf((float) qa[j], xb[j], s);
-        }
+    for (int r = 0; r < Q8P_F32_ROWS; ++r) {
+        const int g = row0 + r;
+        const int row = g < n_out ? g : n_out - 1;  // rows past the slice compute values nobody reads
+        rq[r] = wq + (size_t) row * nb * Q8P_QK;
+        rd[r] = wd + (size_t) row * nb;
+    }
+    float acc[Q8P_F32_ROWS];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            s = fmaf((float) qb[j], xb[16 + j], s);
+    for (int r = 0; r < Q8P_F32_ROWS; ++r) {
+        acc[r] = 0.0f;
+    }
+
+    for (int kb0 = 0; kb0 < nb; kb0 += Q8P_F32_CHUNK) {
+        __syncthreads();
+        const int nblk = nb - kb0 < Q8P_F32_CHUNK ? nb - kb0 : Q8P_F32_CHUNK;
+        const int staged = nblk * Q8P_QK;
+        for (int i = (int) threadIdx.x; i < staged; i += 32 * Q8P_F32_WARPS) {
+            sm[(i >> 5) * Q8P_F32_SLOT + (i & 31)] = x[(size_t) kb0 * Q8P_QK + i];
         }
-        acc = fmaf(s, rd[kb], acc);
+        // a chunk shorter than Q8P_F32_CHUNK blocks is zero-filled: the lanes it leaves without a block sum 0 and
+        // fmaf(0, scale, acc) is an exact no-op, which is what lets their weight load clamp to the last block
+        for (int i = staged + (int) threadIdx.x; i < Q8P_F32_CHUNK * Q8P_QK; i += 32 * Q8P_F32_WARPS) {
+            sm[(i >> 5) * Q8P_F32_SLOT + (i & 31)] = 0.0f;
+        }
+        __syncthreads();
+        // a lane's blocks are lane, lane + 32, ... over the staged chunk, in ascending order.
+        for (int b = lane; b < nblk; b += 32) {
+            const int kw = kb0 + b;
+            const float * xs = sm + (size_t) b * Q8P_F32_SLOT;
+            float xv[Q8P_QK];
+#pragma unroll
+            for (int j = 0; j < Q8P_QK; ++j) {
+                xv[j] = xs[j];
+            }
+            uint4 wa[Q8P_F32_ROWS], wb[Q8P_F32_ROWS];
+            float dw[Q8P_F32_ROWS];
+#pragma unroll
+            for (int r = 0; r < Q8P_F32_ROWS; ++r) {
+                // the weights are read once, so their loads stream past the L2: the staged activation is what the
+                // CTAs share, and it stays resident (7% of this kernel's time on the 3072 x 6144 slice)
+                wa[r] = __ldcs(reinterpret_cast<const uint4 *>(rq[r] + (size_t) kw * Q8P_QK));
+                wb[r] = __ldcs(reinterpret_cast<const uint4 *>(rq[r] + (size_t) kw * Q8P_QK + 16));
+                dw[r] = rd[r][kw];
+            }
+#pragma unroll
+            for (int r = 0; r < Q8P_F32_ROWS; ++r) {
+                const int8_t * qa = reinterpret_cast<const int8_t *>(&wa[r]);
+                const int8_t * qb = reinterpret_cast<const int8_t *>(&wb[r]);
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    s = fmaf((float) qa[j], xv[j], s);
+                }
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    s = fmaf((float) qb[j], xv[16 + j], s);
+                }
+                acc[r] = fmaf(s, dw[r], acc[r]);
+            }
+        }
     }
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        acc += __shfl_down_sync(0xffffffffu, acc, off);
-    }
-    if (lane == 0) {
-        y[row] = acc;
+    for (int r = 0; r < Q8P_F32_ROWS; ++r) {
+        const bool live = row0 + r < n_out;
+        float a = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (live && lane == 0) {
+            y[row0 + r] = a;
+        }
     }
 }
 
@@ -355,9 +424,9 @@ inline void q8_pack_matvec_dp4a(const q8_pack_view & w, const q8_1_block * xq, f
 
 inline void q8_pack_matvec_f32(const q8_pack_view & w, const float * x, float * y, int n_out, int n_in,
                                cudaStream_t stream = nullptr) {
-    if (n_out <= 0 || n_in <= 0) return;
-    const int rows = (n_out + Q8P_MATVEC_WARPS - 1) / Q8P_MATVEC_WARPS;
-    q8_pack_matvec_f32_kernel<<<rows, 32 * Q8P_MATVEC_WARPS, 0, stream>>>(w.qs, w.d, x, y, n_out, n_in);
+    if (n_out <= 0 || n_in <= 0 || (n_in % Q8P_QK) != 0) return;
+    const int tiles = (n_out + Q8P_F32_OUT - 1) / Q8P_F32_OUT;
+    q8_pack_matvec_f32_kernel<<<tiles, 32 * Q8P_F32_WARPS, 0, stream>>>(w.qs, w.d, x, y, n_out, n_in);
 }
 
 // Same, with planar Q8_1 activations.

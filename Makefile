@@ -135,6 +135,10 @@ bin/chonk_router_test: tools/chonk_router_test.cu src/chonk_router.cuh build/mod
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
+# the one-warp-per-row form it replaced, memcmp on every shape, then us a call and the weight slice's GB/s
+bin/chonk_q8p_f32_test: tools/chonk_q8p_f32_test.cu src/chonk_q8_pack.cuh src/chonk_q8.cuh build/model
+	mkdir -p bin && $(NVCC) -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # 1CatRT's SM70 GGUF dp4a GEMV (src/third_party/1cat, Apache-2.0) behind src/chonk_1cat_gemv.hpp:
 # our q8/mxfp4 kernels against it on real blk.10 tensors and random ones, then the probe's four shapes
 bin/chonk_1cat_gemm_test: tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu src/chonk_1cat_gemv.hpp \
@@ -184,8 +188,12 @@ chonk-bench: bin/chonk_bench
 # the speculative server's n-gram lookup, on the CPU alone
 bin/chonk_lookup_test: tools/chonk_lookup_test.cpp src/chonk_lookup.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/chonk_lookup_test.cpp
-bin/chonk_serve: tools/chonk_serve.cpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_rows.cu src/chonk_rows.cuh src/chonk_lookup.hpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
-	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -Xcompiler -pthread -Xlinker --allow-multiple-definition -o $@ tools/chonk_serve.cpp src/chonk_forward.cu src/chonk_rows.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
+# -x cu: the server includes src/chonk_mtp_draft.cuh, whose kernels are CUDA (the rest of the file is plain C++)
+bin/chonk_serve: tools/chonk_serve.cpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_rows.cu src/chonk_rows.cuh src/chonk_lookup.hpp src/chonk_mtp.cu src/chonk_mtp.cuh src/chonk_mtp_draft.cuh src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -x cu -Xcompiler -pthread -Xlinker --allow-multiple-definition -o $@ tools/chonk_serve.cpp src/chonk_mtp.cu src/chonk_forward.cu src/chonk_rows.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
+# the MTP draft layer: the forward against a host reference (--synthetic), its acceptance on real text (--accept), and the chain (--real)
+bin/chonk_mtp_draft_test: tools/chonk_mtp_draft_test.cu tools/ref_tokens.hpp src/chonk_mtp_draft.cuh src/chonk_mtp.cuh src/chonk_mtp.cu src/chonk_forward.cu src/chonk_forward.hpp src/chonk_rows.cu src/chonk_rows.cuh src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -DMTP_REAL=1 -Xcompiler -pthread -Xlinker --allow-multiple-definition -o $@ tools/chonk_mtp_draft_test.cu src/chonk_mtp.cu src/chonk_forward.cu src/chonk_rows.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
