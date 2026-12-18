@@ -156,6 +156,15 @@ public:
     void logits(std::vector<float>& out) const;
     // greedy: the vocabulary's argmax, merged across cards; 8 bytes of D2H instead of the whole vocabulary
     int argmax() const;
+    // The head over a hidden the *caller* holds: h is [n_embd] on the host, already through the output norm (i.e. the
+    // value this forward hands head_matvec), and the answer is the token the head would pick from it -- the same rows,
+    // the same merge and the same tie rule as argmax(). For the MTP draft layer (src/chonk_mtp_draft.cuh), whose own
+    // last norm is the trunk's head input and whose weights have no head of their own.
+    int head_argmax(const float* h) const;
+    // The trunk's read at a position the last pass ran: row < 0 is the one-token path's last token, else a row of the
+    // last rows() chunk or the open window (0..window()-1), through the head's read and its output norm -- i.e. the
+    // hidden both the head and the MTP draft take as their input. The caller must ask before the next pass.
+    void hidden(int row, std::vector<float>& out) const;
     // The sampler, with the candidates chosen on the devices (src/chonk_topk.cuh): each card's top 64 of its slice by
     // its radix select, those lists merged into the global top 64 on card 0, and 512 B of D2H. Then the engine's draw
     // (src/session.cpp's make_dist/draw) over them: the nucleus over untempered probabilities, min_p, top_k (0: no

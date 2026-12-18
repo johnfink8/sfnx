@@ -23,12 +23,10 @@
 namespace fnx {
 namespace chonk {
 
-// A window's pass, alive for the duration of verify(): its rows, where they start, and whether the caller asked for
-// every row's logits.
+// A window's pass, alive for the duration of verify(): its rows, and where the first one starts.
 struct SpecCtx {
-    int T = 0;        // rows the window holds
-    int pos0 = 0;     // the first row's position
-    bool logits = false;
+    int T = 0;     // rows the window holds
+    int pos0 = 0;  // the first row's position
 };
 
 // One row's argmax over a card's vocabulary slice: block t is row t, `stride` floats from the previous row, and the

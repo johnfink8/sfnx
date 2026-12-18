@@ -1289,6 +1289,30 @@ int Forward::argmax() const {
     return (int) v0_[best] + h_bi_[best];
 }
 
+// The same head, over a hidden the caller already put through the output norm: the sampler's sibling for a draft whose
+// weights carry no head (the MTP layer's last norm *is* this head's input). The merge and the tie rule are argmax()'s.
+int Forward::head_argmax(const float* h) const {
+    for (const CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        const size_t c = (size_t) b.card;
+        ck(cudaMemcpyAsync(b.cur, h, (size_t) N * sizeof(float), cudaMemcpyHostToDevice, b.stream), "head h2d");
+        q8_1_block* xq = quant_act(b.cur, N, b.stream);
+        head_matvec(output_[c].w, xq, b.logits, (int) vn_[c], N, b.stream);
+        k_argmax<<<1, 1024, 0, b.stream>>>(b.logits, (int) vn_[c], b.best_v, b.best_i);
+        ck(cudaMemcpyAsync(h_bv_ + c, b.best_v, sizeof(float), cudaMemcpyDeviceToHost, b.stream), "head best v");
+        ck(cudaMemcpyAsync(h_bi_ + c, b.best_i, sizeof(int), cudaMemcpyDeviceToHost, b.stream), "head best i");
+    }
+    for (const CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        ck(cudaStreamSynchronize(b.stream), "head sync");
+    }
+    int best = 0;
+    for (size_t c = 1; c < cards_.size(); ++c) {
+        if (h_bv_[c] > h_bv_[best]) best = (int) c;
+    }
+    return (int) v0_[best] + h_bi_[best];
+}
+
 int Forward::sample(float temp, float top_p, int top_k, float min_p, double u) {
     return sample_lists(nullptr, temp, top_p, top_k, min_p, u);
 }

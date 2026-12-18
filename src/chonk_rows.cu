@@ -378,9 +378,11 @@ void rows_mm(const Lin& L, const q8_1_block* xq, float* y, int n_rows, int ystri
 // The same with the activation still f32, for the slices wider than a q8_1 scratch: matvec's T_Q8_PACK fallback (the
 // dense FFN's and the shared expert's down projections), q8_pack_matvec_f32's arithmetic per row.
 //
-// This is exact -- token() takes it for the same slices -- and it is also the slowest stage of the batched pass: the
-// f32 path is instruction bound (one fmaf per weight byte), so 16 rows cost what one did and the chunk never helps it
-// (807 us a call at T=16, ~5.8% of the chunk). Quantising the activation instead (rows_q8p_mm over the same 6144-wide
+// This is exact -- token() takes it for the same slices -- and it used to be the slowest stage of the batched pass:
+// until the tile rewrite it re-read the f32 activation once per output row, 6.42 ms a call for the 3072x12288 dense
+// down at T=64 (8.75x slower than the tiled form). chonk_rows_mm.cuh now stages the activation in shared memory, so
+// the same call is 0.734 ms at 646 MB of traffic = 880 GB/s, exactly the card's read ceiling, and the in-situ dense
+// phase went 549.6 -> 95.5 ms per prompt (shared 433.4 -> 298.5). Quantising the activation instead (rows_q8p_mm over the same 6144-wide
 // slice, which rows_mm above allows) measures +9.9% end to end at T=64 -- 283.1 -> 311.1 tok/s on 1024 tokens -- but
 // it is a different sum from token()'s: int8 activations are ~0.4% each and 32 layers of that compound, measured at up
 // to 3.3 in the logits with one top-1 flip in a 64-row chunk (tools/chonk_rows64 --check --skip 100). Over the 5e-4
@@ -1115,7 +1117,6 @@ std::vector<int> Forward::verify(const std::vector<int>& rows, bool want_logits)
     SpecCtx spec;
     spec.T = T;
     spec.pos0 = cur_pos_ + 1;
-    spec.logits = want_logits;
     spec_pos0_ = spec.pos0;
     spec_logits_.clear();
     rows_run(rows.data(), T, &spec);
@@ -1163,6 +1164,32 @@ int Forward::row_best(int row) const {
     if (row < 0 || row >= spec_rows_)
         rbad("row_best: row " + std::to_string(row) + " of a " + std::to_string(spec_rows_) + "-row window");
     return spec_best_[(size_t) row];
+}
+
+// The trunk's read at one of the last pass's positions, through the head's own read and output norm: the hidden the head
+// turns into logits, and the input the MTP draft layer takes. The pass keeps the chunk's (or the window's) residual
+// streams row by row in RowsBuf::x, so this is one read of 3N floats, one norm, and N floats across the bus -- no
+// second pass over the model.
+void Forward::hidden(int row, std::vector<float>& out) const {
+    const CardState& b = cards_[0];
+    cudaSetDevice(b.dev);
+    const float* src = nullptr;
+    if (row < 0) {
+        if (cur_pos_ < 0) rbad("hidden: no position in flight");
+        src = b.x;                                        // the one-token path's last token
+    } else {
+        RowsBuf* rb = rows_buf(b.dev, (int) b.ld);
+        if (row >= rb->cap) rbad("hidden: row " + std::to_string(row) + " beyond the row scratch");
+        src = rb->x + (int64_t) row * 3 * N;
+    }
+    static float* stage[16] = {};
+    if (stage[b.dev] == nullptr)
+        rck(cudaMalloc((void**) &stage[b.dev], (size_t) N * sizeof(float)), "hidden staging");
+    elem_hc_read_norm_f4(src, head_read_[0], out_norm_[0], stage[b.dev], N, geo_.eps, b.stream);
+    out.assign((size_t) N, 0.f);
+    rck(cudaMemcpyAsync(out.data(), stage[b.dev], (size_t) N * sizeof(float), cudaMemcpyDeviceToHost, b.stream),
+        "hidden D2H");
+    rck(cudaStreamSynchronize(b.stream), "hidden sync");
 }
 
 void Forward::row_logits(int row, std::vector<float>& out) const {
