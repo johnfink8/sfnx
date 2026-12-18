@@ -94,6 +94,9 @@ struct CardState {
     void *gdp_desc = nullptr;
     float *att_ws = nullptr;       // chonk_attn_mma scratch (264 KB for a 2048-position decode)      // [n_layer][10] GdpMixDesc: the GDN layer's projection matvecs in one launch
     float *moe_gu = nullptr, *moe_y = nullptr;   // fused MoE scratch: 10 activations + 10 outputs
+    // the MoE tail's two activations, quantized once a layer into the slot image its blocks stage
+    // (chonk_moe_fused2.cuh's moe_shared_quantize); gu's is this card's widest shared up row count, ln's the latent's
+    uint8_t *moe_qgu = nullptr, *moe_qln = nullptr;
     int *moe_tickets = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
     unsigned *ring_flag = nullptr;
     // DSA: every attention layer's indexer key cache (f32 [max_pos][128]), its weights, one scratch set
@@ -125,8 +128,8 @@ struct LayerW {
     const float *router_bias = nullptr;
     const float *routed_norm = nullptr;
     int64_t up_exps_stride = 0, down_exps_stride = 0, latent_up_row0 = 0;
-    // the shared expert and the latent up on the loader's 34-byte Q8_0 blocks (chonk_moe_fused2.cuh's tail reads
-    // that layout); the Lins above hold the same slices repacked into the card's arena, which the rows path uses
+    // the shared expert and the latent up on the 34-byte Q8_0 blocks the slices were loaded on: the fallback for
+    // moe_shared_slice when the Lins above are not in the packed 32+4 arena (chonk_moe_fused2.cuh reads both layouts)
     const void *up_sh_q8 = nullptr, *down_sh_q8 = nullptr, *lat_up_q8 = nullptr;
     Lin ffn_up, ffn_down;
     DsaW idx{};                           // attention layers only

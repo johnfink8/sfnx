@@ -743,8 +743,8 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
                 w.down_sh = cols_lin(ld_, c, g_, p + "ffn_down_shexp.weight");
                 need(w.up_sh, ff, N, p + "ffn_up_shexp.weight");
                 need(w.down_sh, N, ff, p + "ffn_down_shexp.weight");
-                // the tail reads the 34-byte rows, so keep the pre-pack pointers: pack_card_q8 below rewrites the
-                // three Lins' w into the card's arena
+                // keep the pre-pack pointers: the pack pass below rewrites the three Lins' w into the card's arena,
+                // and these stay the 34-byte fallback moe_shared_slice uses when a slice is not packed
                 w.up_sh_q8 = w.up_sh.w;
                 w.down_sh_q8 = w.down_sh.w;
                 w.lat_up_q8 = w.latent_up.w;
@@ -788,8 +788,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         need(output_[(size_t) c], vn_[(size_t) c], N, "output.weight");
         ck(cudaMemcpy(b.small, sh.data(), (size_t) small_n * sizeof(float), cudaMemcpyHostToDevice), "small weights");
 
-        // the 34-byte A/B: the loader left ggml blocks in the arena, so copy the matvec slices into a packed one.
-        // Runs after the GDN descriptors are built, which keep the 34-byte arena's pointers.
+        // the 34-byte A/B: the loader left ggml blocks in the arena, so copy the matvec slices into a packed one (the
+        // plan packs them itself otherwise, which leaves nothing here). Runs after the GDN descriptors are built, which
+        // keep the 34-byte arena's pointers.
         if (!q8_prepacked) {
             std::vector<Lin*> q8l;
             card_q8_lins(lw_[(size_t) c], q8l);
@@ -1130,17 +1131,22 @@ void Forward::dense_ffn(CardState& b, const LayerW& w, int l) {
     matvec(w.ffn_down, b.gu, b.upd, b.stream);
 }
 
-// one card's slice of the shared expert and of the latent up for chonk_moe_fused2.cuh: the three Lins' pre-pack
-// 34-byte Q8_0 rows, this card's FF norm as the shared up's activation, and b.gu for its rows
+// one card's slice of the shared expert and of the latent up for chonk_moe_fused2.cuh: the three Lins' Q8_0 rows in the
+// layout the forward holds them in (the packed 32+4 arena when the loader or the constructor's pack pass put them
+// there, else the 34-byte arena the slice was loaded into), this card's FF norm as the shared up's activation, and
+// b.gu for its rows
 void moe_shared_slice(const CardState& b, const LayerW& w, MoeSharedSlice& s) {
-    s.up = w.up_sh_q8;
+    s.up_packed = w.up_sh.type == T_Q8_PACK;
+    s.down_packed = w.down_sh.type == T_Q8_PACK;
+    s.lat_packed = w.latent_up.type == T_Q8_PACK;
+    s.up = s.up_packed ? w.up_sh.w : w.up_sh_q8;
     s.up_rows = (int) w.up_sh.n_out;
     s.up_in = (int) w.up_sh.n_in;
     s.up_x = b.cur;
-    s.down = w.down_sh_q8;
+    s.down = s.down_packed ? w.down_sh.w : w.down_sh_q8;
     s.down_in = (int) w.down_sh.n_in;
     s.down_out = (int) w.down_sh.n_out;
-    s.lat_up = w.lat_up_q8;
+    s.lat_up = s.lat_packed ? w.latent_up.w : w.lat_up_q8;
     s.lat_rows = (int) w.latent_up.n_out;
     s.lat_in = (int) w.latent_up.n_in;
     s.lat_row0 = (int) w.latent_up_row0;

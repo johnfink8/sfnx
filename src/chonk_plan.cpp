@@ -53,9 +53,10 @@ Spec spec_for(const std::string& name, const Geometry& geo) {
 
 // The Q8_0 slices loaded in the packed 32+4 layout: the tensors the forward's matvec reads with uint4 weight loads.
 // Everything else keeps ggml's 34-byte block: the GDN projections (wq / the three wk and wv / the gate), which
-// chonk_gdp_mixer.cuh's descriptor launch reads, the head's output rows (chonk_head.cuh streams them at 861 GB/s, so
-// +5.9% bytes would not pay), and the shared expert's up/down plus the latent up, which chonk_moe_fused2.cuh reads as
-// 34-byte rows (a packed copy of those three would never be read).
+// chonk_gdp_mixer.cuh's descriptor launch reads, and the head's output rows (chonk_head.cuh streams them at 861 GB/s,
+// so +5.9% bytes would not pay). The shared expert's up/down and the latent up are here because chonk_moe_fused2.cuh's
+// kernels take the packed rows (moe2_q8p_row) in the 32+4 layout while it is what the forward reads, and 34-byte rows
+// otherwise.
 bool packs_q8(const std::string& name, uint32_t type, const Geometry& geo) {
     if (type != T_Q8_0) return false;
     const int l = layer_of(name);
@@ -63,7 +64,13 @@ bool packs_q8(const std::string& name, uint32_t type, const Geometry& geo) {
     const uint8_t k = geo.kinds[(size_t) l];
     const std::string s = name.substr(name.find('.', 4) + 1);
     if (s == "attn_q.weight" || s == "attn_k.weight" || s == "attn_v.weight") return (k & ATTN) != 0;
-    return s == "attn_output.weight" || s == "ffn_up.weight" || s == "ffn_down.weight" || s == "ffn_latent_down.weight";
+    // The shared expert's up/down and the latent up are deliberately NOT here: chonk_moe_fused2.cuh can read a packed
+    // row (moe2_q8p_row) and does when the slice is packed, but measured in situ the packed tail is 17.95 -> 17.42 us
+    // and the down/shared-up launch 27.91 -> 28.65 (it is bandwidth-bound either way, and packing adds 5.9% bytes), so
+    // a token does not move: +-0.02 ms across three interleaved pairs. Packing them also costs 24 MB VRAM a card and
+    // 0.1 s of load, so they stay 34-byte rows. The reader is kept for a caller that wants it.
+    return s == "attn_output.weight" || s == "ffn_up.weight" || s == "ffn_down.weight" ||
+           s == "ffn_latent_down.weight";
 }
 
 // The routed experts loaded in the prepacked MXFP4 layout (chonk_moe_pack.hpp: a row's 16 code bytes a block then its

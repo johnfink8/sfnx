@@ -62,6 +62,7 @@
 #include <vector>
 
 #include "chonk_gdp_fast.cuh"
+#include "chonk_gdp_pipe.cuh"
 
 namespace fnx::chonk {
 namespace gdpchunk {
@@ -751,6 +752,65 @@ inline cudaError_t gdp_groups_rows(const GdpRowsArgs& a, int ngroups, cudaStream
         configured[dev] = 1;
     }
     gdp_groups_rows_kernel<<<ngroups, kS, gdpfast::kStagedSmem, stream>>>(a);
+    return cudaGetLastError();
+}
+
+// ---- the pipelined form: the chunk's whole prologue in one wide launch, then the row chain alone (chonk_gdp_pipe) --
+// Same GdpRowsArgs, same call site, and bit-identical to the per-row loop (the prep kernel runs prologue_par itself
+// and the chain runs the same updates/epilogue expressions; tools/chonk_gdp_chunk_test.cu memcmps state/y/hist/mixed
+// over 32 layers x 4 positions). It removes the per-row prologue -- the largest single phase of the per-row kernel's
+// 19156 cycles (ld 1308, prologue 9976, updates 4996, store 1015, epilogue 1288) -- from the serial row path, which
+// is what a bit-identical chunk form can do; the 128-deep dot stays 128 deep.
+inline bool gdp_pipe_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("CHONK_GDP_PIPE");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+inline cudaError_t gdp_groups_rows_pipe(const GdpRowsArgs& ra, int ngroups, cudaStream_t stream = nullptr) {
+    if (ngroups <= 0 || ra.T <= 0) {
+        return cudaSuccess;
+    }
+    // a chunk wider than one chain CTA's u park is stepped as slices, each starting from the state the last one left
+    constexpr int kSlice = gdppipe::kPipeT;
+    const int ns = (ra.T + kSlice - 1) / kSlice;
+    float* mid = nullptr;
+    if (ns > 1) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            return cudaGetLastError();
+        }
+        float* scr = gdppipe::gdp_pipe_scratch(dev, ngroups, kSlice, ra.conv_row);
+        if (scr == nullptr) {
+            return cudaErrorMemoryAllocation;
+        }
+        mid = scr + gdppipe::gdp_pipe_state_off(ngroups, kSlice, ra.conv_row);
+    }
+    for (int s = 0; s < ns; ++s) {
+        const int t0 = s * kSlice;
+        gdppipe::GdpPipeArgs p{};
+        p.row = ra.row;
+        p.T = ra.T - t0 < kSlice ? ra.T - t0 : kSlice;
+        p.ng = ngroups;
+        p.conv_row = ra.conv_row;
+        p.alpha_row = ra.alpha_row;
+        p.beta_row = ra.beta_row;
+        p.z_row = ra.z_row;
+        p.y_row = ra.y_row;
+        p.row.conv_win = ra.row.conv_win + (std::size_t) t0 * ra.conv_row;
+        p.row.alpha = ra.row.alpha + (std::size_t) t0 * ra.alpha_row;
+        p.row.beta = ra.row.beta + (std::size_t) t0 * ra.beta_row;
+        p.row.z = ra.row.z + (std::size_t) t0 * ra.z_row;
+        p.row.y = ra.row.y + (std::size_t) t0 * ra.y_row;
+        p.row.state = s == 0 ? ra.row.state : mid;
+        p.row.state_out = s == ns - 1 ? ra.row.state_out : mid;
+        const cudaError_t e = gdppipe::gdp_pipe_run(p, stream);
+        if (e != cudaSuccess) {
+            return e;
+        }
+    }
     return cudaGetLastError();
 }
 

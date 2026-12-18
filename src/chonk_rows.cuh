@@ -184,6 +184,26 @@ inline void rows_sqrelu(float * x, int stride, int n, int n_rows, cudaStream_t s
     rows_sqrelu_kernel<<<dim3(blocks, n_rows), 256, 0, stream>>>(x, n, stride);
 }
 
+// The three residual streams of each row start from the token's embedding: the row's first n values were filled by the
+// host's dequantized copy, and this is the two copies the one-token path's three memcpys make (an exact copy, so a
+// row's streams are token()'s bit for bit).
+__global__ void rows_emb_streams_kernel(float * __restrict__ x, int n, int stride) {
+    const int64_t base = (int64_t) blockIdx.y * stride;
+    const int64_t step = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+        const float v = x[base + i];
+        x[base + n + i] = v;
+        x[base + 2 * (int64_t) n + i] = v;
+    }
+}
+
+inline void rows_emb_streams(float * x, int stride, int n, int n_rows, cudaStream_t stream = nullptr) {
+    if (n <= 0 || n_rows <= 0) return;
+    const unsigned blocks = (unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096);
+    ++rows_launches;
+    rows_emb_streams_kernel<<<dim3(blocks, n_rows), 256, 0, stream>>>(x, n, stride);
+}
+
 // a[i] += b[i] over n_rows * n contiguous floats (rows already laid out the same way in both).
 __global__ void rows_add_kernel(float * __restrict__ a, const float * __restrict__ b, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;

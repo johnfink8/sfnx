@@ -204,6 +204,114 @@ void time_phases(const Dev& d, int T, int iters, double* out_us) {
     CUDA_TRY(cudaEventDestroy(e1));
 }
 
+// a device buffer with 64 floats of sentinel either side, so a store outside the live range is visible
+struct Buf {
+    float* base = nullptr;
+    float* p = nullptr;
+    std::size_t n = 0;
+
+    void alloc(std::size_t nn) {
+        n = nn;
+        CUDA_TRY(cudaMalloc((void**) &base, (nn + 128) * sizeof(float)));
+        CUDA_TRY(cudaMemset(base, 0xAB, (nn + 128) * sizeof(float)));
+        p = base + 64;
+    }
+    bool guards_ok() const {
+        std::vector<float> h(128);
+        CUDA_TRY(cudaMemcpy(h.data(), base, 64 * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_TRY(cudaMemcpy(h.data() + 64, base + 64 + n, 64 * sizeof(float), cudaMemcpyDeviceToHost));
+        const unsigned* u = reinterpret_cast<const unsigned*>(h.data());
+        for (int i = 0; i < 128; ++i) {
+            if (u[i] != 0xABABABABu) return false;
+        }
+        return true;
+    }
+    void fill_from(const float* src) const { CUDA_TRY(cudaMemcpy(p, src, n * sizeof(float), cudaMemcpyDeviceToDevice)); }
+};
+
+// bit compare of two same-sized device buffers; returns the number of differing floats, and the first differing
+// index and values when there is one
+int bitdiff(const char* what, const float* a, const float* b, std::size_t n) {
+    std::vector<float> ha(n), hb(n);
+    CUDA_TRY(cudaMemcpy(ha.data(), a, n * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_TRY(cudaMemcpy(hb.data(), b, n * sizeof(float), cudaMemcpyDeviceToHost));
+    const unsigned* ua = reinterpret_cast<const unsigned*>(ha.data());
+    const unsigned* ub = reinterpret_cast<const unsigned*>(hb.data());
+    int bad = 0, first = -1;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ua[i] != ub[i]) {
+            if (first < 0) first = (int) i;
+            ++bad;
+        }
+    }
+    if (bad) {
+        std::printf("  %-6s DIFFERS on %d of %zu floats; first %d: per-row %.9g (0x%08x) pipe %.9g (0x%08x)\n", what, bad,
+                    n, first, ha[(std::size_t) first], ua[first], hb[(std::size_t) first], ub[first]);
+    }
+    return bad;
+}
+
+// the pipe's two launches separately, min of `iters` repeats
+void time_pipe(const Dev& d, int T, int iters, double* out_us) {
+    gdpchunk::GdpRowsArgs ra{};
+    ra.row = row_args(d, kRows);
+    ra.row.state = ra.row.state_out = d.st_chunk;
+    ra.row.y = d.ychunk;
+    ra.T = T;
+    ra.conv_row = kLd;
+    ra.alpha_row = 24;
+    ra.beta_row = 72;
+    ra.z_row = kNg * kGdpV;
+    ra.y_row = kNg * kGdpV;
+    gdppipe::GdpPipeArgs p{};
+    p.row = ra.row;
+    p.T = T;
+    p.ng = kNg;
+    p.conv_row = kLd;
+    p.alpha_row = 24;
+    p.beta_row = 72;
+    p.z_row = kNg * kGdpV;
+    p.y_row = kNg * kGdpV;
+    int dev = 0;
+    CUDA_TRY(cudaGetDevice(&dev));
+    p.scr = gdppipe::gdp_pipe_scratch(dev, kNg, T, kLd);
+    if (p.scr == nullptr) {
+        std::printf("  pipe scratch allocation failed\n");
+        out_us[0] = out_us[1] = out_us[2] = 0.0;
+        return;
+    }
+    cudaEvent_t e0, e1;
+    CUDA_TRY(cudaEventCreate(&e0));
+    CUDA_TRY(cudaEventCreate(&e1));
+    for (int k = 0; k < 3; ++k) out_us[k] = 1e9;
+    for (int r = 0; r < iters; ++r) {
+        // prep
+        CUDA_TRY(cudaEventRecord(e0));
+        gdppipe::gdp_pipe_prep_kernel<<<dim3((unsigned) T, (unsigned) kNg), kGdpS, 0, nullptr>>>(p);
+        CUDA_TRY(cudaEventRecord(e1));
+        CUDA_TRY(cudaEventSynchronize(e1));
+        float ms = 0.0f;
+        CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
+        out_us[0] = std::min(out_us[0], (double) ms * 1000.0);
+        // chain
+        CUDA_TRY(cudaEventRecord(e0));
+        gdppipe::gdp_pipe_chain_kernel<false, 8><<<kNg, kGdpS, 0, nullptr>>>(p, nullptr);
+        CUDA_TRY(cudaEventRecord(e1));
+        CUDA_TRY(cudaEventSynchronize(e1));
+        CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
+        out_us[1] = std::min(out_us[1], (double) ms * 1000.0);
+        // both
+        CUDA_TRY(cudaEventRecord(e0));
+        CUDA_TRY(gdppipe::gdp_pipe_run(p, nullptr));
+        CUDA_TRY(cudaEventRecord(e1));
+        CUDA_TRY(cudaEventSynchronize(e1));
+        CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
+        out_us[2] = std::min(out_us[2], (double) ms * 1000.0);
+    }
+    CUDA_TRY(cudaEventDestroy(e0));
+    CUDA_TRY(cudaEventDestroy(e1));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -372,6 +480,161 @@ int main(int argc, char** argv) {
         bad += (ey > 1e-4f || es > 1e-4f) ? 1 : 0;
     }
 
+    // ---- the pipelined form (chonk_gdp_pipe) against the per-row loop: 32 layers x 4 positions, bit for bit -------
+    int pipe_bad = 0;
+    {
+        const int L = 32, T = kTmax, TS = 100;
+        const int posv[4] = {0, 7, 19, 33};
+        std::vector<float> alv((size_t) L * kNg), dtv((size_t) L * kNg);
+        for (int l = 0; l < L; ++l) {
+            for (int g = 0; g < kNg; ++g) {
+                alv[(size_t) l * kNg + g] = kA[g] * (1.0f + 0.11f * (float) l);
+                dtv[(size_t) l * kNg + g] = kDt[g] * (1.0f - 0.013f * (float) l);
+            }
+        }
+        float* da = nullptr;
+        float* ddt = nullptr;
+        up(&da, alv);
+        up(&ddt, dtv);
+        Buf st_o, st_p, y_o, y_p, hi_o, hi_p, mx_o, mx_p;
+        st_o.alloc((size_t) kNg * kGdpState);
+        st_p.alloc((size_t) kNg * kGdpState);
+        y_o.alloc((size_t) TS * kNg * kGdpV);
+        y_p.alloc((size_t) TS * kNg * kGdpV);
+        hi_o.alloc((size_t) 3 * kLd);
+        hi_p.alloc((size_t) 3 * kLd);
+        mx_o.alloc((size_t) kNg * kGdpCh);
+        mx_p.alloc((size_t) kNg * kGdpCh);
+        int badbits = 0;
+        bool guards = true;
+
+        // one (layer, position) pair through both paths, from the same warm state
+        auto compare = [&](int l, int t0, int nrow, bool report) {
+            GdpGroupsArgs base = row_args(d, 0);
+            base.a = da + (size_t) l * kNg;
+            base.dt = ddt + (size_t) l * kNg;
+            base.eps_norm = 1e-5f;
+            st_o.fill_from(d.st_ref);
+            for (int t = 0; t < nrow; ++t) {
+                GdpGroupsArgs r = base;
+                r.conv_win = d.conv + (size_t) (t0 + t) * kLd;
+                r.alpha = d.alph + (size_t) (t0 + t) * 24;
+                r.beta = d.bet + (size_t) (t0 + t) * 72;
+                r.z = d.z + (size_t) (t0 + t) * kNg * kGdpV;
+                r.state = r.state_out = st_o.p;
+                r.y = y_o.p + (size_t) t * kNg * kGdpV;
+                r.hist_out = hi_o.p;
+                r.mixed = mx_o.p;
+                CUDA_TRY(row_step(r, kNg, nullptr));
+            }
+            st_p.fill_from(d.st_ref);
+            gdpchunk::GdpRowsArgs ra{};
+            ra.row = base;
+            ra.row.conv_win = d.conv + (size_t) t0 * kLd;
+            ra.row.alpha = d.alph + (size_t) t0 * 24;
+            ra.row.beta = d.bet + (size_t) t0 * 72;
+            ra.row.z = d.z + (size_t) t0 * kNg * kGdpV;
+            ra.row.state = ra.row.state_out = st_p.p;
+            ra.row.y = y_p.p;
+            ra.row.hist_out = hi_p.p;
+            ra.row.mixed = mx_p.p;
+            ra.T = nrow;
+            ra.conv_row = kLd;
+            ra.alpha_row = 24;
+            ra.beta_row = 72;
+            ra.z_row = kNg * kGdpV;
+            ra.y_row = kNg * kGdpV;
+            CUDA_TRY(gdpchunk::gdp_groups_rows_pipe(ra, kNg, nullptr));
+            int b = bitdiff("state", st_o.p, st_p.p, (size_t) kNg * kGdpState);
+            b += bitdiff("y", y_o.p, y_p.p, (size_t) nrow * kNg * kGdpV);
+            b += bitdiff("hist", hi_o.p, hi_p.p, (size_t) 3 * kLd);
+            b += bitdiff("mixed", mx_o.p, mx_p.p, (size_t) kNg * kGdpCh);
+            guards = guards && st_p.guards_ok() && y_p.guards_ok() && hi_p.guards_ok() && mx_p.guards_ok();
+            if (b && !report) {
+                return b;
+            }
+            if (b) {
+                std::printf("  layer %d, position %d, T=%d: %d differing floats\n", l, t0 - kRows, nrow, b);
+            }
+            return b;
+        };
+
+        for (int l = 0; l < L; ++l) {
+            for (int pi = 0; pi < 4; ++pi) {
+                badbits += compare(l, kRows + posv[pi], T, true);
+            }
+        }
+        std::printf("\npipe vs the per-row loop, %d layers x 4 positions, T=%d: %d differing bits over state/y/hist/"
+                    "mixed, canaries %s\n", L, T, badbits, guards ? "intact" : "OVERWRITTEN");
+        // a chunk wider than one chain CTA's u park (100 = 64 + 36 rows) through the slice path
+        const int wide = compare(3, kRows, 100, true);
+        std::printf("pipe slice path T=100 (64 + 36): %d differing bits\n", wide);
+        badbits += wide;
+        pipe_bad = badbits;
+
+        // timing at T = 64: the per-row loop against prep + chain, min of `iters` repeats
+        const int Tt = kTmax;
+        double us[3] = {0.0, 0.0, 0.0};
+        time_pipe(d, Tt, iters, us);
+        double us_row = 1e9;
+        cudaEvent_t e0, e1;
+        CUDA_TRY(cudaEventCreate(&e0));
+        CUDA_TRY(cudaEventCreate(&e1));
+        for (int r = 0; r < iters; ++r) {
+            CUDA_TRY(cudaEventRecord(e0));
+            for (int t = 0; t < Tt; ++t) {
+                CUDA_TRY(row_step(row_args(d, kRows + t), kNg, nullptr));
+            }
+            CUDA_TRY(cudaEventRecord(e1));
+            CUDA_TRY(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
+            us_row = r == 0 ? ms * 1000.0 : std::min(us_row, (double) ms * 1000.0);
+        }
+        // the chain's own clock: block 0's row loop and deferred epilogue, at T = 64
+        unsigned long long clk[4] = {};
+        gdpchunk::GdpRowsArgs ra{};
+        ra.row = row_args(d, kRows);
+        ra.row.state = ra.row.state_out = d.st_chunk;
+        ra.row.y = d.ychunk;
+        ra.T = Tt;
+        ra.conv_row = kLd;
+        ra.alpha_row = 24;
+        ra.beta_row = 72;
+        ra.z_row = kNg * kGdpV;
+        ra.y_row = kNg * kGdpV;
+        gdppipe::GdpPipeArgs p{};
+        p.row = ra.row;
+        p.T = Tt;
+        p.ng = kNg;
+        p.conv_row = kLd;
+        p.alpha_row = 24;
+        p.beta_row = 72;
+        p.z_row = kNg * kGdpV;
+        p.y_row = kNg * kGdpV;
+        int dev = 0;
+        CUDA_TRY(cudaGetDevice(&dev));
+        p.scr = gdppipe::gdp_pipe_scratch(dev, kNg, Tt, kLd);
+        unsigned long long* dclk = nullptr;
+        CUDA_TRY(cudaMalloc((void**) &dclk, 4 * sizeof(unsigned long long)));
+        gdppipe::gdp_pipe_prep_kernel<<<dim3((unsigned) Tt, (unsigned) kNg), kGdpS, 0, nullptr>>>(p);
+        gdppipe::gdp_pipe_chain_kernel<true, 8><<<kNg, kGdpS, 0, nullptr>>>(p, dclk);
+        CUDA_TRY(cudaMemcpy(clk, dclk, 4 * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        CUDA_TRY(cudaEventDestroy(e0));
+        CUDA_TRY(cudaEventDestroy(e1));
+
+        std::printf("\nus per layer at T=%d, %d groups (min of %d repeats; pipe = prep + chain)\n", Tt, kNg, iters);
+        std::printf("  per-row loop  %8.2f   %6.3f us/row\n", us_row, us_row / Tt);
+        std::printf("  pipe          %8.2f   %6.3f us/row   (prep %6.2f + chain %6.2f)\n", us[2], us[2] / Tt, us[0],
+                    us[1]);
+        std::printf("  gdn stage, 32 layers: per-row %7.3f ms   pipe %7.3f ms   %.2fx\n", 32.0 * us_row / 1000.0,
+                    32.0 * us[2] / 1000.0, us_row / us[2]);
+        std::printf("  chain clock (block 0, %d rows): %llu cycles total, %llu a row (lane 0 computes %llu, %llu a "
+                    "row); deferred epilogue %llu\n",
+                    Tt, clk[1] - clk[0], (clk[1] - clk[0]) / (unsigned long long) Tt, clk[3],
+                    clk[3] / (unsigned long long) Tt, clk[2] - clk[1]);
+    }
+
     std::printf("\nphases of the chunk path (us): prep a / prep b / rec / epilogue\n");
     for (int it = 0; it < NT; ++it) {
         double ph[4], ph1[4], ph8[4];
@@ -385,6 +648,10 @@ int main(int argc, char** argv) {
                 *std::max_element(serr.begin(), serr.end()));
     if (bad) {
         std::printf("FAIL: %d non-finite results\n", bad);
+        return 1;
+    }
+    if (pipe_bad) {
+        std::printf("FAIL: pipe is not bit-identical to the per-row step (%d differing floats)\n", pipe_bad);
         return 1;
     }
     return 0;

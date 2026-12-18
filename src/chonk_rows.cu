@@ -69,8 +69,11 @@ namespace {
 
 constexpr int N = ELEM_N;
 constexpr int LAT = 768;
-constexpr int kRowsMax = 64;      // rows per chunk: the batch kernels' widest template
-constexpr int kRowsLite = 16;     // what a device gets when the 64-row scratch does not fit
+constexpr int kRowsMax = 4096;    // rows per chunk the scratch is sized for
+constexpr int kRowsLite = 16;     // what a device gets when the wide scratch does not fit
+constexpr int kEmbRows = 64;      // rows of embedding staging in one pinned bucket
+constexpr int kEmbSlots = 2;      // buckets the embedding staging cycles through (a slot is reused after its copy)
+constexpr int kAttnGroup = 256;   // rows one chonk_attn_chunk call covers (its split buffers are per call)
 constexpr int kGuMax = 12288;  // the widest FF up slice a row can need (a dense layer's full ff_dense)
 constexpr int kHd = CHONK_ATTN_HDIM;
 constexpr int kAttRow = CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
@@ -200,7 +203,8 @@ RProf& rows_prof() {
 struct RowsBuf {
     int ld = 0;                    // the GDN conv row's width this device's card holds
     int cap = 0;                   // rows of scratch this device holds
-    float* x = nullptr;            // [T][3N] the residual streams, stream-major inside a row
+    int pass = 0;                  // rows of residual streams this device holds (the pass's width)
+    float* x = nullptr;            // [P][3N] the pass's residual streams (P = the pass's rows, <= cap)
     float* m = nullptr;            // [T][N] a read's weighted stream sum
     float* cur = nullptr;          // [T][N] a read after its RMS norm
     float* sc = nullptr;           // [T][N] the MoE shortcut (the pre-attention read, normed)
@@ -234,8 +238,9 @@ struct RowsBuf {
     float* att_ws = nullptr;       // [T][ATTN_MMA_MAXSPLIT] chonk_attn_mma's split buffers for a chunk-wide call
     int* dsa_ids_chunk = nullptr;  // [T][CHONK_DSA_TOPK] the kept columns each DSA row attends (chonk_attn_chunk)
     int nff = 0;                   // the width of the union's per-pair buffers (a card's widest expert up slice)
-    float* moe_u_gu = nullptr;     // [kRowsMax * 10][nff] chonk_moe_chunk's per-pair up activations
-    float* moe_u_y = nullptr;      // [kRowsMax * 10][LAT] chonk_moe_chunk's per-pair down rows
+    int npair = 0;                 // and their pair count (the widest chunk this device has run)
+    float* moe_u_gu = nullptr;     // [cap * 10][nff] chonk_moe_chunk's per-pair up activations
+    float* moe_u_y = nullptr;      // [cap * 10][LAT] chonk_moe_chunk's per-pair down rows
     int* moe_u_hist = nullptr;     // chonk_moe_chunk's job table (moe_chunk::hist_ints(kRowsMax * 10) ints)
     float* dsa_kraw = nullptr;     // [T][128] the indexer's key projections, before their norm
     float* dsa_q = nullptr;        // [T][512] the selected rows' indexer queries
@@ -259,8 +264,10 @@ void rows_free(RowsBuf& b) {
         *p = nullptr;
     }
     b.cap = 0;
+    b.pass = 0;
     b.ld = 0;
     b.nff = 0;
+    b.npair = 0;
 }
 
 // T rows of every buffer; false (after as much of it as the device gave) if one allocation was refused.
@@ -275,7 +282,7 @@ bool rows_try_alloc(RowsBuf& b, int T) {
             ok = false;
         }
     };
-    a((void**) &b.x, t * 3 * N * sizeof(float));
+    a((void**) &b.x, (int64_t) T * 3 * N * sizeof(float));
     for (float** p : {&b.m, &b.cur, &b.sc, &b.upd, &b.sh}) a((void**) p, t * N * sizeof(float));
     a((void**) &b.gu, t * kGuMax * sizeof(float));
     for (float** p : {&b.ln, &b.latent, &b.zg, &b.gdp_y}) a((void**) p, t * LAT * sizeof(float));
@@ -297,7 +304,7 @@ bool rows_try_alloc(RowsBuf& b, int T) {
     a((void**) &b.wts, t * 10 * sizeof(float));
     a((void**) &b.prob, t * CHONK_ROUTER_MAX * sizeof(float));
     a((void**) &b.sel, t * CHONK_ROUTER_MAX * sizeof(float));
-    a((void**) &b.att_ws, chonk_attn_mma_workspace(T, ATTN_MMA_MAXSPLIT));
+    a((void**) &b.att_ws, chonk_attn_mma_workspace(std::min(T, kAttnGroup), ATTN_MMA_MAXSPLIT));
     a((void**) &b.dsa_ids_chunk, t * CHONK_DSA_TOPK * sizeof(int));
     a((void**) &b.dsa_kraw, t * CHONK_DSA_KEYDIM * sizeof(float));
     a((void**) &b.dsa_q, t * CHONK_DSA_QDIM * sizeof(float));
@@ -317,26 +324,29 @@ RowsBuf* rows_buf(int dev, int ld) {
         // the chunk attention's shared-memory opt-in, per device as the forward's own two are (chonk_attn_chunk.cuh's
         // static init covers whichever device runs first, which for a chunk is not necessarily this one)
         rck((cudaError_t) chonk_attn_chunk_init(), "attn chunk smem");
-        // the wide set first: a card that refuses it (a 16 GB card already holding its share of the weights) gets the
-        // 16-row scratch the chunk was capped at before, which is what "the existing path as the fallback" means.
-        // CHONK_ROWS_ALLOC overrides the first attempt's row count -- a smaller one to check the wide path against the
-        // narrow one, a bigger one to make the refusal happen on a card with room to spare.
+        // The wide set first: a card that refuses it (one already holding its share of a 95B model's weights) gets
+        // the widest half of that which fits, and the 16-row scratch the chunk was capped at before as the last
+        // resort. CHONK_ROWS_ALLOC overrides the first attempt's row count.
         int cap = kRowsMax;
         if (const char* e = std::getenv("CHONK_ROWS_ALLOC")) {
             const int v = std::atoi(e);
             if (v > 0) cap = v;
         }
-        if (!rows_try_alloc(b, cap)) {
+        while (cap > kRowsLite && !rows_try_alloc(b, cap)) {
             rows_free(b);
-            cap = kRowsLite;
+            cap /= 2;
+        }
+        if (b.x == nullptr) {
+            cap = std::min(cap, kRowsLite);
             if (!rows_try_alloc(b, cap)) {
                 rows_free(b);
                 rck(cudaSetDevice(saved), "cudaSetDevice");
-                rbad("rows scratch: even " + std::to_string(kRowsLite) + " rows do not fit on device " +
+                rbad("rows scratch: even " + std::to_string(cap) + " rows do not fit on device " +
                      std::to_string(dev));
             }
         }
         b.cap = cap;
+        b.pass = cap;
         // the query rows outside this card's heads are never written and are read (as zeros) by the attention kernel,
         // exactly as the decode path's memset-zero CardState::q is
         rck(cudaMemset(b.q, 0, (size_t) cap * kAttRow * sizeof(float)), "rows q zero");
@@ -534,6 +544,14 @@ void rows_gdp_step(CardState& b, gdpchunk::GdpRowsArgs& ra, int T, cudaStream_t 
     if (gdpchunk::gdp_wy_on()) {
         ++rows_launches;
         rck(gdpchunk::gdp_groups_rows_wy(ra, b.ngroup, st), "gdp_groups_rows_wy");
+    } else if (gdpchunk::gdp_pipe_on()) {
+        // the pipelined form (src/chonk_gdp_pipe.cuh): the chunk's whole prologue in one wide launch, then the row
+        // chain alone -- two launches a layer instead of T. Bit-identical to the loop below (the prep kernel runs
+        // prologue_par itself and the chain the same updates/epilogue expressions; tools/chonk_gdp_chunk_test.cu
+        // memcmps state/y/hist/mixed over 32 layers x 4 positions, 0 differing bits), 4.6x on the gdn stage and
+        // +21% prefill at 2418 tokens. Off by default: CHONK_GDP_PIPE=1 (or drop this test to make it the default).
+        ++rows_launches;
+        rck(gdpchunk::gdp_groups_rows_pipe(ra, b.ngroup, st), "gdp_groups_rows_pipe");
     } else if (gdpchunk::gdp_rows_on()) {
         ++rows_launches;
         rck(gdpchunk::gdp_groups_rows(ra, b.ngroup, st), "gdp_groups_rows");
@@ -679,14 +697,25 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
                                 rb.dsa_ids_chunk + (size_t) t * CHONK_DSA_TOPK, b.dsa_n, st);
         }
     }
-    // One batched attention for the whole chunk: the dense rows' causal ranges and the DSA rows' kept columns in one
-    // grid (blockIdx.y over tokens, splits as the widest row needs), then one split fold -- two launches where the
+    // One batched attention for the chunk: the dense rows' causal ranges and the DSA rows' kept columns in one grid
+    // (blockIdx.y over tokens, splits as the widest row needs), then one split fold -- two launches where the
     // per-row path took two per DSA row (and one for the dense ones). chonk_attn_chunk.cuh argues bit identity: a
     // row's extra splits are empty and the fold skips them, so each row's arithmetic is its own one-token call's.
+    //
+    // The chunk's rows go kAttnGroup at a time: the split buffers are per call (n_tok * nsplit * 4128 floats, and a
+    // 4096-row chunk of a 2048-position context wants 1.1 GB of them). A group's split count is its widest row's, and
+    // the rows of a group are the same rows, in the same order, as one call would give them, so the values are too.
     const bool dsa_rows = dsa && nd < T;
-    ++rows_launches;
-    chonk_attn_chunk(rb.q, kc, vc, pos0, nd > 0 ? pos0 + nd : 0, max_pos, T, nd,
-                     dsa_rows ? rb.dsa_ids_chunk : nullptr, dsa_rows ? CHONK_DSA_TOPK : 0, rb.att, rb.att_ws, st);
+    for (int g0 = 0; g0 < T; g0 += kAttnGroup) {
+        const int gT = std::min(kAttnGroup, T - g0);
+        const int gd = std::min(std::max(nd - g0, 0), gT);
+        const bool gdsa = dsa_rows && gd < gT;
+        ++rows_launches;
+        chonk_attn_chunk(rb.q + (int64_t) g0 * kAttRow, kc, vc, pos0 + g0,
+                         g0 < nd ? pos0 + nd : 0, max_pos, gT, gd,
+                         gdsa ? rb.dsa_ids_chunk + (size_t) g0 * CHONK_DSA_TOPK : nullptr,
+                         gdsa ? CHONK_DSA_TOPK : 0, rb.att + (int64_t) g0 * kAttRow, rb.att_ws, st);
+    }
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
 }
@@ -717,9 +746,14 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
 
     const Tensor& te = g_.t("token_embd.weight");
     const int nc = (int) cards_.size();
-    static float* hemb = nullptr;   // [kRowsMax][3N] the chunk's embeddings, pinned
+    // The pass's embeddings: each row's dequantized N floats (the GGUF mapping is host-readable only) staged in a
+    // pinned bucket, copied into the row's first stream and broadcast to the other two on the card. A bucket's slot is
+    // not rewritten until every card's copy of its last use has completed.
+    static float* hemb = nullptr;   // [kEmbSlots][kEmbRows][N], pinned
+    static cudaEvent_t hev[16][kEmbSlots] = {};
+    static int hslot = 0;
     if (hemb == nullptr)
-        rck(cudaHostAlloc((void**) &hemb, (size_t) kRowsMax * 3 * N * sizeof(float), cudaHostAllocDefault),
+        rck(cudaHostAlloc((void**) &hemb, (size_t) kEmbSlots * kEmbRows * N * sizeof(float), cudaHostAllocDefault),
             "rows embedding staging");
 
     // The chunk is as wide as the scratch allows: kRowsMax rows unless the cards gave us the 16-row set, and
@@ -730,6 +764,13 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         const int want = e != nullptr ? std::atoi(e) : 0;
         if (want > 0 && want < cap) cap = want;
         for (CardState& b : cards_) cap = std::min(cap, rows_buf(b.dev, (int) b.ld)->cap);
+    }
+    // The pass is as wide as the residual streams that are resident: the scratch's own width, or CHONK_ROWS_PASS for
+    // an A/B of the loop order (pass == chunk is the chunk-outer order this pass had before).
+    int pass_rows = cap;
+    if (const char* e = std::getenv("CHONK_ROWS_PASS")) {
+        const int v = std::atoi(e);
+        if (v > 0 && v < pass_rows) pass_rows = v;
     }
     if (spec != nullptr && n > cap)
         rbad("a window of " + std::to_string(n) + " rows: the scratch holds " + std::to_string(cap));
@@ -820,56 +861,74 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
 
     int off = 0;
     while (off < n) {
-        int T = std::min(cap, n - off);
+        // A pass: the rows whose residual streams are resident at once. Within it the loop is layer-outer,
+        // chunk-inner -- every chunk of the pass runs a layer before the next layer starts -- so a layer's weights
+        // stream once for the whole pass (chunk-outer, the order this loop had at 64 rows, reads them once per chunk).
         const int pos0 = cur_pos_ + 1;
-        if (pos0 + T > max_pos_) {
-            T = max_pos_ - pos0;
-            if (T <= 0)
+        int P = std::min(pass_rows, n - off);
+        if (pos0 + P > max_pos_) {
+            P = max_pos_ - pos0;
+            if (P <= 0)
                 rbad("position " + std::to_string(pos0) + " beyond the cache (" + std::to_string(max_pos_) + ")");
         }
-        ++prof.chunks;
-        prof.tokens += T;
-
-        // the chunk's embeddings: every card's three streams start from the dequantized token row
-        for (int t = 0; t < T; ++t) {
-            const int id = toks[off + t];
-            if (id < 0 || id >= geo_.n_vocab) rbad("token id " + std::to_string(id));
-            float* row = hemb + (size_t) t * 3 * N;
-            q8_0_dequant_row((const q8_0_block*) (te.data + (size_t) id * te.row_bytes()), row, N);
-            std::memcpy(row + N, row, (size_t) N * sizeof(float));
-            std::memcpy(row + 2 * N, row, (size_t) N * sizeof(float));
-        }
-        for (CardState& b : cards_) {
-            RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
-            cudaSetDevice(b.dev);
-            prof.begin(b.dev, P_EMB, b.stream);
-            rck(cudaMemcpyAsync(rb.x, hemb, (size_t) T * 3 * N * sizeof(float), cudaMemcpyHostToDevice, b.stream),
-                "rows embedding");
-            prof.end(b.dev, P_EMB, b.stream);
+        // the pass's embeddings, a pinned bucket at a time
+        for (int e0 = 0; e0 < P; e0 += kEmbRows) {
+            const int Eb = std::min(kEmbRows, P - e0);
+            float* hp = hemb + (size_t) hslot * kEmbRows * N;
+            for (CardState& b : cards_) {
+                if (hev[b.dev][hslot] == nullptr) continue;
+                cudaSetDevice(b.dev);
+                rck(cudaEventSynchronize(hev[b.dev][hslot]), "rows emb slot");
+            }
+            for (int t = 0; t < Eb; ++t) {
+                const int id = toks[off + e0 + t];
+                if (id < 0 || id >= geo_.n_vocab) rbad("token id " + std::to_string(id));
+                q8_0_dequant_row((const q8_0_block*) (te.data + (size_t) id * te.row_bytes()), hp + (size_t) t * N, N);
+            }
+            for (CardState& b : cards_) {
+                RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                cudaSetDevice(b.dev);
+                prof.begin(b.dev, P_EMB, b.stream);
+                rck(cudaMemcpy2DAsync(rb.x + (int64_t) e0 * 3 * N, (size_t) 3 * N * sizeof(float), hp,
+                                      (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) Eb,
+                                      cudaMemcpyHostToDevice, b.stream), "rows embedding");
+                rows_emb_streams(rb.x + (int64_t) e0 * 3 * N, 3 * N, N, Eb, b.stream);
+                if (hev[b.dev][hslot] == nullptr)
+                    rck(cudaEventCreateWithFlags(&hev[b.dev][hslot], cudaEventDisableTiming), "rows emb event");
+                rck(cudaEventRecord(hev[b.dev][hslot], b.stream), "rows emb event");
+                prof.end(b.dev, P_EMB, b.stream);
+            }
+            hslot = (hslot + 1) % kEmbSlots;
         }
 
         int attn_slot = 0;
-        for (int l = 0; l < geo_.n_layer; ++l) {
+        // One layer's work on one chunk of the pass. Every stage is the chunk pass's own; `c0` is the chunk's first
+        // row of the pass, so its residual streams are the pass buffer's rows [c0, c0 + T) and its first position is
+        // pos0 + c0.
+        auto layer_chunk = [&](int l, int c0, int T) {
             const uint8_t kind = geo_.kinds[(size_t) l];
             const bool attn = (kind & ATTN) != 0;
             const bool moe = (kind & MOE) != 0;
+            ++prof.chunks;
+            prof.tokens += T;
             // the MoE shortcut is the pre-attention read; the mixer's input is the attention read
             for (CardState& b : cards_) {
                 RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                const float* xc = rb.x + (int64_t) c0 * 3 * N;   // this chunk's rows of the pass
                 prof.begin(b.dev, P_PREP, b.stream);
                 if (moe) {
-                    rows_hc_read(rb.x, w.moe_read, rb.m, T, N, b.stream);
+                    rows_hc_read(xc, w.moe_read, rb.m, T, N, b.stream);
                     rows_rms_norm(rb.m, N, w.pre_exp_norm, rb.sc, N, T, N, geo_.eps, b.stream);
                 }
-                rows_hc_read(rb.x, w.hc_attn_read, rb.m, T, N, b.stream);
+                rows_hc_read(xc, w.hc_attn_read, rb.m, T, N, b.stream);
                 rows_rms_norm(rb.m, N, w.attn_norm, rb.cur, N, T, N, geo_.eps, b.stream);
                 rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
                 prof.end(b.dev, P_PREP, b.stream);
                 if (attn) {
                     prof.begin(b.dev, P_ATTN, b.stream);
-                    rows_attn(b, w, rb, attn_slot, pos0, T, max_pos_, dsa, b.stream);
+                    rows_attn(b, w, rb, attn_slot, pos0 + c0, T, max_pos_, dsa, b.stream);
                     prof.end(b.dev, P_ATTN, b.stream);
                 } else {
                     prof.begin(b.dev, P_GDN, b.stream);
@@ -885,18 +944,18 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                 prof.begin(b.dev, P_WRITE, b.stream);
-                rows_hc_write(rb.x, w.hc_attn_mix, w.hc_attn_write, rb.upd, rb.x, T, N, b.stream);
+                rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_attn_mix, w.hc_attn_write, rb.upd,
+                              rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
                 prof.end(b.dev, P_WRITE, b.stream);
             }
-            if (attn) ++attn_slot;
-            if ((kind & (DENSE | MOE)) == 0) continue;
+            if ((kind & (DENSE | MOE)) == 0) return;
 
             for (CardState& b : cards_) {
                 RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                 prof.begin(b.dev, P_PREP, b.stream);
-                rows_hc_read(rb.x, w.hc_ffn_read, rb.m, T, N, b.stream);
+                rows_hc_read(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_read, rb.m, T, N, b.stream);
                 rows_rms_norm(rb.m, N, w.ffn_norm, rb.cur, N, T, N, geo_.eps, b.stream);
                 rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
                 prof.end(b.dev, P_PREP, b.stream);
@@ -937,8 +996,10 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     const int nff = (int) w.up_exps.n_out;
                     bool moe_done = false;
                     if (want_union) {
-                        const int64_t npair = (int64_t) kRowsMax * geo_.n_topk;
-                        if (rb.nff < nff) {
+                        // the union's per-pair scratch is sized for the widest chunk this device has run: a chunk
+                        // width is the caller's (CHONK_ROWS_T), so a narrower first call must not pin the buffers
+                        const int64_t npair = (int64_t) cap * geo_.n_topk;
+                        if (rb.nff < nff || rb.npair < npair) {
                             if (rb.moe_u_gu != nullptr) cudaFree(rb.moe_u_gu);
                             if (rb.moe_u_y != nullptr) cudaFree(rb.moe_u_y);
                             if (rb.moe_u_hist != nullptr) cudaFree(rb.moe_u_hist);
@@ -949,6 +1010,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                             rck(cudaMalloc((void**) &rb.moe_u_hist, moe_chunk::hist_ints((int) npair) * sizeof(int)),
                                 "rows moe union hist");
                             rb.nff = nff;
+                            rb.npair = (int) npair;
                         }
                         moe_done = moe_chunk::moe_chunk_union(
                                 geo_.n_exp, w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, nff,
@@ -1008,13 +1070,23 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                 prof.begin(b.dev, P_WRITE, b.stream);
-                rows_hc_write(rb.x, w.hc_ffn_mix, w.hc_ffn_write, rb.upd, rb.x, T, N, b.stream);
+                rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_mix, w.hc_ffn_write, rb.upd,
+                              rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
                 prof.end(b.dev, P_WRITE, b.stream);
             }
+        };
+
+        // Layer-outer, chunk-inner: a layer's weights stream once for the whole pass, its chunks one after another on
+        // the same card streams (a chunk's exchange and the next chunk's compute overlap is a separate change). The
+        // chunks run in row order, so the GDN state chain, the attention cache and the indexer's keys see rows in the
+        // order token() would.
+        for (int l = 0; l < geo_.n_layer; ++l) {
+            for (int c0 = 0; c0 < P; c0 += cap) layer_chunk(l, c0, std::min(cap, P - c0));
+            if ((geo_.kinds[(size_t) l] & ATTN) != 0) ++attn_slot;
         }
 
-        // The head for the chunk's last row: the three streams' weighted read, its norm, this card's vocabulary rows.
-        // With CHONK_ROWS_LOGITS set it runs for every row of the chunk and each row's logits are gathered to the host,
+        // The head for the pass's last row: the three streams' weighted read, its norm, this card's vocabulary rows.
+        // With CHONK_ROWS_LOGITS set it runs for every row of the pass and each row's logits are gathered to the host,
         // so the per-row contract against token() can be measured (the tool compares them).
         //
         // A window takes every row, through the row path: one weight read of the head for the window's rows instead
@@ -1031,15 +1103,15 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 cudaSetDevice(b.dev);
                 const size_t c = (size_t) b.card;
                 prof.begin(b.dev, P_HEAD, b.stream);
-                for (int t = 0; t < T; ++t)
+                for (int t = 0; t < P; ++t)
                     elem_hc_read_norm_f4(rb.x + (int64_t) t * 3 * N, head_read_[c], out_norm_[c],
                                          rb.cur + (int64_t) t * N, N, geo_.eps, b.stream);
-                rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
-                rows_mm(output_[c], rb.xq_n, spec_buf(b.dev)->slogits, T, (int) vn_[c], b.stream);
+                rows_q8_quant(rb.cur, N, rb.xq_n, N, P, b.stream);
+                rows_mm(output_[c], rb.xq_n, spec_buf(b.dev)->slogits, P, (int) vn_[c], b.stream);
                 prof.end(b.dev, P_HEAD, b.stream);
             }
         }
-        for (int t = dump_all ? 0 : T - 1; spec == nullptr && t < T; ++t) {
+        for (int t = dump_all ? 0 : P - 1; spec == nullptr && t < P; ++t) {
             for (CardState& b : cards_) {
                 RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
                 cudaSetDevice(b.dev);
@@ -1068,8 +1140,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
             wrote_any = true;
         }
         sync();
-        cur_pos_ = spec != nullptr ? pos0 - 1 : pos0 + T - 1;
-        off += T;
+        cur_pos_ = spec != nullptr ? pos0 - 1 : pos0 + P - 1;
+        off += P;
     }
     if (prof.on) prof.report();
     if (ring_prof.on) ring_prof.finish("chunk");
