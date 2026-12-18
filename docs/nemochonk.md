@@ -98,6 +98,25 @@ New code: GDP-3 in `gdn_core.cuh`/`gdn_prompt.cuh`, a 3-stream wide residual, la
 ReLU and normalized-sigmoid routing, MXFP4 expert dequant, and per-layer-kind dispatch in the window
 and prompt planners.
 
+## Math notes (llama.cpp 80ca635)
+
+- **No RoPE.** NemoChonk is in llama.cpp's no-rope list; `rope.freq_base` in the GGUF is unused. Positions enter
+  only through the causal mask.
+- **Attention has no q/k norms**, only `wq/wk/wv/wo`; the indexer's q/k use LayerNorm (weight and bias, eps 1e-6).
+- The router and latent down read the **pre-attention** stream (`hc_moe_read`, `ffn_pre_exp_norm`); the
+  shared expert reads the post-attention stream (`hc_ffn_read`, `ffn_norm`).
+- Router: `p = sigmoid(Wx)`, `sel = p + b` (bias is score space), top-10 by `sel`, weights are the unbiased
+  `p[id]`, normalized by `max(sum, 2^-14)`, then ×3.16.
+- Activation: `relu(16·tanh(x/16))²`; plain `relu(x)²` diverges above 16.
+- DSA: `score = Σ_h relu(q_h·k)·w_h + mask`, top-2048 as a set, then the mask keeps those cells (0) and drops
+  the rest (-inf); each attention layer owns its indexer tensors.
+- GDP: conv over `[q | k | v]` (q 24×128, k 3×24×128, v 3×24×64) with a 4-tap filter and SiLU; q/k L2 with eps
+  1e-6; `g = softplus(alpha + dt) * a`, `a = -exp(A_log)`; 3 updates, state 128×128 stored transposed; V is
+  zero-padded 64→128, so the read scale is 1/√128; output `o * silu(gate)` per head 64, RMSNorm eps 1e-5, then
+  the 1536→3072 projection.
+- The three streams start as copies of the token embedding; `read` is a weighted stream sum then one RMSNorm,
+  and `write` replaces all three streams with `M·S + w⊗u`. The GGUF's `hc_*` values are already activated.
+
 ## Memory across the cards
 
 `sfnx-q4` holds both 32 GB cards while it serves. The width split puts 26.87 GB of the MXFP4 trunk on
