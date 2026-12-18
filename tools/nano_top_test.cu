@@ -38,7 +38,7 @@ std::vector<int> reference(const float* s, int len) {
 
 // one case: T rows from position pos0, scores drawn by kind (0: few distinct values, 1: continuous, 2: mostly one value)
 int run(int T, int pos0, int kind, unsigned seed) {
-    const int smax = pos0 + T + 1, top = fnx::nano::IDX_TOP;
+    const int top = fnx::nano::IDX_TOP, smax = std::max(pos0 + T, top + 1);
     std::mt19937 rng(seed);
     std::vector<float> s((size_t) T * smax, 0.f);
     for (int t = 0; t < T; ++t)
