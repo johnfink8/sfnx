@@ -313,6 +313,18 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
+**Current (2026-12-18, both paths bit-gated):** decode **115.7 tok/s** (8.6 ms/token, 79% of the 147 tok/s stream
+roofline) and prefill **1116 tok/s** on a 2418-token prompt at chunk 1024 (1183 at chunk 4096), against llama.cpp's
+58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635`. The prefill number rests on four
+structural changes, each with its own measurement in the headers: **1024-row chunks** (the union's expert traffic per
+token falls with the chunk — 4096-row chunks fit and are 1183), **layer-outer/chunk-inner** passes, the **GDN pipe**
+(prologue as a block per row/group, the chain a CTA per group with the state in registers and the y norms deferred:
+32.5 → 7.1 ms for 32 layers × 64 rows), and the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair jobs,
+weights staged to f16 in shared once per element: 13,835 → 3,685 µs per layer per card at T=1024). The tile is the one
+non-bit-identical path in the tree and it is admitted by *token* identity, not logits: at chunk 1024 it generates the
+same 64 tokens as the scalar chain and as llama.cpp, and against a host fp64 reference the tile is the more accurate
+of the two (8.9e-8 vs 1.79e-4 of the row's L1) — `CHONK_MOE_TILED=0` restores the strict bit-identical union.
+
 The decode path moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** to **15.4 ms (65 tok/s)**;
 the 8/8 gate is on the current code. A quiet box measured 13.7 ms (73 tok/s) on the kernel set after that
 milestone; the current shared-box token is 14.5–14.6 ms (69 tok/s). The per-step table, the kernel table with each
