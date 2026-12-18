@@ -406,34 +406,53 @@ __global__ void __launch_bounds__(1024) k_nano_ln(const float* x, const float* w
     for (int i = tid; i < n; i += blockDim.x) y[(size_t) t * n + i] = (xr[i] - mean) * inv * w[i] + b[i];
 }
 
-constexpr int IDX_SCORE_BLOCKS = 128;   // a row's blocks for the scores, a warp a position at a time
+constexpr int IDX_SCORE_BLOCKS = 160;   // blocks over a row's positions, a thread a position
 
-// score[t][p] = Σ_h relu(iq_h · key_p) iw_h / sqrt(512) for the positions p of a row that sees more than IDX_TOP (others skip)
+// score[t][p] = Σ_h relu(iq_h · key_p) iw_h / sqrt(512) for the positions p of the rows that see more than IDX_TOP
+// (others skip). A thread a position, its key read once for every row the block serves: all T when they share one page
+// table (one sequence's window), else row blockIdx.y alone (a batched window's lanes)
 __global__ void __launch_bounds__(256) k_nano_idx_score(const float* iq, const float* iw, const __half* pool, int slot, const int* pos0,
-                                                        const int* pt0, LaneRows lr, float* scores, int smax) {
+                                                        const int* pt0, LaneRows lr, float* scores, int smax, int T) {
     constexpr int H = nano::IDX_H, D = nano::IDX_D;
-    const int t = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int len = row_pos(lr, pos0, t) + 1;
-    if (len <= nano::IDX_TOP) return;
-    const int* pt = lr.pt ? lr.pt[t] : pt0;
-    float q[H][4], w[H];
-#pragma unroll
-    for (int h = 0; h < H; ++h) {
-        w[h] = iw[(size_t) t * H + h] * (1.0f / sqrtf((float) (H * D)));   // as llama.cpp scales them
-#pragma unroll
-        for (int j = 0; j < 4; ++j) q[h][j] = iq[((size_t) t * H + h) * D + lane * 4 + j];
+    __shared__ float qs[MAXT][H * D];
+    __shared__ float ws[MAXT][H];
+    __shared__ int lens[MAXT];
+    const bool one_table = !lr.pt;
+    const int t0 = one_table ? 0 : blockIdx.y, nt = one_table ? T : 1;
+    int lmax = 0;
+    for (int r = 0; r < nt; ++r) {
+        const int len = row_pos(lr, pos0, t0 + r) + 1;
+        if (len > nano::IDX_TOP) lmax = max(lmax, len);
     }
-    for (int p = blockIdx.x * 8 + warp; p < len; p += gridDim.x * 8) {
-        const uint2 kr = *reinterpret_cast<const uint2*>(pool + nano_kv_at(pt, slot, p) + 2 * HD + lane * 4);
-        const __half2* k2 = reinterpret_cast<const __half2*>(&kr);
-        const float2 k01 = __half22float2(k2[0]), k23 = __half22float2(k2[1]);
-        float sc = 0.f;
+    if (lmax == 0) return;
+    for (int i = threadIdx.x; i < nt * H * D; i += blockDim.x) qs[i / (H * D)][i % (H * D)] = iq[(size_t) t0 * H * D + i];
+    for (int i = threadIdx.x; i < nt * H; i += blockDim.x)
+        ws[i / H][i % H] = iw[(size_t) t0 * H + i] * (1.0f / sqrtf((float) (H * D)));   // as llama.cpp scales them
+    if (threadIdx.x < nt) lens[threadIdx.x] = row_pos(lr, pos0, t0 + threadIdx.x) + 1;
+    __syncthreads();
+    const int* pt = one_table ? pt0 : lr.pt[t0];
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < lmax; p += gridDim.x * blockDim.x) {
+        const uint4* kp = reinterpret_cast<const uint4*>(pool + nano_kv_at(pt, slot, p) + 2 * HD);
+        uint4 kr[D / 8];
 #pragma unroll
-        for (int h = 0; h < H; ++h) {
-            const float d = wsum(q[h][0] * k01.x + q[h][1] * k01.y + q[h][2] * k23.x + q[h][3] * k23.y);
-            sc += fmaxf(d, 0.f) * w[h];
+        for (int j = 0; j < D / 8; ++j) kr[j] = kp[j];
+        const __half2* k2 = reinterpret_cast<const __half2*>(kr);
+        for (int r = 0; r < nt; ++r) {
+            if (lens[r] <= nano::IDX_TOP || p >= lens[r]) continue;
+            float sc = 0.f;
+#pragma unroll
+            for (int h = 0; h < H; ++h) {
+                const float* q = qs[r] + h * D;
+                float d = 0.f;
+#pragma unroll
+                for (int j = 0; j < D / 2; ++j) {
+                    const float2 f = __half22float2(k2[j]);
+                    d = fmaf(q[2 * j], f.x, fmaf(q[2 * j + 1], f.y, d));
+                }
+                sc += fmaxf(d, 0.f) * ws[r][h];
+            }
+            scores[(size_t) (t0 + r) * smax + p] = sc;
         }
-        if (lane == 0) scores[(size_t) t * smax + p] = sc;
     }
 }
 
@@ -686,7 +705,7 @@ void nano_ln(const float* x, const float* w, const float* b, float* y, int n, in
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
                      float* scores, int smax, int* sel, int T, cudaStream_t st) {
     need(T >= 1 && T <= MAXT && slot >= 0 && slot < NANO_SLOTS && smax > nano::IDX_TOP, "nano_idx_select: rows, slot or width out of range");
-    k_nano_idx_score<<<dim3(IDX_SCORE_BLOCKS, T), 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax);
+    k_nano_idx_score<<<dim3(IDX_SCORE_BLOCKS, lr.pt ? T : 1), 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T);
     ck("nano_idx_score");
     k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, lr, sel);
     ck("nano_idx_top");
