@@ -27,6 +27,24 @@ void ck(const char* what) {
 void need(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(what);
 }
+// a kernel's dynamic shared memory past 48 KiB, allowed on the current device (a function attribute of each device, set
+// once there; the first call on a device runs on the host before any launch, not inside a capture)
+void smem_past_48k(const void* fn, size_t bytes, const char* who) {
+    constexpr int MAX_DEV = 64;
+    static const void* done[MAX_DEV][4] = {};
+    int dev = -1;
+    need(cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < MAX_DEV, std::string(who) + ": the current device");
+    for (const void* d : done[dev])
+        if (d == fn) return;
+    const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes);
+    need(e == cudaSuccess, std::string(who) + ": " + std::to_string(bytes) + " bytes of shared memory: " + cudaGetErrorString(e));
+    for (const void*& d : done[dev])
+        if (!d) {
+            d = fn;
+            return;
+        }
+    throw std::runtime_error(std::string(who) + ": more kernels past 48 KiB than smem_past_48k keeps");
+}
 
 __device__ __forceinline__ float wsum(float v) {
 #pragma unroll
@@ -539,6 +557,13 @@ __global__ void __launch_bounds__(HD) k_nano_merge(const float* part, int nq, fl
 
 constexpr int APF_KEYS = 64;   // a prompt row's positions a tile
 constexpr int APF_HEADS = 8;   // the tensor cores' rows: a card's query heads, padded
+// shared memory's rows padded past a multiple of 128 bytes (fragment loads without bank conflicts): Q, the K/V tile and
+// O (APF_LD), S (APF_SLD), P (APF_PLD); regions in that order
+constexpr int APF_LD = HD + 8, APF_SLD = APF_KEYS + 4, APF_PLD = APF_KEYS + 8;
+constexpr size_t APF_Q = 0, APF_KV = APF_Q + (size_t) APF_HEADS * APF_LD * 2, APF_S = APF_KV + (size_t) APF_KEYS * APF_LD * 2,
+                 APF_P = APF_S + (size_t) APF_HEADS * APF_SLD * 4, APF_O = APF_P + (size_t) APF_HEADS * APF_PLD * 2,
+                 APF_SMEM = APF_O + (size_t) APF_HEADS * APF_LD * 4;
+static_assert(APF_KV % 32 == 0 && APF_S % 32 == 0 && APF_P % 32 == 0 && APF_O % 32 == 0, "fragment pointers 32-byte aligned");
 
 // a prompt row a block, its nq heads at once on the tensor cores (wmma m8n32k16, f16 in, f32 sums): its positions (0 ..
 // its own, or the indexer's IDX_TOP picks) in tiles of APF_KEYS: S = Q K^T, the online softmax per head, O = c O + P V,
@@ -546,11 +571,12 @@ constexpr int APF_HEADS = 8;   // the tensor cores' rows: a card's query heads, 
 __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, const int* pos0,
                                                       const int* pt, const int* sel, float* att, int ats) {
     using namespace nvcuda;
-    __shared__ __align__(32) __half qh[APF_HEADS * HD];
-    __shared__ __align__(32) __half kv[APF_KEYS * HD];   // a tile's K, then its V
-    __shared__ __align__(32) float s[APF_HEADS * APF_KEYS];
-    __shared__ __align__(32) __half ph[APF_HEADS * APF_KEYS];
-    __shared__ __align__(32) float o[APF_HEADS * HD];
+    extern __shared__ __align__(32) unsigned char apf_smem[];
+    __half* qh = reinterpret_cast<__half*>(apf_smem + APF_Q);
+    __half* kv = reinterpret_cast<__half*>(apf_smem + APF_KV);   // a tile's K, then its V
+    float* s = reinterpret_cast<float*>(apf_smem + APF_S);
+    __half* ph = reinterpret_cast<__half*>(apf_smem + APF_P);
+    float* o = reinterpret_cast<float*>(apf_smem + APF_O);
     __shared__ float mh[APF_HEADS], lh[APF_HEADS], ch[APF_HEADS];
     __shared__ int kpos[APF_KEYS];
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5;
@@ -558,8 +584,9 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
     const int* ps = sel && len > nano::IDX_TOP ? sel + (size_t) t * nano::IDX_TOP : nullptr;
     const int n = ps ? nano::IDX_TOP : len;
     for (int i = tid; i < APF_HEADS * HD; i += blockDim.x) {
-        qh[i] = __float2half_rn(i / HD < nq ? q[(size_t) t * qs + i] * 0.0625f : 0.f);   // 1 / sqrt(HD)
-        o[i] = 0.f;
+        const int h = i / HD, d = i % HD;
+        qh[h * APF_LD + d] = __float2half_rn(h < nq ? q[(size_t) t * qs + i] * 0.0625f : 0.f);   // 1 / sqrt(HD)
+        o[h * APF_LD + d] = 0.f;
     }
     if (tid < APF_HEADS) mh[tid] = -INFINITY, lh[tid] = 0.f;
     auto load = [&](int off) {   // the tile's K (off 0) or V (off HD); past the row's positions, zeros
@@ -567,7 +594,7 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
             const int k = i / (HD / 8), c = i % (HD / 8);
             uint4 v = make_uint4(0, 0, 0, 0);
             if (kpos[k] >= 0) v = *reinterpret_cast<const uint4*>(pool + nano_kv_at(pt, slot, kpos[k]) + off + c * 8);
-            reinterpret_cast<uint4*>(kv)[i] = v;
+            *reinterpret_cast<uint4*>(kv + k * APF_LD + c * 8) = v;
         }
     };
     for (int k0 = 0; k0 < n; k0 += APF_KEYS) {
@@ -583,11 +610,11 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
             wmma::fill_fragment(c, 0.f);
 #pragma unroll
             for (int kk = 0; kk < HD; kk += 16) {
-                wmma::load_matrix_sync(a, qh + kk, HD);
-                wmma::load_matrix_sync(b, kv + warp * 32 * HD + kk, HD);
+                wmma::load_matrix_sync(a, qh + kk, APF_LD);
+                wmma::load_matrix_sync(b, kv + warp * 32 * APF_LD + kk, APF_LD);
                 wmma::mma_sync(c, a, b, c);
             }
-            wmma::store_matrix_sync(s + warp * 32, c, APF_KEYS, wmma::mem_row_major);
+            wmma::store_matrix_sync(s + warp * 32, c, APF_SLD, wmma::mem_row_major);
         }
         __syncthreads();
         {   // 16 threads a head, 4 keys each
@@ -596,7 +623,7 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const int k = j * 4 + u;
-                v[u] = k < nk ? s[h * APF_KEYS + k] : -INFINITY;
+                v[u] = k < nk ? s[h * APF_SLD + k] : -INFINITY;
                 mx = fmaxf(mx, v[u]);
             }
 #pragma unroll
@@ -606,7 +633,7 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const float e = j * 4 + u < nk ? expf(v[u] - mn) : 0.f;
-                ph[h * APF_KEYS + j * 4 + u] = __float2half_rn(e);
+                ph[h * APF_PLD + j * 4 + u] = __float2half_rn(e);
                 sum += e;
             }
 #pragma unroll
@@ -619,7 +646,7 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
             }
         }
         __syncthreads();
-        for (int i = tid; i < APF_HEADS * HD; i += blockDim.x) o[i] *= ch[i / HD];
+        for (int i = tid; i < APF_HEADS * HD; i += blockDim.x) o[i / HD * APF_LD + i % HD] *= ch[i / HD];
         load(HD);
         __syncthreads();
         {   // O += P V: warp w the columns 64 w .. 64 w + 63
@@ -629,19 +656,19 @@ __global__ void __launch_bounds__(128) k_nano_attn_pf(const float* q, int qs, in
 #pragma unroll
             for (int nt = 0; nt < HD / 32 / 4; ++nt) {
                 const int col = warp * (HD / 4) + nt * 32;
-                wmma::load_matrix_sync(c, o + col, HD, wmma::mem_row_major);
+                wmma::load_matrix_sync(c, o + col, APF_LD, wmma::mem_row_major);
 #pragma unroll
                 for (int kk = 0; kk < APF_KEYS; kk += 16) {
-                    wmma::load_matrix_sync(a, ph + kk, APF_KEYS);
-                    wmma::load_matrix_sync(b, kv + kk * HD + col, HD);
+                    wmma::load_matrix_sync(a, ph + kk, APF_PLD);
+                    wmma::load_matrix_sync(b, kv + kk * APF_LD + col, APF_LD);
                     wmma::mma_sync(c, a, b, c);
                 }
-                wmma::store_matrix_sync(o + col, c, HD, wmma::mem_row_major);
+                wmma::store_matrix_sync(o + col, c, APF_LD, wmma::mem_row_major);
             }
         }
     }
     __syncthreads();
-    for (int i = tid; i < nq * HD; i += blockDim.x) att[(size_t) t * ats + i] = o[i] / lh[i / HD];
+    for (int i = tid; i < nq * HD; i += blockDim.x) att[(size_t) t * ats + i] = o[i / HD * APF_LD + i % HD] / lh[i / HD];
 }
 
 // ---------------------------------------------------------------- the indexer
@@ -1166,7 +1193,8 @@ void nano_attn_pf(const float* q, int qs, int nq, const uint16_t* pool, int slot
                   int T, cudaStream_t st) {
     need(T >= 1 && T <= NANO_PFR && nq >= 1 && nq <= APF_HEADS && slot >= 0 && slot < NANO_SLOTS && qs >= nq * HD,
          "nano_attn_pf: rows, heads, slot or query stride out of range");
-    k_nano_attn_pf<<<T, 128, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt, sel, att, nq * HD);
+    smem_past_48k(reinterpret_cast<const void*>(k_nano_attn_pf), APF_SMEM, "nano_attn_pf");
+    k_nano_attn_pf<<<T, 128, APF_SMEM, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt, sel, att, nq * HD);
     ck("nano_attn_pf");
 }
 
@@ -1189,16 +1217,7 @@ void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int
 void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt, float* scores, int smax,
                         int* sel, int T, cudaStream_t st, const std::function<void()>& mark) {
     need(T >= 1 && T <= NANO_PFR && slot >= 0 && slot < NANO_SLOTS && smax > nano::IDX_TOP, "nano_idx_select_pf: rows, slot or width out of range");
-    {   // its shared memory past 48 KiB: a function attribute of each device
-        static bool set[64] = {};
-        int dev = -1;
-        need(cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64, "nano_idx_select_pf: the current device");
-        if (!set[dev]) {
-            const cudaError_t e = cudaFuncSetAttribute(k_nano_idx_score_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ISC_SMEM);
-            need(e == cudaSuccess, std::string("nano_idx_select_pf: shared memory of ") + std::to_string(ISC_SMEM) + " bytes: " + cudaGetErrorString(e));
-            set[dev] = true;
-        }
-    }
+    smem_past_48k(reinterpret_cast<const void*>(k_nano_idx_score_pf), ISC_SMEM, "nano_idx_select_pf");
     const int gy = (T + ISC_ROWS - 1) / ISC_ROWS, tiles = (smax + ISC_POS - 1) / ISC_POS;
     k_nano_idx_score_pf<<<dim3(std::min(tiles, std::max(2, 160 / gy)), gy), ISC_WARPS * 32, ISC_SMEM, st>>>(iq, iw, (const __half*) pool, slot, pos0,
                                                                                                       pt, scores, smax, T);
