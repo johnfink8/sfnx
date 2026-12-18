@@ -286,8 +286,11 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
 // k [3][128], v [3][64], exp(g), the three betas); the delta steps, a warp per head and GDP_PF_CG of its value columns
 // walking the rows (a column's state is its own: the k . S sums and updates touch only it); the gate, norm and q8_1 rows
 // at once. The history left: the chunk's last three conv inputs (before it, the history read)
-constexpr int GDP_PF_CG = 8;   // value columns a warp: 8 columns x 4 parts of the 128 key rows
-static_assert(GDP_PF_CG * 4 == 32 && GV % GDP_PF_CG == 0, "a warp's columns and parts");
+constexpr int GDP_PF_CG = 4, GDP_PF_P = 8, GDP_PF_R = GK_ / GDP_PF_P;   // a warp: 4 value columns x 8 parts of 16 key rows
+static_assert(GDP_PF_CG * GDP_PF_P == 32 && GV % GDP_PF_CG == 0, "a warp's columns and parts");
+// where key row i of q or a k sits in its prep vector: part-interleaved (row r of part p at r * 8 + p), so a warp's
+// eight parts read eight banks
+__device__ __forceinline__ int gdp_pf_at(int i) { return (i % GDP_PF_R) * GDP_PF_P + i / GDP_PF_R; }
 
 __global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __restrict__ gin, const float* __restrict__ hist0,
                                                             const float* __restrict__ convw, const float* __restrict__ dt,
@@ -312,8 +315,8 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __rest
     __syncthreads();
     const float sc = rsqrtf((red[2 * v] + red[2 * v + 1]) / (float) GK_ + 1e-6f / (float) GK_) * (1.0f / sqrtf((float) GK_));
     float* out = prep + ((size_t) t * g + h) * GDP_PREP;
-    out[v * GK_ + half * 64 + lane] = a * sc;
-    out[v * GK_ + half * 64 + 32 + lane] = b * sc;
+    out[v * GK_ + gdp_pf_at(half * 64 + lane)] = a * sc;
+    out[v * GK_ + gdp_pf_at(half * 64 + 32 + lane)] = b * sc;
     for (int c = GK_ * (1 + GR) + tid; c < GDP_HCH; c += GDP_THREADS) out[c] = y[c];
     if (tid == 0) {
         const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
@@ -324,63 +327,77 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __rest
     }
 }
 
-// grid (g, GV / GDP_PF_CG), a warp: lane = 4 j + part, column cg * GDP_PF_CG + j, key rows [32 part, 32 part + 32)
+// grid (g, GV / GDP_PF_CG), a warp: lane = 8 j + part, column cg * GDP_PF_CG + j, key rows [16 part, 16 part + 16). A
+// row's prep goes global -> registers two rows ahead -> shared memory one row ahead
 __global__ void __launch_bounds__(32) k_gdp_pf_rec(const float* __restrict__ prep, float* __restrict__ S, float* __restrict__ o, int g, int T) {
-    const int h = blockIdx.x, lane = threadIdx.x, j = lane >> 2, part = lane & 3, col = blockIdx.y * GDP_PF_CG + j;
-    float* st = S + (size_t) h * GK_ * GV + (size_t) part * 32 * GV + col;
-    float s[32];
+    constexpr int R = GDP_PF_R, NV = (GDP_PREP / 4 + 31) / 32;   // key rows a lane; float4s a lane carries of a row
+    const int h = blockIdx.x, lane = threadIdx.x, j = lane >> 3, part = lane & 7, col = blockIdx.y * GDP_PF_CG + j;
+    float* st = S + (size_t) h * GK_ * GV + (size_t) part * R * GV + col;
+    float s[R];
 #pragma unroll
-    for (int r = 0; r < 32; ++r) s[r] = st[(size_t) r * GV];
+    for (int r = 0; r < R; ++r) s[r] = st[(size_t) r * GV];
     const float oscale = 1.0f / sqrtf((float) GK_);
-    __shared__ float4 buf[2][GDP_PREP / 4];
-    auto load = [&](int t, int k) {
+    __shared__ float4 buf[2][NV * 32];
+    float4 nx[NV];
+    auto fetch = [&](int t) {
         const float4* src = reinterpret_cast<const float4*>(prep + ((size_t) t * g + h) * GDP_PREP);
-        for (int i = lane; i < GDP_PREP / 4; i += 32) buf[k][i] = src[i];
+#pragma unroll
+        for (int m = 0; m < NV; ++m)
+            if (lane + 32 * m < GDP_PREP / 4) nx[m] = src[lane + 32 * m];
     };
-    load(0, 0);
+    auto put = [&](int k) {
+#pragma unroll
+        for (int m = 0; m < NV; ++m) buf[k][lane + 32 * m] = nx[m];
+    };
+    fetch(0);
+    put(0);
+    if (T > 1) fetch(1);
     __syncwarp();
     for (int t = 0; t < T; ++t) {
         const int cur = t & 1;
-        if (t + 1 < T) load(t + 1, cur ^ 1);
+        if (t + 1 < T) put(cur ^ 1);       // row t + 1, fetched an iteration ago
+        if (t + 2 < T) fetch(t + 2);
         const float* p = reinterpret_cast<const float*>(buf[cur]);
-        const float* q = p + part * 32;
         const float gate = p[GDP_HCH];
 #pragma unroll
-        for (int r = 0; r < 32; ++r) s[r] *= gate;
+        for (int r = 0; r < R; ++r) s[r] *= gate;
 #pragma unroll
         for (int s3 = 0; s3 < GR; ++s3) {
-            const float* k = p + GK_ + s3 * GK_ + part * 32;
+            const float* k = p + GK_ + s3 * GK_ + part;
             float kv0 = 0.f, kv1 = 0.f, kv2 = 0.f, kv3 = 0.f;
 #pragma unroll
-            for (int r = 0; r < 32; r += 4) {
-                kv0 += s[r] * k[r];
-                kv1 += s[r + 1] * k[r + 1];
-                kv2 += s[r + 2] * k[r + 2];
-                kv3 += s[r + 3] * k[r + 3];
+            for (int r = 0; r < R; r += 4) {
+                kv0 += s[r] * k[r * GDP_PF_P];
+                kv1 += s[r + 1] * k[(r + 1) * GDP_PF_P];
+                kv2 += s[r + 2] * k[(r + 2) * GDP_PF_P];
+                kv3 += s[r + 3] * k[(r + 3) * GDP_PF_P];
             }
             float kv = (kv0 + kv1) + (kv2 + kv3);
             kv += __shfl_xor_sync(0xffffffffu, kv, 1);
             kv += __shfl_xor_sync(0xffffffffu, kv, 2);
+            kv += __shfl_xor_sync(0xffffffffu, kv, 4);
             const float delta = (p[GK_ * (1 + GR) + s3 * GV + col] - kv) * p[GDP_HCH + 1 + s3];
 #pragma unroll
-            for (int r = 0; r < 32; ++r) s[r] += k[r] * delta;
+            for (int r = 0; r < R; ++r) s[r] += k[r * GDP_PF_P] * delta;
         }
+        const float* q = p + part;
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
 #pragma unroll
-        for (int r = 0; r < 32; r += 4) {
-            a0 += s[r] * q[r];
-            a1 += s[r + 1] * q[r + 1];
-            a2 += s[r + 2] * q[r + 2];
-            a3 += s[r + 3] * q[r + 3];
+        for (int r = 0; r < R; r += 4) {
+            a0 += s[r] * q[r * GDP_PF_P];
+            a1 += s[r + 1] * q[(r + 1) * GDP_PF_P];
+            a2 += s[r + 2] * q[(r + 2) * GDP_PF_P];
+            a3 += s[r + 3] * q[(r + 3) * GDP_PF_P];
         }
         float ov = (a0 + a1) + (a2 + a3);
         ov += __shfl_xor_sync(0xffffffffu, ov, 1);
         ov += __shfl_xor_sync(0xffffffffu, ov, 2);
+        ov += __shfl_xor_sync(0xffffffffu, ov, 4);
         if (part == 0) o[(size_t) t * g * GV + h * GV + col] = ov * oscale;
         __syncwarp();
     }
 #pragma unroll
-    for (int r = 0; r < 32; ++r) st[(size_t) r * GV] = s[r];
+    for (int r = 0; r < R; ++r) st[(size_t) r * GV] = s[r];
 }
 
 // grid T, g * 64 threads: a head two warps; o * silu(gate), RMS-normed over the head's 64, times the norm, as q8_1
