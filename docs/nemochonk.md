@@ -314,7 +314,7 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
-**Current (2026-12-18):** decode **117.9 tok/s** (8.48 ms/token, 80% of the 147 tok/s stream roofline at the cards'
+**Current (2026-12-18):** decode **120.8 tok/s** (8.28 ms/token, 82% of the 147 tok/s stream roofline at the cards'
 measured 815 GB/s) and prefill **2085 tok/s** on a 2418-token prompt at chunk 1024 (**2348 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
@@ -343,7 +343,7 @@ from 128 rows** (`chonk_gdp_chunk.cuh`, the recurrence reassociated per sub-chun
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
-Six non-bit-identical paths (five tensor-core kernels and the GDN WY solve) are admitted by
+Seven non-bit-identical paths (five tensor-core kernels, the GDN WY solve and the decode attention fast kernel) are admitted by
 *token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
 first 32 tokens, 1..32) and `--ref` 8/8, not by logits;
 against a host fp64 reference they are the same class or closer than the chain they replace:
@@ -356,14 +356,17 @@ against a host fp64 reference they are the same class or closer than the chain t
 | dense FFN f32 down hi+lo (`chonk_dense_down_mma.cuh`) | `CHONK_DENSE_DOWN_MMA=0` | 2.0–2.25e-8 of L1 (f32 chain 5–8e-9) |
 | GDN WY sub-chunk solve, default at chunk ≥ 128 (`chonk_gdp_chunk.cuh`) | `CHONK_GDN_WY=0` | mixer y within 3.8e-5 of the bit-identical chain (state 2.1e-6); logits max \|dlogit\| 8.5, token identity holds at 128..4096 |
 | router scores hi+lo f16 MMA, chunk ≥ 512 (`chonk_router.cuh`) | `CHONK_ROUTER_MMA=0` | 1e-6 of the row's L1; 0 expert-id slots differ over 143k at width 256 and 287k at 1024; max wt diff 1.3e-6 |
+| decode attention fast 8-head split kernel (`chonk_attn_mma.cuh`) | `CHONK_ATTN_MMA_FAST=0` | ≤ 2.1e-6 vs the exact kernel (large-logit stress 1.4e-5 < 2e-5); the exact 8-head range path is bit-identical |
 
 Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
 `CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0
-CHONK_GDN_WY=0 CHONK_ROUTER_MMA=0`. With these paths on, `--check` at chunk 1024 is not bit-identical by design (with
-`CHONK_MOE_TILED=0`, the rest on: 1018/1024 top-1, max |dlogit| 8.43).
+CHONK_GDN_WY=0 CHONK_ROUTER_MMA=0 CHONK_ATTN_MMA_FAST=0`. With these paths on, `--check` at chunk 1024 is not
+bit-identical by design (with `CHONK_MOE_TILED=0`, the rest on: 1014/1024 top-1, max |dlogit| 8.679).
 
-Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.48 ms
-(117.9 tok/s)**: MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
+Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.28 ms
+(120.8 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
+before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the router's prefetch/stream form
+(20.4 → 13.2 µs a layer), the MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
 reader's U16 tail gone), gdp_proj at 91% of the stream, head at 96% of DRAM. 147 tok/s is the stream roofline at
 5.53 GB/token and 815 GB/s. The per-step tables from the earlier milestones, the roofline arithmetic and the
 commands are in [nemochonk-speed.md](nemochonk-speed.md); the prefill stage profile is below and in the commit
@@ -374,7 +377,7 @@ messages.
 Every roofline below should be read as ~90% of the number shown: decode's 5.53 GB/token at 815 GB/s is **6.8 ms
 (147 tok/s)**, not 6.4 ms, and the prefill floor is correspondingly ~10% higher than quoted.
 
-Decode at 8.48 ms is 80% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
+Decode at 8.28 ms is 82% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
 gdp_proj at 91% of stream and the exchange latency. The prefill pass's stage profile (chunk 4096, before the last
 three commits): gdn 454.5 ms (gdn.mm at 98% of the projection tile's ceiling; gdn.step chain 253 ms at its
 4533-cycle dependency floor), ring 359.2 ms (24%: SM pull 6.5 GB/s, copy engine 9.2 GB/s isolated; overlap and CE
