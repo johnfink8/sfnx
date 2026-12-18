@@ -93,6 +93,7 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
         auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         std::fprintf(stderr, "prompt chunk of %d rows: embeddings %.2f ms, enqueue %.2f ms, then the cards %.2f ms\n", C, ms(t0, t1), ms(t1, t2),
                      ms(t2, t3));
+        nano_stage_report();
     }
     if (const char* e = window_error(err, false)) throw std::runtime_error(std::string("prefill: ") + e);
     pending_ = tokens;
