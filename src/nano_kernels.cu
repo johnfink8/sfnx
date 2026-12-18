@@ -716,28 +716,37 @@ __global__ void __launch_bounds__(256) k_nano_idx_score(const float* iq, const f
     }
 }
 
-constexpr int ISC_POS = 64, ISC_ROWS = 16;   // a prompt score block: positions a tile, rows
+constexpr int ISC_POS = 64, ISC_WARPS = 16, ISC_ROWS = ISC_WARPS * 16 / nano::IDX_H;   // a prompt score block
+constexpr size_t ISC_SMEM = (size_t) ISC_POS * nano::IDX_D * sizeof(__half) + (size_t) ISC_WARPS * 16 * ISC_POS * sizeof(float);
 
-// the scores of a prompt chunk's rows (at *pos0 + t, one page table) on the tensor cores: a block ISC_ROWS rows, their
-// IDX_H heads as 64 query columns (f16), against tiles of ISC_POS positions' keys (wmma m16n16k16, f32 sums; the sums
-// laid over the tile's keys once read), then Σ_h relu(·) iw_h / sqrt(512) as k_nano_idx_score
-__global__ void __launch_bounds__(128) k_nano_idx_score_pf(const float* iq, const float* iw, const __half* pool, int slot, const int* pos0,
-                                                           const int* pt, float* scores, int smax, int T) {
+// the scores of a prompt chunk's rows (at *pos0 + t, one page table) on the tensor cores (wmma m16n16k16, f16 in, f32
+// sums): a block ISC_ROWS rows, a warp 4 of them, their IDX_H heads as 16 query columns held in registers, against
+// tiles of ISC_POS positions' keys in shared memory; then Σ_h relu(·) iw_h / sqrt(512) as k_nano_idx_score. Dynamic
+// shared memory: the key tile, then each warp's sums [16 columns][ISC_POS] (the query heads staged there first)
+__global__ void __launch_bounds__(ISC_WARPS * 32, 1) k_nano_idx_score_pf(const float* iq, const float* iw, const __half* pool, int slot,
+                                                                         const int* pos0, const int* pt, float* scores, int smax, int T) {
     using namespace nvcuda;
-    constexpr int H = nano::IDX_H, D = nano::IDX_D, Q = ISC_ROWS * H;
-    static_assert(ISC_POS * D * sizeof(__half) == ISC_POS * Q * sizeof(float), "the sums take the key tile's place");
-    __shared__ __align__(32) __half qh[Q * D];
-    __shared__ __align__(32) __half kh[ISC_POS * D];
-    __shared__ float ws[Q];
-    float* cs = reinterpret_cast<float*>(kh);
-    const int tid = threadIdx.x, warp = tid >> 5, r0 = blockIdx.y * ISC_ROWS, nr = min(ISC_ROWS, T - r0);
-    const int first = *pos0 + r0;            // the block's first row's position
-    const int lmax = first + nr;             // its last row's length
+    constexpr int H = nano::IDX_H, D = nano::IDX_D, RW = 16 / H;   // rows a warp
+    extern __shared__ __align__(32) unsigned char isc_smem[];
+    __half* kh = reinterpret_cast<__half*>(isc_smem);
+    float* cs = reinterpret_cast<float*>(isc_smem + (size_t) ISC_POS * D * sizeof(__half));
+    __shared__ float ws[ISC_ROWS * H];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r0 = blockIdx.y * ISC_ROWS, nr = min(ISC_ROWS, T - r0);
+    const int first = *pos0 + r0, lmax = first + nr;
     if (lmax <= nano::IDX_TOP) return;
-    for (int i = tid; i < Q * D; i += blockDim.x) qh[i] = __float2half_rn(i / (H * D) < nr ? iq[(size_t) r0 * H * D + i] : 0.f);
-    for (int i = tid; i < Q; i += blockDim.x) ws[i] = i / H < nr ? iw[(size_t) r0 * H + i] * (1.0f / sqrtf((float) (H * D))) : 0.f;
+    {   // the query heads as f16 [column][D], staged over the sums' space, then each warp's into its fragments
+        __half* qs = reinterpret_cast<__half*>(cs);
+        static_assert((size_t) ISC_ROWS * H * D * sizeof(__half) <= (size_t) ISC_WARPS * 16 * ISC_POS * sizeof(float), "the staging fits");
+        for (int i = tid; i < ISC_ROWS * H * D; i += blockDim.x) qs[i] = __float2half_rn(i / (H * D) < nr ? iq[(size_t) r0 * H * D + i] : 0.f);
+        for (int i = tid; i < ISC_ROWS * H; i += blockDim.x) ws[i] = i / H < nr ? iw[(size_t) r0 * H + i] * (1.0f / sqrtf((float) (H * D))) : 0.f;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b[D / 16];
+#pragma unroll
+    for (int k = 0; k < D / 16; ++k) wmma::load_matrix_sync(b[k], reinterpret_cast<const __half*>(cs) + warp * 16 * D + k * 16, D);
+    float* cw = cs + (size_t) warp * 16 * ISC_POS;   // this warp's sums, [column][position]
     for (int p0 = blockIdx.x * ISC_POS; p0 < lmax; p0 += gridDim.x * ISC_POS) {
-        __syncthreads();
+        __syncthreads();   // every warp past the last tile's keys (and the staging)
         for (int i = tid; i < ISC_POS * D / 8; i += blockDim.x) {
             const int k = i / (D / 8), c = i % (D / 8), p = p0 + k;
             uint4 v = make_uint4(0, 0, 0, 0);
@@ -745,33 +754,29 @@ __global__ void __launch_bounds__(128) k_nano_idx_score_pf(const float* iq, cons
             reinterpret_cast<uint4*>(kh)[i] = v;
         }
         __syncthreads();
-        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[Q / 16];
-        {   // warp w: positions 16 w .. 16 w + 15 against every query column
+        if (warp * RW < nr) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
 #pragma unroll
-            for (int n = 0; n < Q / 16; ++n) wmma::fill_fragment(acc[n], 0.f);
+            for (int m = 0; m < ISC_POS / 16; ++m) {
+                wmma::fill_fragment(acc, 0.f);
 #pragma unroll
-            for (int kk = 0; kk < D; kk += 16) {
-                wmma::load_matrix_sync(a, kh + warp * 16 * D + kk, D);
-#pragma unroll
-                for (int n = 0; n < Q / 16; ++n) {
-                    wmma::load_matrix_sync(b, qh + n * 16 * D + kk, D);
-                    wmma::mma_sync(acc[n], a, b, acc[n]);
+                for (int k = 0; k < D / 16; ++k) {
+                    wmma::load_matrix_sync(a, kh + m * 16 * D + k * 16, D);
+                    wmma::mma_sync(acc, a, b[k], acc);
                 }
+                wmma::store_matrix_sync(cw + m * 16, acc, ISC_POS, wmma::mem_col_major);
             }
-        }
-        __syncthreads();
+            __syncwarp();
+            for (int i = lane; i < RW * ISC_POS; i += 32) {
+                const int k = i % ISC_POS, rl = i / ISC_POS, r = warp * RW + rl, p = p0 + k, len = first + r + 1;
+                if (r >= nr || len <= nano::IDX_TOP || p >= len) continue;
+                float sc = 0.f;
 #pragma unroll
-        for (int n = 0; n < Q / 16; ++n) wmma::store_matrix_sync(cs + warp * 16 * Q + n * 16, acc[n], Q, wmma::mem_row_major);
-        __syncthreads();
-        for (int i = tid; i < ISC_POS * ISC_ROWS; i += blockDim.x) {
-            const int k = i % ISC_POS, r = i / ISC_POS, p = p0 + k, len = first + r + 1;
-            if (r >= nr || len <= nano::IDX_TOP || p >= len) continue;
-            float sc = 0.f;
-#pragma unroll
-            for (int h = 0; h < H; ++h) sc += fmaxf(cs[k * Q + r * H + h], 0.f) * ws[r * H + h];
-            scores[(size_t) (r0 + r) * smax + p] = sc;
+                for (int h = 0; h < H; ++h) sc += fmaxf(cw[(rl * H + h) * ISC_POS + k], 0.f) * ws[r * H + h];
+                scores[(size_t) (r0 + r) * smax + p] = sc;
+            }
+            __syncwarp();
         }
     }
 }
@@ -1183,9 +1188,19 @@ void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int
 void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt, float* scores, int smax,
                         int* sel, int T, cudaStream_t st, const std::function<void()>& mark) {
     need(T >= 1 && T <= NANO_PFR && slot >= 0 && slot < NANO_SLOTS && smax > nano::IDX_TOP, "nano_idx_select_pf: rows, slot or width out of range");
+    {   // its shared memory past 48 KiB: a function attribute of each device
+        static bool set[64] = {};
+        int dev = -1;
+        need(cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64, "nano_idx_select_pf: the current device");
+        if (!set[dev]) {
+            const cudaError_t e = cudaFuncSetAttribute(k_nano_idx_score_pf, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ISC_SMEM);
+            need(e == cudaSuccess, std::string("nano_idx_select_pf: shared memory of ") + std::to_string(ISC_SMEM) + " bytes: " + cudaGetErrorString(e));
+            set[dev] = true;
+        }
+    }
     const int gy = (T + ISC_ROWS - 1) / ISC_ROWS, tiles = (smax + ISC_POS - 1) / ISC_POS;
-    k_nano_idx_score_pf<<<dim3(std::min(tiles, std::max(4, 1280 / gy)), gy), 128, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt, scores,
-                                                                                         smax, T);
+    k_nano_idx_score_pf<<<dim3(std::min(tiles, std::max(2, 160 / gy)), gy), ISC_WARPS * 32, ISC_SMEM, st>>>(iq, iw, (const __half*) pool, slot, pos0,
+                                                                                                      pt, scores, smax, T);
     ck("nano_idx_score_pf");
     if (mark) mark();
     k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, LaneRows{}, sel);
