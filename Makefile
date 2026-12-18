@@ -181,6 +181,12 @@ bin/chonk_prep_test: tools/chonk_prep_test.cu src/chonk_rows.cuh src/chonk_rows_
 		src/chonk_q8_pack.cuh src/chonk_elem.cuh src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
 	    $(MODEL_DEFS) -o $@ tools/chonk_prep_test.cu src/gguf.cpp
+# the shared expert's three Q8 projections: the 34-byte aligned tile loader against the general tile and dp4a, the
+# fused norm+quant / sqrelu+quant / owner-add epilogue paths against the separate kernels (identity, us, TFLOPS)
+bin/chonk_shared_test: tools/chonk_shared_test.cu src/chonk_q8_proj_mma.cuh src/chonk_gdp_proj_mma.cuh src/gguf.cpp \
+		src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -I src \
+	    -o $@ tools/chonk_shared_test.cu src/gguf.cpp
 # the dense FFN's f32-activation down projection (src/chonk_dense_down_mma.cuh): the super-tiled f32 tile and the
 # hi+lo f16 tensor-core tile against rows_mm_f32 and a host fp64 dot on the real dense ffn_down card slice
 bin/chonk_dense_down_test: tools/chonk_dense_down_test.cu src/chonk_dense_down_mma.cuh src/chonk_gdp_proj_mma.cuh \

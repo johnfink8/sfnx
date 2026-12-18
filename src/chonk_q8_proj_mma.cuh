@@ -41,6 +41,7 @@
 
 #include <cuda_runtime.h>
 
+#include "chonk_elem.cuh"
 #include "chonk_gdp_proj_mma.cuh"
 #include "chonk_q8_pack.cuh"
 #include "chonk_rows_mm.cuh"
@@ -57,6 +58,10 @@ using gdpproj::kPjThreads;
 using gdpproj::kPjTok;
 using gdpproj::PjSmem;
 using gdpproj::PjWords;
+using gdpproj::pj_h2;
+using gdpproj::pj_hmma;
+using gdpproj::pj_hmma0;
+using gdpproj::pj_u32;
 
 // ---------------------------------------------------------------- packed 32+4 weight staging
 
@@ -308,12 +313,464 @@ __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w
     }
 }
 
-// ---------------------------------------------------------------- launchers
 
-// The chunk width from which the projections dispatch here. The tile is 8 token tiles wide at T = 512 (and a row
-// band at the larger widths has enough CTAs to fill the card's SMs); below it the dp4a tile is both the faster of the
-// two (measured at T = 64) and keeps a prompt's short tail chunk on the decode path's own row arithmetic.
+// The chunk width from which the projections dispatch here: the tile is 8 token tiles wide at T = 512 (and a row
+// band at the larger widths has enough CTAs to fill the card's SMs); below it the dp4a tile is both the faster of
+// the two (measured at T = 64) and keeps a prompt's short tail chunk on the decode path's own row arithmetic.
 constexpr int kProjMinT = 512;
+
+// ---------------------------------------------------------------- fused epilogues
+
+// The packed tile with the owner-add epilogue folded into the store: each output is added into y for the rows in
+// [own_lo, own_hi) and overwrites it elsewhere (a packed shared-expert down projection on top of its latent up:
+// the card's latent slice is the sum, the other card's is zero -- the ownership rules of the cross-card sum,
+// without the memset and the separate add).
+__global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma_add(q8_pack_view w,
+                                                                   const q8_1_block * __restrict__ xq,
+                                                                   float * __restrict__ y, int n_out, int n_in,
+                                                                   int n_rows, int ystride, int own_lo, int own_hi) {
+    __shared__ PjSmem sm;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int rg = warp % gdpproj::kPjRG, tg = warp / gdpproj::kPjRG;
+    const int nb = n_in / Q8_0_QK;
+    const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+    const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+    const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+    const int nsx = (n_rt + sr - 1) / sr;
+    const int slot = (int) blockIdx.x, sup = (int) blockIdx.y;
+    const int rt = (sup % nsx) * sr + slot % sr;
+    const int tt = (sup / nsx) * st + slot / sr;
+    if (rt >= n_rt || tt >= n_tt) return;
+
+    const int t0 = tt * kPjTok;
+    const int row0 = rt * kPjRows;
+    const int nt = min(kPjTok, n_rows - t0);
+
+    const int q = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4;
+    const int cb = lane & 2;
+    const int sw4 = (q & 1) << 2;
+    const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
+    const __half * const arow = sm.w + (warp_row0 + (q >> 1) * 16 + rl) * kPjLD;
+    const __half * const bcol = sm.x + (warp_tok0 + (q & 1) * 16 + (rl ^ sw4)) * kPjLD;
+
+    for (int e = tid; e < (kPjTok - nt) * (kPjLD / 8); e += kPjThreads) {
+        const int t = nt + e / (kPjLD / 8), o = (e % (kPjLD / 8)) * 8;
+        *reinterpret_cast<uint4 *>(sm.x + t * kPjLD + o) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    for (int t = nt + tid; t < kPjTok; t += kPjThreads) {
+        sm.xd[t * kPjNB + 0] = 0.0f;
+        sm.xd[t * kPjNB + 1] = 0.0f;
+    }
+
+    float acc[2][2][8], tmp[2][2][8];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[r][t][j] = 0.0f;
+                tmp[r][t][j] = 0.0f;
+            }
+
+    for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
+        __syncthreads();
+        uint32_t wv[8];
+        qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
+        PjWords tx;
+        gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
+        qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
+        gdpproj::pj_put_x(sm, tx, tid);
+        __syncthreads();
+#pragma unroll
+        for (int b = 0; b < kPjNB; ++b)
+            gdpproj::pj_block(sm, b, warp_row0, warp_tok0, arow, bcol, acc, tmp, q, r0, cb, sw4);
+    }
+
+    const int yrow = row0 + warp_row0 + (q >> 1) * 16 + r0;
+    const int ycol = t0 + warp_tok0 + (q & 1) * 16 + cb;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = yrow + r * 8 + ((j >> 1) & 1) * 2;
+                const int col = ycol + t * 8 + (((j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+                if (row < n_out && col < n_rows) {
+                    float * const p = &y[(size_t) col * ystride + row];
+                    *p = (row >= own_lo && row < own_hi) ? *p + acc[r][t][j] : acc[r][t][j];
+                }
+            }
+        }
+    }
+}
+
+
+// The 34-byte-row twin of EP 1: the shared expert's down projection reads the GDN tile's ggml-block weight layout, so
+// its owner-add epilogue runs on the same kernel k_gdp_proj_mma is (one descriptor, pj_load_w/pj_put_w's 2-byte word
+// map). It adds into y for the row slice [own_lo, own_hi) and overwrites elsewhere, bitwise the memset + down +
+// rows_add sequence.
+template <int EP>
+__global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_ep34(const q8_0_block * __restrict__ w,
+                                                                    const q8_1_block * __restrict__ xq,
+                                                                    float * __restrict__ y, int n_out, int n_in,
+                                                                    int n_rows, int ystride, int own_lo,
+                                                                    int own_hi) {
+    __shared__ PjSmem sm;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int rg = warp % gdpproj::kPjRG, tg = warp / gdpproj::kPjRG;
+    const int nb = n_in / Q8_0_QK;
+    const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+    const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+    const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+    const int nsx = (n_rt + sr - 1) / sr;
+    const int slot = (int) blockIdx.x, sup = (int) blockIdx.y;
+    const int rt = (sup % nsx) * sr + slot % sr;
+    const int tt = (sup / nsx) * st + slot / sr;
+    if (rt >= n_rt || tt >= n_tt) return;
+
+    const int t0 = tt * kPjTok, row0 = rt * kPjRows;
+    const int nt = min(kPjTok, n_rows - t0);
+    const int q = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4;
+    const int cb = lane & 2;
+    const int sw4 = (q & 1) << 2;
+    const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
+    const __half * const arow = sm.w + (warp_row0 + (q >> 1) * 16 + rl) * kPjLD;
+    const __half * const bcol = sm.x + (warp_tok0 + (q & 1) * 16 + (rl ^ sw4)) * kPjLD;
+
+    float acc[2][2][8], tmp[2][2][8];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[r][t][j] = 0.0f;
+                tmp[r][t][j] = 0.0f;
+            }
+
+    for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
+        __syncthreads();
+        gdpproj::PjWords t;
+        gdpproj::pj_load_w(t, w, nb, row0, n_out, kb0, tid);
+        gdpproj::pj_load_x(t, xq, nb, t0, nt, kb0, tid);
+        gdpproj::pj_put_w(sm, t, tid);
+        gdpproj::pj_put_x(sm, t, tid);
+        __syncthreads();
+#pragma unroll
+        for (int b = 0; b < kPjNB; ++b)
+            gdpproj::pj_block(sm, b, warp_row0, warp_tok0, arow, bcol, acc, tmp, q, r0, cb, sw4);
+    }
+
+    const int yrow = row0 + warp_row0 + (q >> 1) * 16 + r0;
+    const int ycol = t0 + warp_tok0 + (q & 1) * 16 + cb;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = yrow + r * 8 + ((j >> 1) & 1) * 2;
+                const int col = ycol + t * 8 + (((j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+                if (row < n_out && col < n_rows) {
+                    float * const p = &y[(size_t) col * ystride + row];
+                    *p = (row >= own_lo && row < own_hi) ? *p + acc[r][t][j] : acc[r][t][j];
+                }
+            }
+        }
+    }
+}
+
+// The 34-byte word map when the slice and its row stride are 4-byte aligned: one 32-bit load a word instead of
+// pj_ld32's two 16-bit loads (the arena is 2-byte aligned in general, but the shared expert's slices land on 16-byte
+// boundaries and their even-block rows are 4-byte strides; the launcher checks the pointer and keeps the general
+// gdp_proj_mma path otherwise). The values are pj_load_w's: same words, same pj_put_w scales.
+__device__ __forceinline__ void pj_load_w_al(gdpproj::PjWords & r, const q8_0_block * __restrict__ w, int nb,
+                                             int row0, int n_out, int kb0, int tid) {
+    const uint32_t * const wbase = (const uint32_t *) (const void *) w;
+    const int rw = (nb / kPjNB) * gdpproj::kPjWordR;
+    const int bw = (kb0 / kPjNB) * gdpproj::kPjWordR;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int sel = lane >> 4, p = lane & 15;
+    const int wi = p + 1 + (p >= 7);
+    const int rbase = warp * 16;
+    const bool mid = p < 15;
+    const int hf = tid >> 7, rs = tid & 127;
+    const int grows = row0 + rs < n_out ? row0 + rs : n_out - 1;
+    r.ws = __ldg(wbase + (size_t) grows * rw + bw + (hf ? 8 : 0));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int gr = row0 + rbase + i * 2 + sel;
+        const int grow = gr < n_out ? gr : n_out - 1;
+        r.wv[i] = mid ? __ldg(wbase + (size_t) grow * rw + bw + wi) : 0u;
+    }
+}
+
+template <int EP>
+__global__ __launch_bounds__(kPjThreads, 2) void k_q8_proj_mma_34a(const q8_0_block * __restrict__ w,
+                                                                    const q8_1_block * __restrict__ xq,
+                                                                    float * __restrict__ y, int n_out, int n_in,
+                                                                    int n_rows, int ystride, int own_lo,
+                                                                    int own_hi) {
+    __shared__ PjSmem sm;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int rg = warp % gdpproj::kPjRG, tg = warp / gdpproj::kPjRG;
+    const int nb = n_in / Q8_0_QK;
+    const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+    const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+    const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+    const int nsx = (n_rt + sr - 1) / sr;
+    const int slot = (int) blockIdx.x, sup = (int) blockIdx.y;
+    const int rt = (sup % nsx) * sr + slot % sr;
+    const int tt = (sup / nsx) * st + slot / sr;
+    if (rt >= n_rt || tt >= n_tt) return;
+
+    const int t0 = tt * kPjTok, row0 = rt * kPjRows;
+    const int nt = min(kPjTok, n_rows - t0);
+    const int q = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4;
+    const int cb = lane & 2;
+    const int sw4 = (q & 1) << 2;
+    const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
+    const __half * const arow = sm.w + (warp_row0 + (q >> 1) * 16 + rl) * kPjLD;
+    const __half * const bcol = sm.x + (warp_tok0 + (q & 1) * 16 + (rl ^ sw4)) * kPjLD;
+    float acc[2][2][8], tmp[2][2][8];
+#pragma unroll
+    for (int r = 0; r < 2; ++r)
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[r][t][j] = 0.0f;
+                tmp[r][t][j] = 0.0f;
+            }
+    for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
+        __syncthreads();
+        gdpproj::PjWords t;
+        pj_load_w_al(t, w, nb, row0, n_out, kb0, tid);
+        gdpproj::pj_load_x(t, xq, nb, t0, nt, kb0, tid);
+        gdpproj::pj_put_w(sm, t, tid);
+        gdpproj::pj_put_x(sm, t, tid);
+        __syncthreads();
+#pragma unroll
+        for (int b = 0; b < kPjNB; ++b)
+            gdpproj::pj_block(sm, b, warp_row0, warp_tok0, arow, bcol, acc, tmp, q, r0, cb, sw4);
+    }
+    const int yrow = row0 + warp_row0 + (q >> 1) * 16 + r0;
+    const int ycol = t0 + warp_tok0 + (q & 1) * 16 + cb;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int row = yrow + r * 8 + ((j >> 1) & 1) * 2;
+                const int col = ycol + t * 8 + (((j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+                if (row < n_out && col < n_rows) {
+                    if constexpr (EP == 1) {
+                        float * const p = &y[(size_t) col * ystride + row];
+                        *p = (row >= own_lo && row < own_hi) ? *p + acc[r][t][j] : acc[r][t][j];
+                    } else {
+                        y[(size_t) col * ystride + row] = acc[r][t][j];
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline bool q8_proj_mma_aligned(const q8_0_block * w) {
+    return (((uintptr_t) w) & 3u) == 0;
+}
+
+inline void q8_proj_mma_add_owner(const q8_0_block * w, const q8_1_block * xq, float * y, int n_out, int n_in,
+                                  int n_rows, int ystride, int own_lo, int own_hi, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || n_rows <= 0) return;
+    const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+    const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+    const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+    const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
+    const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
+    if (q8_proj_mma_aligned(w))
+        k_q8_proj_mma_34a<1><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo, own_hi);
+    else
+        k_q8_proj_mma_ep34<1><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo,
+                                                              own_hi);
+}
+
+inline void q8p_proj_mma_add_owner(const q8_pack_view & w, const q8_1_block * xq, float * y, int n_out, int n_in,
+                                   int n_rows, int ystride, int own_lo, int own_hi,
+                                   cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || n_rows <= 0) return;
+    const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+    const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+    const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+    const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
+    const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
+    k_q8p_proj_mma_add<<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, own_lo, own_hi);
+}
+
+// ---------------------------------------------------------------- fused shared-expert elementwise
+
+// sqrelu(clamp) then q8_1 quantization in one pass over a strided f32 row buffer: the shared expert's up projection
+// writes f32 gu, and its down projection's activation is q8_1 of sqrelu(gu). The two kernels it replaces (rows_sqrelu
+// writing gu in place, then rows_q8_quant reading it) touched three times the gu rows this reads once and quantizes
+// from registers; the block's eight-lane max, scale, rintf and clamp are rows_q8_quant_kernel's own (same bitwise
+// q8_1 blocks).
+constexpr int kShQLanesPerBlock = 8;
+constexpr int kShQBlocksPerWarp = 4;
+constexpr int kShQSlots = 2;
+constexpr int kShQWarps = 8;
+constexpr int kShQBlocksPerCta = kShQWarps * kShQBlocksPerWarp * kShQSlots;
+
+__global__ __launch_bounds__(kShQWarps * 32) void k_q8p_sqrelu_quant(const float * __restrict__ x,
+                                                                     q8_1_block * __restrict__ xq, int n,
+                                                                     int xstride, int64_t total) {
+    const int nb = n / Q8_0_QK;
+    const int lane = threadIdx.x & 31;
+    const int g = lane & (kShQLanesPerBlock - 1);
+    const int s = lane / kShQLanesPerBlock;
+    const int warp = (int) (threadIdx.x >> 5);
+    const int nwarps = (int) (blockDim.x >> 5) * gridDim.x;
+    int64_t base = ((int64_t) blockIdx.x * (blockDim.x >> 5) + warp) * (kShQBlocksPerWarp * kShQSlots);
+    for (; base < total; base += (int64_t) nwarps * (kShQBlocksPerWarp * kShQSlots)) {
+        int64_t p[kShQSlots];
+        float4 v[kShQSlots];
+        bool ok[kShQSlots];
+#pragma unroll
+        for (int h = 0; h < kShQSlots; ++h) {
+            p[h] = base + h * kShQBlocksPerWarp + s;
+            ok[h] = p[h] < total;
+            if (ok[h]) {
+                const int64_t t = p[h] / nb;
+                const int b = (int) (p[h] - t * nb);
+                const float4 r = __ldcs(reinterpret_cast<const float4 *>(x + t * xstride + b * 32 + g * 4));
+                v[h] = make_float4(elem_sqrelu_clamp(r.x), elem_sqrelu_clamp(r.y), elem_sqrelu_clamp(r.z),
+                                   elem_sqrelu_clamp(r.w));
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < kShQSlots; ++h) {
+            if (!ok[h]) continue;
+            const float4 vv = v[h];
+            float m = fmaxf(fmaxf(fabsf(vv.x), fabsf(vv.y)), fmaxf(fabsf(vv.z), fabsf(vv.w)));
+#pragma unroll
+            for (int off = 1; off < kShQLanesPerBlock; off <<= 1)
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+            const float d = m / 127.0f;
+            q8_1_block & o = xq[p[h]];
+            if (g == 0) o.d = d == 0.0f ? 1.0f : d;
+            const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+            int q0 = (int) rintf(vv.x * inv);
+            int q1 = (int) rintf(vv.y * inv);
+            int q2 = (int) rintf(vv.z * inv);
+            int q3 = (int) rintf(vv.w * inv);
+            q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+            q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+            q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+            q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+            const uint32_t packed = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                                    ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+            __stcs(reinterpret_cast<uint32_t *>(o.qs + g * 4), packed);
+        }
+    }
+}
+
+inline void rows_sqrelu_q8_quant(const float * x, int xstride, q8_1_block * xq, int n, int n_rows,
+                                 cudaStream_t stream = nullptr) {
+    const int nb = n / Q8_0_QK;
+    if (nb <= 0 || n_rows <= 0) return;
+    const int64_t total = (int64_t) nb * n_rows;
+    const int64_t ctas = (total + kShQBlocksPerCta - 1) / kShQBlocksPerCta;
+    k_q8p_sqrelu_quant<<<(unsigned) ctas, kShQWarps * 32, 0, stream>>>(x, xq, n, xstride, total);
+}
+
+// The shared expert's latent norm and quantization in one launch: rows_rms_norm_kernel's double square sum and
+// reduction tree over the LAT values of each strided chunk row, then rows_q8_quant_kernel's eight-lane q8_1 block
+// quantization of the normalized values straight from the same row (no intermediate normalized row in memory).
+// Bitwise the same sum, scale, normalized values and q8_1 blocks as the two kernels it replaces.
+__global__ void k_q8p_rmsnorm_quant(const float * __restrict__ x, int xstride, const float * __restrict__ w,
+                                   q8_1_block * __restrict__ xq, int n, float eps) {
+    const float * const xr = x + (size_t) blockIdx.y * xstride;
+    const int tid = (int) threadIdx.x;
+    double s = 0.0;
+    for (int i = tid; i < n; i += 256) {
+        const double v = (double) xr[i];
+        s += v * v;
+    }
+    __shared__ double red[32];
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) red[wid] = s;
+    __syncthreads();
+    if (tid < 32) {
+        const int nwarp = 8;
+        double v = tid < nwarp ? red[tid] : 0.0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (tid == 0) red[0] = v;
+    }
+    __syncthreads();
+    const float mean = (float) (red[0] / (double) n);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    const int nb = n / Q8_0_QK;
+    const int g = tid & 7;               // which four of a block's 32
+    const int b = tid >> 3;              // this thread group's block
+    const bool live = b < nb;
+    float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), wv = xv;
+    if (live) {
+        xv = __ldcs(reinterpret_cast<const float4 *>(xr + b * 32 + g * 4));
+        wv = __ldg(reinterpret_cast<const float4 *>(w + b * 32 + g * 4));
+    }
+    const float4 v = make_float4((xv.x * scale) * wv.x, (xv.y * scale) * wv.y, (xv.z * scale) * wv.z,
+                                 (xv.w * scale) * wv.w);
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    if (!live) return;
+    const float d = m / 127.0f;
+    q8_1_block & o = xq[(size_t) blockIdx.y * (size_t) nb + b];
+    if (g == 0) o.d = d == 0.0f ? 1.0f : d;
+    const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+    int q0 = (int) rintf(v.x * inv);
+    int q1 = (int) rintf(v.y * inv);
+    int q2 = (int) rintf(v.z * inv);
+    int q3 = (int) rintf(v.w * inv);
+    q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+    q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    const uint32_t packed = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                            ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+    __stcs(reinterpret_cast<uint32_t *>(o.qs + g * 4), packed);
+}
+
+inline bool rows_rmsnorm_quant_shape(int n) { return n > 0 && (n % Q8_0_QK) == 0 && (n / Q8_0_QK) <= 32; }
+
+inline void rows_rmsnorm_quant(const float * x, int xstride, const float * w, q8_1_block * xq, int n, int n_rows,
+                               float eps, cudaStream_t stream = nullptr) {
+    if (n <= 0 || n_rows <= 0) return;
+    k_q8p_rmsnorm_quant<<<dim3(1, n_rows), 256, 0, stream>>>(x, xstride, w, xq, n, eps);
+}
+
+// CHONK_Q8_PROJ_FUSE=0 keeps the separate elementwise/quant kernels and the memset+add down pass.
+inline bool q8p_proj_fuse_on() {
+    static const bool on = [] {
+        const char * v = std::getenv("CHONK_Q8_PROJ_FUSE");
+        return v == nullptr || *v == '\0' || *v != '0';
+    }();
+    return on;
+}
+
+// ---------------------------------------------------------------- launchers
 
 // The shapes the packed tile covers: that width and a whole number of two-block k-steps (an even Q8 block count).
 inline bool q8p_proj_mma_shape(int n_in, int n_rows) {
@@ -350,6 +807,16 @@ inline bool q8_proj_mma_shape(int n_in, int n_rows) {
 
 inline void q8_proj_mma(const q8_0_block * w, const q8_1_block * xq, float * y, int n_out, int n_in, int n_rows,
                         int ystride, cudaStream_t stream = nullptr) {
+    if (q8_proj_mma_aligned(w)) {
+        if (n_out <= 0 || n_in <= 0 || n_rows <= 0) return;
+        const int n_rt = (n_out + kPjRows - 1) / kPjRows;
+        const int n_tt = (n_rows + kPjTok - 1) / kPjTok;
+        const int sr = n_rt < kPjSR ? n_rt : kPjSR, st = n_tt < kPjST ? n_tt : kPjST;
+        const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
+        const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
+        k_q8_proj_mma_34a<0><<<grid, kPjThreads, 0, stream>>>(w, xq, y, n_out, n_in, n_rows, ystride, 0, 0);
+        return;
+    }
     gdpproj::GdpProjDesc d{w, y, n_out, ystride};
     gdpproj::gdp_proj_mma(&d, 1, xq, n_in, n_rows, stream);
 }

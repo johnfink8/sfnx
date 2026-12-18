@@ -1213,21 +1213,62 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     cudaSetDevice(b.dev);
                     const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                     prof.begin(b.dev, P_SH, b.stream);
-                    rows_rms_norm(rb.upd, N, w.routed_norm, rb.ln, LAT, T, LAT, geo_.eps, b.stream);
-                    ++rows_launches;
-                    rck(cudaMemsetAsync(rb.upd, 0, (size_t) T * N * sizeof(float), b.stream), "rows upd zero");
-                    rows_q8_quant(rb.ln, LAT, rb.xq_lat, LAT, T, b.stream);
+                    // Fused paths (CHONK_Q8_PROJ_FUSE=0 keeps the separate kernels): norm+quant one pass over the
+                    // latent rows, sqrelu+quant one pass over gu, and the down projection's owner-add epilogue
+                    // (the owning card's latent slice is added, the other card's overwritten -- the memset and
+                    // rows_add are then gone). All three are bit-identical to the kernels they replace.
+                    const bool fu = q8proj::q8p_proj_fuse_on();
+                    const bool down_q8 = w.down_sh.n_in <= N;
+                    const bool dfuse = fu && down_q8 && q8proj::q8_proj_mma_on() &&
+                                       ((w.down_sh.type == T_Q8_0 &&
+                                         q8proj::q8_proj_mma_shape((int) w.down_sh.n_in, T)) ||
+                                        (w.down_sh.type == T_Q8_PACK &&
+                                         q8proj::q8p_proj_mma_shape((int) w.down_sh.n_in, T)));
+                    const bool upq = fu && down_q8 && (int) w.up_sh.n_out == (int) w.down_sh.n_in &&
+                                     ((int) w.up_sh.n_out % 32) == 0 && ((int) w.down_sh.n_in % 32) == 0;
+                    if (fu && q8proj::rows_rmsnorm_quant_shape(LAT)) {
+                        q8proj::rows_rmsnorm_quant(rb.upd, N, w.routed_norm, rb.xq_lat, LAT, T, geo_.eps, b.stream);
+                        ++rows_launches;
+                    } else {
+                        rows_rms_norm(rb.upd, N, w.routed_norm, rb.ln, LAT, T, LAT, geo_.eps, b.stream);
+                        rows_q8_quant(rb.ln, LAT, rb.xq_lat, LAT, T, b.stream);
+                    }
+                    if (!dfuse) {
+                        ++rows_launches;
+                        rck(cudaMemsetAsync(rb.upd, 0, (size_t) T * N * sizeof(float), b.stream), "rows upd zero");
+                    }
                     rows_mm_q8_mma(w.latent_up, rb.xq_lat, rb.upd + w.latent_up_row0, T, N, b.stream, false);
                     rows_mm_q8_mma(w.up_sh, rb.xq_n, rb.gu, T, kGuMax, b.stream, false);
-                    rows_sqrelu(rb.gu, kGuMax, (int) w.up_sh.n_out, T, b.stream);
                     // the shared expert's down projection is the same 6144-wide shape and the same f32 fallback
-                    if (w.down_sh.n_in > N) {
-                        rows_mm_f32(w.down_sh, rb.gu, kGuMax, rb.sh, T, N, b.stream);
+                    if (down_q8) {
+                        if (upq) {
+                            q8proj::rows_sqrelu_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
+                            ++rows_launches;
+                        } else {
+                            rows_sqrelu(rb.gu, kGuMax, (int) w.up_sh.n_out, T, b.stream);
+                            rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
+                        }
+                        if (dfuse) {
+                            if (w.down_sh.type == T_Q8_0)
+                                q8proj::q8_proj_mma_add_owner(
+                                        (const q8_0_block *) w.down_sh.w, rb.xq_gu, rb.upd, (int) w.down_sh.n_out,
+                                        (int) w.down_sh.n_in, T, N, (int) w.latent_up_row0,
+                                        (int) (w.latent_up_row0 + w.latent_up.n_out), b.stream);
+                            else
+                                q8proj::q8p_proj_mma_add_owner(
+                                        pack_view(w.down_sh), rb.xq_gu, rb.upd, (int) w.down_sh.n_out,
+                                        (int) w.down_sh.n_in, T, N, (int) w.latent_up_row0,
+                                        (int) (w.latent_up_row0 + w.latent_up.n_out), b.stream);
+                            ++rows_launches;
+                        } else {
+                            rows_mm_q8_mma(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream, false);
+                            rows_add(rb.upd, rb.sh, (int64_t) T * N, b.stream);
+                        }
                     } else {
-                        rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
-                        rows_mm_q8_mma(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream, false);
+                        rows_sqrelu(rb.gu, kGuMax, (int) w.up_sh.n_out, T, b.stream);
+                        rows_mm_f32(w.down_sh, rb.gu, kGuMax, rb.sh, T, N, b.stream);
+                        rows_add(rb.upd, rb.sh, (int64_t) T * N, b.stream);
                     }
-                    rows_add(rb.upd, rb.sh, (int64_t) T * N, b.stream);
                     prof.end(b.dev, P_SH, b.stream);
                 }
             }
