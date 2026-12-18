@@ -717,7 +717,8 @@ __global__ void __launch_bounds__(256) k_nano_idx_score(const float* iq, const f
 }
 
 constexpr int ISC_POS = 64, ISC_WARPS = 16, ISC_ROWS = ISC_WARPS * 16 / nano::IDX_H;   // a prompt score block
-constexpr size_t ISC_SMEM = (size_t) ISC_POS * nano::IDX_D * sizeof(__half) + (size_t) ISC_WARPS * 16 * ISC_POS * sizeof(float);
+constexpr int ISC_KLD = nano::IDX_D + 8;   // the key tile's rows padded: fragment loads without bank conflicts
+constexpr size_t ISC_SMEM = (size_t) ISC_POS * ISC_KLD * sizeof(__half) + (size_t) ISC_WARPS * 16 * ISC_POS * sizeof(float);
 
 // the scores of a prompt chunk's rows (at *pos0 + t, one page table) on the tensor cores (wmma m16n16k16, f16 in, f32
 // sums): a block ISC_ROWS rows, a warp 4 of them, their IDX_H heads as 16 query columns held in registers, against
@@ -729,7 +730,7 @@ __global__ void __launch_bounds__(ISC_WARPS * 32, 1) k_nano_idx_score_pf(const f
     constexpr int H = nano::IDX_H, D = nano::IDX_D, RW = 16 / H;   // rows a warp
     extern __shared__ __align__(32) unsigned char isc_smem[];
     __half* kh = reinterpret_cast<__half*>(isc_smem);
-    float* cs = reinterpret_cast<float*>(isc_smem + (size_t) ISC_POS * D * sizeof(__half));
+    float* cs = reinterpret_cast<float*>(isc_smem + (size_t) ISC_POS * ISC_KLD * sizeof(__half));
     __shared__ float ws[ISC_ROWS * H];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r0 = blockIdx.y * ISC_ROWS, nr = min(ISC_ROWS, T - r0);
     const int first = *pos0 + r0, lmax = first + nr;
@@ -751,7 +752,7 @@ __global__ void __launch_bounds__(ISC_WARPS * 32, 1) k_nano_idx_score_pf(const f
             const int k = i / (D / 8), c = i % (D / 8), p = p0 + k;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (p < lmax) v = *reinterpret_cast<const uint4*>(pool + nano_kv_at(pt, slot, p) + 2 * HD + c * 8);
-            reinterpret_cast<uint4*>(kh)[i] = v;
+            *reinterpret_cast<uint4*>(kh + k * ISC_KLD + c * 8) = v;
         }
         __syncthreads();
         if (warp * RW < nr) {
@@ -762,7 +763,7 @@ __global__ void __launch_bounds__(ISC_WARPS * 32, 1) k_nano_idx_score_pf(const f
                 wmma::fill_fragment(acc, 0.f);
 #pragma unroll
                 for (int k = 0; k < D / 16; ++k) {
-                    wmma::load_matrix_sync(a, kh + m * 16 * D + k * 16, D);
+                    wmma::load_matrix_sync(a, kh + m * 16 * ISC_KLD + k * 16, ISC_KLD);
                     wmma::mma_sync(acc, a, b[k], acc);
                 }
                 wmma::store_matrix_sync(cw + m * 16, acc, ISC_POS, wmma::mem_col_major);
