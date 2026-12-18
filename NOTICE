@@ -12,3 +12,35 @@ sFNX is MIT-licensed (LICENSE). It includes or derives from:
   router and shared gate|up launch, the grouped decode pair and the partitioned down epilogue in
   src/ops/moe/routed_swiglu/cuda/nvfp4/v100/softcap.cu, and the same structure in
   src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu. The kernel code in this tree is sFNX's own.
+- The MXFP4 expert prepack (src/chonk_moe_pack.hpp, src/chonk_load.cu's host repack, and the packed row reads in
+  src/chonk_moe_fused.cuh) follows ninfer-volta (https://github.com/drcain1/ninfer-volta), Apache License 2.0,
+  Copyright the ninfer-volta authors, commit 9ef68b8: the load-time in-place rewrite of a quantized matrix into a
+  code plane of 16-byte groups plus a separate scale plane in
+  src/ops/linear/kernels/volta/q8_qpn.cuh (the prepacked operands the hot kernels read with 128-bit loads) and
+  src/ops/linear/kernels/volta/fused.cu's volta_prepack_q8_qpn / prepack_q8_codes_kernel / prepack_q8_scales_kernel
+  (the bookkeeping that bounds the scratch and rewrites the weights in place). The kernel code and the layout here are
+  sFNX's own, for ggml's 17-byte MXFP4 blocks rather than ninfer's Q8/NVFP4 operands.
+- The barrier-free hyper-connection mix (src/hc_nobarrier.cuh) follows ninfer-volta
+  (https://github.com/drcain1/ninfer-volta), Apache License 2.0, Copyright the ninfer-volta authors, commit 9ef68b8:
+  src/ops/gated_residual/mix/fp8/v100/h2048.cu:36-42 (dispatch by row count), :1942-1954 (the multi-kernel
+  sequence: combine/norm, split-K down, up+combine, with no device-wide barrier) and :373 (kSplitK), plus
+  src/ops/gated_residual/kernel/combine.cuh. The arithmetic here is sFNX's own (src/chonk_elem.cuh's f32/double
+  forms), not ninfer's FP8/BF16 path.
+- The decode GDN recurrence (src/chonk_gdp_subwarp.cuh) follows ninfer-volta
+  (https://github.com/drcain1/ninfer-volta), Apache License 2.0, Copyright the ninfer-volta authors, commit 9ef68b8:
+  src/ops/linear_attention/gated_delta_net/recurrence/v100/recurrent.cu (__launch_bounds__(32*kNumWarps, 6), one
+  subwarp per state column, M = 1), src/ops/linear_attention/gated_delta_net/kernels/recurrent_subgroup.cuh (the
+  8-lane subgroup layout: 128/8 contraction elements a lane, one column a subgroup, state in registers) and
+  src/ops/linear_attention/gated_delta_net/input_conv/v100/qpn_conv_control.cu (__launch_bounds__(kWarps*32, 5):
+  the conv, the silu and the control packet in one launch). The arithmetic here is sFNX's own: it reproduces
+  src/chonk_gdp.cuh's gdp_group_step bit for bit, so the oracle's single ascending fma chains are kept serial
+  through a subwarp carry instead of ninfer's subgroup tree reduction.
+- src/chonk_moe_mma4.cuh and tools/chonk_moe_mma4_test.cu: the 4-bit-staged prefill MoE (the weight tile kept
+  MXFP4-packed in shared memory, per-lane nibble decode feeding HMMA.884, the product emitted as fp16 with an exact
+  power-of-two prescale) ported from drcain1/ninfer-volta (https://github.com/drcain1/ninfer-volta) at 9ef68b8,
+  Apache License 2.0:
+    src/ops/moe/kernels/cuda/block_scaled/nvfp4/v100/h2048_i512_e256_k8.cu
+      (grouped_gate_up_prefill_bn32_v100, grouped_down_prefill_bn32_v100 and their fp16-product epilogue)
+    src/ops/moe/routed_swiglu/cuda/v100_softcap_common.cuh (nvfp4_word_to_half2x4)
+  The nibble decoder actually used is this tree's mxfp4p_decode8 (src/chonk_mxfp4_pack.cuh, MIT), whose 8-value
+  order is the HMMA.884 operand order and so is also bit-identical to the f16-staged reference.

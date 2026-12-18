@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "chonk_attn.cuh"
+#include "chonk_attn_chunk.cuh"
 #include "chonk_attn_gather_fused.cuh"
 #include "chonk_attn_mma.cuh"
 #include "chonk_dsa.cuh"
@@ -53,6 +54,7 @@
 #include "chonk_moe_fused.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_ring.cuh"
+#include "chonk_ring_chunk.cuh"
 #include "chonk_rows.cuh"
 #include "chonk_router.cuh"
 #include "chonk_spec.cuh"
@@ -229,6 +231,7 @@ struct RowsBuf {
     float* prob = nullptr;         // [T][512] the router's scores
     float* sel = nullptr;          // [T][512]
     float* att_ws = nullptr;       // [T][ATTN_MMA_MAXSPLIT] chonk_attn_mma's split buffers for a chunk-wide call
+    int* dsa_ids_chunk = nullptr;  // [T][CHONK_DSA_TOPK] the kept columns each DSA row attends (chonk_attn_chunk)
     int nff = 0;                   // the width of the union's per-pair buffers (a card's widest expert up slice)
     float* moe_u_gu = nullptr;     // [kRowsMax * 10][nff] chonk_moe_chunk's per-pair up activations
     float* moe_u_y = nullptr;      // [kRowsMax * 10][LAT] chonk_moe_chunk's per-pair down rows
@@ -244,7 +247,8 @@ void rows_free(RowsBuf& b) {
                     (void**) &b.xq_lat,   (void**) &b.xq_gu, (void**) &b.xq_att,  (void**) &b.ring_send,
                     (void**) &b.ring_flag,(void**) &b.ids,   (void**) &b.wts,     (void**) &b.prob,
                     (void**) &b.sel,      (void**) &b.att_ws, (void**) &b.ring_tag, (void**) &b.ring_cnt,
-                    (void**) &b.moe_u_gu, (void**) &b.moe_u_y, (void**) &b.moe_u_hist};
+                    (void**) &b.moe_u_gu, (void**) &b.moe_u_y, (void**) &b.moe_u_hist,
+                    (void**) &b.dsa_ids_chunk};
     for (void** p : all) {
         if (*p != nullptr) cudaFree(*p);
         *p = nullptr;
@@ -289,6 +293,7 @@ bool rows_try_alloc(RowsBuf& b, int T) {
     a((void**) &b.prob, t * CHONK_ROUTER_MAX * sizeof(float));
     a((void**) &b.sel, t * CHONK_ROUTER_MAX * sizeof(float));
     a((void**) &b.att_ws, chonk_attn_mma_workspace(T, ATTN_MMA_MAXSPLIT));
+    a((void**) &b.dsa_ids_chunk, t * CHONK_DSA_TOPK * sizeof(int));
     return ok;
 }
 
@@ -301,6 +306,9 @@ RowsBuf* rows_buf(int dev, int ld) {
     rck(cudaGetDevice(&saved), "cudaGetDevice");
     rck(cudaSetDevice(dev), "cudaSetDevice");
     if (b.x == nullptr) {
+        // the chunk attention's shared-memory opt-in, per device as the forward's own two are (chonk_attn_chunk.cuh's
+        // static init covers whichever device runs first, which for a chunk is not necessarily this one)
+        rck((cudaError_t) chonk_attn_chunk_init(), "attn chunk smem");
         // the wide set first: a card that refuses it (a 16 GB card already holding its share of the weights) gets the
         // 16-row scratch the chunk was capped at before, which is what "the existing path as the fallback" means.
         // CHONK_ROWS_ALLOC overrides the first attempt's row count -- a smaller one to check the wide path against the
@@ -556,11 +564,9 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
     rows_mm(w.wg, rb.xq_n, rb.zg, T, LAT, st);
     rows_mm(w.alpha_w, rb.xq_n, rb.alph, T, 24, st);
     rows_mm(w.beta_w, rb.xq_n, rb.bet, T, 72, st);
-    const float* state = b.state + (int64_t) l * ng * GS;
-    float* state_out = spec != nullptr ? spec_buf(b.dev)->state + (int64_t) l * ng * GS
-                                       : b.state + (int64_t) l * ng * GS;
+    float* state = b.state + (int64_t) l * ng * GS;
     gdpchunk::GdpRowsArgs ra;
-    rows_gdp_args(b, w, l, n_groups, eps, T, rb.gwin, rb.alph, rb.bet, rb.zg, state, state_out, rb.gdp_y,
+    rows_gdp_args(b, w, l, n_groups, eps, T, rb.gwin, rb.alph, rb.bet, rb.zg, state, state, rb.gdp_y,
                   rb.gwin + (int64_t) (T + 3) * ldo, ra);   // that buffer is scratch: the row's window already
                                                             // holds those rows
     rows_gdp_step(b, ra, T, st);
@@ -588,16 +594,15 @@ void spec_replay(CardState& b, const LayerW& w, int l, int n, int T, int n_group
 }
 
 // One attention layer's q/k/v projections over T rows, one append per row, one batched attend, then attn_output. The
-// attend is a single chonk_attn_mma over the chunk's dense rows (n_tok = nd): the kernel is gridded (split, token) and
+// attend is a single chonk_attn_chunk over the whole chunk (n_tok = T): the kernel is gridded (split, token) and
 // gives token tt the causal range 0..pos0+tt, and its splits are absolute 128-position windows, so a chunk that hands a
 // row more splits than token() would only add empty ones (weight 0, dropped by the fold's add) -- measured
 // bit-identical, 64 of 64 rows. The Q/K/V projection matmuls are the ones a chunk shares. Each row attends as
 // token()'s attn_mix does at its position: dense, and the indexer's key for the row written (chonk_dsa_key on the
 // normed activation) below CHONK_ATTN_MAXPOS; from there up the indexer's selected attention -- chonk_dsa_step_fused
-// (which also writes the row's key) into the card's ids, then chonk_attn_gather_mma over the kept K/V columns, the
-// decode path's own two calls. A chunk that straddles CHONK_ATTN_MAXPOS takes the dense path for its rows below it and
-// the selected path for the rest, which is the split at the boundary and needs no second pass: the rows are
-// append-then-attend in row order either way, and no row reads a position after its own.
+// (which also writes the row's key) into that row's kept-column list, which the same chunk kernel reads by id (one
+// grid, blockIdx.y over tokens, so a chunk that straddles the boundary needs no second launch). The indexer stays one
+// row at a time: a row's scores read every key before it. No row reads a position after its own either way.
 void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, bool dsa,
                cudaStream_t st) {
     rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
@@ -626,21 +631,13 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
         ++rows_launches;
         chonk_attn_append(kc, vc, rb.k + (int64_t) t * kHd, rb.v + (int64_t) t * kHd, pos0 + t, max_pos, st);
     }
-    // The rows below CHONK_ATTN_MAXPOS are one batched call: the kernel is gridded (split, token) and gives token tt the
-    // causal range 0..pos0+tt, so a chunk of them is the same blocks as T one-token calls in a sixty-fourth of the
-    // launches. The split count is the chunk's (ceil((pos0 + nd) / ATTN_MMA_CH)) rather than a row's own, and splits
-    // are absolute windows of ATTN_MMA_CH positions, so a row the chunk gives more splits than token() would still
-    // sum the same non-empty windows in the same ascending order -- the extra ones are empty, contribute exp(-inf-mx)
-    // = 0 to the normaliser and are skipped by the fold's add. Measured: 64 of 64 rows bit-identical (tools/
-    // chonk_rows64 --check), including a chunk that straddles a 128-position boundary.
+    // Where the chunk's attention boundary is: rows [0, nd) attend the dense causal cache, rows [nd, T) the
+    // indexer's kept columns. A row's range ends at its own position, so every append above precedes anything that
+    // reads it and the order of the stages below is free.
     int nd = 0;
     while (nd < T && !(dsa && pos0 + nd >= CHONK_ATTN_MAXPOS)) ++nd;
-    if (nd > 0) {
-        ++rows_launches;
-        chonk_attn_mma(rb.q, kc, vc, pos0, pos0 + nd, max_pos, nd, rb.att, rb.att_ws, st);
-    }
-    // the indexer's keys for those rows: token() writes them after its own attend, and no row reads a position past
-    // its own, so writing the whole dense stretch before the selected rows is the same order the cache sees
+    // the indexer's keys for the dense rows: token() writes them after its own attend, and no row reads a position
+    // past its own, so writing the whole dense stretch before the DSA rows' scores is the same order the cache sees
     if (dsa) {
         for (int t = 0; t < nd; ++t) {
             ++rows_launches;
@@ -648,131 +645,25 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
                           st);
         }
     }
-    // ...and the rows at or above it take the indexer's selected attention, one row at a time as token() does: its
-    // query, its scores over the keys so far and its top-k into the card's ids, then the kept cache columns read by id
-    // -- dependent launches, so those rows run one after another while every stage around them stays batched
+    // ...and the DSA rows' kept sets: one row at a time as token() does, because a row's scores read every indexer
+    // key before it (the previous row's step wrote the last one) and its top-k is its own. The ids land in the row's
+    // slice of the chunk buffer; only the attention downstream is batched.
     for (int t = nd; t < T; ++t) {
         const int pos = pos0 + t;
         ++rows_launches;
-        chonk_dsa_step_fused(rb.cur + (int64_t) t * N, w.idx_kc, max_pos, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
-                             b.dsa_work, st);
-        ++rows_launches;
-        chonk_attn_gather_mma(rb.q + (int64_t) t * kAttRow, kc, vc, max_pos, b.dsa_ids, CHONK_DSA_TOPK,
-                              rb.att + (int64_t) t * kAttRow, b.att_ws, st);
+        chonk_dsa_step_fused(rb.cur + (int64_t) t * N, w.idx_kc, max_pos, pos, iw, b.dsa_mask,
+                             rb.dsa_ids_chunk + (size_t) t * CHONK_DSA_TOPK, b.dsa_n, b.dsa_work, st);
     }
+    // One batched attention for the whole chunk: the dense rows' causal ranges and the DSA rows' kept columns in one
+    // grid (blockIdx.y over tokens, splits as the widest row needs), then one split fold -- two launches where the
+    // per-row path took two per DSA row (and one for the dense ones). chonk_attn_chunk.cuh argues bit identity: a
+    // row's extra splits are empty and the fold skips them, so each row's arithmetic is its own one-token call's.
+    const bool dsa_rows = dsa && nd < T;
+    ++rows_launches;
+    chonk_attn_chunk(rb.q, kc, vc, pos0, nd > 0 ? pos0 + nd : 0, max_pos, T, nd,
+                     dsa_rows ? rb.dsa_ids_chunk : nullptr, dsa_rows ? CHONK_DSA_TOPK : 0, rb.att, rb.att_ws, st);
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
-}
-
-// The cross-card sum for a chunk, in chonk_ring.cuh's measured shape: publish the chunk's rows into the PEER's slot,
-// release-store the tag into the PEER's flag word, poll our OWN flag (a local L2 read rather than a read across the
-// link), then add the peer's slot back out of local memory. A row sits `stride` floats from the next in upd (the MoE's
-// 768-wide latent partials live in the first 768 floats of N-wide rows) and n floats from the next in the packed slot.
-//
-// What the one-block pull kernel it replaces cost: 46.7 us an exchange at T=16 (196 KB), twice a layer for 32 layers,
-// 8.4% of a 2048-token chunk's time, and near the link's two-trip floor rather than its bandwidth -- in the decode
-// path's 12 KB exchange 15.3 us of it was the round trip for the tag, and this shape takes the tag off the link (that
-// exchange went 15.3 -> 9.3 us on it). One float add per element in the pull kernel's order, so the sum is
-// bit-identical to it.
-template <int BLOCKS, int THREADS>
-__global__ __launch_bounds__(THREADS) void rows_ring_push_kernel(float * __restrict__ upd,
-                                                                 float * __restrict__ send_base,
-                                                                 float * __restrict__ recv_base,
-                                                                 unsigned * __restrict__ sig_out,
-                                                                 const volatile unsigned * sig_in,
-                                                                 unsigned * __restrict__ cnt_base,
-                                                                 unsigned * __restrict__ tagw, int n_rows, int n,
-                                                                 int stride) {
-    // The tag lives on the device and the kernel advances it (chonk_ring.cuh's dev_seq): an exchange is a barrier, so
-    // the two cards' words stay in step and slot = tag & 1 alternates between the chunk's two slots.
-    const unsigned tag = tagw[0] + 1u;
-    const unsigned slot = tag & 1u;
-    float * send = send_base + (size_t) slot * n_rows * n;
-    float * recv = recv_base + (size_t) slot * n_rows * n;
-    unsigned * cnt = cnt_base + slot;
-    unsigned * sig_o = sig_out + slot;
-    const volatile unsigned * sig_i = sig_in + slot;
-    const int gid = (int) blockIdx.x * THREADS + (int) threadIdx.x;
-    constexpr int STR = BLOCKS * THREADS;
-    const int n4 = n / 4;
-    for (int r = 0; r < n_rows; ++r) {
-        const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
-        float4 * s4 = reinterpret_cast<float4 *>(send + (size_t) r * n);
-        for (int v = gid; v < n4; v += STR) s4[v] = u4[v];
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        if (BLOCKS == 1) {
-            ring_st_release(sig_o, tag);   // covers every store the block made before the barrier
-            *tagw = tag;
-        } else {
-            // Every block has published: the one that completes the count signals for the whole launch. The fence is
-            // per block and before its arrival bump, because a bump orders nothing on its own -- without it the
-            // signaller's release would cover only its own block's stores and the peer could read the other blocks'
-            // rows before they landed (chonk_ring.cuh's "Thread0" form; chonk_ring.cuh's BLOCKS == 1 path skips both
-            // the counter and this, since its signaller's own release does cover the one block's stores).
-            __threadfence_system();
-            const unsigned arrived = atomicAdd(cnt, 1u);
-            if (arrived == (unsigned) (BLOCKS - 1)) {
-                __threadfence_system();
-                *cnt = 0u;
-                ring_st_release(sig_o, tag);
-                *tagw = tag;
-            }
-        }
-        ring_wait_tag_acquire(sig_i, tag);   // the acquire orders the recv reads below after the peer's tag
-    }
-    __syncthreads();
-    for (int r = 0; r < n_rows; ++r) {
-        float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
-        const float4 * r4 = reinterpret_cast<const float4 *>(recv + (size_t) r * n);
-        for (int v = gid; v < n4; v += STR) {
-            const float4 b = __ldcg(r4 + v);
-            float4 a = u4[v];
-            a.x += b.x;
-            a.y += b.y;
-            a.z += b.z;
-            a.w += b.w;
-            u4[v] = a;
-        }
-    }
-}
-
-// The launch shape: "<blocks>x<threads>" from CHONK_ROWS_RING. One block is the decode path's pick; a wide chunk has
-// up to 786 KB to move each way, where more blocks put more bytes in flight for a fence and a poll each.
-inline void rows_ring_push(float * upd, float * send, float * recv, unsigned * sig_out,
-                           const volatile unsigned * sig_in, unsigned * cnt, unsigned * tagw, int n_rows, int n,
-                           int stride, int blocks, int threads, cudaStream_t st) {
-#define ROWS_RING_BT(B, T)                                                                                         \
-    if (blocks == (B) && threads == (T)) {                                                                         \
-        rows_ring_push_kernel<B, T><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,        \
-                                                     stride);                                                      \
-        return;                                                                                                    \
-    }
-    ROWS_RING_BT(1, 512)
-    ROWS_RING_BT(2, 512)
-    ROWS_RING_BT(4, 512)
-    ROWS_RING_BT(8, 512)
-    ROWS_RING_BT(12, 256)
-#undef ROWS_RING_BT
-    rows_ring_push_kernel<1, 512><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n, stride);
-}
-
-// The block count the exchange uses, CHONK_ROWS_RING="<blocks>x<threads>". Four blocks is the pick: one block of 512
-// moves the wide chunk's 786 KB a byte at a time out of one SM and pays 275 us an exchange (24.5% of a T=64 chunk);
-// four cut it to 116 us and the chunk to 292.8 tok/s from 283.1. Eight blocks is within noise of four (307.5 against
-// 306.9, same run conditions), so the smaller grid wins.
-inline void rows_ring_shape(int & blocks, int & threads) {
-    blocks = 4;
-    threads = 512;
-    const char * e = std::getenv("CHONK_ROWS_RING");
-    if (e == nullptr || e[0] == '\0') return;
-    const int b = std::atoi(e);
-    const char * x = std::strchr(e, 'x');
-    const int t = x != nullptr ? std::atoi(x + 1) : 512;
-    if (b <= 0 || t <= 0 || t > 1024) return;
-    blocks = b;
-    threads = t;
 }
 
 }  // namespace
@@ -823,8 +714,21 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
 
     // the cards' partials in upd[t * stride .. + width): the ring for two peers, the pinned host otherwise (as
     // sum_across)
-    int ring_blocks = 1, ring_threads = 512;
-    rows_ring_shape(ring_blocks, ring_threads);
+    // The exchange is chonk_ring_chunk.cuh's kernel in the PULL direction: this card's partial goes into its OWN slot
+    // (a local store) and the peer's slot is read over the link, because a peer read runs at the link's rate (82.4 us
+    // for 786 KB, 9.5 GB/s -- the DMA engine's 79.5) and a peer write from an SM does not (585.7 us for the same bytes
+    // at 4x512, and worse with more blocks).  In situ a T=64 chunk's exchange went 517 -> 118 us (CHONK_ROWS_PROF,
+    // 640 tokens: 300.2 -> 369.9 tok/s; 2418 tokens: 284.0 -> 344.2), and both cards' sums stay bit-identical
+    // (--check: 16/16 and 64/64 rows, max|dlogit| 0).
+    int ring_blocks = 8, ring_threads = 512;
+    ring_chunk::shape(ring_blocks, ring_threads);
+    // CHONK_RING_CHUNK_PROF=1 times the exchanges' phases (chonk_ring_chunk.cuh's Prof) and prints them with the
+    // stage profile's report below.
+    ring_chunk::Prof ring_prof;
+    {
+        const char* e = std::getenv("CHONK_RING_CHUNK_PROF");
+        ring_prof.on = e != nullptr && e[0] != '\0' && e[0] != '0';
+    }
     auto sum_rows = [&](int width, int T) {
         if (nc <= 1 || std::getenv("CHONK_NOSUM")) return;
         if ((width % 4) != 0) rbad("cross-card sum of " + std::to_string(width) + " values is not a float4 width");
@@ -838,9 +742,13 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 RowsBuf& pb = *rows_buf(p.dev, (int) p.ld);
                 cudaSetDevice(b.dev);
                 ++rows_launches;
-                // push: my rows into the peer's slot and my tag into the peer's flag, the add out of my own slot
-                rows_ring_push(rb.upd, pb.ring_send, rb.ring_send, pb.ring_flag, rb.ring_flag, rb.ring_cnt,
-                               rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream);
+                // pull: my rows into my own slot and my tag into the peer's flag, then the peer's slot read over the
+                // link and added out of my own memory
+                if (ring_prof.on && ring_prof.d[b.dev] == nullptr) ring_prof.init(b.dev, ring_blocks, 8192);
+                unsigned long long* rp = ring_prof.rec(b.dev);
+                const int rx = rp != nullptr ? ring_prof.next(b.dev) : 0;
+                ring_chunk::push(rb.upd, rb.ring_send, pb.ring_send, pb.ring_flag, rb.ring_flag, rb.ring_cnt,
+                                 rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream, rp, rx);
             }
             return;
         }
@@ -1020,7 +928,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                         moe_done = moe_chunk::moe_chunk_union(
                                 geo_.n_exp, w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, nff,
                                 LAT, rb.ids, rb.wts, geo_.n_topk, T, rb.latent, rb.moe_u_gu, rb.moe_u_y,
-                                rb.moe_u_hist, b.moe_tickets, rb.upd, N, b.stream);
+                                rb.moe_u_hist, b.moe_tickets, rb.upd, N, moe_chunk::moe_chunk_cfg(T), MoeLayout{},
+                                b.stream);
                         if (moe_done) rows_launches += 3;  // the histogram, the up pass, the down pass
                     }
                     if (!moe_done) {
@@ -1138,13 +1047,16 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         off += T;
     }
     if (prof.on) prof.report();
+    if (ring_prof.on) ring_prof.finish("chunk");
 }
 
 // ---- the speculative window ---------------------------------------------------------------------------------
 // verify() runs the window through the row path (rows_run above) and answers each row's greedy token; commit() keeps
 // the window's first n rows and drops the rest. What the sequence keeps between two tokens -- the GDN state and the
-// conv windows, and why nothing else -- is chonk_spec.cuh's note; the state is kept once, where the window started,
-// and a rollback replays the rows it keeps (spec_replay) rather than copying a snapshot at every row boundary.
+// conv windows, and why nothing else -- is chonk_spec.cuh's note; the state is kept once, where the window started (one
+// copy a card), and a rollback of a partial window restores it and replays the rows that stood (spec_replay) rather
+// than copying the state at every row boundary. A step's rows are a chain -- row t+1's state is row t's output -- so
+// the pass must write it in place and the copy is the only way back.
 //
 // A pass's rows are one chunk, so a row's arithmetic is what token() would do at that position (rows_run's contract:
 // every kernel is the one-token path's own or a bit-identical row twin), and one row's state step does not depend on
@@ -1166,7 +1078,16 @@ std::vector<int> Forward::verify(const std::vector<int>& rows, bool want_logits)
     // a rollback could not be bit-exact; a window needs the bit-identical form.
     if (gdpchunk::gdp_wy_on())
         rbad("verify: CHONK_GDN_WY=1 reassociates the GDN step and a window needs the bit-identical form");
-    for (CardState& b : cards_) spec_reserve(b, geo_.n_layer, T, (int) vn_[(size_t) b.card]);
+    for (CardState& b : cards_) {
+        spec_reserve(b, geo_.n_layer, T, (int) vn_[(size_t) b.card]);
+        // the state the window starts from: the pass advances b.state as usual (a step's rows are a chain), so the
+        // rollback needs this copy -- one per card, 15.7 MB, and it is what commit(n < T) replays from
+        cudaSetDevice(b.dev);
+        rck(cudaMemcpyAsync(spec_buf(b.dev)->state, b.state,
+                            (size_t) ((int64_t) geo_.n_layer * b.ngroup * GS * sizeof(float)),
+                            cudaMemcpyDeviceToDevice, b.stream), "spec state save");
+    }
+    sync();
 
     SpecCtx spec;
     spec.T = T;
@@ -1263,15 +1184,13 @@ void Forward::commit(int n) {
     for (CardState& b : cards_) {
         cudaSetDevice(b.dev);
         SpecBuf* s = spec_buf(b.dev);
-        if (n == T) {
-            // every row stood: the end state the pass kept aside is the sequence's, one copy
+        if (n < T) {
+            // the window ran past what stood: back to the state it started from, then the accepted prefix's own rows
             rck(cudaMemcpyAsync(b.state, s->state,
                                 (size_t) ((int64_t) geo_.n_layer * b.ngroup * GS * sizeof(float)),
-                                cudaMemcpyDeviceToDevice, b.stream), "spec state keep");
-        } else if (n > 0) {
-            // the accepted prefix's state, replayed from the state the window started at (still in place)
+                                cudaMemcpyDeviceToDevice, b.stream), "spec state restore");
             for (int l = 0; l < geo_.n_layer; ++l) {
-                if ((geo_.kinds[(size_t) l] & ATTN) != 0) continue;
+                if (n == 0 || (geo_.kinds[(size_t) l] & ATTN) != 0) continue;
                 spec_replay(b, lw_[(size_t) b.card][(size_t) l], l, n, T, geo_.n_ssm_groups, geo_.eps, b.stream);
             }
         }

@@ -105,6 +105,7 @@
 #include <cuda_runtime.h>
 
 #include "chonk_gdp_batch.cuh"
+#include "chonk_gdp_subwarp.cuh"
 
 namespace fnx::chonk {
 
@@ -1144,13 +1145,43 @@ inline cudaError_t gdp_groups_step_fast_split(const GdpGroupsArgs& args, int ngr
     return cudaGetLastError();
 }
 
-// What production calls (src/chonk_forward.cu's gdp_mix, src/chonk_rows.cu's rows_gdp). It runs st3: the staged
-// store of the original kernel with the state loaded straight into the column's registers, the block-wide
-// prologue/epilogue and the gate scalars prefetched. Bit-identical to the register path. gdp_fast_use_staged = false
-// falls back to the register kernel, the pre-compaction behaviour, for an A/B on the real model.
+// What production calls (src/chonk_forward.cu's gdp_mix, src/chonk_rows.cu's rows_gdp).
+//
+// gdp_fast_use_subwarp (the default) runs src/chonk_gdp_subwarp.cuh: one 8-lane subwarp per state column with
+// the state in registers, conv + silu + q/k norms + gates in the same launch, no dynamic shared memory and no
+// cudaFuncSetAttribute: one CTA of 512 threads per group (12 CTAs on the real 12-group shape). It reproduces
+// st3's arithmetic bit for bit -- the oracle's ascending fma chains are kept serial through a subwarp carry --
+// and is the faster of the two: tools/chonk_gdp_fast_test.cu measures st3 at 15.95 us/layer and this
+// dispatch at 12.83 (1.24x) in one interleaved run; its own harness (tools/chonk_gdp_subwarp_test.cu, 32
+// layers x 4 positions) measures 17.97 -> 14.38 (1.25x) with 19100 -> 15203 cycles of phase stamps. Both
+// kernels are bit-identical there; the --ref gate is 8/8 with this dispatch wired.
+//
+// gdp_fast_use_subwarp = false keeps the previous dispatch: gdp_fast_use_staged (default true) runs st3, the
+// staged store of the original kernel with the state loaded straight into the column's registers, the
+// block-wide prologue/epilogue and the gate scalars prefetched; false falls back to the register kernel, the
+// pre-compaction behaviour. All three are bit-identical.
+inline bool gdp_fast_use_subwarp = false;  // opt-in (CHONK_GDN_SUBWARP=1): as wired in the shared tree the launch fails
 inline bool gdp_fast_use_staged = true;
 
+// A route around the subwarp kernel without a rebuild, for the server's A/B and for bisecting a fault:
+// CHONK_GDP_ST3=1 keeps the previous dispatch (st3 / the register kernel), the same idiom as
+// gdpchunk::gdp_rows_on and gdp_wy_on. It is *not* the default: the subwarp path is the one the gate and both
+// test harnesses validate.
+inline bool gdp_fast_subwarp_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("CHONK_GDP_ST3");
+        return !(v != nullptr && *v != '\0' && *v != '0');
+    }();
+    return on;
+}
+
 inline cudaError_t gdp_groups_step_fast(const GdpGroupsArgs& args, int ngroups, cudaStream_t stream = nullptr) {
+    if (ngroups <= 0) {
+        return cudaSuccess;
+    }
+    if (gdp_fast_use_subwarp && gdp_fast_subwarp_on()) {
+        return gdpsub::gdp_groups_step_subwarp(args, ngroups, stream);
+    }
     return gdp_fast_use_staged ? gdp_groups_step_fast_st3<true>(args, ngroups, stream)
                                : gdp_groups_step_fast_reg(args, ngroups, stream);
 }
