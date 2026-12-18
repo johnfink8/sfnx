@@ -878,14 +878,34 @@ inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int
 // The default shape. MT is the activation tile (the weight re-read factor is ceil(job_n / MT)); RPW rows a warp gives
 // the block 5 * RPW independent 17-byte block loads in flight and amortizes the register activation tile over them;
 // rt is the row-tile stride, i.e. CTAs per expert.
-constexpr int MOE_TILED_MIN_TOK = 1024;
+// The tiled GEMM's 64-pair job pays once a chunk's routed pairs are concentrated enough. On the 2418-token prompt's
+// real routes (per 28-layer pass of its first T tokens, instrumented sub-stage events, tiled vs scalar union:
+// T=16 11.0 vs 9.1 ms, 24 11.7 vs 12.1 (tie), 32 12.2 vs 15.9, 48 13.2 vs 22.3, 64 13.9 vs 29.4, 128 17.0 vs 75.8,
+// 256 23.5 vs 97.3, 370 28.1 vs 142.7, 512 35.8 vs 201.7, 768 46.4 vs 313.7, 1024 58.4 vs 414.5). The router is
+// heavily skewed (at T=1024 ~75-83 of 512 experts are active a layer and ~206-213 64-pair jobs; the prompt's
+// 370-row tail has ~61 experts and ~87 jobs, against a uniform synthetic router's 512), which is why the uniform
+// distribution tools/chonk_moe_tiled_test draws crosses over at T~220 instead. The default sits on the first width
+// the tile clearly wins; CHONK_MOE_TILED_MIN overrides it for an A/B (1024 restores the old gate, 1 forces the
+// tile).
+constexpr int MOE_TILED_MIN_TOK = 32;
+inline int moe_tiled_min_tok() {
+    const char * v = std::getenv("CHONK_MOE_TILED_MIN");
+    if (v == nullptr || *v == '\0') return MOE_TILED_MIN_TOK;
+    return std::atoi(v);
+}
 
-// Default on since the quality check: at chunk 1024 the tiled path generates the same 64 tokens as the scalar chain
-// and as llama.cpp (64/64) at 1113 tok/s against 833, and at 4096 it is 1164 vs 814 with a coherent stream equal to
-// llama.cpp's after one leading-whitespace top-1 flip ("\n\n\n" vs "[THINK]"). It is not bit-identical to the scalar
-// chain (--check 0/1024 rows, max|dlogit| 5.13) because that chain's f16 __hfma2 rounding differs from the tile's
-// f16 accumulation by 1e-8 of the row's L1 -- and the tile is the closer of the two to a host fp64 reference
-// (8.9e-8 against 1.79e-4). CHONK_MOE_TILED=0 keeps the scalar union for a strict bit-identity A/B.
+// Default on since the quality check: the tile is not bit-identical to the scalar chain (that chain's f16 __hfma2
+// rounding differs from the tile's f16 accumulation by ~1e-8 of the row's L1, and the tile is the closer of the
+// two to a host fp64 reference: 8.9e-8 against 1.79e-4) and is admitted by token identity. With the 370-row tail
+// now tiled at chunk 1024, the 32-token greedy continuation matches llama.cpp's (/tmp/llama_2418_65.txt) from
+// token 2 on (34 "[THINK]", 1073, ...) after one leading-whitespace top-1 flip at token 1: 1266 ("\n\n") against
+// llama's 2733 ("\n\n\n"), the same class the tile already ships at chunk 4096 ("\n\n\n" vs "[THINK]"). With the
+// tail scalar (CHONK_MOE_TILED_MIN=371) gen 32 is 32/32 identical to llama. --check at 1024: strict baseline
+// (CHONK_MOE_TILED=0 CHONK_Q8_PROJ_MMA=0 CHONK_GDP_PROJ_MMA=0) 1024/1024 bit-identical; CHONK_MOE_TILED=0 alone
+// 0/1024 bit-identical, 1017/1024 top-1, max|dlogit| 7.956; default 0/1024 bit-identical, 1018/1024 top-1, max
+// 8.059. The tail alone (Q8/GDP tiles off, --skip 2048 --rows 370): tiled 0/370 bit-identical, 351/370 top-1,
+// max|dlogit| 14.61; scalar tail 370/370 bit-identical. CHONK_MOE_TILED=0 keeps the scalar union for a strict
+// bit-identity A/B.
 inline bool moe_tiled_enabled() {
     const char * v = std::getenv("CHONK_MOE_TILED");
     return v == nullptr || *v == '\0' || *v != '0';
@@ -992,9 +1012,9 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
         y == nullptr || hist == nullptr || tickets == nullptr || accum == nullptr) {
         return false;
     }
-    // The tensor-core tiled path (chonk_moe_tiled.cuh), opt-in behind CHONK_MOE_TILED and only at a wide chunk (the
-    // wide widths are where an expert has tens of pairs and the tile GEMM's 64-pair jobs pay).
-    if (n_tok >= MOE_TILED_MIN_TOK && moe_tiled_enabled()) {
+    // The tensor-core tiled path (chonk_moe_tiled.cuh), default on behind CHONK_MOE_TILED and the measured width
+    // threshold (CHONK_MOE_TILED_MIN lets an A/B force either path).
+    if (n_tok >= moe_tiled_min_tok() && moe_tiled_enabled()) {
         if (moe_tiled::moe_tiled_union(n_exp, up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, topk,
                                        n_tok, x, gu, y, hist, accum, accum_stride, lay, stream)) {
             return true;
