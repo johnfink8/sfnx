@@ -531,6 +531,68 @@ __global__ void __launch_bounds__(kGdpS) diag_fast_st_kernel(GdpGroupsArgs args,
     }
 }
 
+// prologue only (the same conv + norms + gates, nothing else): is the single-lane scale rewrite the floor?
+template <bool PAR>
+__global__ void __launch_bounds__(kGdpS) diag_prologue_kernel(GdpGroupsArgs args, unsigned long long* clk) {
+    const int lane = (int) threadIdx.x;
+    const int gl = (int) blockIdx.x;
+    GdpChannels ch;
+    ch.q = args.q + gl * args.q_stride;
+    ch.k = args.k + gl * args.k_stride;
+    ch.k_step = args.k_step;
+    ch.v = args.v + gl * args.v_stride;
+    ch.v_step = args.v_step;
+    ch.ld = args.ld;
+    __shared__ float s_q[kGdpS];
+    __shared__ float s_k[kGdpR][kGdpS];
+    __shared__ float s_v[kGdpR][kGdpV];
+    __shared__ float s_z[kGdpV];
+    __shared__ float s_nw[kGdpV];
+    __shared__ float s_g;
+    __shared__ float s_beta[kGdpR];
+    __shared__ float s_scale[kGdpR + 1];
+    const unsigned long long t0 = clock64();
+    if (PAR) {
+        gdpfast::prologue_par<kGdpS, true>(args, gl, ch, lane, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta, s_scale);
+    } else {
+        gdpfast::prologue<kGdpS>(args, gl, ch, lane, true, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta);
+    }
+    const unsigned long long t1 = clock64();
+    // keep the result live so nothing above is dead code
+    if (lane == 0 && blockIdx.x == 0) {
+        clk[0] = t1 - t0;
+        clk[1] = (unsigned long long) (s_q[0] + s_k[0][0] + s_v[0][0] + s_z[0] + s_nw[0] + s_beta[0]);
+    }
+}
+
+// epilogue only: lane-0 norm + the y store, on a prepared s_u. PAR spreads the 64 stores.
+template <bool PAR>
+__global__ void __launch_bounds__(kGdpS) diag_epilogue_kernel(GdpGroupsArgs args, unsigned long long* clk) {
+    const int lane = (int) threadIdx.x;
+    const int gl = (int) blockIdx.x;
+    __shared__ float s_u[kGdpV];
+    __shared__ float s_z[kGdpV];
+    __shared__ float s_nw[kGdpV];
+    __shared__ float s_scale[kGdpR + 1];
+    if (lane < kGdpV) {
+        s_u[lane] = args.z[(std::size_t) gl * kGdpV + lane];
+        s_z[lane] = args.nw[(std::size_t) gl * kGdpV + lane];
+        s_nw[lane] = 0.5f;
+    }
+    __syncthreads();
+    const unsigned long long t0 = clock64();
+    if (PAR) {
+        gdpfast::epilogue_par<true>(args, gl, lane, s_u, s_z, s_nw, s_scale);
+    } else {
+        gdpfast::epilogue(args, gl, lane, s_u, s_z, s_nw);
+    }
+    const unsigned long long t1 = clock64();
+    if (lane == 0 && blockIdx.x == 0) {
+        clk[0] = t1 - t0;
+        clk[1] = (unsigned long long) s_u[0];
+    }
+}
+
 void report_clk(const char* what, unsigned long long* dclk, const char* const* names, int n, double mhz) {
     unsigned long long clk[8] = {};
     CUDA_TRY(cudaMemcpy(clk, dclk, sizeof(clk), cudaMemcpyDeviceToHost));
@@ -614,6 +676,24 @@ int main(int argc, char** argv) {
         {"3 CTA reg<4>", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg<4>(a, kNg, nullptr); }, true},
         {"12 CTA reg4acc",
          [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg4acc(a, kNg, nullptr); }, false},
+        {"12 CTA fast_st2",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st2<false>(a, kNg, nullptr); }, true},
+        {"24 CTA split2",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_split<2>(a, kNg, nullptr); }, true},
+        {"48 CTA split4",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_split<4>(a, kNg, nullptr); }, true},
+        {"6 CTA pack2",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_pack2(a, kNg, nullptr); }, true},
+        {"12 CTA warpc",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_warp(a, kNg, nullptr); }, true},
+        {"12 CTA st2c",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st2<true>(a, kNg, nullptr); }, true},
+        {"12 CTA st3",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st3<true>(a, kNg, nullptr); }, true},
+        {"12 CTA st3i",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st3<false>(a, kNg, nullptr); }, true},
+        {"12 CTA st3b",
+         [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st3b<true>(a, kNg, nullptr); }, true},
     };
 
     std::printf("production dispatch gdp_fast_use_staged = %s\n", gdpfast::gdp_fast_use_staged ? "true" : "false");
@@ -667,6 +747,56 @@ int main(int argc, char** argv) {
         CUDA_TRY(cudaDeviceSynchronize());
         std::printf("phases, staged kernel:\n");
         report_clk("fast_st", dclk, st_names, 7, mhz);
+
+        // the new staged kernels' own phases
+        {
+            const char* const n2[8] = {"ld_g2s", "prolog", "s2r", "upd", "r2s+bar", "st_s2g", "epi", "total"};
+            CUDA_TRY(cudaMemset(dclk, 0, 8 * sizeof(unsigned long long)));
+            for (int i = 0; i < 20; ++i)
+                gdpfast::gdp_groups_fast_st2_kernel<true, true><<<kNg, kGdpS, gdpfast::kStagedSmem>>>(ba, dclk);
+            CUDA_TRY(cudaDeviceSynchronize());
+            report_clk("st2c", dclk, n2, 7, mhz);
+            CUDA_TRY(cudaMemset(dclk, 0, 8 * sizeof(unsigned long long)));
+            for (int i = 0; i < 20; ++i)
+                gdpfast::gdp_groups_fast_st3_kernel<true, true><<<kNg, kGdpS, gdpfast::kStagedSmem>>>(ba, dclk);
+            CUDA_TRY(cudaDeviceSynchronize());
+            report_clk("st3", dclk, n2, 7, mhz);
+            CUDA_TRY(cudaMemset(dclk, 0, 8 * sizeof(unsigned long long)));
+            for (int i = 0; i < 20; ++i)
+                gdpfast::gdp_groups_fast_st3_kernel<true, true, true><<<kNg, kGdpS, gdpfast::kStagedSmem>>>(ba, dclk);
+            CUDA_TRY(cudaDeviceSynchronize());
+            report_clk("st3b", dclk, n2, 7, mhz);
+        }
+
+        // the isolated halves: is the prologue (four single-lane double norm chains + four single-lane scale
+        // rewrites) or the lane-0 epilogue the floor? PAR spreads only the elementwise rewrites/stores.
+        std::printf("phases, isolated prologue/epilogue:\n");
+        const struct {
+            const char* name;
+            bool par;
+            bool epi;
+        } iso[] = {{"prologue", false, false}, {"prologue_par", true, false},
+                   {"epilogue", false, true},  {"epilogue_par", true, true}};
+        for (const auto& v : iso) {
+            CUDA_TRY(cudaMemset(dclk, 0, 8 * sizeof(unsigned long long)));
+            for (int i = 0; i < 20; ++i) {
+                if (v.epi) {
+                    if (v.par) {
+                        diag_epilogue_kernel<true><<<kNg, kGdpS, 0>>>(ba, dclk);
+                    } else {
+                        diag_epilogue_kernel<false><<<kNg, kGdpS, 0>>>(ba, dclk);
+                    }
+                } else {
+                    if (v.par) {
+                        diag_prologue_kernel<true><<<kNg, kGdpS, 0>>>(ba, dclk);
+                    } else {
+                        diag_prologue_kernel<false><<<kNg, kGdpS, 0>>>(ba, dclk);
+                    }
+                }
+            }
+            CUDA_TRY(cudaDeviceSynchronize());
+            report_clk(v.name, dclk, nullptr, 0, mhz);
+        }
         CUDA_TRY(cudaFree(dclk));
     }
     std::printf("%s\n", ok ? "all bit-identical checks pass (separate and in-place state, canary clean)"

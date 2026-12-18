@@ -28,10 +28,19 @@ struct Slice {
     int64_t row0 = 0, nrows = 0, col0 = 0, ncols = 0;
 };
 
+// The packed Q8_0 layout's bytes per 32-value block (chonk_q8_pack.cuh's 32+4: the 32 int8 values, then the block's
+// fp32 scale in a separate plane). The plan accounts a packed slice's arena bytes at this size, so the loader needs no
+// per-card carve to make room for the repack.
+constexpr int64_t kQ8PackBlockBytes = 36;
+
 struct TensorPlan {
     std::string name;
     const Tensor* t = nullptr;
     Split split = Split::COPY;
+    // the slices are loaded in the packed 32+4 Q8 layout, not ggml's 34-byte block (Q8_0 only: the tensors a matvec
+    // reads with uint4 loads). The loader writes them packed, so a slice's arena bytes are 36 per block and its start
+    // is 32-byte aligned; CHONK_NOPACK clears it, leaving the 34-byte arena the forward repacks from.
+    bool pack = false;
     int segments = 1;      // GDN k/v: three update matrices in one tensor
     int64_t unit = 0;      // values per head/group/block
     int64_t units = 0;     // units per segment

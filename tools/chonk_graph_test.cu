@@ -154,6 +154,45 @@ int kernel_checks() {
     std::printf("  append_dev / mma_dev (nsplit %d) vs eager at %d positions: %s\n", ATTN_MMA_MAXSPLIT, NPV,
                 fails == 0 ? "bit-identical" : "FAILED");
 
+    // What pinning the split count to ATTN_MMA_MAXSPLIT costs: a capture cannot change a grid, so the graph always
+    // pays 16 splits and a fold, where the eager call pays ceil((pos + 1) / 128).  One call's worth of the difference,
+    // per attention layer per token.
+    {
+        const int reps = 300;
+        cudaEvent_t t0, t1;
+        ck(cudaEventCreate(&t0), "timer");
+        ck(cudaEventCreate(&t1), "timer");
+        std::printf("  one attention call, us: eager (dynamic splits) vs mma_dev (nsplit %d)\n", ATTN_MMA_MAXSPLIT);
+        for (int c = 0; c < NPV; c += 2) {
+            const int pos = pos_cases[c];
+            dpos_v.x = pos;
+            ck(cudaMemcpy(dpos, &dpos_v, sizeof dpos_v, cudaMemcpyHostToDevice), "pos");
+            double us[2] = {0, 0};
+            for (int mode = 0; mode < 2; ++mode) {
+                auto one = [&] {
+                    if (mode == 0) {
+                        chonk_attn_mma(q, kc[0], vc[0], pos, pos + 1, MP, 1, att[0], ws[0], st);
+                    } else {
+                        chonk_attn_mma_dev(q, kc[1], vc[1], (const int2*) dpos, MP, 1, ATTN_MMA_MAXSPLIT, att[1],
+                                           ws[1], st);
+                    }
+                };
+                one();
+                ck(cudaDeviceSynchronize(), "warm");
+                ck(cudaEventRecord(t0), "timer");
+                for (int i = 0; i < reps; ++i) one();
+                ck(cudaEventRecord(t1), "timer");
+                ck(cudaDeviceSynchronize(), "timer");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, t0, t1), "elapsed");
+                us[mode] = (double) ms * 1e3 / reps;
+            }
+            std::printf("    pos %4d: %6.2f vs %6.2f us  (%+.2f us)\n", pos, us[0], us[1], us[1] - us[0]);
+        }
+        cudaEventDestroy(t0);
+        cudaEventDestroy(t1);
+    }
+
     for (int i = 0; i < 2; ++i) {
         cudaFree(kc[i]);
         cudaFree(vc[i]);

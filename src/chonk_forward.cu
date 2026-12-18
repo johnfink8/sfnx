@@ -211,12 +211,14 @@ void expert_matvec(const Lin& L, int64_t stride, int expert, const float* x, flo
     }
 }
 
-// ---- the packed Q8_0 arena ---------------------------------------------------------------------------------------
-// Every Q8_0 slice a matvec reads is copied once into one per-card arena of 32+4 blocks (chonk_q8_pack.cuh): a
-// 34-byte block's qs starts at 4k+2, which is never 128-bit aligned, so the packed copy is what lets the matvec
-// read the weights with uint4 loads. The loader compacts each slice (a COLS slice row by row into ncols/32 blocks,
-// a ROWS slice block by block), so a slice is always n_out rows of n_in/32 contiguous 34-byte blocks and one
-// contiguous q8_pack pass covers it: there is no strided source to walk here.
+// ---- the packed Q8_0 arena: CHONK_NOPACK's second arena ----------------------------------------------------------
+// A 34-byte block's qs starts at 4k+2, which is never 128-bit aligned, so the packed 32+4 copy (chonk_q8_pack.cuh)
+// is what lets a matvec read the weights with uint4 loads. The loader packs those slices on the host as it stages
+// them (chonk_plan.hpp's TensorPlan::pack), so this arena and pass are the 34-byte A/B path: with CHONK_NOPACK the
+// plan holds ggml blocks and every Q8_0 slice a matvec reads is copied into one arena per card here, once. The
+// loader compacts each slice (a COLS slice row by row into ncols/32 blocks, a ROWS slice block by block), so a slice
+// is always n_out rows of n_in/32 contiguous 34-byte blocks and one contiguous q8_pack pass covers it: there is no
+// strided source to walk here.
 //
 // Two Q8_0 readers stay on the 34-byte layout, both because their kernel is written for that row: the GDN layers'
 // wq / three wk / three wv / wg / ssm_alpha / ssm_beta, which the single descriptor launch of chonk_gdp_mixer.cuh
@@ -291,7 +293,7 @@ Lin rows_lin(const Loaded& l, int c, const Gguf& g, const std::string& name) {
     L.w = r->ptr;
     L.n_out = r->nrows;
     L.n_in = t.ne[0];
-    L.type = t.type;
+    L.type = r->packed ? T_Q8_PACK : t.type;   // the loader holds a packed slice in the 32+4 layout
     L.row0 = r->row0;
     return L;
 }
@@ -304,7 +306,7 @@ Lin cols_lin(const Loaded& l, int c, const Gguf& g, const std::string& name) {
     L.w = r->ptr;
     L.n_out = t.ne[1];
     L.n_in = r->ncols;
-    L.type = t.type;
+    L.type = r->packed ? T_Q8_PACK : t.type;   // the loader holds a packed slice in the 32+4 layout
     L.col0 = r->col0;
     return L;
 }
@@ -345,6 +347,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
 
     host_emb_.assign((size_t) N, 0.f);
     peer_ = nc == 2;
+    // the loader already packed the matvec slices (the plan's TensorPlan::pack): no second arena, no repack pass
+    bool q8_prepacked = false;
+    for (const TensorPlan& tp : plan.tensors) q8_prepacked = q8_prepacked || tp.pack;
 
     for (int c = 0; c < nc; ++c) {
         CardState& b = cards_[(size_t) c];
@@ -773,11 +778,14 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         need(output_[(size_t) c], vn_[(size_t) c], N, "output.weight");
         ck(cudaMemcpy(b.small, sh.data(), (size_t) small_n * sizeof(float), cudaMemcpyHostToDevice), "small weights");
 
-        // the packed Q8 arena, after the GDN descriptors are built (they keep the 34-byte arena's pointers)
-        std::vector<Lin*> q8l;
-        card_q8_lins(lw_[(size_t) c], q8l);
-        const int64_t q8bytes = pack_card_q8(q8l, b.q8p, b.stream);
-        std::fprintf(stderr, "card %d: %zu q8 slices packed, %.1f MB\n", c, q8l.size(), (double) q8bytes / 1e6);
+        // the 34-byte A/B: the loader left ggml blocks in the arena, so copy the matvec slices into a packed one.
+        // Runs after the GDN descriptors are built, which keep the 34-byte arena's pointers.
+        if (!q8_prepacked) {
+            std::vector<Lin*> q8l;
+            card_q8_lins(lw_[(size_t) c], q8l);
+            const int64_t q8bytes = pack_card_q8(q8l, b.q8p, b.stream);
+            std::fprintf(stderr, "card %d: %zu q8 slices packed, %.1f MB\n", c, q8l.size(), (double) q8bytes / 1e6);
+        }
     }
 
     (void) cudaGetLastError();   // clear any probe-style error (e.g. an optional smem opt-in) before the first token

@@ -1,13 +1,13 @@
 // One quantize, many matvecs: a cached q8_1 block set for an activation, keyed by
 // (device, buffer pointer, value count, generation).
 //
-// Why: an activation ten matvecs read -- the GDN mixer's ten projections off b.cur, the attention mixer's
-// q/k/v off the same b.cur, the MoE's ten up-experts off b.latent -- needs one q8_1_quantize, not ten.
-// The set keeps the blocks and the key they were produced from, so the second consumer that names the same
-// buffer at the same generation gets those blocks and issues no launch. The generation is the caller's
-// promise that nothing wrote the buffer since it stamped it: bump it at each stage boundary (Forward::token
-// does, once for the mixer and once for the FF) and a buffer the next stage rewrites -- b.cur, b.upd, b.gu,
-// b.latent, b.sc are the same addresses every layer -- can never hit the previous stage's entry.
+// Why: an activation several matvecs read -- the GDN mixer's ten projections off b.cur, the attention
+// mixer's q/k/v off the same b.cur -- needs one q8_1_quantize, not one per matvec. The set keeps the blocks
+// and the key they were produced from, so a second consumer that names the same buffer at the same
+// generation gets those blocks and issues no launch. The generation is the caller's promise that nothing
+// wrote the buffer since it stamped it: bump it at each stage boundary (Forward::token does, once for the
+// mixer and once for the FF) and a buffer the next stage rewrites -- b.cur, b.upd, b.gu, b.latent, b.sc are
+// the same addresses every layer -- can never hit the previous stage's entry.
 //
 // Bit-exactness: a hit returns the bytes an identical miss produces, and a miss launches exactly
 // q8_1_quantize(x, y, n) from chonk_q8.cuh (one warp to a 32-value block, d = max|x|/127, rintf). There is
@@ -20,7 +20,6 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 
 #include <cuda_runtime.h>
 
@@ -103,22 +102,9 @@ public:
         }
     }
 
-    // the process-wide counters, for a launch audit
+    // the process-wide counters, for a launch audit: asks are quant() calls, hits are the ones that issued
+    // no launch (a set the same generation already produced on this device)
     static Q8SharedStats stats() { return Q8SharedStats{asks_, launches_, hits_}; }
-
-    // one line on stderr at exit when FNX_Q8_STATS is set; call once, after the first set exists
-    static void arm_stats() {
-        static bool armed = false;
-        if (armed) return;
-        armed = true;
-        if (std::getenv("FNX_Q8_STATS") == nullptr) return;
-        std::atexit([] {
-            const Q8SharedStats s = stats();
-            std::fprintf(stderr, "q8_shared: %lld asks, %lld launches, %lld hits (%.1f%% of the asks issued no launch)\n",
-                         s.asks, s.launches, s.hits,
-                         s.asks > 0 ? 100.0 * (double) s.hits / (double) s.asks : 0.0);
-        });
-    }
 
 private:
     struct Entry {

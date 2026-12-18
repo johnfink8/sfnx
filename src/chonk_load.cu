@@ -25,7 +25,13 @@
 #include <thread>
 #include <vector>
 
+#include "chonk_q8_pack.cuh"
+
 namespace fnx::chonk {
+
+static_assert(Q8P_BLOCK_BYTES == kQ8PackBlockBytes,
+              "the plan's packed Q8 block size is chonk_q8_pack.cuh's 32+4");
+
 namespace {
 
 [[noreturn]] void bad(const std::string& s) { throw std::runtime_error("nemochonk load: " + s); }
@@ -226,6 +232,17 @@ public:
         gather_s_ += tnow() - t0;
     }
 
+    // zero the bytes up to arena offset off: a packed slice must start 32-byte aligned for its qs plane's uint4
+    // loads. The gap follows the previous slice's last byte, so no kernel reads it; submitting it keeps the arena one
+    // contiguous write and submitted() equal to the plan's cursor.
+    void align(size_t off) {
+        static const uint8_t zeros[32] = {};
+        const size_t have = at_ + filled_;
+        if (off < have || off - have >= sizeof zeros)
+            bad("staging: align to " + std::to_string(off) + " from " + std::to_string(have));
+        put(zeros, off - have);
+    }
+
     // the last partial block, then the card's stream drained
     void finish() {
         submit(false);
@@ -292,8 +309,79 @@ private:
     int dmas_ = 0;
 };
 
+// One packed Q8_0 slice (chonk_q8_pack.cuh's 32+4): the block runs a 34-byte copy would stage, each repacked on the
+// host into the slice's qs plane (32 bytes a block, ascending) with its fp32 scale carried to the scale plane. The
+// planes are contiguous, so the qs bytes go to the staging ring as they are produced and the scales follow once the
+// slice's qs plane is in: a slice's qs plane is up to ~20 MB, its scale plane ~2 MB.
+constexpr int64_t kPackChunkBlocks = 256;   // blocks repacked per staging put (8 KB of qs bytes)
+
+size_t copy_slice_packed(const TensorPlan& tp, const Slice& s, Stage& stage, size_t room) {
+    const Tensor& t = *tp.t;
+    if (t.type != T_Q8_0) bad(t.name + ": a packed slice must be Q8_0, not " + type_name(t.type));
+    if (t.data == nullptr && t.nbytes != 0) bad("tensor " + t.name + " has no data");
+    if (t.ne[3] != 1) bad("tensor " + t.name + " is 4-D (" + std::to_string(t.ne[3]) + " of dim 3)");
+    if (t.ne[0] % Q8P_QK != 0) bad(t.name + ": " + std::to_string(t.ne[0]) + " values a row is not a multiple of 32");
+    const size_t rowb = t.row_bytes();
+    const size_t blockb = sizeof(q8_0_block);
+
+    // The slice is `runs` contiguous block runs, `step` bytes apart, of nb_run blocks each: one a row (COLS) or one
+    // an expert's kept rows (ROWS, and COPY, which is row 0..ne1 of every expert).
+    size_t first = 0, step = 0;
+    int64_t runs = 0, nb_run = 0;
+    if (tp.split == Split::COLS) {
+        if (s.row0 != 0) bad(t.name + ": COLS slice has row0 " + std::to_string(s.row0));
+        if (s.col0 < 0 || s.ncols < 0 || s.col0 + s.ncols > t.ne[0])
+            bad(t.name + ": COLS columns [" + std::to_string(s.col0) + ", " + std::to_string(s.col0 + s.ncols) + ") of " +
+                std::to_string(t.ne[0]));
+        if (s.col0 % Q8P_QK != 0 || s.ncols % Q8P_QK != 0)
+            bad(t.name + ": COLS slice [" + std::to_string(s.col0) + ", " + std::to_string(s.col0 + s.ncols) +
+                ") is not on a 32-value block boundary");
+        first = (size_t) (s.col0 / Q8P_QK) * blockb;
+        const size_t w = (size_t) (s.ncols / Q8P_QK) * blockb;
+        if (first + w > rowb) bad(t.name + ": COLS slice ends past the row");
+        runs = t.ne[1] * t.ne[2];
+        step = rowb;
+        nb_run = s.ncols / Q8P_QK;
+        if (runs > 0 && (size_t) (runs - 1) * rowb + first + w > t.nbytes)
+            bad(t.name + ": COLS slice ends past the tensor");
+    } else {
+        if (s.col0 != 0 || s.ncols != t.ne[0]) bad(t.name + ": a packed non-COLS slice does not span the row");
+        if (s.row0 < 0 || s.nrows < 0 || s.row0 + s.nrows > t.ne[1])
+            bad(t.name + ": ROWS [" + std::to_string(s.row0) + ", " + std::to_string(s.row0 + s.nrows) + ") of " +
+                std::to_string(t.ne[1]));
+        runs = t.ne[2];
+        first = (size_t) s.row0 * rowb;
+        step = (size_t) t.ne[1] * rowb;
+        nb_run = s.nrows * (t.ne[0] / Q8P_QK);
+        if (runs > 0 && first + (size_t) s.nrows * rowb > t.nbytes) bad(t.name + ": ROWS slice ends past the tensor");
+    }
+    const int64_t nblocks = runs * nb_run;
+    const size_t out = (size_t) nblocks * Q8P_BLOCK_BYTES;
+    if (out > room) bad(t.name + ": packed slice " + std::to_string(out) + " bytes, " + std::to_string(room) + " left");
+
+    std::vector<int8_t> qs((size_t) std::min(nb_run, kPackChunkBlocks) * Q8P_QK);
+    std::vector<float> scales((size_t) nblocks);
+    int64_t at = 0;
+    for (int64_t r = 0; r < runs; ++r) {
+        const size_t src = first + (size_t) r * step;
+        if (src + (size_t) nb_run * blockb > t.nbytes) bad(t.name + ": packed slice ends past the tensor");
+        for (int64_t done = 0; done < nb_run;) {
+            const int64_t take = std::min(nb_run - done, kPackChunkBlocks);
+            for (int64_t i = 0; i < take; ++i)
+                q8_pack_host_block((const q8_0_block*) (t.data + src + (size_t) (done + i) * blockb),
+                                   qs.data() + (size_t) i * Q8P_QK, &scales[(size_t) (at + i)]);
+            stage.put((const uint8_t*) qs.data(), (size_t) take * Q8P_QK);
+            at += take;
+            done += take;
+        }
+    }
+    stage.put((const uint8_t*) scales.data(), (size_t) nblocks * sizeof(float));
+    return out;
+}
+
 // the slice's bytes handed to the card's staging ring; returns how many were written.
 size_t copy_slice(const TensorPlan& tp, const Slice& s, Stage& stage, size_t room) {
+    if (tp.pack) return copy_slice_packed(tp, s, stage, room);
     const Tensor& t = *tp.t;
     if (t.data == nullptr && t.nbytes != 0) bad("tensor " + t.name + " has no data");
     if (t.ne[3] != 1) bad("tensor " + t.name + " is 4-D (" + std::to_string(t.ne[3]) + " of dim 3)");
@@ -384,7 +472,12 @@ Loaded load_cards(const CardPlan& plan, const std::vector<int>& devs) {
                 for (const TensorPlan& tp : plan.tensors) {
                     for (const Slice& s : tp.slices) {
                         if (s.card != c) continue;
-                        cl.refs.push_back({tp.name, tp.split, c, dst + cursor, s.row0, s.nrows, s.col0, s.ncols});
+                        if (tp.pack) {   // the plan placed a packed slice on a 32-byte boundary (its qs plane's uint4 loads)
+                            const size_t aligned = (cursor + 31) & ~(size_t) 31;
+                            stage.align(aligned);
+                            cursor = aligned;
+                        }
+                        cl.refs.push_back({tp.name, tp.split, c, dst + cursor, s.row0, s.nrows, s.col0, s.ncols, tp.pack});
                         cursor += copy_slice(tp, s, stage, cl.planned - cursor);
                         if (failed.load(std::memory_order_relaxed)) bad("another card's load failed");
                     }

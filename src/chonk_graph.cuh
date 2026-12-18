@@ -1,22 +1,22 @@
-// Whole-token CUDA graph capture for NemoChonk's dense forward (pos < CHONK_ATTN_MAXPOS = 2048).
+// Whole-token CUDA graph capture for NemoChonk's dense forward (max_pos <= CHONK_ATTN_MAXPOS = 2048).
 //
-// The decode path is already shaped for a graph: every value a token's kernels depend on lives in device memory, so
-// a replay picks up the new token without cudaGraphExecUpdate or any node-parameter rewrite.
+// A captured token body must be *fully* driven by device memory: a graph node cannot see a host argument change, so
+// every scalar a token's kernels differ by has to arrive the way a launch would have carried it. Forward::token's
+// decode path is now shaped that way (src/chonk_forward.cu):
 //
-//   pos         chonk_attn_step_dev reads it from device memory (the dense attention path; the DSA branch is above
-//               CHONK_ATTN_MAXPOS and is not capturable, see below)
+//   pos, n_pos  CardState::ctl[0], ctl[1]: chonk_attn_append_dev and chonk_attn_mma_dev read them (the latter as one
+//               int2), so one graph replays at every position below the cap
+//   ring tag    (ctl[2] << 8) | call: the token's seq from device memory, the sum's index baked into its node
+//   embedding   the token's row is dequantized on the host into a pinned buffer and copied by H2D nodes, whose source
+//               address never changes (the GGUF's embedding table is host-mapped, not in either card's arena)
 //   ids, wts    chonk_router writes them on the device; moe_fused reads them there
 //   GDN gates   CardState::gdp_gates holds the per-layer dt/a rows the ctor uploaded once
 //   MoE tickets moe_up_act_kernel zeroes them on every call (no memset, no D2H)
-//   embed/head  the token's row comes in by an async H2D from a pinned host buffer whose address never changes
 //
-// What is left is the host side of Forward::token. Measured (tools/chonk_graph_test.cu, 2x V100, CUDA 12.9), the
-// calls there fall in two groups: refused outright, or accepted and silently *not* replayed (they run once, at
-// capture time, and contribute no node). Both need work; the second kind is the dangerous one because the capture
-// succeeds.
+// What a capture does with the host calls that remain (measured here, 2x V100, CUDA 12.9):
 //
 //   where                                   call                                 behaviour in a capture
-//   Forward::sync() (2x/token)              cudaStreamSynchronize                REFUSED (operation not permitted
+//   Forward::sync()                         cudaStreamSynchronize                REFUSED (operation not permitted
 //                                                                                when stream is capturing)
 //   Forward::sum_across (no peer)           cudaEventSynchronize                 REFUSED (event recorded in a
 //                                                                                capturing stream)
@@ -30,48 +30,46 @@
 //   Forward::put/putf/where/logits          cudaMemcpy (sync D2H)                accepted, NOT captured: returns the
 //                                                                                capture-time value (a dump would be
 //                                                                                stale, silently)
-//   embedding (std::vector host_emb_)       cudaMemcpyAsync pageable H2D         captured as a node; the replay reads
-//                                                                                whatever the host has at launch
-//   Forward::sum_across, peer ring          tag_ = ++tag_ (host), slot = tag&1   FROZEN host constant: the peer's
-//                                                                                flag check passes on stale slots
+//   cudaEventRecord (a timing event)        any stream                           accepted, NOT captured either: the
+//                                                                                record is dropped, so elapsed time on
+//                                                                                that event afterwards fails -- measure
+//                                                                                a token's span with events *outside*
+//                                                                                the body, as Forward::token does
 //
-// and the two multi-device facts the real forward's interleaved loop depends on:
+// so the body is issued sync-free and allocation-free (Forward::token_issue), and the ctor pre-touches the two lazy
+// allocations and the shared-memory opt-ins that a capture would otherwise hit on its first call.
+//
+// Two multi-device facts the interleaved loop depends on:
 //
 //   - a graph belongs to one device, but two cudaStreamBeginCapture calls on two devices' streams can be open at the
-//     same time from one thread, and the interleaved loop then records each card's half into its own graph. That is
-//     how the harness captures a token (both graphs, 1384 nodes each) and it replays bit-exactly.
+//     same time from one thread, and the interleaved loop then records each card's half into its own graph
+//     (capture_cards below; both graphs end up at 783 nodes for this model's 40 layers).
 //   - work on a stream that is NOT capturing is not refused: it runs eagerly, outside the graph, and the graph
 //     silently loses it. Capturing one card and not the other would drop that card's half of the token (and its ring
-//     kernel, so the captured card would spin at replay).
+//     kernel, so the captured card would spin at replay), which is why capture_cards opens every stream before the
+//     body runs and drops every graph it opened if any of them fails.
 //
-// Allocation-free, sync-free body required: everything the body allocates must exist before BeginCapture.
 // The ring is the one place a captured token is not just "the same launches replayed": the tag has to keep advancing
 // on the device (a frozen tag makes the peer's flag check pass on stale data) and each graph's ring kernel spins
-// until the peer card's kernel publishes, so both cards' graphs must be launched for every token. The unbounded
-// `while (*peer_flag != tag)` in chonk_forward.cu's k_ring_sum also turns a lost peer into a hung card; a clock64
-// bound with an error word (as here) makes that a failure instead.
+// until the peer card's kernel publishes, so both cards' graphs must be launched for every token. Its spin is
+// bounded: a lost peer writes an error word and stops instead of hanging the card, and Forward::argmax reports it.
 //
-// Measured with the harness (40 layers, 1384 nodes/card, one 2-card token, 2x V100-PCIE-32GB, CUDA 12.9): capture
-// 28.7 ms of host time for both cards, instantiate 10.7 + 10.5 ms, first replay 16.2 ms (upload + module loads). A
-// replay is bit-identical to the eager token on x / upd / att / logits, both cards, at pos 0, pos 1, and a different
-// token row. Cost per token, 16 interleaved shots on shared cards, the quiet run: eager 14.48 ms min / 14.86 median
-// with 6.5 ms of host enqueue; replay 13.74 ms min / 14.93 median with 0.97 ms of host submit. The device time is
-// the token's own GPU work either way -- on V100 (no device-side graph launch before sm_90) a 1384-node graph costs
-// about what 1384 launches cost the device -- so the graph buys host time: 1384 launches/card become one, and
-// 5.5 ms/token of enqueue leaves the critical path.
+// Measured on the real model (tools/chonk_graph_test.cu: 40 layers, 32 tokens replayed twice with an eager control
+// pass either side, same ids and positions, 2x V100-PCIE-32GB, CUDA 12.9, sfnx-chonk 4ae65af): a replay is
+// byte-identical to the eager token's whole 262144-value logits vector at every one of 96 step comparisons; capture
+// 2.9 + 3.0 ms of host time plus one upload, instantiate 2.9 + 3.0 ms. Host submit per token 2.28 -> 0.39 ms (min;
+// -1.9 ms, -83%) and the token's device span 11.08 -> 11.10 ms: on V100 (no device-side graph launch before sm_90) a
+// 783-node graph costs about what 783 launches cost the device, so what the graph buys is host time -- the whole
+// enqueue leaves the critical path, which is the prerequisite for anything that wants the host free (speculation,
+// prefix reuse, more than one lane).
 //
 // Usage: capture both cards at once from this thread (that is what keeps the interleaved loop capturable), then
 // launch both graphs per token.
 //
 //   fnx::chonk::TokenGraph g[2];
-//   {
-//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); BeginCapture(stream[c], ThreadLocal); }
-//       issue_token(token);                       // the loop as it is, minus its two stream syncs
-//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); EndCapture(stream[c], &g[c].graph); }
-//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); Instantiate(&g[c].exec, g[c].graph); }
-//   }
-//   // per token: write the pinned embedding/pos, then
-//   for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); g[c].launch(stream[c]); }
+//   capture_cards(g, devs, streams, [] { issue_token(); });   // sets one capture per stream, adopted + instantiated
+//   // per token: write the pinned ctl/row, then
+//   launch_cards(g, devs, streams);
 //   // and only then read logits / dump (a sync D2H inside a capture is silently skipped)
 #pragma once
 

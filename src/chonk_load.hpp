@@ -21,6 +21,7 @@ struct TensorRef {
     int card = 0;
     void* ptr = nullptr;
     int64_t row0 = 0, nrows = 0, col0 = 0, ncols = 0;
+    bool packed = false;   // the slice holds the 32+4 packed Q8 layout (chonk_q8_pack.cuh), not ggml's 34-byte block
 };
 
 struct CardLoad {

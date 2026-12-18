@@ -29,7 +29,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <random>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -340,40 +342,113 @@ struct card_fixture {
     }
 };
 
-// One launch pair (up, then down + shared up) at a given block width, and the tail alone at one.
-template <int W>
-double time_down_shared(card_fixture & f, const MoeSharedSlice & s, int reps) {
-    const int nb_routed = moe_down_blocks(LAT);
-    const unsigned blocks = (unsigned) (nb_routed * f.n_exp + (s.up_rows + W - 1) / W);
-    const size_t smem = moe2_down_smem(f.ff, s.up_in);
-    return min_us(
-            [&] {
-                moe_up_act_kernel<MOE_FUSED_UP_WARPS>
-                        <<<dim3(moe_up_blocks(f.ff), 1, f.n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(LAT)>>>(
-                                (const uint8_t *) f.up.p, f.up_stride, f.ids.as<const int>(),
-                                f.latent.as<const float>(), f.gu_routed2.as<float>(), f.ff, LAT,
-                                f.tickets2.as<int>(), moe_down_blocks(LAT));
-                moe_down_shared_kernel<W><<<blocks, 32 * W, smem>>>(
-                        (const uint8_t *) f.down.p, f.down_stride, f.ids.as<const int>(),
-                        f.gu_routed2.as<const float>(), f.ff, f.wts.as<const float>(), f.y2.as<float>(),
-                        f.accum_cand.as<float>(), LAT, f.ff, f.n_exp, f.tickets2.as<int>(), nb_routed,
-                        (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, s.gu);
-            },
-            reps, 5);
+// One (warps, rows a warp) shape of one kernel: the sweep's timing and its check both go through these.
+struct shape {
+    const char * name;
+    int w, r;
+};
+
+template <int W, int R>
+void launch_up(const card_fixture & f, float * gu) {
+    moe_up_act_kernel<W, R><<<dim3((f.ff + W * R - 1) / (W * R), 1, f.n_exp), 32 * W, mxfp4_half2_smem(LAT)>>>(
+            (const uint8_t *) f.up.p, f.up_stride, f.ids.as<const int>(), f.latent.as<const float>(), gu, f.ff, LAT,
+            f.tickets2.as<int>(), moe_down_blocks(LAT));
 }
 
-template <int W>
-double time_tail(card_fixture & f, const MoeSharedSlice & s, int reps) {
-    return min_us(
-            [&] {
-                moe_shared_tail_kernel<W>
-                        <<<(N + W - 1) / W, 32 * W, moe2_tail_smem(s.down_in, s.lat_in)>>>(
-                                (const uint8_t *) s.down, s.down_in / Q8_0_QK, (const uint8_t *) s.lat_up,
-                                s.lat_in / Q8_0_QK, s.gu, f.ln.as<const float>(), N, s.lat_row0, s.lat_rows,
-                                f.upd_cand.as<float>());
-            },
-            reps, 5);
+template <int W, int R>
+void launch_down(const card_fixture & f, const MoeSharedSlice & s, float * y, float * accum, int * tickets,
+                 float * sh_gu) {
+    const int nb_routed = (LAT + W * R - 1) / (W * R);
+    const unsigned blocks = (unsigned) (nb_routed * f.n_exp + (s.up_rows + W - 1) / W);
+    moe_down_shared_kernel<W, R><<<blocks, 32 * W, moe2_down_smem(f.ff, s.up_in)>>>(
+            (const uint8_t *) f.down.p, f.down_stride, f.ids.as<const int>(), f.gu_routed2.as<const float>(), f.ff,
+            f.wts.as<const float>(), y, accum, LAT, f.ff, f.n_exp, tickets, nb_routed, (const uint8_t *) s.up,
+            s.up_rows, s.up_in, s.up_x, sh_gu);
 }
+
+template <int W, int R>
+void launch_tail(const card_fixture & f, const MoeSharedSlice & s, float * upd) {
+    moe_shared_tail_kernel<W, R><<<(N + W * R - 1) / (W * R), 32 * W, moe2_tail_smem(s.down_in, s.lat_in)>>>(
+            (const uint8_t *) s.down, s.down_in / Q8_0_QK, (const uint8_t *) s.lat_up, s.lat_in / Q8_0_QK, s.gu,
+            f.ln.as<const float>(), N, s.lat_row0, s.lat_rows, upd);
+}
+
+void run_up(const shape & c, const card_fixture & f, float * gu) {
+    switch (c.w * 10 + c.r) {
+        case 41: launch_up<4, 1>(f, gu); break;
+        case 81: launch_up<8, 1>(f, gu); break;
+        case 82: launch_up<8, 2>(f, gu); break;
+        case 161: launch_up<16, 1>(f, gu); break;
+        case 162: launch_up<16, 2>(f, gu); break;
+        case 83: launch_up<8, 3>(f, gu); break;
+    }
+}
+
+void run_down(const shape & c, const card_fixture & f, const MoeSharedSlice & s, float * y, float * accum,
+              int * tickets, float * sh_gu) {
+    switch (c.w * 10 + c.r) {
+        case 81: launch_down<8, 1>(f, s, y, accum, tickets, sh_gu); break;
+        case 82: launch_down<8, 2>(f, s, y, accum, tickets, sh_gu); break;
+        case 161: launch_down<16, 1>(f, s, y, accum, tickets, sh_gu); break;
+        case 162: launch_down<16, 2>(f, s, y, accum, tickets, sh_gu); break;
+        case 321: launch_down<32, 1>(f, s, y, accum, tickets, sh_gu); break;
+        case 322: launch_down<32, 2>(f, s, y, accum, tickets, sh_gu); break;
+        case 163: launch_down<16, 3>(f, s, y, accum, tickets, sh_gu); break;
+    }
+}
+
+void run_tail(const shape & c, const card_fixture & f, const MoeSharedSlice & s, float * upd) {
+    switch (c.w * 10 + c.r) {
+        case 81: launch_tail<8, 1>(f, s, upd); break;
+        case 82: launch_tail<8, 2>(f, s, upd); break;
+        case 161: launch_tail<16, 1>(f, s, upd); break;
+        case 162: launch_tail<16, 2>(f, s, upd); break;
+        case 321: launch_tail<32, 1>(f, s, upd); break;
+        case 322: launch_tail<32, 2>(f, s, upd); break;
+        case 163: launch_tail<16, 3>(f, s, upd); break;
+    }
+}
+
+// Round robin over a variant table: every round runs every variant once, so the shared card's neighbours land on all of
+// them alike, and the minimum over the rounds is the variant's number.
+struct rr_timer {
+    cudaEvent_t a, b;
+    std::vector<std::pair<const char *, std::function<void()>>> fns;
+    std::vector<double> best;
+    rr_timer() {
+        ck(cudaEventCreate(&a), "event");
+        ck(cudaEventCreate(&b), "event");
+    }
+    ~rr_timer() {
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+    }
+    void add(const char * name, std::function<void()> f) {
+        fns.emplace_back(name, std::move(f));
+        best.push_back(1e30);
+    }
+    void run(int rounds) {
+        for (auto & f : fns) f.second();
+        ck(cudaDeviceSynchronize(), "rr warm");
+        for (int r = 0; r < rounds; ++r) {
+            for (size_t i = 0; i < fns.size(); ++i) {
+                ck(cudaEventRecord(a), "record");
+                fns[i].second();
+                ck(cudaEventRecord(b), "record");
+                ck(cudaEventSynchronize(b), "sync");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+                best[i] = std::min(best[i], (double) ms * 1000.0);
+            }
+        }
+    }
+    void print(const char * kernel, double mb) const {
+        std::printf("   %-24s", kernel);
+        for (size_t i = 0; i < fns.size(); ++i)
+            std::printf("  %s %.1f/%.0f", fns[i].first, best[i], mb / best[i] * 1e3);
+        std::printf("   (us / GB/s; %.2f MB a call)\n", mb);
+    }
+};
 
 std::vector<float> read(const dev_buf & b, size_t n) {
     std::vector<float> v(n);
@@ -452,11 +527,84 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
     if (sweep) {
         card_fixture & f = cards[0];
         const MoeSharedSlice s = f.shared();
-        const int r2 = std::max(1, reps / 2);
-        std::printf(" card 0 block sweep: launch 2 (up + down + shared up) at 4/8/16 warps: %.1f / %.1f / %.1f us\n",
-                    time_down_shared<4>(f, s, r2), time_down_shared<8>(f, s, r2), time_down_shared<16>(f, s, r2));
-        std::printf("                     tail (shared down + latent up + add) at 4/8/16 warps: %.1f / %.1f / %.1f us\n",
-                    time_tail<4>(f, s, r2), time_tail<8>(f, s, r2), time_tail<16>(f, s, r2));
+        // The shipped outputs the checks above pinned to the reference's bits: gu_routed2 (routed up), accum_cand
+        // (routed down + mix), gu_cand (shared up), upd_cand (tail). Every shape below is timed round-robin and then
+        // re-run into the sweep's own buffers and compared against those, so the sweep checks what it times.
+        dev_buf gu_var((size_t) f.n_exp * f.ff * sizeof(float)), y_var((size_t) f.n_exp * LAT * sizeof(float));
+        // the narrowest row group the sweep runs is eight rows a warp, so that is the most tickets it needs
+        dev_buf tic_var((size_t) ((LAT + 7) / 8) * sizeof(int));
+        dev_buf accum_var((size_t) LAT * sizeof(float)), upd_var((size_t) N * sizeof(float));
+        dev_buf sh_gu_var((size_t) s.up_rows * sizeof(float));
+        const std::vector<float> up_ref = read(f.gu_routed2, (size_t) f.n_exp * f.ff);
+        const std::vector<float> down_ref = read(f.accum_cand, (size_t) LAT);
+        const std::vector<float> sh_ref = read(f.gu_cand, (size_t) s.up_rows);
+        const std::vector<float> tail_ref = read(f.upd_cand, (size_t) N);
+
+        const double up_mb = 10.0 * f.ff * (LAT / 32.0) * 17 / 1e6;
+        const double down_mb = (10.0 * LAT * (f.ff / 32.0) * 17 + (double) s.up_rows * N / 32 * 34) / 1e6;
+        const double tail_mb = ((double) N * f.ff / 32 * 34 + (double) s.lat_rows * LAT / 32 * 34) / 1e6;
+        const int rounds = std::max(8, reps / 2);
+        std::printf(" card 0 kernel sweep, %d round-robin rounds (min per shape; us / GB/s):\n", rounds);
+
+        // launch 1: the routed up, warps a block and rows a warp
+        {
+            const std::vector<shape> cases = {{"w8/r1", 8, 1},  {"w4/r1", 4, 1},  {"w8/r2", 8, 2},
+                                              {"w16/r1", 16, 1}, {"w16/r2", 16, 2}, {"w8/r3", 8, 3}};
+            rr_timer t;
+            for (const shape & c : cases) t.add(c.name, [&f, &gu_var, c] { run_up(c, f, gu_var.as<float>()); });
+            t.run(rounds);
+            t.print("moe_up_act_kernel", up_mb);
+            for (const shape & c : cases) {
+                ck(cudaMemset(gu_var.p, 0, gu_var.bytes), "memset");
+                run_up(c, f, gu_var.as<float>());
+                ck(cudaDeviceSynchronize(), "sync");
+                must_match(up_ref, read(gu_var, up_ref.size()), (std::string("up ") + c.name).c_str());
+            }
+        }
+
+        // launch 2: the routed down with the shared up appended. The up launch that zeroes the tickets is outside the
+        // timing (a repeated down launch leaves the counters stale, which skips only the last block's ten fma a row).
+        {
+            const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w8/r1", 8, 1},  {"w32/r1", 32, 1},
+                                              {"w16/r2", 16, 2}, {"w8/r2", 8, 2},  {"w32/r2", 32, 2},
+                                              {"w16/r3", 16, 3}};
+            rr_timer t;
+            for (const shape & c : cases)
+                t.add(c.name, [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var, c] {
+                    run_down(c, f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                             sh_gu_var.as<float>());
+                });
+            t.run(rounds);
+            t.print("moe_down_shared_kernel", down_mb);
+            for (const shape & c : cases) {
+                ck(cudaMemset(accum_var.p, 0, accum_var.bytes), "memset");
+                ck(cudaMemset(sh_gu_var.p, 0, sh_gu_var.bytes), "memset");
+                ck(cudaMemset(tic_var.p, 0, tic_var.bytes), "memset");
+                run_up(shape{"w8/r1", MOE_FUSED_UP_WARPS, 1}, f, f.gu_routed2.as<float>());
+                run_down(c, f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                         sh_gu_var.as<float>());
+                ck(cudaDeviceSynchronize(), "sync");
+                must_match(down_ref, read(accum_var, down_ref.size()), (std::string("down ") + c.name).c_str());
+                must_match(sh_ref, read(sh_gu_var, sh_ref.size()), (std::string("sh up ") + c.name).c_str());
+            }
+        }
+
+        // launch 3: the tail
+        {
+            const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w8/r1", 8, 1}, {"w32/r1", 32, 1},
+                                              {"w16/r2", 16, 2}, {"w8/r2", 8, 2}, {"w32/r2", 32, 2},
+                                              {"w16/r3", 16, 3}};
+            rr_timer t;
+            for (const shape & c : cases) t.add(c.name, [&f, &s, &upd_var, c] { run_tail(c, f, s, upd_var.as<float>()); });
+            t.run(rounds);
+            t.print("moe_shared_tail_kernel", tail_mb);
+            for (const shape & c : cases) {
+                ck(cudaMemset(upd_var.p, 0, upd_var.bytes), "memset");
+                run_tail(c, f, s, upd_var.as<float>());
+                ck(cudaDeviceSynchronize(), "sync");
+                must_match(tail_ref, read(upd_var, tail_ref.size()), (std::string("tail ") + c.name).c_str());
+            }
+        }
     }
 }
 

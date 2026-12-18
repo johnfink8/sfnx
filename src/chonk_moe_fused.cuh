@@ -62,6 +62,21 @@ namespace fnx {
 constexpr int MOE_FUSED_UP_WARPS = 8;
 constexpr int MOE_FUSED_DOWN_WARPS = 16;
 
+// Rows a warp, and the width x rows sweep that picks them (tools/chonk_moe_fused2_test.cu -sweep, blk.10's real
+// weights, the plan's two-card split, min of 100 round-robin rounds on two V100s, us a call):
+//
+//   kernel                       w8/r1   w4/r1   w16/r1   w8/r2   w16/r2   w32/r1
+//   moe_up_act   ( 8.36 MB)       23.6    23.6    24.6    22.5     23.6      -
+//   moe_down_mix (+ shared up)    43.1     -      37.9    38.9     33.8     37.9
+//
+// The up matvec's rows are 24 blocks wide, so a warp's block is one 32-lane load of 24 lanes: two rows a warp is the
+// shape that keeps every warp's second row of loads in flight while the first is decoded, and it halves the staging a
+// row pays for. The down matvec stages twice the activation for half as many rows, so it wants both the width (16) and
+// two rows a warp (33.8 against 37.9). The tail (q8, moe_shared_tail_kernel) keeps one row a warp: its quantize is
+// already amortized over 16 warps, and two rows a warp measured 29.7 against 25.6.
+constexpr int MOE_FUSED_UP_ROWS = 2;
+constexpr int MOE_FUSED_DOWN_ROWS = 2;
+
 // A block's staged activation as half2: xs[p * (nb + 1) + kb] for half2 p of block kb, the odd stride putting lanes on
 // distinct banks. The same bytes mxfp4_matvec_half2_kernel stages, from a float4 read of x (16-byte aligned, n_in a
 // multiple of 4).
@@ -101,43 +116,86 @@ __device__ __forceinline__ uint4 moe_codes16(const uint8_t * __restrict__ p) {
     return c;
 }
 
-// One row of an MXFP4 matrix times the staged activation; the sum is the row's dot product on lane 0 (a warp takes a
-// row). The block's 32 products are 16 __hfma2 against the staged half2 pairs, the four f16 chains fed in the
+// A block's 16 code bytes and its E8M0 scale in one go: moe_codes16's five aligned 32-bit loads taken at the block's
+// own 4-byte-aligned base, so the scale byte is a shift of the first word rather than a sixth load of its own. The
+// window is the same 20 bytes moe_codes16 reads -- for the last block of an expert stack that is three bytes past the
+// block's codes.
+struct moe_blk17 {
+    uint4 c;
+    float sc;
+};
+
+__device__ __forceinline__ moe_blk17 moe_load_block(const uint8_t * __restrict__ blk) {
+    const unsigned o = (unsigned) ((uintptr_t) blk & 3u);
+    const uint32_t * w = (const uint32_t *) ((uintptr_t) blk & ~(uintptr_t) 3u);
+    const uint32_t sel = 0x3210u + (o + 1u) * 0x1111u;  // the codes start one byte into the window
+    const uint32_t w0 = __ldcs(w + 0), w1 = __ldcs(w + 1), w2 = __ldcs(w + 2);
+    const uint32_t w3 = __ldcs(w + 3), w4 = __ldcs(w + 4);
+    moe_blk17 b;
+    b.c.x = __byte_perm(w0, w1, sel);
+    b.c.y = __byte_perm(w1, w2, sel);
+    b.c.z = __byte_perm(w2, w3, sel);
+    b.c.w = __byte_perm(w3, w4, sel);
+    b.sc = mxfp4_scale((uint8_t) (w0 >> (8 * o)));
+    return b;
+}
+
+// One block's 32 products against the staged activation, added to acc: 16 __hfma2, the four f16 chains fed in the
 // mxfp4_matvec_half2_kernel/step order (steps i = 0..7: the low nibbles of code word i for i < 4, the high nibbles of
-// word i - 4 above that, half2 pairs 2i and 2i + 1), and the block scale multiplies the chain sum in f32.
+// word i - 4 above that, half2 pairs 2i and 2i + 1), and the block scale multiplying the chain sum in f32.
+__device__ __forceinline__ float moe_block_dot(const moe_blk17 & b, const __half2 * __restrict__ xs, int stride,
+                                               int kb, float acc) {
+    const uint4 c = b.c;
+    __half2 w[16];  // word j: values 4j,4j+1 | 4j+2,4j+3 | 16+4j,16+4j+1 | 16+4j+2,16+4j+3
+    mxfp4p_decode8(c.x, w[0], w[1], w[2], w[3]);
+    mxfp4p_decode8(c.y, w[4], w[5], w[6], w[7]);
+    mxfp4p_decode8(c.z, w[8], w[9], w[10], w[11]);
+    mxfp4p_decode8(c.w, w[12], w[13], w[14], w[15]);
+    const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
+    __half2 h0 = zero, h1 = zero, h2 = zero, h3 = zero;
+    h0 = __hfma2(w[0], xs[0 * stride + kb], h0);   // i = 0: word 0, values 0..3
+    h1 = __hfma2(w[1], xs[1 * stride + kb], h1);
+    h2 = __hfma2(w[4], xs[2 * stride + kb], h2);   // i = 1: word 1, values 4..7
+    h3 = __hfma2(w[5], xs[3 * stride + kb], h3);
+    h0 = __hfma2(w[8], xs[4 * stride + kb], h0);   // i = 2: word 2, values 8..11
+    h1 = __hfma2(w[9], xs[5 * stride + kb], h1);
+    h2 = __hfma2(w[12], xs[6 * stride + kb], h2);  // i = 3: word 3, values 12..15
+    h3 = __hfma2(w[13], xs[7 * stride + kb], h3);
+    h0 = __hfma2(w[2], xs[8 * stride + kb], h0);   // i = 4: word 0, values 16..19
+    h1 = __hfma2(w[3], xs[9 * stride + kb], h1);
+    h2 = __hfma2(w[6], xs[10 * stride + kb], h2);  // i = 5: word 1, values 20..23
+    h3 = __hfma2(w[7], xs[11 * stride + kb], h3);
+    h0 = __hfma2(w[10], xs[12 * stride + kb], h0);  // i = 6: word 2, values 24..27
+    h1 = __hfma2(w[11], xs[13 * stride + kb], h1);
+    h2 = __hfma2(w[14], xs[14 * stride + kb], h2);  // i = 7: word 3, values 28..31
+    h3 = __hfma2(w[15], xs[15 * stride + kb], h3);
+    const float s = ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
+                    ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
+    return fmaf(s, b.sc, acc);
+}
+
+// One row of an MXFP4 matrix times the staged activation; the sum is the row's dot product on lane 0 (a warp takes a
+// row). A lane's blocks are every 32nd of the row, ascending, so the block chain order and the scale fma are the
+// reference's whatever the schedule: the next block's five loads are issued before the current block's decode, which
+// keeps two blocks' worth of them in flight per lane.
 __device__ __forceinline__ float moe_row_packed(const uint8_t * __restrict__ row_w, const __half2 * __restrict__ xs,
                                                 int nb, int lane) {
     const int stride = nb + 1;
     float acc = 0.0f;
-    for (int kb = lane; kb < nb; kb += 32) {
-        const uint8_t * blk = row_w + (size_t) kb * sizeof(mxfp4_block);
-        const uint4 c = moe_codes16(blk + 1);
-        __half2 w[16];  // word j: values 4j,4j+1 | 4j+2,4j+3 | 16+4j,16+4j+1 | 16+4j+2,16+4j+3
-        mxfp4p_decode8(c.x, w[0], w[1], w[2], w[3]);
-        mxfp4p_decode8(c.y, w[4], w[5], w[6], w[7]);
-        mxfp4p_decode8(c.z, w[8], w[9], w[10], w[11]);
-        mxfp4p_decode8(c.w, w[12], w[13], w[14], w[15]);
-        const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
-        __half2 h0 = zero, h1 = zero, h2 = zero, h3 = zero;
-        h0 = __hfma2(w[0], xs[0 * stride + kb], h0);   // i = 0: word 0, values 0..3
-        h1 = __hfma2(w[1], xs[1 * stride + kb], h1);
-        h2 = __hfma2(w[4], xs[2 * stride + kb], h2);   // i = 1: word 1, values 4..7
-        h3 = __hfma2(w[5], xs[3 * stride + kb], h3);
-        h0 = __hfma2(w[8], xs[4 * stride + kb], h0);   // i = 2: word 2, values 8..11
-        h1 = __hfma2(w[9], xs[5 * stride + kb], h1);
-        h2 = __hfma2(w[12], xs[6 * stride + kb], h2);  // i = 3: word 3, values 12..15
-        h3 = __hfma2(w[13], xs[7 * stride + kb], h3);
-        h0 = __hfma2(w[2], xs[8 * stride + kb], h0);   // i = 4: word 0, values 16..19
-        h1 = __hfma2(w[3], xs[9 * stride + kb], h1);
-        h2 = __hfma2(w[6], xs[10 * stride + kb], h2);  // i = 5: word 1, values 20..23
-        h3 = __hfma2(w[7], xs[11 * stride + kb], h3);
-        h0 = __hfma2(w[10], xs[12 * stride + kb], h0);  // i = 6: word 2, values 24..27
-        h1 = __hfma2(w[11], xs[13 * stride + kb], h1);
-        h2 = __hfma2(w[14], xs[14 * stride + kb], h2);  // i = 7: word 3, values 28..31
-        h3 = __hfma2(w[15], xs[15 * stride + kb], h3);
-        const float s = ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
-                        ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
-        acc = fmaf(s, mxfp4_scale(__ldg(blk)), acc);
+    int kb = lane;
+    moe_blk17 b;
+    if (kb < nb) {
+        b = moe_load_block(row_w + (size_t) kb * sizeof(mxfp4_block));
+    }
+    while (kb < nb) {
+        const int kb_next = kb + 32;
+        moe_blk17 bn;
+        if (kb_next < nb) {
+            bn = moe_load_block(row_w + (size_t) kb_next * sizeof(mxfp4_block));
+        }
+        acc = moe_block_dot(b, xs, stride, kb, acc);
+        b = bn;
+        kb = kb_next;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -148,7 +206,10 @@ __device__ __forceinline__ float moe_row_packed(const uint8_t * __restrict__ row
 
 // gu[k * n_out + row] = sqrelu(clamp(W_up[ids[k]] x)) for every up row of every selected expert. Activations are the
 // shared latent, staged once per block. Block (0, 0, 0) also zeroes the down launch's tickets, which run after.
-template <int WARPS>
+//
+// ROWS rows a warp, the warp's rows WARPS apart, so a block takes WARPS * ROWS rows and stages the activation over
+// more of them.
+template <int WARPS, int ROWS = 1>
 __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
         const float * __restrict__ x, float * __restrict__ gu, int n_out, int n_in,
@@ -159,22 +220,27 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
     }
     moe_stage_half2(xs, x, n_in);
 
-    const int row = blockIdx.x * WARPS + (threadIdx.x >> 5);
-    if (row >= n_out) {
-        return;
-    }
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
-    const uint8_t * row_w = w + (size_t) ids[blockIdx.z] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
-    const float acc = moe_row_packed(row_w, xs, nb, lane);
-    if (lane == 0) {
-        gu[(size_t) blockIdx.z * n_out + row] = elem_sqrelu_clamp(acc);
+    const int row0 = blockIdx.x * (WARPS * ROWS) + (threadIdx.x >> 5);
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r * WARPS;
+        if (row >= n_out) {
+            break;  // uniform across the warp, so moe_row_packed's shuffle still sees every lane
+        }
+        const uint8_t * row_w =
+                w + (size_t) ids[blockIdx.z] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
+        const float acc = moe_row_packed(row_w, xs, nb, lane);
+        if (lane == 0) {
+            gu[(size_t) blockIdx.z * n_out + row] = elem_sqrelu_clamp(acc);
+        }
     }
 }
 
 // y[k * n_out + row] = W_down[ids[k]] gu[k]; the block that finishes an output row group last adds the ten experts'
-// rows with their weights, in id order, into accum.
-template <int WARPS>
+// rows with their weights, in id order, into accum. ROWS rows a warp, the warp's rows WARPS apart.
+template <int WARPS, int ROWS = 1>
 __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
         const float * __restrict__ gu, int gu_n, const float * __restrict__ wts,
@@ -184,10 +250,15 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
     const int k = blockIdx.z;
     moe_stage_half2(xs, gu + (size_t) k * gu_n, n_in);
 
-    const int row = blockIdx.x * WARPS + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
-    if (row < n_out) {
+    const int row0 = blockIdx.x * (WARPS * ROWS) + (threadIdx.x >> 5);
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r * WARPS;
+        if (row >= n_out) {
+            break;  // uniform across the warp
+        }
         const uint8_t * row_w =
                 w + (size_t) ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
         const float acc = moe_row_packed(row_w, xs, nb, lane);
@@ -209,8 +280,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
         return;
     }
     const volatile float * vy = y;
-    for (int r = threadIdx.x; r < WARPS; r += blockDim.x) {
-        const int rr = blockIdx.x * WARPS + r;
+    for (int r = threadIdx.x; r < WARPS * ROWS; r += blockDim.x) {
+        const int rr = blockIdx.x * (WARPS * ROWS) + r;
         if (rr >= n_out) {
             continue;
         }
@@ -231,13 +302,25 @@ struct MoeFusedScratch {
     int * tickets = nullptr;
 };
 
-// One warp per row, so a block of 32 * WARPS threads takes WARPS rows.
+// One warp per ROWS rows, so a block of 32 * WARPS threads takes WARPS * ROWS rows. The fused launches below run one
+// row a warp; tools/chonk_moe_fused2_test.cu's -sweep measures the ROWS > 1 shapes against them.
 constexpr int moe_up_blocks(int n_ff) {
     return (n_ff + MOE_FUSED_UP_WARPS - 1) / MOE_FUSED_UP_WARPS;
 }
 
 constexpr int moe_down_blocks(int lat) {
     return (lat + MOE_FUSED_DOWN_WARPS - 1) / MOE_FUSED_DOWN_WARPS;
+}
+
+// The same for the launches that pass ROWS. moe_up_blocks and moe_down_blocks stay the one-row-a-warp counts above:
+// they size the tickets (a count that is only ever slack) and chonk_moe_sort.cuh's grid, whose kernels are one row a
+// warp.
+constexpr int moe_up_row_blocks(int n_ff) {
+    return (n_ff + MOE_FUSED_UP_WARPS * MOE_FUSED_UP_ROWS - 1) / (MOE_FUSED_UP_WARPS * MOE_FUSED_UP_ROWS);
+}
+
+constexpr int moe_down_row_blocks(int lat) {
+    return (lat + MOE_FUSED_DOWN_WARPS * MOE_FUSED_DOWN_ROWS - 1) / (MOE_FUSED_DOWN_WARPS * MOE_FUSED_DOWN_ROWS);
 }
 
 constexpr size_t moe_fused_gu_floats(int n_ff, int n_exp) { return (size_t) n_ff * (size_t) n_exp; }
@@ -258,11 +341,11 @@ inline void moe_fused(const void * up_w, int64_t up_stride, const void * down_w,
         accum == nullptr || s.gu == nullptr || s.y == nullptr || s.tickets == nullptr) {
         return;
     }
-    moe_up_act_kernel<MOE_FUSED_UP_WARPS>
-            <<<dim3(moe_up_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
+    moe_up_act_kernel<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS>
+            <<<dim3(moe_up_row_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
                     (const uint8_t *) up_w, up_stride, ids, x, s.gu, n_ff, lat, s.tickets, moe_down_blocks(lat));
-    moe_down_mix_kernel<MOE_FUSED_DOWN_WARPS>
-            <<<dim3(moe_down_blocks(lat), 1, n_exp), 32 * MOE_FUSED_DOWN_WARPS, mxfp4_half2_smem(n_ff), stream>>>(
+    moe_down_mix_kernel<MOE_FUSED_DOWN_WARPS, MOE_FUSED_DOWN_ROWS>
+            <<<dim3(moe_down_row_blocks(lat), 1, n_exp), 32 * MOE_FUSED_DOWN_WARPS, mxfp4_half2_smem(n_ff), stream>>>(
                     (const uint8_t *) down_w, down_stride, ids, s.gu, n_ff, wts, s.y, accum, lat, n_ff, n_exp,
                     s.tickets);
 }

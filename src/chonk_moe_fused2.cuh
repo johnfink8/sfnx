@@ -134,20 +134,38 @@ __device__ __forceinline__ void moe2_quantize(q8_1_block * __restrict__ dst, con
     }
 }
 
+// A block's 32 codes as the eight 32-bit words dp4a wants, and its scale: the sixteen 2-byte loads and the scale's
+// own (a 34-byte block is 2-byte aligned, so this is the widest load the layout allows).
+__device__ __forceinline__ void moe2_q8_block(const uint8_t * __restrict__ row_w, int kb, uint32_t wq[8], float & d) {
+    const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        uint16_t a, b;
+        memcpy(&a, wp + 4 * k, 2);
+        memcpy(&b, wp + 4 * k + 2, 2);
+        wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+    }
+    d = q8_0_scale_kb(row_w, kb);
+}
+
 // One row of a Q8_0 matrix times the quantized activation, the value q8_0_matvec_dp4a_kernel writes (and the same
-// arithmetic: every lane's blocks in ascending order, the warp reduce as the kernel's).
+// arithmetic: every lane's blocks in ascending order, the warp reduce as the kernel's). The next block's codes and
+// scale are loaded before this block's dp4a run, so a lane has two blocks in flight.
 __device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w, const q8_1_block * __restrict__ xq,
                                             int nb, int lane) {
     float acc = 0.0f;
-    for (int kb = lane; kb < nb; kb += 32) {
-        const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
-        uint32_t wq[8];
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            uint16_t a, b;
-            memcpy(&a, wp + 4 * k, 2);
-            memcpy(&b, wp + 4 * k + 2, 2);
-            wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+    int kb = lane;
+    uint32_t wq[8];
+    float sc = 0.0f;
+    if (kb < nb) {
+        moe2_q8_block(row_w, kb, wq, sc);
+    }
+    while (kb < nb) {
+        const int kb_next = kb + 32;
+        uint32_t wqn[8];
+        float scn = 0.0f;
+        if (kb_next < nb) {
+            moe2_q8_block(row_w, kb_next, wqn, scn);
         }
         uint32_t xq4[8];
         memcpy(xq4, xq[kb].qs, sizeof xq4);
@@ -156,8 +174,16 @@ __device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w,
         for (int k = 0; k < 8; ++k) {
             isum = __dp4a((int) wq[k], (int) xq4[k], isum);
         }
-        const float d = q8_0_scale_kb(row_w, kb) * xq[kb].d;
-        acc = fmaf((float) isum, d, acc);
+        acc = fmaf((float) isum, sc * xq[kb].d, acc);
+        if (kb_next >= nb) {
+            break;
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wq[k] = wqn[k];
+        }
+        sc = scn;
+        kb = kb_next;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -171,7 +197,7 @@ __device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w,
 // b % n_routed_blocks), the rest are the shared up: gu[row] = sqrelu(W_up_sh[row] cur) for row block (b -
 // n_routed_blocks * n_exp). Both halves stage into the same dynamic shared memory: the routed half its transposed
 // half2 activation (mxfp4_half2_smem(gu_n) bytes), the shared half its q8_1 activation ((up_in / 32) * 36 bytes).
-template <int WARPS>
+template <int WARPS, int ROWS = 1>
 __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
         const float * __restrict__ gu, int gu_n, const float * __restrict__ wts,
@@ -203,10 +229,15 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
     const int xb = (int) blockIdx.x - k * n_routed_blocks;
     moe_stage_half2(xs, gu + (size_t) k * gu_n, n_in);
 
-    const int row = xb * WARPS + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
-    if (row < n_out) {
+    const int row0 = (xb * ROWS) * WARPS + (threadIdx.x >> 5);
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r * WARPS;
+        if (row >= n_out) {
+            break;  // uniform across the warp, so moe_row_packed's shuffle still sees every lane
+        }
         const uint8_t * row_w =
                 w + (size_t) ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
         const float acc = moe_row_packed(row_w, xs, nb, lane);
@@ -228,8 +259,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
         return;
     }
     const volatile float * vy = y;
-    for (int r = threadIdx.x; r < WARPS; r += blockDim.x) {
-        const int rr = xb * WARPS + r;
+    for (int r = threadIdx.x; r < WARPS * ROWS; r += blockDim.x) {
+        const int rr = xb * (WARPS * ROWS) + r;
         if (rr >= n_out) {
             continue;
         }
@@ -244,7 +275,7 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
 // The shared expert's down projection and the latent up projection, then their sum into upd -- the launch after the
 // routed norm. Every output row of this card's down columns is written, so the reference's memset of upd disappears:
 // upd[row] = (this card's latent up row, or the memset's +0) + sh, the add the reference's k_add makes.
-template <int WARPS>
+template <int WARPS, int ROWS = 1>
 __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
         const uint8_t * __restrict__ down_w, int down_nb,
         const uint8_t * __restrict__ lat_w, int lat_nb,
@@ -260,17 +291,23 @@ __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
     moe2_quantize(xl, ln, lat_nb, warp, WARPS, lane);
     __syncthreads();
 
-    const int row = blockIdx.x * WARPS + warp;
-    if (row >= n_out) {
-        return;
-    }
-    const float sh = moe2_q8_row(down_w + (size_t) row * (size_t) down_nb * sizeof(q8_0_block), xg, down_nb, lane);
-    float a = 0.0f;
-    if (row >= lat_row0 && row < lat_row0 + lat_rows) {
-        a = moe2_q8_row(lat_w + (size_t) (row - lat_row0) * (size_t) lat_nb * sizeof(q8_0_block), xl, lat_nb, lane);
-    }
-    if (lane == 0) {
-        upd[row] = a + sh;
+    const int row0 = blockIdx.x * (WARPS * ROWS) + warp;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r * WARPS;
+        if (row >= n_out) {
+            break;  // uniform across the warp
+        }
+        const float sh =
+                moe2_q8_row(down_w + (size_t) row * (size_t) down_nb * sizeof(q8_0_block), xg, down_nb, lane);
+        float a = 0.0f;
+        if (row >= lat_row0 && row < lat_row0 + lat_rows) {
+            a = moe2_q8_row(lat_w + (size_t) (row - lat_row0) * (size_t) lat_nb * sizeof(q8_0_block), xl, lat_nb,
+                            lane);
+        }
+        if (lane == 0) {
+            upd[row] = a + sh;
+        }
     }
 }
 
@@ -305,8 +342,8 @@ inline void moe_fused2_up(const void * up_w, int64_t up_stride, const int * ids,
     if (up_w == nullptr || ids == nullptr || x == nullptr || gu == nullptr || tickets == nullptr) {
         return;
     }
-    moe_up_act_kernel<MOE_FUSED_UP_WARPS>
-            <<<dim3(moe_up_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
+    moe_up_act_kernel<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS>
+            <<<dim3(moe_up_row_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
                     (const uint8_t *) up_w, up_stride, ids, x, gu, n_ff, lat, tickets, moe_down_blocks(lat));
 }
 
@@ -319,9 +356,9 @@ inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int 
         s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
         return;
     }
-    const int nb_routed = moe_down_blocks(lat);
+    const int nb_routed = moe_down_row_blocks(lat);
     const unsigned blocks = (unsigned) (nb_routed * n_exp + moe2_up_blocks(s.up_rows));
-    moe_down_shared_kernel<MOE2_SHARED_WARPS>
+    moe_down_shared_kernel<MOE2_SHARED_WARPS, MOE_FUSED_DOWN_ROWS>
             <<<blocks, 32 * MOE2_SHARED_WARPS, moe2_down_smem(n_ff, s.up_in), stream>>>(
                     (const uint8_t *) down_w, down_stride, ids, gu, n_ff, wts, y, accum, lat, n_ff, n_exp, tickets,
                     nb_routed, (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, s.gu);

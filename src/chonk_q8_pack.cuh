@@ -12,7 +12,7 @@
 // three of every four blocks would still straddle a 128-bit boundary, and its 4-byte alignment
 // would forbid uint4 loads outright.
 //
-// Cost: 36 bytes per block instead of 34 (+5.9% weight bytes) plus one repack pass at load time.
+// Cost: 36 bytes per block instead of 34 (+5.9% weight bytes), repacked once while the loader fills the arena.
 // The scale is stored as fp32 through the same exact f16->f32 conversion the 34-byte path uses
 // (q8_0_f16_to_f32), so a packed matvec is bit-identical to the 34-byte dp4a matvec: the integer
 // sums are the same integers and the scale products are the same fp32 values.
@@ -35,7 +35,9 @@
 // per token for every 3072x12288 Q8 matrix on the critical path.
 //
 // Integration: callers keep the q8_1_block activation path with q8_pack_matvec_dp4a, or also
-// repack activations with q8_pack_1_quantize + q8_pack_matvec_dp4a_p1 (-6% matvec time again).
+// repack activations with q8_pack_1_quantize + q8_pack_matvec_dp4a_p1 (-6% matvec time again). chonk_load.cu packs
+// every Q8_0 slice a matvec reads on the host while it stages it (see chonk_plan.hpp's TensorPlan::pack), so the
+// forward needs no second arena and no device repack pass; CHONK_NOPACK keeps the 34-byte arena and the repack.
 
 #pragma once
 
@@ -77,15 +79,22 @@ inline q8_pack_view q8_pack_carve(void * base, int64_t nblocks) {
 
 // ---- repack from q8_0 blocks -------------------------------------------------------------
 
-// Host-side repack (the loader can pack while it reads, or pack in place after a H2D copy).
+// Host-side repack of one block: the 32 int8 values verbatim, the f16 scale through the same exact conversion
+// (q8_0_f16_to_f32) the 34-byte kernels apply. The loader streams a slice's qs plane and its scale plane in two
+// passes (a whole slice does not fit one staging block), so it packs a block at a time through this.
+inline void q8_pack_host_block(const q8_0_block * w, int8_t * qs, float * d) {
+    const uint8_t * src = (const uint8_t *) w;
+    uint16_t h;
+    std::memcpy(&h, src, sizeof h);
+    *d = q8_0_f16_to_f32(h);
+    std::memcpy(qs, src + 2, Q8P_QK);
+}
+
+// Host-side repack of nblocks contiguous blocks (the loader can pack while it reads, or pack in place after an H2D
+// copy).
 inline void q8_pack_host(const q8_0_block * w, q8_pack_view v, int64_t nblocks) {
-    const uint8_t * p = (const uint8_t *) w;
     for (int64_t i = 0; i < nblocks; ++i) {
-        const uint8_t * src = p + (size_t) i * sizeof(q8_0_block);
-        uint16_t h;
-        std::memcpy(&h, src, sizeof h);
-        v.d[i] = q8_0_f16_to_f32(h);
-        std::memcpy(v.qs + (size_t) i * Q8P_QK, src + 2, Q8P_QK);
+        q8_pack_host_block(w + i, v.qs + (size_t) i * Q8P_QK, v.d + i);
     }
 }
 
