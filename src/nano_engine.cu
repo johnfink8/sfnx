@@ -313,6 +313,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             own([hb] { cublasDestroy(hb); });
         }
         ckb(cublasSetMathMode(b->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
+        {   // its own workspace: a captured chunk's GEMMs allocate nothing
+            const size_t ws = (size_t) 8 << 20;
+            ckb(cublasSetWorkspace(b->blas, dalloc<uint8_t>(ws), ws), "workspace");
+        }
+        {
+            CardBuf* bp = b;
+            own([bp] {
+                for (CardBuf::GraphSlot& s : bp->pf_graphs)
+                    if (s.exec) cudaGraphExecDestroy(s.exec);
+            });
+        }
         b->r3.card = c;
         b->r3.in = dalloc<unsigned long long>(nr_in_words());
         b->r3.ag = dalloc<unsigned long long>(nr_ag_words());

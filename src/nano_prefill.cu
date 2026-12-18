@@ -55,18 +55,32 @@ void Engine::nano_prompt_chunk(const std::vector<int>& tokens) {
         ck(cudaMemcpyAsync(b.pf_ctl, hc, (size_t) 2 * ng * sizeof(int), cudaMemcpyHostToDevice, b.st), "prompt groups");
     }
     const auto t1 = std::chrono::steady_clock::now();
-    nano_layers(
-        C, false,
-        [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
-            gdp_core(b.gin, b.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[(size_t) l], b.xq, b.xtq, b.xtd, b.ctl, nullptr,
-                     nullptr, w.ngh, C, m_.eps, b.st);
-        },
-        false, false);
-    for (int c = 0; c < NCARD; ++c) {
-        CardBuf& b = *cb_[c];
-        ck(cudaSetDevice(b.dev), "set");
-        ck(cudaMemcpyAsync(&herr[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "prompt err");
+    // the chunk's layers as a graph a chunk size and lane (captured the first time; the uploads above stay outside it)
+    const std::vector<int> key = graph_key({cur_});
+    if (cb_[0]->pf_graphs[(size_t) C].key != key || !cb_[0]->pf_graphs[(size_t) C].exec) {
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "set");
+            ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin capture");
+        }
+        nano_layers(
+            C, false,
+            [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
+                gdp_core(b.gin, b.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.S[(size_t) l], b.xq, b.xtq, b.xtd, b.ctl,
+                         nullptr, nullptr, w.ngh, C, m_.eps, b.st);
+            },
+            false, false);
+        for (CardBuf* b : cb_) {
+            ck(cudaSetDevice(b->dev), "set");
+            cudaGraph_t g;
+            ck(cudaStreamEndCapture(b->st, &g), "end capture");
+            install_graph(b->pf_graphs[(size_t) C], g, key);
+        }
     }
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        ck(cudaGraphLaunch(b.pf_graphs[(size_t) C].exec, b.st), "prompt graph launch");
+        ck(cudaMemcpyAsync(&herr[c], err_word(b), 4, cudaMemcpyDeviceToHost, b.st), "prompt err");
+    });
     const auto t2 = std::chrono::steady_clock::now();
     unsigned err = 0;
     for (int c = 0; c < NCARD; ++c) {
@@ -91,8 +105,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft block needs the token after the last row");
     const int base = pos_;
-    for (size_t i = 0; i < nt; i += NANO_PFR) {
-        const size_t e = std::min(nt, i + NANO_PFR);
+    // chunks of NANO_PFR rows, the tail in whole windows' rows and then what is left: at most NANO_PFR / MAXT + MAXT - 2
+    // chunk sizes, a graph each
+    for (size_t i = 0, e = 0; i < nt; i = e) {
+        const size_t left = nt - i;
+        e = i + (left >= (size_t) NANO_PFR ? NANO_PFR : left >= (size_t) MAXT ? left / MAXT * MAXT : left);
         nano_prompt_chunk(std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e));
         if (mtp_)   // the draft block reads the chunk's rows (b.hfin), each with the token after it, a window's rows at a time
             for (size_t g = i; g < e; g += MAXT) {
