@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <type_traits>
 #include <cmath>
@@ -753,6 +754,26 @@ void throw_card_errors(const std::vector<std::string>& errs) {
     if (!all.empty()) throw std::runtime_error(all);
 }
 
+// an Mtp's device memory (its cards' allocs), on each card's device
+void free_mtp_cards(std::vector<MtpCard>& cards) {
+    for (MtpCard& mc : cards) {
+        if (mc.allocs.empty()) continue;
+        if (cudaSetDevice(mc.dev) != cudaSuccess) std::fprintf(stderr, "mtp: cudaSetDevice(%d) failed while freeing\n", mc.dev);
+        for (size_t i = 0; i < mc.allocs.size(); ++i) {
+            const cudaError_t e = cudaFree(mc.allocs[i]);
+            if (e == cudaSuccess) continue;
+            cudaGetLastError();
+            cudaPointerAttributes at{};
+            const cudaError_t ea = cudaPointerGetAttributes(&at, mc.allocs[i]);
+            cudaGetLastError();
+            std::fprintf(stderr, "mtp: card %d: cudaFree of allocation %zu of %zu (%p) failed: %s (%s); the pointer: %s, type %d, device %d\n",
+                         mc.dev, i, mc.allocs.size(), mc.allocs[i], cudaGetErrorName(e), cudaGetErrorString(e),
+                         ea == cudaSuccess ? "known" : cudaGetErrorName(ea), (int) at.type, at.device);
+        }
+        mc.allocs.clear();
+    }
+}
+
 #if FNX_NANO
 // Mistral 5 Nano's blocks: stage group l is block l's tensors (blk.40, the draft block, is the Mtp's), group NL the head's
 std::vector<Stager::Group> nano_groups(const Gguf& g) {
@@ -769,166 +790,187 @@ std::vector<Stager::Group> nano_groups(const Gguf& g) {
 // contract before this runs; the shapes are checked again here as the window reads them): the GDP projection's rows
 // q | k | v | gate | alpha | beta for the card's heads, one Q8_0 matrix; the MQA's q rows for its query heads, K | V |
 // the indexer's key copied; the FF widths' slices; the head's vocabulary rows
+
+// the rows and columns of the file's tensors one card reads
+struct NanoSlices {
+    std::vector<int> heads, qr, kr, vr, gr, br, conv_r, ob;   // GDP: its heads' q, k, v, gate, beta rows; conv channels; output blocks
+    std::vector<int> aq, aob;                                 // MQA: its query heads' rows, their output blocks
+    std::vector<int> kv_r, ik_r, iq_r, lat_r, out_r, fe_r, fd_r, fe_b, fd_b;
+    int ffs = 0, fds = 0;
+};
+
+NanoSlices nano_slices(const CardW& c) {
+    NanoSlices s;
+    const int GH = nano::GH;
+    s.heads = range(c.gh0, c.gh0 + c.ngh);
+    for (int h : s.heads)
+        for (int i = 0; i < GK_; ++i) s.qr.push_back(h * GK_ + i);
+    for (int k = 0; k < GR; ++k)
+        for (int h : s.heads)
+            for (int i = 0; i < GK_; ++i) s.kr.push_back((k * GH + h) * GK_ + i);
+    for (int k = 0; k < GR; ++k)
+        for (int h : s.heads)
+            for (int j = 0; j < GV; ++j) s.vr.push_back((k * GH + h) * GV + j);
+    for (int h : s.heads)
+        for (int j = 0; j < GV; ++j) s.gr.push_back(h * GV + j);
+    for (int k = 0; k < GR; ++k)
+        for (int h : s.heads) s.br.push_back(k * GH + h);
+    s.conv_r = s.qr;   // the conv's channels: q at 0, k at GH * 128, v after the k
+    for (int r : s.kr) s.conv_r.push_back(GH * GK_ + r);
+    for (int r : s.vr) s.conv_r.push_back(GH * GK_ * (1 + GR) + r);
+    for (int h : s.heads)
+        for (int b = 0; b < GV / 32; ++b) s.ob.push_back(h * GV / 32 + b);
+    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
+        for (int i = 0; i < HD; ++i) s.aq.push_back(h * HD + i);
+        for (int b = 0; b < HD / 32; ++b) s.aob.push_back(h * HD / 32 + b);
+    }
+    s.kv_r = range(0, HD), s.ik_r = range(0, nano::IDX_D), s.iq_r = range(0, nano::IDX_H * nano::IDX_D);
+    s.lat_r = range(0, LAT), s.out_r = range(0, N), s.fe_r = range(c.ff0, c.ff1), s.fd_r = range(c.fd0, c.fd1);
+    s.fe_b = range(c.ff0 / 32, c.ff1 / 32), s.fd_b = range(c.fd0 / 32, c.fd1 / 32);
+    s.ffs = c.ff1 - c.ff0, s.fds = c.fd1 - c.fd0;
+    return s;
+}
+
+void nano_q8(const DW& d, int out, int in, const std::string& what) {
+    if (!d.s.q) throw std::runtime_error("nano: " + what + " is not Q8_0 (the window's matrices read Q8_0)");
+    if (d.n_out != out || d.n_in != in)
+        throw std::runtime_error("nano: " + what + " is " + std::to_string(d.n_out) + " x " + std::to_string(d.n_in) + ", not " +
+                                 std::to_string(out) + " x " + std::to_string(in));
+}
+
+// a small F32 tensor of exactly n values, on the host
+const float* nano_f32v(const Tensor& t, size_t n) {
+    if (t.type != T_F32 || t.nbytes != n * 4) throw std::runtime_error("nano: " + t.name + " is not " + std::to_string(n) + " F32 values");
+    return (const float*) t.data;
+}
+
+// rows of N-wide matrices stacked as one, each list in its own tensor's rows
+DW nano_stack(Up& up, std::initializer_list<std::pair<const Tensor*, const std::vector<int>*>> parts) {
+    const Tensor& t0 = *parts.begin()->first;
+    DW w;
+    w.type = t0.type;
+    w.n_in = (int) t0.ne[0];
+    w.row_bytes = t0.row_bytes();
+    for (const auto& [t, rows] : parts) {
+        if (t->type != t0.type || t->ne[0] != t0.ne[0]) throw std::runtime_error("nano: " + t0.name + " and " + t->name + " do not stack");
+        w.n_out += (int) rows->size();
+    }
+    std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
+    size_t o = 0;
+    for (const auto& [t, rows] : parts)
+        for (int r : *rows) {
+            std::memcpy(&h[o], Up::row_of(*t, r, w.row_bytes), w.row_bytes);
+            o += w.row_bytes;
+        }
+    w.p = up.put<uint8_t>(h.data(), h.size());
+    return up.dense(w);
+}
+
+float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx) {
+    const float* f = nano_f32v(t, n);
+    std::vector<float> h;
+    for (int i : idx) h.push_back(f[i]);
+    return up.put<float>(h.data(), h.size() * 4);
+}
+
+// one block's tensors (T: its tensor by name after "blk.L."): a GDP or an MQA mixer and an FFN of the given kind; with
+// streams, its residual streams' reads, writes and mixes (the draft block has none)
+void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
+                     bool mqa, nano::Ffn ffn, bool streams, const std::string& at) {
+    const int g = c.ngh, GH = nano::GH;
+    if (streams) {
+        std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
+        auto put_hc = [&](const char* name, int off, int n) {
+            const float* f = nano_f32v(T(name), (size_t) n);
+            std::copy(f, f + n, hc.begin() + off);
+        };
+        put_hc("hc_attn_read.weight", HCW_ATTN_READ, 3);
+        put_hc("hc_attn_write.weight", HCW_ATTN_WRITE, 3);
+        put_hc("hc_attn_mix.weight", HCW_ATTN_MIX, 9);
+        if (ffn != nano::Ffn::NONE) {
+            put_hc("hc_ffn_read.weight", HCW_FFN_READ, 3);
+            put_hc("hc_ffn_write.weight", HCW_FFN_WRITE, 3);
+            put_hc("hc_ffn_mix.weight", HCW_FFN_MIX, 9);
+        }
+        if (ffn == nano::Ffn::MOE) put_hc("hc_moe_read.weight", HCW_MOE_READ, 3);
+        w.hc = up.put<float>(hc.data(), hc.size() * 4);
+    }
+    w.attn_norm = up.f32(T("attn_norm.weight"), N);
+    if (mqa) {
+        w.a_q = up.dense(up.rows(T("attn_q.weight"), s.aq));
+        w.a_kv = nano_stack(up, {{&T("attn_k.weight"), &s.kv_r}, {&T("attn_v.weight"), &s.kv_r}, {&T("indexer.attn_k.weight"), &s.ik_r}});
+        w.a_out = up.dense(up.cols(T("attn_output.weight"), s.aob));
+        w.idx_proj = up.f32_rows(T("indexer.proj.weight"), range(0, nano::IDX_H), N);
+        w.idx_qb = up.dense(up.rows(T("indexer.attn_q_b.weight"), s.iq_r));
+        w.idx_kn_w = up.f32(T("indexer.k_norm.weight"), nano::IDX_D);
+        w.idx_kn_b = up.f32(T("indexer.k_norm.bias"), nano::IDX_D);
+        w.idx_qn_w = up.f32(T("indexer.q_norm.weight"), N);
+        w.idx_qn_b = up.f32(T("indexer.q_norm.bias"), N);
+        nano_q8(w.a_q, c.nq * HD, N, at + "attn_q rows");
+        nano_q8(w.a_kv, NANO_KV_ROWS, N, at + "K | V | indexer key");
+        nano_q8(w.a_out, N, c.nq * HD, at + "attn_output columns");
+        nano_q8(w.idx_qb, nano::IDX_H * nano::IDX_D, N, at + "indexer.attn_q_b");
+    } else {
+        w.g_in = nano_stack(up, {{&T("attn_q.weight"), &s.qr},
+                                 {&T("attn_k.weight"), &s.kr},
+                                 {&T("attn_v.weight"), &s.vr},
+                                 {&T("attn_gate.weight"), &s.gr},
+                                 {&T("ssm_alpha.weight"), &s.heads},
+                                 {&T("ssm_beta.weight"), &s.br}});
+        w.g_out = up.dense(up.cols(T("attn_output.weight"), s.ob));
+        w.conv = up.f32_rows(T("ssm_conv1d.weight"), s.conv_r, 4);
+        w.dt_bias = nano_pick(up, T("ssm_dt.bias"), GH, s.heads);
+        w.ssm_a = nano_pick(up, T("ssm_a.weight"), GH, s.heads);
+        w.ssm_norm = nano_pick(up, T("ssm_norm.weight"), (size_t) GH * GV, s.gr);
+        nano_q8(w.g_in, g * (GK_ * (1 + GR) + GR * GV + GV + 1 + GR), N, at + "GDP q | k | v | gate | alpha | beta");
+        nano_q8(w.g_out, N, g * GV, at + "attn_output columns");
+    }
+    if (ffn != nano::Ffn::NONE) w.ffn_norm = up.f32(T("ffn_norm.weight"), N);
+    if (ffn == nano::Ffn::DENSE) {
+        w.d_up = up.dense(up.rows(T("ffn_up.weight"), s.fd_r));
+        w.d_dn = up.dense(up.cols(T("ffn_down.weight"), s.fd_b));
+        nano_q8(w.d_up, s.fds, N, at + "ffn_up rows");
+        nano_q8(w.d_dn, N, s.fds, at + "ffn_down columns");
+    }
+    if (ffn == nano::Ffn::MOE) {
+        w.pre_exp_norm = up.f32(T("ffn_pre_exp_norm.weight"), N);
+        w.router = up.f32_rows(T("ffn_gate_inp.weight"), range(0, NEXP), N);
+        w.lat_dn = up.dense(up.rows(T("ffn_latent_down.weight"), s.lat_r));
+        w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
+        w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
+        w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), s.out_r));
+        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride);
+        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride);
+        w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), s.fe_r));
+        w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), s.fe_b));
+        nano_q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
+        nano_q8(w.lat_up, N, LAT, at + "ffn_latent_up");
+        nano_q8(w.sh_up, s.ffs, N, at + "ffn_up_shexp rows");
+        nano_q8(w.sh_dn, N, s.ffs, at + "ffn_down_shexp columns");
+        for (const DW* d : {&w.e_up, &w.e_dn})
+            if (d->type != T_MXFP4) throw std::runtime_error("nano: " + at + "routed experts are not MXFP4 (the expert kernels read MXFP4)");
+        if (w.e_up.n_in != LAT || w.e_up.n_out != s.ffs || w.e_dn.n_in != s.ffs || w.e_dn.n_out != LAT)
+            throw std::runtime_error("nano: " + at + "routed experts are not " + std::to_string(LAT) + " -> " + std::to_string(s.ffs) + " -> " +
+                                     std::to_string(LAT) + " on this card");
+    }
+}
+
 void nano_load_card(Stager& st, CardW& c) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c};
-    const int g = c.ngh, GH = nano::GH;
-    auto q8 = [](const DW& d, int out, int in, const std::string& what) {
-        if (!d.s.q) throw std::runtime_error("nano: " + what + " is not Q8_0 (the window's matrices read Q8_0)");
-        if (d.n_out != out || d.n_in != in)
-            throw std::runtime_error("nano: " + what + " is " + std::to_string(d.n_out) + " x " + std::to_string(d.n_in) + ", not " +
-                                     std::to_string(out) + " x " + std::to_string(in));
-    };
-    // rows of N-wide matrices stacked as one, each list in its own tensor's rows
-    auto stack = [&](std::initializer_list<std::pair<const Tensor*, const std::vector<int>*>> parts) {
-        const Tensor& t0 = *parts.begin()->first;
-        DW w;
-        w.type = t0.type;
-        w.n_in = (int) t0.ne[0];
-        w.row_bytes = t0.row_bytes();
-        for (const auto& [t, rows] : parts) {
-            if (t->type != t0.type || t->ne[0] != t0.ne[0]) throw std::runtime_error("nano: " + t0.name + " and " + t->name + " do not stack");
-            w.n_out += (int) rows->size();
-        }
-        std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
-        size_t o = 0;
-        for (const auto& [t, rows] : parts)
-            for (int r : *rows) {
-                std::memcpy(&h[o], Up::row_of(*t, r, w.row_bytes), w.row_bytes);
-                o += w.row_bytes;
-            }
-        w.p = up.put<uint8_t>(h.data(), h.size());
-        return up.dense(w);
-    };
-    // a small F32 tensor of exactly n values, on the host
-    auto f32v = [](const Tensor& t, size_t n) {
-        if (t.type != T_F32 || t.nbytes != n * 4)
-            throw std::runtime_error("nano: " + t.name + " is not " + std::to_string(n) + " F32 values");
-        return (const float*) t.data;
-    };
-    auto pick = [&](const Tensor& t, size_t n, const std::vector<int>& idx) {
-        const float* f = f32v(t, n);
-        std::vector<float> h;
-        for (int i : idx) h.push_back(f[i]);
-        return up.put<float>(h.data(), h.size() * 4);
-    };
-    // GDP: the card's heads' rows (q [g][128], k [3][g][128], v [3][g][64], gate [g][64], alpha [g], beta [3][g])
-    const std::vector<int> heads = range(c.gh0, c.gh0 + g);
-    std::vector<int> qr, kr, vr, gr, br, conv_r, ob;
-    for (int h : heads)
-        for (int i = 0; i < GK_; ++i) qr.push_back(h * GK_ + i);
-    for (int s = 0; s < GR; ++s)
-        for (int h : heads)
-            for (int i = 0; i < GK_; ++i) kr.push_back((s * GH + h) * GK_ + i);
-    for (int s = 0; s < GR; ++s)
-        for (int h : heads)
-            for (int j = 0; j < GV; ++j) vr.push_back((s * GH + h) * GV + j);
-    for (int h : heads)
-        for (int j = 0; j < GV; ++j) gr.push_back(h * GV + j);
-    for (int s = 0; s < GR; ++s)
-        for (int h : heads) br.push_back(s * GH + h);
-    conv_r = qr;   // the conv's channels: q at 0, k at GH * 128, v after the k
-    for (int r : kr) conv_r.push_back(GH * GK_ + r);
-    for (int r : vr) conv_r.push_back(GH * GK_ * (1 + GR) + r);
-    for (int h : heads)
-        for (int b = 0; b < GV / 32; ++b) ob.push_back(h * GV / 32 + b);
-    // MQA: the card's query heads' rows, their attn_output input blocks; the K/V and indexer key rows, whole
-    std::vector<int> aq, aob;
-    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
-        for (int i = 0; i < HD; ++i) aq.push_back(h * HD + i);
-        for (int b = 0; b < HD / 32; ++b) aob.push_back(h * HD / 32 + b);
-    }
-    const std::vector<int> kv_r = range(0, HD), ik_r = range(0, nano::IDX_D), iq_r = range(0, nano::IDX_H * nano::IDX_D);
-    const std::vector<int> lat_r = range(0, LAT), out_r = range(0, N), fe_r = range(c.ff0, c.ff1), fd_r = range(c.fd0, c.fd1);
-    const std::vector<int> fe_b = range(c.ff0 / 32, c.ff1 / 32), fd_b = range(c.fd0 / 32, c.fd1 / 32);
-    const int ffs = c.ff1 - c.ff0, fds = c.fd1 - c.fd0;
-
+    const NanoSlices s = nano_slices(c);
     c.L.resize(NL);
     for (int l = 0; l < NL; ++l) {
-        LayerW& w = c.L[(size_t) l];
-        const std::string blk = "blk." + std::to_string(l) + ".", at = "block " + std::to_string(l) + "'s ";
-        auto T = [&](const std::string& s) -> const Tensor& { return st.t(l, blk + s); };
-        {
-            std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
-            auto put_hc = [&](const char* name, int off, int n) {
-                const float* f = f32v(T(name), (size_t) n);
-                std::copy(f, f + n, hc.begin() + off);
-            };
-            put_hc("hc_attn_read.weight", HCW_ATTN_READ, 3);
-            put_hc("hc_attn_write.weight", HCW_ATTN_WRITE, 3);
-            put_hc("hc_attn_mix.weight", HCW_ATTN_MIX, 9);
-            if (!nano_noffn(l)) {
-                put_hc("hc_ffn_read.weight", HCW_FFN_READ, 3);
-                put_hc("hc_ffn_write.weight", HCW_FFN_WRITE, 3);
-                put_hc("hc_ffn_mix.weight", HCW_FFN_MIX, 9);
-            }
-            if (nano_moe(l)) put_hc("hc_moe_read.weight", HCW_MOE_READ, 3);
-            w.hc = up.put<float>(hc.data(), hc.size() * 4);
-        }
-        w.attn_norm = up.f32(T("attn_norm.weight"), N);
-        if (nano_mqa(l)) {
-            w.a_q = up.dense(up.rows(T("attn_q.weight"), aq));
-            w.a_kv = stack({{&T("attn_k.weight"), &kv_r}, {&T("attn_v.weight"), &kv_r}, {&T("indexer.attn_k.weight"), &ik_r}});
-            w.a_out = up.dense(up.cols(T("attn_output.weight"), aob));
-            w.idx_proj = up.f32_rows(T("indexer.proj.weight"), range(0, nano::IDX_H), N);
-            w.idx_qb = up.dense(up.rows(T("indexer.attn_q_b.weight"), iq_r));
-            w.idx_kn_w = up.f32(T("indexer.k_norm.weight"), nano::IDX_D);
-            w.idx_kn_b = up.f32(T("indexer.k_norm.bias"), nano::IDX_D);
-            w.idx_qn_w = up.f32(T("indexer.q_norm.weight"), N);
-            w.idx_qn_b = up.f32(T("indexer.q_norm.bias"), N);
-            q8(w.a_q, c.nq * HD, N, at + "attn_q rows");
-            q8(w.a_kv, NANO_KV_ROWS, N, at + "K | V | indexer key");
-            q8(w.a_out, N, c.nq * HD, at + "attn_output columns");
-            q8(w.idx_qb, nano::IDX_H * nano::IDX_D, N, at + "indexer.attn_q_b");
-        } else {
-            w.g_in = stack({{&T("attn_q.weight"), &qr},
-                            {&T("attn_k.weight"), &kr},
-                            {&T("attn_v.weight"), &vr},
-                            {&T("attn_gate.weight"), &gr},
-                            {&T("ssm_alpha.weight"), &heads},
-                            {&T("ssm_beta.weight"), &br}});
-            w.g_out = up.dense(up.cols(T("attn_output.weight"), ob));
-            w.conv = up.f32_rows(T("ssm_conv1d.weight"), conv_r, 4);
-            w.dt_bias = pick(T("ssm_dt.bias"), GH, heads);
-            w.ssm_a = pick(T("ssm_a.weight"), GH, heads);
-            w.ssm_norm = pick(T("ssm_norm.weight"), (size_t) GH * GV, gr);
-            q8(w.g_in, g * (GK_ * (1 + GR) + GR * GV + GV + 1 + GR), N, at + "GDP q | k | v | gate | alpha | beta");
-            q8(w.g_out, N, g * GV, at + "attn_output columns");
-        }
-        if (!nano_noffn(l)) w.ffn_norm = up.f32(T("ffn_norm.weight"), N);
-        if (nano_dense(l)) {
-            w.d_up = up.dense(up.rows(T("ffn_up.weight"), fd_r));
-            w.d_dn = up.dense(up.cols(T("ffn_down.weight"), fd_b));
-            q8(w.d_up, fds, N, at + "ffn_up rows");
-            q8(w.d_dn, N, fds, at + "ffn_down columns");
-        }
-        if (nano_moe(l)) {
-            w.pre_exp_norm = up.f32(T("ffn_pre_exp_norm.weight"), N);
-            w.router = up.f32_rows(T("ffn_gate_inp.weight"), range(0, NEXP), N);
-            w.lat_dn = up.dense(up.rows(T("ffn_latent_down.weight"), lat_r));
-            w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
-            w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
-            w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), out_r));
-            w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride);
-            w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride);
-            w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), fe_r));
-            w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), fe_b));
-            q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
-            q8(w.lat_up, N, LAT, at + "ffn_latent_up");
-            q8(w.sh_up, ffs, N, at + "ffn_up_shexp rows");
-            q8(w.sh_dn, N, ffs, at + "ffn_down_shexp columns");
-            for (const DW* d : {&w.e_up, &w.e_dn})
-                if (d->type != T_MXFP4) throw std::runtime_error("nano: " + at + "routed experts are not MXFP4 (the expert kernels read MXFP4)");
-            if (w.e_up.n_in != LAT || w.e_up.n_out != ffs || w.e_dn.n_in != ffs || w.e_dn.n_out != LAT)
-                throw std::runtime_error("nano: " + at + "routed experts are not " + std::to_string(LAT) + " -> " + std::to_string(ffs) + " -> " +
-                                         std::to_string(LAT) + " on this card");
-        }
+        const std::string blk = "blk." + std::to_string(l) + ".";
+        nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l),
+                        nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
+                        "block " + std::to_string(l) + "'s ");
         st.done(l);
     }
-    c.hc_head = up.put<float>(f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
+    c.hc_head = up.put<float>(nano_f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
     c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
-    q8(c.out, c.v1 - c.v0, N, "output.weight's rows");
+    nano_q8(c.out, c.v1 - c.v0, N, "output.weight's rows");
     st.done(NL);
 }
 
@@ -1013,8 +1055,81 @@ void Model::free_experts() { throw std::runtime_error("nano: no lab workers (pla
 std::string Model::image() const { throw std::runtime_error("nano: no lab holder (plain loads only)"); }
 void Model::restore(const std::string&, const Store&) { throw std::runtime_error("nano: no lab holder (plain loads only)"); }
 
-Mtp::Mtp(const Model&, const std::string&, const std::string&) { throw std::runtime_error("nano: the draft block is not wired to the engine yet"); }
-Mtp::~Mtp() {}
+// the draft block: "nextn" for the main GGUF's own (blk.NL), else the path of a GGUF holding it (Unsloth's mtp-*.gguf),
+// held to the same contract beside the main one. Split as the trunk's blocks are, with its input projection and norms
+// copied, and the draft head: this card's share of output.weight's rows for the draft vocabulary (vocab_file's int32
+// ids; none given: the whole vocabulary)
+Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
+    std::unique_ptr<Gguf> own;
+    const Gguf* src = &m.g;
+    if (dir == "nextn") {
+        if (m.plan.draft != nano::Draft::MAIN) throw std::runtime_error("mtp: the main GGUF has no draft block (nextn_predict_layers 0): give the draft GGUF's path");
+    } else {
+        own = std::make_unique<Gguf>(dir);
+        const nano::Layout dl = nano::layout_of(*own);
+        const nano::Plan p = nano::plan(nano::layout_of(m.g), &dl, NCARD);
+        if (p.draft != nano::Draft::FILE) throw std::runtime_error("mtp: " + dir + " is not a draft GGUF of this model");
+        src = own.get();
+    }
+    if (vocab_file.empty()) {
+        for (int i = 0; i < m.vocab; ++i) vocab.push_back(i);
+    } else {
+        std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
+        if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
+        struct stat stb{};
+        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+            std::fclose(f);
+            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
+        }
+        int32_t id;
+        while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
+        const bool io_bad = std::ferror(f) != 0;
+        std::fclose(f);
+        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
+            throw std::runtime_error("mtp: " + vocab_file + " stopped at " + std::to_string(vocab.size() * 4) + " of its " +
+                                     std::to_string((long long) stb.st_size) + " bytes");
+        if (vocab.empty()) throw std::runtime_error("mtp: " + vocab_file + " is empty");
+        for (int id2 : vocab)
+            if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
+    }
+    const std::string blk = "blk." + std::to_string(m.plan.draft_block) + ".";
+    const Tensor& out_w = m.g.t("output.weight");
+    cards.resize(NCARD);
+    const int step = ((int) vocab.size() + NCARD - 1) / NCARD;
+    std::vector<std::thread> th;
+    std::vector<std::string> errs(NCARD);
+    for (int c = 0; c < NCARD; ++c) {
+        cards[c].dv0 = std::min((int) vocab.size(), c * step);
+        cards[c].dv1 = std::min((int) vocab.size(), (c + 1) * step);
+        th.emplace_back([&, c] {
+            try {
+                MtpCard& mc = cards[c];
+                const CardW& cw = m.cards[(size_t) c];
+                ck(cudaSetDevice(cw.dev), "cudaSetDevice");
+                mc.dev = cw.dev;
+                CardW sink = cw;   // the trunk's split; Up counts bytes into it
+                sink.L.clear();
+                Up up{sink, nullptr, &mc.allocs};
+                auto T = [&](const std::string& n) -> const Tensor& { return src->t(blk + n); };
+                nano_load_block(up, T, cw, nano_slices(cw), mc.L, true, nano::Ffn::MOE, false, "the draft block's ");
+                mc.eh = up.dense(up.rows(T("nextn.eh_proj.weight"), range(0, N)));
+                nano_q8(mc.eh, N, 2 * N, "the draft block's nextn.eh_proj");
+                mc.enorm = up.f32(T("nextn.enorm.weight"), N);
+                mc.hnorm = up.f32(T("nextn.hnorm.weight"), N);
+                mc.head_norm = up.f32(T("nextn.shared_head_norm.weight"), N);
+                mc.head = up.dense(up.rows(out_w, std::vector<int>(vocab.begin() + mc.dv0, vocab.begin() + mc.dv1)));
+                nano_q8(mc.head, mc.dv1 - mc.dv0, N, "the draft head's output.weight rows");
+            } catch (const std::exception& e) { errs[c] = e.what(); }
+        });
+    }
+    for (auto& t : th) t.join();
+    for (int c = 0; c < NCARD; ++c)
+        if (!errs[c].empty()) {
+            free_mtp_cards(cards);   // no destructor runs for a constructor that throws
+            throw std::runtime_error("mtp card " + std::to_string(c) + ": " + errs[c]);
+        }
+}
+Mtp::~Mtp() { free_mtp_cards(cards); }
 
 #else
 #if FNX_27B
@@ -1571,25 +1686,6 @@ struct MtpFiles {
         down = view("mtp down", down_b, F, H);
     }
 };
-
-void free_mtp_cards(std::vector<MtpCard>& cards) {
-    for (MtpCard& mc : cards) {
-        if (mc.allocs.empty()) continue;
-        if (cudaSetDevice(mc.dev) != cudaSuccess) std::fprintf(stderr, "mtp: cudaSetDevice(%d) failed while freeing\n", mc.dev);
-        for (size_t i = 0; i < mc.allocs.size(); ++i) {
-            const cudaError_t e = cudaFree(mc.allocs[i]);
-            if (e == cudaSuccess) continue;
-            cudaGetLastError();
-            cudaPointerAttributes at{};
-            const cudaError_t ea = cudaPointerGetAttributes(&at, mc.allocs[i]);
-            cudaGetLastError();
-            std::fprintf(stderr, "mtp: card %d: cudaFree of allocation %zu of %zu (%p) failed: %s (%s); the pointer: %s, type %d, device %d\n",
-                         mc.dev, i, mc.allocs.size(), mc.allocs[i], cudaGetErrorName(e), cudaGetErrorString(e),
-                         ea == cudaSuccess ? "known" : cudaGetErrorName(ea), (int) at.type, at.device);
-        }
-        mc.allocs.clear();
-    }
-}
 
 void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std::vector<int>& vocab, MtpCard& mc) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");

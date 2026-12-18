@@ -109,8 +109,8 @@ void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* top
 
 // x = relu(16 tanh(x / 16))^2 in place, rows of n (stride n)
 void nano_act(float* x, int n, int rows, cudaStream_t st);
-// y = rms(x) * w over n values a row (x at stride xs, y contiguous)
-void nano_rms(const float* x, int xs, const float* w, float* y, int n, int T, float eps, cudaStream_t st);
+// y = rms(x) * w over n values a row (x at stride xs, y at ys)
+void nano_rms(const float* x, int xs, const float* w, float* y, int ys, int n, int T, float eps, cudaStream_t st);
 // out += a (rows of n, both at their strides)
 void nano_add(float* out, int os, const float* a, int as, int n, int T, cudaStream_t st);
 

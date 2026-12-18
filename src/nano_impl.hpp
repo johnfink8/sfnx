@@ -108,6 +108,10 @@ struct CardBuf {
     float* mtp_tk_v = nullptr;
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
     unsigned* mtp_tk_err = nullptr;
+    // the draft block's rows: [rms(e) | rms(h)] and its q8_1, the projection x, x + the attention, its output (the next
+    // step's h)
+    float *mtp_cat = nullptr, *mtp_x = nullptr, *mtp_res = nullptr, *mtp_out = nullptr;
+    void* mtp_catq = nullptr;
 };
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
@@ -122,7 +126,7 @@ inline void card_lane(CardBuf& b, const LaneDev& L) {
 inline cudaError_t reset_hists(CardBuf&) { return cudaSuccess; }   // the GDP layers' are all it has
 constexpr int HIST_JOBS = 0;
 inline int hist_jobs(CopyJob*, const CardBuf&, const LaneDev*, size_t) { return 0; }
-inline const float* draft_src(const CardBuf& b, bool) { return b.hfin; }
+inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.hfin : b.mtp_out; }
 constexpr bool MTP_HEAD_EVERY_ROW = false;
 inline unsigned* err_word(CardBuf& b) { return b.err; }
 inline size_t state_floats(const CardW& w) { return (size_t) w.ngh * GK_ * GV; }

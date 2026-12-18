@@ -46,6 +46,45 @@ void ffn_slice(CardBuf& b, const DW& up, const DW& dn, int T) {
     mv(b, dn, b.hq, b.bo, NANO_BO, T);
 }
 
+// the MQA mixer's partial into b.bo (this card's query heads) from its read (b.x, b.xq): q, the K | V | indexer key of
+// each row stored at its position (slot: the block's in each page), past IDX_TOP positions the indexer's picks, the
+// attention, the output projection's columns
+void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const int* pos0, const LaneRows& lr, float eps_ln, int T) {
+    mv(b, L.a_q, b.xq, b.aq, w.nq * HD, T);
+    mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
+    nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, pos0, b.pt, lr, L.idx_kn_w, L.idx_kn_b, eps_ln, T, b.st);
+    if (b.iscore) {
+        nano_ln(b.x, L.idx_qn_w, L.idx_qn_b, b.iln, N, T, eps_ln, b.st);
+        quantize_q8_1(b.iln, b.ilq, N, T, b.st);
+        mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
+        gemv_f32(L.idx_proj, b.x, b.iw, nano::IDX_H, N, T, b.st);
+        nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st);
+    }
+    nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.isel, b.apart, b.att, T, b.st);
+    quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
+    mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);
+}
+
+// the routed experts' partial of the latent into b.bo + N from the routed read (b.sx, b.sq): the router, the latent's
+// down projection, this card's FF slice of each row's ten experts
+void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T) {
+    const int ffs = w.ff1 - w.ff0;
+    gemv_f32(L.router, b.sx, b.lg, NEXP, N, T, b.st);
+    nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
+    mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
+    quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
+    nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
+    quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
+    nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
+}
+
+// the summed latent (b.bo + N) normed and through latent_up into b.lato (every card the whole width)
+void latent_up(CardBuf& b, const LayerW& L, int T, float eps) {
+    nano_rms(b.bo + N, NANO_BO, L.routed_norm, b.lat, LAT, LAT, T, eps, b.st);
+    quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
+    mv(b, L.lat_up, b.latq, b.lato, N, T);
+}
+
 }  // namespace
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
@@ -425,36 +464,13 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
             if (nano_mqa(l)) {
-                const LaneRows lr = rows_of(b);
-                const int slot = nano_slot(l);
-                mv(b, L.a_q, b.xq, b.aq, w.nq * HD, T);
-                mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
-                nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, b.ctl, b.pt, lr, L.idx_kn_w, L.idx_kn_b, m_.eps_ln, T, b.st);
-                if (b.iscore) {
-                    nano_ln(b.x, L.idx_qn_w, L.idx_qn_b, b.iln, N, T, m_.eps_ln, b.st);
-                    quantize_q8_1(b.iln, b.ilq, N, T, b.st);
-                    mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
-                    gemv_f32(L.idx_proj, b.x, b.iw, nano::IDX_H, N, T, b.st);
-                    nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, b.ctl, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st);
-                }
-                nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, b.ctl, b.pt, lr, b.isel, b.apart, b.att, T, b.st);
-                quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
-                mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);
+                mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
             } else {
                 mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
                 gdn(b, w, L, l);
                 mv(b, L.g_out, b.xq, b.bo, NANO_BO, T);
             }
-            if (moe) {
-                const int ffs = w.ff1 - w.ff0;
-                gemv_f32(L.router, b.sx, b.lg, NEXP, N, T, b.st);
-                nano_route(b.lg, NEXP, L.probs_b, m_.expert_scale, b.topi, b.topw, T, b.st);
-                mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
-                quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
-                nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
-                quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
-                nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
-            }
+            if (moe) routed_partial(b, w, L, m_.expert_scale, T);
             sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
         });
         ++call;
@@ -467,9 +483,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
             if (moe) {
-                nano_rms(b.bo + N, NANO_BO, L.routed_norm, b.lat, LAT, T, eps, b.st);
-                quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
-                mv(b, L.lat_up, b.latq, b.lato, N, T);
+                latent_up(b, L, T, eps);
                 ffn_slice(b, L.sh_up, L.sh_dn, T);
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
@@ -534,7 +548,96 @@ void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>&
         false);
 }
 
-void Engine::mtp_attach(const Mtp&) { throw std::runtime_error("nano: the draft block is not wired yet"); }
-void Engine::mtp_enqueue(int) { throw std::runtime_error("nano: the draft block is not wired yet"); }
+void Engine::mtp_attach(const Mtp& mtp) {
+    if (mtp.cards.size() != (size_t) NCARD) throw std::runtime_error("mtp_attach: the draft block is not on every card");
+    mtp_ = &mtp;
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& b = *cb_[c];
+        const MtpCard& mc = mtp.cards[c];
+        ck(cudaSetDevice(b.dev), "set");
+        b.mtp_emb = dalloc<float>((size_t) MAXT * N);
+        b.mtp_src = dalloc<float>((size_t) MAXT * N);
+        b.mtp_cat = dalloc<float>((size_t) MAXT * 2 * N);
+        b.mtp_catq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(2 * N));
+        b.mtp_x = dalloc<float>((size_t) MAXT * N);
+        b.mtp_res = dalloc<float>((size_t) MAXT * N);
+        b.mtp_out = dalloc<float>((size_t) MAXT * N);
+        b.mtp_logits = dalloc<float>((size_t) std::max(1, mc.dv1 - mc.dv0));
+        b.mtp_bv = dalloc<float>(1);
+        b.mtp_bi = dalloc<int>(1);
+        b.mtp_ctl = dalloc<int>(2);
+        b.mtp_pen = dalloc<int>(1 + 2 * PEN_CAP);
+        b.mtp_pen_par = dalloc<float>(3);
+        b.mtp_tk_v = dalloc<float>(TOPK_N);
+        b.mtp_tk_i = dalloc<int>(TOPK_N);
+        b.mtp_tk_err = dalloc<unsigned>(1);
+        b.mtp_zero = dalloc<int>(1);
+    }
+    if (!h_.mtp_emb) {
+        h_.mtp_emb = halloc<float>((size_t) MAXT * N);
+        h_.mtp_ctl = halloc<int>(2);
+        h_.mtp_pen = halloc<int>((size_t) NCARD * (1 + 2 * PEN_CAP));
+        h_.mtp_pen_par = halloc<float>(3);
+        h_.mtp_tk_v = halloc<float>((size_t) NCARD * TOPK_N);
+        h_.mtp_tk_i = halloc<int>((size_t) NCARD * TOPK_N);
+        h_.mtp_tk_err = halloc<unsigned>(NCARD);
+    }
+    draft_index_.assign((size_t) m_.vocab, -1);
+    for (size_t i = 0; i < mtp.vocab.size(); ++i) draft_index_[(size_t) mtp.vocab[i]] = (int) i;
+    if (!h_.bv) {
+        h_.bv = halloc<float>(NCARD * MAXT);
+        h_.bi = halloc<int>(NCARD * MAXT);
+        h_.err = halloc<unsigned>(NCARD);
+    }
+}
+
+// one draft-block window of T rows of (token embedding mtp_emb, source mtp_src) at cells mtp_ctl[0]..: x = eh_proj
+// [enorm(e) | hnorm(h)]; the MQA (the draft's slot of the pages, the indexer past IDX_TOP) beside the routed experts
+// read from x, both summed in one ring call; res = x + the attention; the shared expert read from res, a second ring call;
+// out = head_norm(res + latent_up + shared) for every row (a chained draft reads its own row there), then the last row
+// through this card's rows of the draft head, its penalties, its argmax
+void Engine::mtp_enqueue(int T) {
+    const float eps = m_.eps;
+    auto each = [&](auto&& f) {
+        for (int c = 0; c < NCARD; ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
+            f(c, *cb_[c], m_.cards[(size_t) c], mtp_->cards[(size_t) c]);
+        }
+    };
+    each([&](int, CardBuf& b, const CardW& w, const MtpCard& mc) {
+        const LayerW& L = mc.L;
+        nano_rms(b.mtp_emb, N, mc.enorm, b.mtp_cat, 2 * N, N, T, eps, b.st);
+        nano_rms(b.mtp_src, N, mc.hnorm, b.mtp_cat + N, 2 * N, N, T, eps, b.st);
+        quantize_q8_1(b.mtp_cat, b.mtp_catq, 2 * N, T, b.st);
+        mv(b, mc.eh, b.mtp_catq, b.mtp_x, N, T);
+        nano_rms(b.mtp_x, N, L.attn_norm, b.x, N, N, T, eps, b.st);
+        quantize_q8_1(b.x, b.xq, N, T, b.st);
+        nano_rms(b.mtp_x, N, L.pre_exp_norm, b.sx, N, N, T, eps, b.st);
+        quantize_q8_1(b.sx, b.sq, N, T, b.st);
+        mqa_partial(b, w, L, NANO_SLOTS - 1, b.mtp_ctl, LaneRows{}, m_.eps_ln, T);
+        routed_partial(b, w, L, m_.expert_scale, T);
+        sum_cards(b, NANO_BO, T, b.mtp_ctl, 0);
+    });
+    each([&](int, CardBuf& b, const CardW&, const MtpCard& mc) {
+        const LayerW& L = mc.L;
+        ck(cudaMemcpyAsync(b.mtp_res, b.mtp_x, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, b.st), "draft res");
+        nano_add(b.mtp_res, N, b.bo, NANO_BO, N, T, b.st);
+        latent_up(b, L, T, eps);
+        nano_rms(b.mtp_res, N, L.ffn_norm, b.x, N, N, T, eps, b.st);
+        quantize_q8_1(b.x, b.xq, N, T, b.st);
+        ffn_slice(b, L.sh_up, L.sh_dn, T);
+        sum_cards(b, N, T, b.mtp_ctl, 1);
+    });
+    each([&](int, CardBuf& b, const CardW&, const MtpCard& mc) {
+        const int nv = mc.dv1 - mc.dv0;
+        nano_add(b.mtp_res, N, b.bo, NANO_BO, N, T, b.st);
+        nano_add(b.mtp_res, N, b.lato, N, N, T, b.st);
+        nano_rms(b.mtp_res, N, mc.head_norm, b.mtp_out, N, N, T, eps, b.st);
+        quantize_q8_1(b.mtp_out + (size_t) (T - 1) * N, b.xq, N, 1, b.st);
+        mv(b, mc.head, b.xq, b.mtp_logits, nv, 1);
+        penalize_row(b.mtp_logits, nv, b.mtp_pen, b.mtp_pen_par, b.st);
+        argmax(b.mtp_logits, nv, 1, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.err, b.st);
+    });
+}
 
 }  // namespace fnx

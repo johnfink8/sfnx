@@ -1013,6 +1013,15 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy";
+#if FNX_NANO
+    // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
+    if (lab_mode(mode) && mode != "compare") {
+        std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
+                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy and compare\n",
+                     mode.c_str());
+        return false;
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"

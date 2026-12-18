@@ -635,14 +635,14 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_down(const uint8_t* dn, 
 __global__ void k_nano_act(float* x, size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) x[i] = act_(x[i]);
 }
-__global__ void __launch_bounds__(256) k_nano_rms(const float* x, int xs, const float* w, float* y, int n, float eps) {
+__global__ void __launch_bounds__(256) k_nano_rms(const float* x, int xs, const float* w, float* y, int ys, int n, float eps) {
     __shared__ float sh[8];
     const int t = blockIdx.x;
     const float* r = x + (size_t) t * xs;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) ss += r[i] * r[i];
     const float sc = rsqrtf(bsum<256>(ss, sh) / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) y[(size_t) t * n + i] = r[i] * sc * w[i];
+    for (int i = threadIdx.x; i < n; i += 256) y[(size_t) t * ys + i] = r[i] * sc * w[i];
 }
 __global__ void k_nano_add(float* out, int os, const float* a, int as, int n) {
     const int t = blockIdx.y;
@@ -764,9 +764,9 @@ void nano_act(float* x, int n, int rows, cudaStream_t st) {
     ck("nano_act");
 }
 
-void nano_rms(const float* x, int xs, const float* w, float* y, int n, int T, float eps, cudaStream_t st) {
-    need(T >= 1 && T <= MAXT && n > 0 && xs >= n, "nano_rms: rows out of range, or a stride under the width");
-    k_nano_rms<<<T, 256, 0, st>>>(x, xs, w, y, n, eps);
+void nano_rms(const float* x, int xs, const float* w, float* y, int ys, int n, int T, float eps, cudaStream_t st) {
+    need(T >= 1 && T <= MAXT && n > 0 && xs >= n && ys >= n, "nano_rms: rows out of range, or a stride under the width");
+    k_nano_rms<<<T, 256, 0, st>>>(x, xs, w, y, ys, n, eps);
     ck("nano_rms");
 }
 
