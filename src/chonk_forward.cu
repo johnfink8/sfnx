@@ -18,6 +18,7 @@
 #include "chonk_gdp.cuh"
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
+#include "chonk_gdp_mixer.cuh"
 #include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
@@ -235,6 +236,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     cards_.resize((size_t) nc);
     lw_.resize((size_t) nc);
     v0_.assign((size_t) nc, 0);
+    gdp_blocks_.assign((size_t) nc * geo_.n_layer, 0);
     vn_.assign((size_t) nc, 0);
     head_read_.assign((size_t) nc, nullptr);
     out_norm_.assign((size_t) nc, nullptr);
@@ -339,6 +341,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc((void**) &b.ring_flag, 2 * sizeof(unsigned)), "ring_flag");
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
+        ck(cudaMalloc(&b.gdp_desc, (size_t) geo_.n_layer * 10 * sizeof(gdpmix::GdpMixDesc)), "gdp_desc");
         ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
         ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
         ck(cudaMalloc((void**) &b.moe_tickets, moe_down_blocks(LAT) * sizeof(int)), "moe_tickets");
@@ -610,6 +613,28 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
                 need(w.down_sh, N, ff, p + "ffn_down_shexp.weight");
             }
         }
+        for (int l = 0; l < geo_.n_layer; ++l) {
+            const LayerW& w = lw_[(size_t) c][(size_t) l];
+            if (w.is_attn || w.wq.w == nullptr) continue;
+            float* row = b.win + (int64_t) l * 4 * b.ld + 3 * b.ld;
+            gdpmix::GdpMixDesc d[10] = {};
+            const uint32_t ty = T_Q8_0;
+            d[0] = {(const q8_0_block*) w.wq.w, row, (int) w.wq.n_out, ty};
+            for (int r = 0; r < 3; ++r)
+                d[1 + r] = {(const q8_0_block*) w.wk_seg[r].w,
+                            row + b.kbase + (int64_t) r * b.ngroup * S, (int) w.wk_seg[r].n_out, ty};
+            for (int r = 0; r < 3; ++r)
+                d[4 + r] = {(const q8_0_block*) w.wv_seg[r].w,
+                            row + b.vbase + (int64_t) r * b.ngroup * kGdpV, (int) w.wv_seg[r].n_out, ty};
+            d[7] = {(const q8_0_block*) w.wg.w, b.zg, (int) w.wg.n_out, ty};
+            d[8] = {(const q8_0_block*) w.alpha_w.w, b.alph, (int) w.alpha_w.n_out, ty};
+            d[9] = {(const q8_0_block*) w.beta_w.w, b.bet, (int) w.beta_w.n_out, ty};
+            int blocks = 0;
+            for (const auto& e : d) blocks += (e.n_out + gdpmix::kGdpMixWarps - 1) / gdpmix::kGdpMixWarps;
+            gdp_blocks_[(size_t) c * geo_.n_layer + (size_t) l] = blocks;
+            ck(cudaMemcpy((char*) b.gdp_desc + (size_t) l * 10 * sizeof(gdpmix::GdpMixDesc), d, sizeof d,
+                          cudaMemcpyHostToDevice), "gdp desc");
+        }
         std::memcpy(sh.data() + head_off, f32_src(g_, "hc_head_read.weight", 3), 3 * sizeof(float));
         std::memcpy(sh.data() + on_off, f32_src(g_, "output_norm.weight", N), (size_t) N * sizeof(float));
         head_read_[(size_t) c] = b.small + head_off;
@@ -765,14 +790,8 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     float* row = win + 3 * b.ld;
     const int ng = b.ngroup;
     q8_1_block* xq = quant_act(b.cur, N, b.stream);
-    matvec_q(w.wq, xq, row, b.stream);
-    for (int r = 0; r < kGdpR; ++r)
-        matvec_q(w.wk_seg[r], xq, row + b.kbase + (int64_t) r * ng * S, b.stream);
-    for (int r = 0; r < kGdpR; ++r)
-        matvec_q(w.wv_seg[r], xq, row + b.vbase + (int64_t) r * ng * kGdpV, b.stream);
-    matvec_q(w.wg, xq, b.zg, b.stream);
-    matvec_q(w.alpha_w, xq, b.alph, b.stream);
-    matvec_q(w.beta_w, xq, b.bet, b.stream);
+    gdpmix::gdp_mix((const gdpmix::GdpMixDesc*) ((const char*) b.gdp_desc + (size_t) l * 10 * sizeof(gdpmix::GdpMixDesc)),
+                    10, gdp_blocks_[(size_t) b.card * geo_.n_layer + (size_t) l], xq, N, b.stream);
 
     // one launch for the layer: every group's arguments are the base pointer plus the group strides. The gate
     // scalars are already device-resident: alph/bet hold every group of the model, so the card's groups start at

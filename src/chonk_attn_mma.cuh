@@ -89,38 +89,43 @@ __device__ __forceinline__ unsigned attn_pack2(__half lo, __half hi) {
     return *reinterpret_cast<const unsigned *>(&h);
 }
 
-// Stage dims [dchunk, dchunk + ATTN_MMA_DK) x positions [p0, p0 + np) of one cache into the [dim][pos]
-// tile, 8 positions per thread along the contiguous axis.  zero_pad clears the positions past np (the V
-// tile needs it: their probability is 0 and 0 * garbage would not be 0).
-__device__ __forceinline__ void attn_stage_tile(AttnMmaSmem & s, int dchunk, const __half * __restrict__ src,
-                                               int p0, int np, int max_pos, bool zero_pad, int tid) {
-    constexpr int OCT = ATTN_MMA_CH / 8;
-    constexpr int NPT = ATTN_MMA_DK * OCT / ATTN_MMA_THREADS;   // 16-byte pieces per thread
+// One thread's share of a staged tile: dims [dchunk, dchunk + ATTN_MMA_DK) x positions [p0, p0 + np) read as
+// 16-byte pieces along the contiguous position axis.  The loads are separate from the stores so a tile can be
+// in flight while the tile in shared memory is still being multiplied (see the passes below).
+constexpr int ATTN_MMA_OCT = ATTN_MMA_CH / 8;
+constexpr int ATTN_MMA_NPT = ATTN_MMA_DK * ATTN_MMA_OCT / ATTN_MMA_THREADS;
+
+struct AttnTile {
+    uint4 v[ATTN_MMA_NPT];
+    bool fast[ATTN_MMA_NPT];
+};
+
+__device__ __forceinline__ void attn_tile_load(AttnTile & t, const __half * __restrict__ src, int dchunk, int p0,
+                                               int np, int max_pos, bool zero_pad, int tid) {
     const bool a16 = (max_pos % 8) == 0;
-    uint4 v[NPT];
-    int64_t off[NPT];   // (dim, position octet) as dim * ATTN_MMA_SV_LD + octet
-    bool fast[NPT];
-    // All of a thread's loads are issued before anything is stored: the whole tile is a few KiB in flight per
-    // warp instead of one 16-byte piece at a time.
 #pragma unroll
-    for (int i = 0; i < NPT; ++i) {
+    for (int i = 0; i < ATTN_MMA_NPT; ++i) {
         const int e = tid + i * ATTN_MMA_THREADS;
-        const int d = e / OCT, po = (e % OCT) * 8;
+        const int d = e / ATTN_MMA_OCT, po = (e % ATTN_MMA_OCT) * 8;
         const int gp = p0 + po;
-        off[i] = (int64_t) d * ATTN_MMA_SV_LD + po;
-        fast[i] = a16 && gp + 8 <= max_pos && (!zero_pad || gp + 8 <= p0 + np);
-        v[i] = make_uint4(0, 0, 0, 0);
-        if (fast[i]) v[i] = *reinterpret_cast<const uint4 *>(src + (size_t) (dchunk + d) * max_pos + gp);
+        t.fast[i] = a16 && gp + 8 <= max_pos && (!zero_pad || gp + 8 <= p0 + np);
+        t.v[i] = make_uint4(0, 0, 0, 0);
+        if (t.fast[i]) t.v[i] = *reinterpret_cast<const uint4 *>(src + (size_t) (dchunk + d) * max_pos + gp);
     }
+}
+
+// zero_pad clears the positions past np (the V tile needs it: their probability is 0 and 0 * garbage is not 0).
+__device__ __forceinline__ void attn_tile_store(AttnMmaSmem & s, const AttnTile & t, const __half * __restrict__ src,
+                                                int dchunk, int p0, int np, int max_pos, bool zero_pad, int tid) {
 #pragma unroll
-    for (int i = 0; i < NPT; ++i) {
-        __half * dst = s.kv + off[i];
-        if (fast[i]) {
-            *reinterpret_cast<uint4 *>(dst) = v[i];
+    for (int i = 0; i < ATTN_MMA_NPT; ++i) {
+        const int e = tid + i * ATTN_MMA_THREADS;
+        const int d = e / ATTN_MMA_OCT, po = (e % ATTN_MMA_OCT) * 8;
+        const int gp = p0 + po;
+        __half * dst = s.kv + d * ATTN_MMA_SV_LD + po;
+        if (t.fast[i]) {
+            *reinterpret_cast<uint4 *>(dst) = t.v[i];
         } else {
-            const int e = tid + i * ATTN_MMA_THREADS;
-            const int d = e / OCT, po = (e % OCT) * 8;
-            const int gp = p0 + po;
             const __half * srow = src + (size_t) (dchunk + d) * max_pos + gp;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -187,10 +192,17 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
     float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float scl[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const bool active = wpos < np;
-    for (int dchunk = 0; dchunk < CHONK_ATTN_HDIM; dchunk += ATTN_MMA_DK) {
-        __syncthreads();
-        attn_stage_tile(s, dchunk, kc, p0, np, max_pos, false, tid);
-        __syncthreads();
+    constexpr int NST = CHONK_ATTN_HDIM / ATTN_MMA_DK;
+    AttnTile tl;
+    // The first tile is staged before the loop; inside it, the next tile's loads are issued ahead of the
+    // multiplies and only committed to shared memory once every warp is done with the current one, so the
+    // global latency of a tile hides behind the HMMAs of its predecessor.
+    attn_tile_load(tl, kc, 0, p0, np, max_pos, false, tid);
+    attn_tile_store(s, tl, kc, 0, p0, np, max_pos, false, tid);
+    __syncthreads();
+    for (int i = 0; i < NST; ++i) {
+        const int dchunk = i * ATTN_MMA_DK;
+        if (i + 1 < NST) attn_tile_load(tl, kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
         if (active) {
             const __half * bp = s.kv + (wpos + po_b);
             for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
@@ -203,6 +215,11 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
                 attn_mma884(sc, a0, a1, b0, b1);
                 attn_mma884(scl, a0l, a1l, b0, b1);
             }
+        }
+        __syncthreads();
+        if (i + 1 < NST) {
+            attn_tile_store(s, tl, kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
+            __syncthreads();
         }
     }
 
@@ -262,11 +279,12 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
     // PV pass: warp w owns dim groups w (stage 0) and 8 + w (stage 1) of all 16 heads.  A is p
     // (head x 4 positions), B is v (4 positions x 16 dims), so both fragments are 4 adjacent halves.
     float acc[2][8], accl[2][8];
+    attn_tile_load(tl, vc, 0, p0, np, max_pos, true, tid);
+    attn_tile_store(s, tl, vc, 0, p0, np, max_pos, true, tid);
+    __syncthreads();
 #pragma unroll
     for (int st = 0; st < 2; ++st) {
-        __syncthreads();
-        attn_stage_tile(s, st * ATTN_MMA_DK, vc, p0, np, max_pos, true, tid);
-        __syncthreads();
+        if (st + 1 < 2) attn_tile_load(tl, vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
         float (&a)[8] = acc[st];
         float (&al)[8] = accl[st];
 #pragma unroll
@@ -284,6 +302,11 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
             attn_ld4(bv + 4 * k4, b0, b1);
             attn_mma884(a, a0, a1, b0, b1);
             attn_mma884(al, a0l, a1l, b0, b1);
+        }
+        __syncthreads();
+        if (st + 1 < 2) {
+            attn_tile_store(s, tl, vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
+            __syncthreads();
         }
     }
 

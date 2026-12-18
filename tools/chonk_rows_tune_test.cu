@@ -119,10 +119,21 @@ void print_table(std::vector<result> & rows, const char * title, double bytes, d
     std::printf("\n%s  (%.2f MB touched per call)\n", title, bytes / (1024.0 * 1024.0));
     std::printf("  %-30s %9s %9s %9s %9s %8s\n", "variant", "min ms", "mean ms", "GB/s", "vs base",
                 "L2 rel");
-    for (const result & r : rows) {
+    size_t best = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const result & r = rows[i];
         std::printf("  %-30s %9.4f %9.4f %9.1f %8.2fx %8.1e\n", r.name.c_str(), r.ms, r.ms_mean,
                     bytes / (r.ms * 1e6), base_ms / r.ms, r.l2_rel);
+        const bool diag = r.name.rfind("nodecode", 0) == 0 || r.name.rfind("nostage", 0) == 0 ||
+                          r.name.rfind("stageonly", 0) == 0 || r.name.rfind("ref f32", 0) == 0;
+        const bool best_diag = rows[best].name.rfind("nodecode", 0) == 0 ||
+                               rows[best].name.rfind("nostage", 0) == 0 ||
+                               rows[best].name.rfind("stageonly", 0) == 0 ||
+                               rows[best].name.rfind("ref f32", 0) == 0;
+        if (!diag && (best_diag || r.ms < rows[best].ms)) best = i;
     }
+    std::printf("  best: %s at %.4f ms (%.2fx the first row)\n", rows[best].name.c_str(),
+                rows[best].ms, base_ms / rows[best].ms);
 }
 
 // ---------------------------------------------------------------- Q8
@@ -353,8 +364,7 @@ __global__ __launch_bounds__(32 * WARPS) void mxfp4_stageonly_kernel(
     if (v == 1e30f) y[row] = v;
 }
 
-void run_mxfp4(int reps) {
-    const int n_out = 4096, n_in = 768, experts = 10;
+void run_mxfp4(int reps, int n_out, int n_in, int experts) {
     const int nb = n_in / fnx::MXFP4_QK;
     const size_t expert_bytes = (size_t) n_out * nb * sizeof(fnx::mxfp4_block);
 
@@ -540,7 +550,9 @@ void run_mxfp4(int reps) {
     std::vector<result> res;
     bench(res, v, reps, 2);
     for (size_t i = 0; i < res.size(); ++i) res[i].l2_rel = rels[i];
-    print_table(res, "MXFP4 half2 10 x 4096x768", (double) expert_bytes * experts, res[0].ms);
+    char title[96];
+    std::snprintf(title, sizeof title, "MXFP4 half2 %d x %dx%d", experts, n_out, n_in);
+    print_table(res, title, (double) expert_bytes * experts, res[0].ms);
 }
 
 // ---------------------------------------------------------------- calibration
@@ -713,7 +725,8 @@ int main(int argc, char ** argv) {
     run_probe();
     run_patterns(reps);
     run_q8(reps);
-    run_mxfp4(reps);
+    run_mxfp4(reps, 4096, 768, 10);
+    run_mxfp4(reps, 3072, 4096, 10);
     if (g_failures) {
         std::printf("\n%d FAILURES\n", g_failures);
         return 1;

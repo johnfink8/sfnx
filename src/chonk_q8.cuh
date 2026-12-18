@@ -164,7 +164,7 @@ __global__ __launch_bounds__(32) void q8_0_matvec_dp4a_kernel(
 
 // One warp per output row; a lane takes every 32nd block of the row and sums its 32 products,
 // then a shuffle tree reduces the warp. Matrix rows are n_in / 32 contiguous blocks.
-constexpr int Q8_0_MATVEC_WARPS = 8;
+constexpr int Q8_0_MATVEC_WARPS = 2;   // measured best: 2 warps/CTA, one row each (1.09x the 8-warp version)
 
 __global__ __launch_bounds__(32 * Q8_0_MATVEC_WARPS) void q8_0_matvec_kernel(
         const q8_0_block * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,

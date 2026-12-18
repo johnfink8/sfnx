@@ -76,6 +76,7 @@ struct CardState {
     // the ring: this card's partial (two slots by tag parity) and the tag flags, both reachable by the peer
     float *ring_send = nullptr;
     float *gdp_gates = nullptr;
+    void *gdp_desc = nullptr;      // [n_layer][10] GdpMixDesc: the GDN layer's projection matvecs in one launch
     float *moe_gu = nullptr, *moe_y = nullptr;   // fused MoE scratch: 10 activations + 10 outputs
     int *moe_tickets = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
     unsigned *ring_flag = nullptr;
@@ -158,6 +159,7 @@ private:
     int n_attn_ = 0;   // layers whose mixer is attention, in order: they own the indexer caches
     bool peer_ = false; // the cards reach each other: the cross-card sums run on the devices
     unsigned tag_ = 0;  // the ring's tag, one per cross-card sum
+    std::vector<int> gdp_blocks_;  // per layer, the CTA count its descriptor set needs
     std::vector<CardState> cards_;
     std::vector<std::vector<LayerW>> lw_;      // lw_[card][layer]
     std::vector<int64_t> v0_, vn_;             // each card's vocabulary rows [v0, v0 + vn)

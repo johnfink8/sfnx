@@ -16,8 +16,10 @@
 // word-aligned. Eight consecutive blocks are 272 bytes = 17 uint4, so a 16-byte-aligned run of 8
 // blocks can be read with 17 x LDG.128: q8_vec128 (nb/8 lanes per row, no over-fetch, no padding).
 //
-// MXFP4 note. A block is 17 bytes and the half2 path is arithmetic-bound, not load-bound, so the
-// shape axis (ROWS, WARPS) matters more than the load width. The second variant replaces the
+// MXFP4 note. A block is 17 bytes (so no single block read can be wider than a byte load) and a
+// decode-free diagnostic runs 0.064 ms of the shipped 0.092 ms, so the shape axis (ROWS, WARPS, and
+// how many expert rows go into one launch) matters far more than the load width. The table variant
+// replaces the
 // per-nibble E2M1 code (8 ALU ops per value) with a 256-entry shared half2 table indexed by the
 // block's byte: table[b] = half2(value(lo nibble of b), value(hi nibble of b)) = exactly the pair
 // (j, j+16) that a halved block needs, so the activations are staged transposed as
@@ -36,13 +38,24 @@
 //     q8_pair32<2,*>                0.0386     260        0.47x
 //     q8_vec128<*>                  0.0347     289        0.52x
 //
-//   MXFP4 10 x 4096x768 (15.94 MB)    ms       GB/s   vs shipped
+//   MXFP4 10 x 4096x768 (15.94 MB, 24 blocks/row)   ms       GB/s   vs shipped
 //     shipped half2, 10 launches    0.0916     182        1.00x
 //     shipped half2, 1 launch       0.0573     291        1.60x
 //     mxfp4_half2_rows<4,4,1> 1 launch  0.0425  393       2.16x   <-- best
 //     mxfp4_half2_rows<4,3,1> 1 launch  0.0430  383       2.13x
 //     mxfp4_half2_rows<4,8,3> 1 launch  0.0466  359       1.97x
 //     mxfp4_half2_tbl<1,8,1>  1 launch  0.0522  320       1.75x
+//
+//   MXFP4 10 x 3072x4096 (125.8 MB, 128 blocks/row)  ms      GB/s   vs shipped
+//     shipped half2, 10 launches    0.2089     320        1.00x
+//     shipped half2, 1 launch       0.1510     443        1.38x
+//     mxfp4_half2_rows<2,4,1> 1 launch  0.1459  458       1.43x   <-- best
+//     mxfp4_half2_rows<2,6,1> 1 launch  0.1464  457       1.43x
+//     mxfp4_half2_rows<4,4,1> 1 launch  0.1684  397       1.24x
+//
+//   The best ROWS depends on how many blocks a row has: 4 rows/warp (3 blocks per lane, all 32
+//   lanes busy) wins at 24 blocks/row, 2 rows/warp (4 blocks per lane) wins at 128 blocks/row.
+//   Both want WARPS=4 and no unrolling.
 //
 // What the sweep says:
 //   * Q8 is load-issue bound, not bandwidth bound: a warp's 32 per-block reads can never be
@@ -128,8 +141,8 @@ __global__ __launch_bounds__(32 * WARPS) void q8_rows_kernel(
 }
 
 // Two blocks (68 bytes = 17 words) per lane-iteration read with 32-bit loads.
-// Requires an even block count and a 4-byte-aligned weight base (both true for every n_in that is a
-// multiple of 64; edited for the odd case by the launcher falling back to q8_rows_kernel).
+// Requires an even block count and a 4-byte-aligned weight base; the launcher falls back to
+// q8_rows_kernel when either does not hold.
 template <int ROWS, int WARPS, int UNROLL>
 __global__ __launch_bounds__(32 * WARPS) void q8_pair32_kernel(
         const uint8_t * __restrict__ w, const q8_1_block * __restrict__ xq, float * __restrict__ y,
