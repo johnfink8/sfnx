@@ -103,7 +103,7 @@ struct CardBuf {
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(MAXT + 1);
-    std::vector<GraphSlot> pf_graphs = std::vector<GraphSlot>(NANO_PFR + 1);   // a prompt chunk's, by its rows
+    std::vector<cudaEvent_t> pass_ev;   // a twin's (Engine::cbh_): layer l's mixer done in the pass's first chunk
     std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
     std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
     int* row_pos = nullptr;
