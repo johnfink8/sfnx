@@ -888,9 +888,16 @@ constexpr int MOE_CHUNK_MINB_844 = 1;
 // CTAs per expert for a chunk of n_tok rows: the union is n_jobs ~= 512 * (1 - (1 - 1/512)^(n_tok * topk)) experts,
 // so pick rt to keep at least ~4 CTAs an SM at T = 16 and 1 (the union alone fills the machine) at T >= 64. At the wide
 // end the experts stop being the unit of parallelism (T = 256 is 511 experts for 2560 pairs, so 20 CTAs an expert is
-// all the resolution there is) and rt = 4 is what the sweep measures: 2813 us against rt 2's 2984 and rt 1's 3521.
+// all the resolution there is) and rt is the lever: a CTA walks ntile / rt row tiles per pair group, and the down
+// pass's last-ticket mix is done by rt CTAs (one per blockIdx.x over the whole lat x n_tok), so its cost falls as 1/rt
+// while a chunk's pairs per expert -- and so the mix -- grow with T. The two kernel passes themselves are flat in rt
+// there (T = 1024, kernel passes only: 10.3 ms at rt 4 against 11.8 ms at rt 32; T = 256: 2.89 ms against 3.29), and
+// in situ at 2418 tokens on the merged tree (single pass each, loadavg 1.66) rt = 4 cost 30-45 % of the chunk:
+// chunk 1024 4.050 s at rt 4, 3.038 s at rt 16, 2.860 s at rt 32 (597 -> 846 tok/s); chunk 4096 4.189 s at rt 4,
+// 3.082 s at rt 16, 2.907 s at rt 32. rt 32 is 512 experts x 32 = 16 K CTAs, and the tickets buffer the call site
+// sizes (moe_down_blocks(LAT) = 48 ints, or moe_chunk_tickets(rt) = rt) covers it.
 inline int moe_chunk_rt(int n_tok) {
-    return n_tok <= 64 ? 16 : (n_tok <= 128 ? 8 : 4);
+    return n_tok <= 64 ? 16 : (n_tok <= 128 ? 8 : 32);
 }
 
 inline bool moe_chunk_enabled() {

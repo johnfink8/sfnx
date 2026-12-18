@@ -430,7 +430,7 @@ void sweep_wide(fixture & f, int T, int reps) {
     ck(cudaDeviceSynchronize(), "sync");
     std::printf("wide-chunk shape sweep at T=%d (%d pairs on %d experts):\n", T, f.npair, f.n_jobs());
     for (const int mt : {4, 8}) {
-        for (const int rt : {1, 2, 4}) {
+        for (const int rt : {4, 8, 16, 32}) {
             chunk_cfg cfg;
             cfg.mt = mt;
             cfg.rpw = 2;
@@ -445,10 +445,15 @@ void sweep_wide(fixture & f, int T, int reps) {
             double t_up = 0.0, t_down = 0.0, t_up_p = 0.0, t_down_p = 0.0;
             time_cfg(f, cfg, false, reps, t_up, t_down);
             time_cfg(f, cfg, true, reps, t_up_p, t_down_p);
+            // The whole union (hist + up + down + the down pass's last-ticket mix): time_up/time_down launch one pass
+            // each, and the mix runs only on the pass that followed the up kernel's ticket reset, so the difference
+            // here is the mix. It is done by rt CTAs (one per blockIdx.x), so it scales as 1/rt and hides in nothing.
+            const double t_all = min_us([&] { f.chunk(cfg); }, T > 64 ? reps / 2 : reps, 5);
             std::printf("  mt%-2d rt%-2d up %8.1f us %5.0f GB/s | down %8.1f us %5.0f GB/s | sum %8.1f us %6.0f MB"
-                        " | packed up %8.1f %5.0f down %8.1f %5.0f | us/1k tok %7.1f\n",
+                        " | packed up %8.1f %5.0f down %8.1f %5.0f | union %8.1f us (mix %7.1f) | us/1k tok %7.1f\n",
                         mt, rt, t_up, up_b / t_up / 1e3, t_down, up_b / t_down / 1e3, t_up + t_down, 2.0 * up_b / 1e6,
-                        t_up_p, up_b / t_up_p / 1e3, t_down_p, up_b / t_down_p / 1e3, (t_up + t_down) / T * 1e3);
+                        t_up_p, up_b / t_up_p / 1e3, t_down_p, up_b / t_down_p / 1e3, t_all, t_all - t_up - t_down,
+                        t_all / T * 1e3);
         }
     }
 }
@@ -461,7 +466,7 @@ void print_rates(fixture & f, int reps) {
     std::printf("    T  pairs  experts  up MB   up us  up GB/s  down us down GB/s  sum us  us/1k tok  hist us\n");
     for (const int T : {16, 32, 64, 128, 256, 512, 1024}) {
         f.resize(T);
-        const int rts[2] = {moe_chunk_rt(T), 1};
+        const int rts[2] = {moe_chunk_rt(T), 4};
         for (const int rt : rts) {
             chunk_cfg cfg = moe_chunk_cfg(T);
             cfg.rt = rt;
