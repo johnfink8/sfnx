@@ -169,6 +169,13 @@ bin/chonk_q8_proj_test: tools/chonk_q8_proj_test.cu src/chonk_q8_proj_mma.cuh sr
 	    -o $@ tools/chonk_q8_proj_test.cu src/gguf.cpp
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the chunk-wide Q8_1 activation quantization (rows_q8_quant): bit-exact memcmp against the one-warp-per-block
+# kernel on every prefill N and T, then us and GB/s on the pass's prep.qt shapes
+bin/chonk_q8_quant_test: tools/chonk_q8_quant_test.cu src/chonk_rows.cuh src/chonk_rows_mm.cuh src/chonk_q8.cuh \
+		src/chonk_q8_pack.cuh src/chonk_elem.cuh
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
+	    $(MODEL_DEFS) -o $@ $<
+
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
 # the one-warp-per-row form it replaced, memcmp on every shape, then us a call and the weight slice's GB/s
 bin/chonk_q8p_f32_test: tools/chonk_q8p_f32_test.cu src/chonk_q8_pack.cuh src/chonk_q8.cuh build/model
