@@ -1012,12 +1012,12 @@ static bool lab_mode(const std::string& mode) {
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
-                       mode == "spec" || mode == "logits" || mode == "lanes_greedy";
+                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt";
 #if FNX_NANO
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
         std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
-                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy and compare\n",
+                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt and compare\n",
                      mode.c_str());
         return false;
     }
@@ -1026,7 +1026,7 @@ static bool args_ok(int argc, char** argv) {
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
-               "  lanes_greedy REF.bin L N\n"
+               "  lanes_greedy REF.bin L N | prompt REF.bin N [N...]\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1410,6 +1410,24 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         stats(gpu, gm, gt);
         std::printf("bench %d windows of %d rows: wall median %.3f trimmed %.3f ms, gpu median %.3f trimmed %.3f ms\n", n - 1, T, wm, wt,
                     gm, gt);
+    } else if (mode == "prompt") {   // cold reads of N tokens (REF.bin's, cycled to length) on one engine, reset between
+        if (argc < 5) { std::fprintf(stderr, "prompt needs N [N...]\n"); return 2; }
+        for (int i = 4; i < argc; ++i) {
+            const int n = std::atoi(argv[i]);
+            if (n < 1 || n >= e.max_ctx()) {
+                std::fprintf(stderr, "prompt: N in 1..%d (FNX_MAX_CTX sets the context)\n", e.max_ctx() - 1);
+                return 2;
+            }
+            std::vector<int> p((size_t) n);
+            for (int t = 0; t < n; ++t) p[(size_t) t] = toks[(size_t) t % toks.size()];
+            e.reset();
+            sync_cards();
+            const auto t0 = std::chrono::steady_clock::now();
+            e.prefill(p);
+            sync_cards();
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("prompt of %d tokens: %.0f ms, %.0f tok/s\n", n, s * 1000, n / s);
+        }
     } else if (mode == "rows") {
         if (argc < 6) { std::fprintf(stderr, "rows needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
