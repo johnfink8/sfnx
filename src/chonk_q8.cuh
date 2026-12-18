@@ -79,9 +79,14 @@ __host__ __device__ __forceinline__ void q8_0_dequant_block(const q8_0_block & b
 // Dequantize one row of n_in values (n_in a multiple of 32), e.g. an embedding or norm row.
 __host__ __device__ __forceinline__ void q8_0_dequant_row(const q8_0_block * row, float * out,
                                                           int n_in) {
+    // A row is 34 bytes, so neither it nor its blocks are 2-byte aligned: load the bytes, not the
+    // struct. (The GPU faults on a misaligned uint16_t; a 34-byte struct copy may become one.)
+    const uint8_t *p = (const uint8_t *) row;
     const int nb = n_in / Q8_0_QK;
     for (int kb = 0; kb < nb; ++kb) {
-        q8_0_dequant_block(row[kb], out + (size_t) kb * Q8_0_QK);
+        q8_0_block b;
+        memcpy(&b, p + (size_t) kb * sizeof(q8_0_block), sizeof b);
+        q8_0_dequant_block(b, out + (size_t) kb * Q8_0_QK);
     }
 }
 
@@ -98,11 +103,12 @@ __global__ __launch_bounds__(32 * Q8_0_MATVEC_WARPS) void q8_0_matvec_kernel(
         return;
     }
     const int nb = n_in / Q8_0_QK;
-    const q8_0_block * row_w = w + (size_t) row * nb;
+    const uint8_t *row_w = (const uint8_t *) w + (size_t) row * nb * sizeof(q8_0_block);
 
     float acc = 0.0f;
     for (int kb = lane; kb < nb; kb += 32) {
-        const q8_0_block b = row_w[kb];
+        q8_0_block b;
+        memcpy(&b, row_w + (size_t) kb * sizeof(q8_0_block), sizeof b);
         const float * xb = x + (size_t) kb * Q8_0_QK;
         float s = 0.0f;
 #pragma unroll
@@ -137,7 +143,9 @@ __global__ void q8_0_dequant_kernel(const q8_0_block * __restrict__ w, float * _
                                     int64_t nblocks) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < nblocks) {
-        q8_0_dequant_block(w[i], y + (i << 5));
+        q8_0_block b;
+        memcpy(&b, (const uint8_t *) w + (size_t) i * sizeof(q8_0_block), sizeof b);
+        q8_0_dequant_block(b, y + (i << 5));
     }
 }
 

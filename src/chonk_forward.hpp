@@ -1,0 +1,155 @@
+// NemoChonk's forward for one sequence, synchronously: the weights are the loader's per-card slices
+// (chonk_load.hpp), the kernels are chonk_q8/chonk_mxfp4/chonk_elem/chonk_attn/chonk_gdp/chonk_router, and this file
+// is the order llama.cpp 80ca635's graph (src/models/nemochonk.cpp build_trunk) puts them in, including the three
+// cross-card sums a layer needs (the mixer's N-wide one, the MoE latent's 768-wide one, and the FFN's N-wide one).
+//
+// The split is chonk_plan.hpp's: ROWS slices compute output rows, COLS slices input columns, COPY tensors are whole on
+// every card. A stage whose output those slices cut in pieces writes its *partial* into CardState::upd, and
+// sum_across() adds the cards' partials through a pinned host buffer and hands each card the total (correctness
+// first: no ring kernels on this path). One token at a time: the KV cache is f16 and replicated, the GDN state and
+// conv history live per card, and positions above 2048 would need the DSA indexer, which this path does not run.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "chonk_load.hpp"
+#include "chonk_model.hpp"
+
+namespace fnx::chonk {
+
+// A linear tensor as one card holds it: the slice's address, and the shape q8_0_matvec/mxfp4_matvec take -- n_out
+// rows of n_in values. For a ROWS (or COPY) slice rows are the tensor's rows [row0, row0 + n_out); for a COLS slice
+// the rows are all of the tensor's rows and the values are columns [col0, col0 + n_in).
+struct Lin {
+    const void *w = nullptr;
+    int64_t n_out = 0, n_in = 0;
+    uint32_t type = 0;
+    int64_t row0 = 0, col0 = 0;
+};
+
+// One card's buffers and stream. The weights are the loader's arena; everything else is allocated here.
+struct CardState {
+    int card = 0, dev = -1;
+    cudaStream_t stream = nullptr;
+    float *x = nullptr;        // [3*N] the residual streams, stream-major (stream s at s*N)
+    float *m = nullptr;        // [N] a read's weighted stream sum
+    float *cur = nullptr;      // [N] a read after its RMS norm
+    float *sc = nullptr;       // [N] the MoE shortcut (the pre-attention read)
+    float *upd = nullptr;      // [N] a stage's partial, then the cards' sum
+    float *sh = nullptr;       // [N] the shared expert's local partial
+    float *ln = nullptr;       // [768] the routed latent after ffn_routed_norm
+    float *latent = nullptr;   // [768] the latent down projection (whole on every card)
+    float *accum = nullptr;    // [768] the selected experts' weighted sum
+    float *eout = nullptr;     // [768] one expert's down projection
+    float *gu = nullptr;       // [6144] an FF up projection's local rows, then the activation
+    float *q = nullptr;        // [16*256] the attention query: this card's heads filled, the rest zero
+    float *k = nullptr;        // [256]
+    float *v = nullptr;        // [256]
+    float *att = nullptr;      // [16*256] the attention output, head-major
+    __half *kc = nullptr;      // [256][max_pos] the f16 KV cache, replicated
+    __half *vc = nullptr;
+    float *win = nullptr;      // [4][GDP_LD] the conv window: 3 history rows and this token's row
+    float *hist = nullptr;     // [3][GDP_LD] the window the token leaves behind
+    float *state = nullptr;    // [12][128][128] the GDN state, this card's groups, transposed per group
+    float *alph = nullptr;     // [24] ssm_alpha x
+    float *bet = nullptr;      // [72] ssm_beta x (pre-sigmoid)
+    float *zg = nullptr;       // [768] attn_gate x, this card's groups
+    float *gdp_y = nullptr;    // [768] the mixer's output, this card's groups
+    float *gdp_mixed = nullptr;// [8448] the conv+silu a GDN step reads (diagnostics only)
+    int *ids = nullptr;        // [10] the router's selection
+    float *wts = nullptr;      // [10] the router's weights
+    float *logits = nullptr;   // this card's vocabulary rows
+    float *small = nullptr;    // the gathered conv weights, ssm_norm rows and hc mixes (see Forward's ctor)
+    float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
+    // the plan's split of this card: GDN groups and query heads, and the conv row's compact layout
+    int ngroup = 0, group0 = 0, nhead = 0, head0 = 0;
+    int64_t ld = 0, kbase = 0, vbase = 0;
+};
+
+// One layer's tensors as one card holds them.
+struct LayerW {
+    uint8_t kind = 0;                     // DENSE | MOE | ATTN (chonk_model.hpp)
+    bool is_attn = false;                 // the layer's mixer is attention, not GDN
+    const float *attn_norm = nullptr;
+    const float *hc_attn_read = nullptr, *hc_attn_write = nullptr, *hc_attn_mix = nullptr;
+    Lin wq, wk, wv, wo, wg;               // attention: wq/wk/wv/wo; mixer: q/k/v/gate
+    Lin wk_seg[3], wv_seg[3];             // mixer: the k and v projections' three update steps
+    Lin alpha_w, beta_w;
+    float dt[12] = {}, a[12] = {};        // this card's ssm_dt bias and ssm_a (host copies, per group)
+    const float *conv_w = nullptr;        // [4][GDP_LD] ssm_conv1d at this card's groups' channels
+    const float *ssm_norm = nullptr;      // [768] ssm_norm at this card's groups
+    const float *ffn_norm = nullptr;
+    const float *hc_ffn_read = nullptr, *hc_ffn_write = nullptr, *hc_ffn_mix = nullptr;
+    const float *moe_read = nullptr, *pre_exp_norm = nullptr;
+    Lin router, latent_down, latent_up, up_exps, down_exps, up_sh, down_sh;
+    const float *router_bias = nullptr;
+    const float *routed_norm = nullptr;
+    int64_t up_exps_stride = 0, down_exps_stride = 0, latent_up_row0 = 0;
+    Lin ffn_up, ffn_down;
+};
+
+class Forward {
+public:
+    // loads the plan onto devs and prepares every buffer; max_pos is the KV cache's length (<= 2048)
+    Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const std::vector<int>& devs, int max_pos);
+    ~Forward();
+    Forward(const Forward&) = delete;
+    Forward& operator=(const Forward&) = delete;
+
+    int ncard() const { return (int) cards_.size(); }
+    int n_vocab() const { return geo_.n_vocab; }
+    int max_pos() const { return max_pos_; }
+
+    // one token at position pos (0 for the first); the head's logits are on the cards when it returns
+    void token(int id, int pos);
+    // the vocabulary's logits on the host, in id order [n_vocab]
+    void logits(std::vector<float>& out) const;
+
+    // per-layer max|streams| and max|update| to stderr (the divergence trail); off by default
+    void trace(bool on) { trace_ = on; }
+    // write one token's per-layer tensors (f32, raw) to dir: the streams after each layer's write, the mixer's and
+    // the FFN's normed inputs, and the head's read; pos is the position to dump at
+    void dump(const std::string& dir, int pos);
+
+private:
+    void use(int c);
+    void sync();
+    void sum_across(int n);
+    void attn_mix(CardState& b, const LayerW& w, int pos, int l);
+    void gdp_mix(CardState& b, const LayerW& w, int pos, int l);
+    void dense_ffn(CardState& b, const LayerW& w, int l);
+    void moe_part1(CardState& b, const LayerW& w, int l);   // router, latent down, experts -> upd[768]
+    void moe_part2(CardState& b, const LayerW& w, int l);   // routed norm, latent up, shared expert -> upd[3072]
+    void where(const char* stage, int l, int pos);
+    void put(int card, const char* name, int l, const float* dev, int64_t n);
+    void putf(int card, const std::string& stem, const float* dev, int64_t n);
+
+    const Gguf& g_;
+    Geometry geo_;
+    Loaded ld_;
+    std::vector<CardState> cards_;
+    std::vector<std::vector<LayerW>> lw_;      // lw_[card][layer]
+    std::vector<int64_t> v0_, vn_;             // each card's vocabulary rows [v0, v0 + vn)
+    std::vector<const float*> head_read_, out_norm_;
+    std::vector<Lin> output_;
+    int max_pos_ = 0;
+    bool trace_ = false;
+    std::string dump_dir_;
+    int dump_pos_ = -1;   // the position to dump; -2 dumps every position
+    int cur_pos_ = -1;    // the token in flight
+    bool dump_now_ = false;
+
+    std::vector<float> host_emb_;
+    float *hpart_ = nullptr;                   // [ncard][3072]
+    float *hsum_ = nullptr;                    // [3072]
+    int64_t hbytes_ = 0;
+    std::vector<float> huge_a;                 // trace staging
+    std::vector<float> huge_b;
+};
+
+}  // namespace fnx::chonk

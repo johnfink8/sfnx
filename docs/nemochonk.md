@@ -218,6 +218,24 @@ not llama.cpp's layer pipeline.
 The Q4 trunk's linears are Q4_K and its expert downs Q6_K; the probe accepts both and MXFP4, but the
 device kernels so far are planned for MXFP4 and Q8_0 only.
 
+## Stage 2: standalone forward
+
+`bin/chonk_run MODEL.gguf --tokens data/chonk-ref/prompt-instr.bin --steps 8 --gpus 0,1 --ref
+data/chonk-ref/mxfp4-greedy.lgr` runs all 40 layers on the two cards (host-staged cross-card sums,
+one token at a time, <=2048 positions, no DSA) and matches llama.cpp's greedy tokens 8/8:
+
+- top-64 overlap 61–64/64, lse within 0.01–0.35, top-1 logits within 0.02–0.16;
+- 17 positions in 2.11 s (124.2 ms/token);
+- layer-0 post-attention streams match llama.cpp's `node_89` exactly; the dense FF matches
+  `node_102` to ~1%; final hidden within ~0.04, first logits within 0.07.
+
+The remaining 1–2% is arithmetic: llama.cpp's CUDA Q8_0 matvecs quantize activations to Q8_1, while
+this forward keeps them F32; a CPU llama.cpp run differs from its own GPU run by the same amount.
+Two bugs found by the layer dumps: GDN conv/state and the K/V caches were shared across all layers
+(now per layer).
+
+Next: Engine integration (lanes/windows/batch, DSA above 2048, 262k serve, MTP).
+
 ## Open questions
 
 - MXFP4 CUDA on sm_70: llama.cpp has the type in `ggml-cuda`; not run on these cards yet.
