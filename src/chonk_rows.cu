@@ -622,9 +622,9 @@ void rows_gdp_args(const CardState& b, const LayerW& w, int l, int n_groups, flo
 }
 
 // One launch for the chunk, three forms in chonk_gdp_chunk.cuh (see rows_gdp's note): the per-group CTA that steps
-// the rows itself with the per-row code's own arithmetic, the T-launch loop, and the opt-in WY solve.
+// the rows itself with the per-row code's own arithmetic, the T-launch loop, and the WY solve (default at T >= kWyMinT).
 void rows_gdp_step(CardState& b, gdpchunk::GdpRowsArgs& ra, int T, cudaStream_t st) {
-    if (gdpchunk::gdp_wy_on()) {
+    if (gdpchunk::gdp_wy_for(T)) {
         ++rows_launches;
         rck(gdpchunk::gdp_groups_rows_wy(ra, b.ngroup, st), "gdp_groups_rows_wy");
     } else if (gdpchunk::gdp_pipe_on()) {

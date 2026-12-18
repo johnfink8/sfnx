@@ -73,6 +73,8 @@ constexpr int kR = kGdpR;   // 3 delta updates per row
 constexpr int kSub = 16;    // rows a triangular solve
 constexpr int kChunkMax = 64;
 constexpr int kChunkMin = 3;   // below this many rows the chunk's four launches lose to the per-row step
+constexpr int kWyMinT = 128;   // rows the WY solve defaults on for: it wins at 64 but flips a token there, and holds
+                               // token identity at 128 / 256 / 370 (the chunk-1024 tail) / 1024 / 4096
 constexpr int kPrepThr = kS;
 constexpr int kRecThr = 256;
 constexpr int kRPB = 4;     // rows a prep/epilogue block
@@ -703,20 +705,23 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
     gdpfast::stair_store_f4<kV, kS>(state_out, 0, lane, s_state);
 }
 
-// The WY solve's switch: opt-in. Its mixer output is NOT bit-identical to the per-row step (a sub-chunk's triangular
-// solve reassociates that sub-chunk's deltas), and the trunk amplifies any such difference: y agrees to 7.2e-6 on the
-// test's fill and to 3.8e-5 on the model's real data (32 layers x 2 cards, state 2.1e-6), yet chonk_rows64 --check
-// reads max|dlogit| 0.764 at chunk 16 and 2.583 at chunk 64 with every token identical -- the difference rides the
-// activation quantization and the router's discrete top-10, so it is chaotic, not proportional: a 1e-6 change of the
-// decay's rounding moved it from 1.616 to 2.583. Bit-identity (gdp_groups_rows) is the only way to a 0.0 --check, and
-// the 5e-4 logit bar is therefore out of this kernel's reach; its case is throughput (+21% prefill at chunk 64).
+// The WY solve's switch: default ON for T >= kWyMinT, with CHONK_GDN_WY=0 restoring the bit-identical form. Its
+// mixer output is NOT bit-identical to the per-row step (a sub-chunk's triangular solve reassociates that
+// sub-chunk's deltas), and the trunk amplifies any such difference: y agrees to 7.2e-6 on the test's fill and to
+// 3.8e-5 on the model's real data (32 layers x 2 cards, state 2.1e-6), yet --check at chunk 1024 with the other
+// tiles off reads max|dlogit| 8.5 and 1019/1024 top-1, while token identity holds: chonk_tiled_gen --chunk
+// 1024 --gen 32 and --chunk 4096 --gen 32 both equal llama tokens 2..33, a 64-token gen at chunk 1024 equals llama
+// tokens 2..65, and --chunk 128 / 256 / 370 do too; at chunk 64 the WY solve flips the first token (the width's
+// own --check is not bit-identical either), hence the threshold. The rate gain is +10% prefill at chunk 1024/4096.
 inline bool gdp_wy_on() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDN_WY");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || *v == '\0' || *v != '0';
     }();
     return on;
 }
+
+inline bool gdp_wy_for(int T) { return T >= kWyMinT && gdp_wy_on(); }
 
 // A/B knob for tools/chonk_rows64 --check and the profiler; the per-group CTA is opt-in (CHONK_GDP_ROWS=1) and off by
 // default because on the merged tree it is the slower of the two: gdn 1768.5 ms against the loop's 1646.3 ms over
