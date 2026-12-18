@@ -108,7 +108,7 @@ void stage_mark(int c, CardBuf& b, const char* name) {
     }
     s.name[s.k] = name;
     s.dev = b.dev;
-    ck(cudaEventRecord(s.ev[s.k++], b.st), "stage mark");
+    ck(cudaEventRecordWithFlags(s.ev[s.k++], b.st, cudaEventRecordExternal), "stage mark");   // a node of the graph
 }
 
 // the summed latent (b.bo + N) normed and through latent_up into b.lato (every card the whole width)
