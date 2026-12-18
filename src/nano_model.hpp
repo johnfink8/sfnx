@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -47,6 +48,7 @@ struct TensorDesc {
     int64_t ne[4] = {1, 1, 1, 1};
 };
 struct Layout {
+    std::set<std::string> keys;   // every metadata key, those whose values are not kept here too
     std::map<std::string, int64_t> ints;
     std::map<std::string, double> floats;
     std::map<std::string, std::string> strs;

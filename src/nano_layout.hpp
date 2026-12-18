@@ -31,7 +31,9 @@ inline Layout read_layout(const std::string& path) {
         in >> what >> name >> kind;
         const std::string at = path + ":" + std::to_string(no) + ": ";
         if (what == "kv") {
-            if (kind == "int") {
+            L.keys.insert(name);
+            if (kind == "other") {
+            } else if (kind == "int") {
                 int64_t v;
                 if (!(in >> v)) throw std::runtime_error(at + "no integer");
                 L.ints[name] = v;
@@ -46,6 +48,7 @@ inline Layout read_layout(const std::string& path) {
             } else if (kind == "ints") {
                 std::vector<int64_t> v;
                 for (int64_t x; in >> x;) v.push_back(x);
+                if (v.empty()) throw std::runtime_error(at + "an empty array");
                 L.arrays[name] = v;
             } else {
                 throw std::runtime_error(at + "kind '" + kind + "'");
@@ -63,6 +66,8 @@ inline Layout read_layout(const std::string& path) {
         } else {
             throw std::runtime_error(at + "a line that is neither kv nor t");
         }
+        // a value read whole: a number list stops at the first word that is not one, which must be the line's end
+        if (kind != "str" && !(in >> std::ws).eof()) throw std::runtime_error(at + "text after the value");
     }
     return L;
 }

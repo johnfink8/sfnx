@@ -1,4 +1,5 @@
-"""A GGUF's layout as text: its metadata (tokenizer arrays left out) and every tensor's name, type and shape, from the
+"""A GGUF's layout as text: its metadata (the values of tokenizer arrays, string and float arrays and multi-line strings
+left out, their keys kept) and every tensor's name, type and shape, from the
 header alone, so a file's first bytes are enough (`curl -r 0-67108863` of a shard on the Hub).
 
     python3 -I tools/gguf_layout.py SHARD [SHARD ...] > layout.txt
@@ -6,6 +7,7 @@ header alone, so a file's first bytes are enough (`curl -r 0-67108863` of a shar
 The metadata is the first shard's (a split model's later shards repeat only split.*); the tensors are every shard's.
 Lines, sorted within each kind:
     kv KEY int|float|str|ints VALUE...
+    kv KEY other                        (a key whose value is left out)
     t NAME TYPE NE0 [NE1 [NE2 [NE3]]]
 src/nano_layout.hpp reads this back for tools/nano_contract_test.cpp, so a real file's layout checks without the file.
 """
@@ -86,11 +88,11 @@ def main(paths):
     out = []
     for k in sorted(kv):
         kind, v = kv[k]
-        if k in SKIP or kind in ("strs", "floats") or k.startswith("split."):
+        if k.startswith("split."):
             continue
-        if kind == "str":
-            if any(c in v for c in "\n\r"):
-                continue
+        if k in SKIP or kind in ("strs", "floats") or (kind == "str" and any(c in v for c in "\n\r")):
+            out.append(f"kv {k} other")
+        elif kind == "str":
             out.append(f"kv {k} str {v}")
         elif kind == "ints":
             out.append(f"kv {k} ints {' '.join(str(int(x)) for x in v)}")

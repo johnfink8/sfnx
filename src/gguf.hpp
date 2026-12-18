@@ -72,6 +72,7 @@ public:
     const std::map<std::string, double>& float_keys() const { return floats_; }
     const std::map<std::string, std::string>& str_keys() const { return strs_; }
     const std::map<std::string, std::vector<int64_t>>& int_array_keys() const { return int_arrays_; }
+    const std::set<std::string>& all_keys() const { return keys_; }
 #if FNX_27B
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif

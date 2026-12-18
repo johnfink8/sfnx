@@ -100,8 +100,22 @@ int main() {
                "block 4: both a dense FFN and experts");
         broken("the router's bias on the logits", [](Layout& m, Layout&) { m.strs["nemochonk.router_bias_space"] = "logit"; },
                "router_bias_space is 'logit', want 'score'");
-        broken("a GDP decay floor", [](Layout& m, Layout&) { m.floats["nemochonk.ssm.decay_min"] = -5; },
-               "ssm.decay_min is set");
+        broken("a GDP decay floor", [](Layout& m, Layout&) {
+                   m.keys.insert("nemochonk.ssm.decay_min");
+                   m.floats["nemochonk.ssm.decay_min"] = -5;
+               }, "ssm.decay_min is set");
+        broken("a key the engine does not read", [](Layout& m, Layout&) {
+                   m.keys.insert("nemochonk.attn_logit_softcapping");
+                   m.floats["nemochonk.attn_logit_softcapping"] = 30;
+               }, "nemochonk.attn_logit_softcapping: a key the engine does not read");
+        broken("a float array the engine does not read", [](Layout& m, Layout&) { m.keys.insert("nemochonk.rope.dimension_sections"); },
+               "nemochonk.rope.dimension_sections: a key the engine does not read");
+        broken("a draft block without its routed path's norm", [](Layout&, Layout& d) { d.tensors.erase("blk.40.ffn_pre_exp_norm.weight"); },
+               "no tensor blk.40.ffn_pre_exp_norm.weight");
+        broken("a block count past int", [](Layout& m, Layout&) { m.ints["nemochonk.block_count"] = (int64_t(1) << 32) + 40; },
+               "block_count = 4294967336: the engine takes 1 to 64 trunk blocks");
+        broken("a negative block count", [](Layout& m, Layout&) { m.ints["nemochonk.block_count"] = -1; },
+               "block_count = -1: the engine takes 1 to 64 trunk blocks");
         broken("eight experts a token", [](Layout& m, Layout&) { m.ints["nemochonk.expert_used_count"] = 8; },
                "expert_used_count = 8, want 10");
         broken("another architecture", [](Layout& m, Layout&) { m.strs["general.architecture"] = "qwen35moe"; },

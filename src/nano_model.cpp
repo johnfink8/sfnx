@@ -39,15 +39,13 @@ struct Want {
     Ty ty;
     int64_t ne[4];
     Share share;
-    bool optional;
     bool draft;   // the draft block's (counted apart from the trunk's bytes)
 };
 
 struct Contract {
     std::map<std::string, Want> w;
-    void add(const std::string& name, Ty ty, std::initializer_list<int64_t> ne, Share sh, bool draft = false,
-             bool optional = false) {
-        Want x{ty, {1, 1, 1, 1}, sh, optional, draft};
+    void add(const std::string& name, Ty ty, std::initializer_list<int64_t> ne, Share sh, bool draft = false) {
+        Want x{ty, {1, 1, 1, 1}, sh, draft};
         int d = 0;
         for (int64_t v : ne) x.ne[d++] = v;
         w[name] = x;
@@ -100,8 +98,28 @@ std::vector<int64_t> per_block(const Layout& L, const std::string& key, int n, E
     return std::vector<int64_t>((size_t) n, -1);
 }
 
+// every nemochonk.* key the files carry and the engine reads (or, rope.freq_base, knows it may ignore: the model has no
+// rope, and llama.cpp's graph applies none). Any other is refused by name: llama.cpp's graph branches on its keys
+// (ssm.decay_min clamps the decay, router_bias_space moves the bias), so a key the engine does not read may be a
+// change to the model's math it would not make
+const char* const KNOWN_KEYS[] = {
+    "attention.head_count", "attention.head_count_kv", "attention.key_length", "attention.value_length",
+    "attention.layer_norm_epsilon", "attention.layer_norm_rms_epsilon", "attention.indexer.head_count",
+    "attention.indexer.key_length", "attention.indexer.top_k", "block_count", "context_length", "embedding_length",
+    "expert_count", "expert_feed_forward_length", "expert_gating_func", "expert_shared_count", "expert_used_count",
+    "expert_weights_norm", "expert_weights_scale", "feed_forward_length", "hyper_connection.count", "moe_latent_size",
+    "nextn_predict_layers", "rope.freq_base", "router_bias_space", "ssm.conv_kernel", "ssm.group_count",
+    "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank", "vocab_size",
+};
+
 // the keys every file of the model carries alike, with the engine's values
 void model_keys(const Layout& L, Errs& e) {
+    for (const std::string& k : L.keys) {
+        if (k.compare(0, P.size(), P) != 0) continue;
+        bool known = false;
+        for (const char* n : KNOWN_KEYS) known = known || k == P + n;
+        if (!known) e.add(k + ": a key the engine does not read (it may change the model's math)");
+    }
     auto a = L.strs.find("general.architecture");
     if (a == L.strs.end() || a->second != "nemochonk")
         e.add("general.architecture is " + (a == L.strs.end() ? std::string("missing") : "'" + a->second + "'") +
@@ -164,7 +182,9 @@ void mixer_tensors(Contract& c, const std::string& b, Mixer m, bool draft) {
 }
 
 void moe_tensors(Contract& c, const std::string& b, bool draft) {
-    c.add(b + "ffn_pre_exp_norm.weight", Ty::F32, {N}, Share::COPY, draft, draft);
+    // required in the draft block too: llama.cpp falls back to the ffn_norm read when a draft GGUF lacks it, which the
+    // engine does not (both files people download carry it)
+    c.add(b + "ffn_pre_exp_norm.weight", Ty::F32, {N}, Share::COPY, draft);
     c.add(b + "ffn_gate_inp.weight", Ty::DENSE, {N, NEXP}, Share::COPY, draft);
     c.add(b + "exp_probs_b.bias", Ty::F32, {NEXP}, Share::COPY, draft);
     c.add(b + "ffn_latent_down.weight", Ty::DENSE, {N, LAT}, Share::COPY, draft);
@@ -223,7 +243,7 @@ void hold_to(const Layout& L, const Contract& c, const std::string& file, Errs& 
     for (const auto& [name, want] : c.w) {
         auto it = L.tensors.find(name);
         if (it == L.tensors.end()) {
-            if (!want.optional) e.add(file + ": no tensor " + name + " (" + ty_name(want.ty) + " " + shape(want.ne) + ")");
+            e.add(file + ": no tensor " + name + " (" + ty_name(want.ty) + " " + shape(want.ne) + ")");
             continue;
         }
         const TensorDesc& t = it->second;
@@ -273,6 +293,7 @@ size_t card_bytes(const TensorDesc& t, Share sh, const CardSplit& s) {
 
 Layout layout_of(const Gguf& g) {
     Layout L;
+    L.keys = g.all_keys();
     L.ints = g.int_keys();
     L.floats = g.float_keys();
     L.strs = g.str_keys();
@@ -304,19 +325,29 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
     p.eps_rms = (float) positive_float(main, P + "attention.layer_norm_rms_epsilon", e);
     p.eps_ln = (float) positive_float(main, P + "attention.layer_norm_epsilon", e);
     p.expert_scale = (float) positive_float(main, P + "expert_weights_scale", e);
-    if (auto c = main.ints.find(P + "context_length"); c == main.ints.end() || c->second < 1)
-        e.add(P + "context_length: missing or not positive");
+    if (auto c = main.ints.find(P + "context_length"); c == main.ints.end() || c->second < 1 || c->second > (1 << 30))
+        e.add(P + "context_length: missing, or not in 1 to 2^30");
     else
         p.ctx_train = (int) c->second;
 
+    // the counts range-checked as the file's int64 before any narrowing; a missing nextn_predict_layers is no draft
+    // block, as llama.cpp reads it (Unsloth's main GGUF has none: its draft block is a file of its own)
     int nextn = 0;
-    if (auto it = main.ints.find(P + "nextn_predict_layers"); it != main.ints.end()) nextn = (int) it->second;
-    if (nextn != 0 && nextn != 1) e.add(P + "nextn_predict_layers = " + std::to_string(nextn) + ", want 0 or 1");
-    int nb = -1;
-    if (auto it = main.ints.find(P + "block_count"); it == main.ints.end()) e.add(P + "block_count: missing");
-    else nb = (int) it->second;
-    const int trunk = nb - (nextn == 1 ? 1 : 0);
-    if (nb >= 0 && (trunk < 1 || trunk > 64)) e.add(P + "block_count = " + std::to_string(nb) + ": the engine takes 1 to 64 trunk blocks");
+    if (auto it = main.ints.find(P + "nextn_predict_layers"); it != main.ints.end()) {
+        if (it->second != 0 && it->second != 1)
+            e.add(P + "nextn_predict_layers = " + std::to_string(it->second) + ", want 0 or 1");
+        else
+            nextn = (int) it->second;
+    }
+    int nb = -1, trunk = -1;
+    if (auto it = main.ints.find(P + "block_count"); it == main.ints.end()) {
+        e.add(P + "block_count: missing");
+    } else if (it->second - nextn < 1 || it->second - nextn > 64) {
+        e.add(P + "block_count = " + std::to_string(it->second) + ": the engine takes 1 to 64 trunk blocks");
+    } else {
+        nb = (int) it->second;
+        trunk = nb - nextn;
+    }
     if (!e.v.empty()) fail(e);
 
     const auto kv = per_block(main, P + "attention.head_count_kv", nb, e);
@@ -381,7 +412,7 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
         for (const char* t : {"output.weight", "token_embd.weight"}) {
             auto m = main.tensors.find(t);
             if (m == main.tensors.end()) continue;
-            dc.w[t] = {Ty::DENSE, {N, VOCAB, 1, 1}, Share::HOST, false, true};
+            dc.w[t] = {Ty::DENSE, {N, VOCAB, 1, 1}, Share::HOST, true};
             auto d = D.tensors.find(t);
             if (d != D.tensors.end() && d->second.type != m->second.type)
                 de.add(std::string(t) + " is " + type_name(d->second.type) + ", the main GGUF's " + type_name(m->second.type));
