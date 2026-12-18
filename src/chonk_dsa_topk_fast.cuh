@@ -44,6 +44,13 @@
 
 namespace fnx {
 
+// Monotonic map of a float onto uint32 (the same one chonk_dsa.cuh's dsa_detail::sort_key uses).
+__device__ __forceinline__ unsigned tf_sort_key(float v) {
+    const unsigned u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+
 namespace tf_detail {
 
 constexpr int TF_BINS    = 256;  // 8-bit radix digits
@@ -92,8 +99,8 @@ __device__ __forceinline__ void tf_block_hist(const float * __restrict__ score, 
     int base = lo + warp * 128;
     for (; base + 128 <= hi; base += TF_WARPS * 128) {
         const float4 v = *reinterpret_cast<const float4 *>(score + base + 4 * lane);
-        const unsigned key[4] = {dsa_detail::sort_key(v.x), dsa_detail::sort_key(v.y),
-                                 dsa_detail::sort_key(v.z), dsa_detail::sort_key(v.w)};
+        const unsigned key[4] = {tf_sort_key(v.x), tf_sort_key(v.y),
+                                 tf_sort_key(v.z), tf_sort_key(v.w)};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             bool take = true;
@@ -110,7 +117,7 @@ __device__ __forceinline__ void tf_block_hist(const float * __restrict__ score, 
     for (base = rest + warp * 32; base < hi_pad; base += TF_WARPS * 32) {
         const int idx = base + lane;
         const bool valid = idx < hi;
-        const unsigned key = valid ? dsa_detail::sort_key(score[idx]) : 0u;
+        const unsigned key = valid ? tf_sort_key(score[idx]) : 0u;
         bool take = valid;
         if constexpr (FILTER) {
             take = take && (key >> (SHIFT + 8)) == pfx_hi;
@@ -330,10 +337,10 @@ __global__ __launch_bounds__(TF_THREADS) void tf_final_kernel(
     int base = lo + warp * 32;
     for (; base + 3 * step + 32 <= hi; base += 4 * step) {
         const int i0 = base + lane;
-        const unsigned k0 = dsa_detail::sort_key(score[i0]);
-        const unsigned k1 = dsa_detail::sort_key(score[i0 + step]);
-        const unsigned k2 = dsa_detail::sort_key(score[i0 + 2 * step]);
-        const unsigned k3 = dsa_detail::sort_key(score[i0 + 3 * step]);
+        const unsigned k0 = tf_sort_key(score[i0]);
+        const unsigned k1 = tf_sort_key(score[i0 + step]);
+        const unsigned k2 = tf_sort_key(score[i0 + 2 * step]);
+        const unsigned k3 = tf_sort_key(score[i0 + 3 * step]);
         one(base, k0);
         one(base + step, k1);
         one(base + 2 * step, k2);
@@ -341,7 +348,7 @@ __global__ __launch_bounds__(TF_THREADS) void tf_final_kernel(
     }
     for (; base < hi_pad; base += step) {
         const int idx = base + lane;
-        one(base, idx < hi ? dsa_detail::sort_key(score[idx]) : 0u);
+        one(base, idx < hi ? tf_sort_key(score[idx]) : 0u);
     }
 }
 
