@@ -33,6 +33,11 @@ the verification and the settings.
   in `#if FNX_27B` blocks. Its tools: `s27_run` (a prompt and greedy decode with drafts), `s27_ring_test` (its sums,
   timed and checked), `s27_probe` / `s27_bw_probe` (the weight-reading floor), `s27_cmp.py` (a layer dump against
   llama.cpp's), `s27_detok.py`, and `s27.sh` (runs any of them, and the checks, with the memlock limit).
+- **Mistral 5 Nano** (`make FNX_MODEL=nano`, docs/config.md "Model"): its loader contract only, no engine yet.
+  `nano_model.hpp` / `nano_model.cpp` (its shapes, every tensor and key it reads, the card split),
+  `nano_layout.hpp` (a layout read from `tools/gguf_layout.py`'s text). Its tools: `nano_probe` (a real file on the
+  CPU), `nano_contract_test` (`data/nano-layout/`, whole and broken), `ids_prompt.py` (a prompt from
+  `llama-tokenize --ids`, as its tokenizer is llama.cpp's). Its references link `llama.cpp-nano/` (3ea58b12 or later).
 - **`tools/`**: `sfnx.cpp` is the engine process (a line protocol on stdin, `sfnx_input.hpp`); `fnx_run.cpp` is the
   lab harness; `fnx_hold` / `fnx_lab` + `lab.sh` are the lab; the `*_test` programs and `*_check.sh` scripts are the
   checks (they share `labenv.sh`); the `*_probe` / `*_bench` programs measured the hardware the design rests on.

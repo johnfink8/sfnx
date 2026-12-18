@@ -156,7 +156,10 @@ divides over the cards are `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a ga
 - `bin/nano_contract_test` runs the contract on the layouts of those files (`data/nano-layout/*.txt`, written by
   `tools/gguf_layout.py` from their headers) on every card count, and on copies broken one way at a time.
 - Its references come from llama.cpp 3ea58b12 or later (Nano's support and its draft block in the GGUF): the
-  reference tools link `llama.cpp-nano/`.
+  reference tools link `llama.cpp-nano/`. Its tokenizer is llama.cpp's, so a prompt is `llama-tokenize -m MODEL
+  --ids -p TEXT` through `tools/ids_prompt.py`; `ref/nano1.bin` is 21 tokens of plain text (no chat template), and
+  `FNX_LOGREF_GPU=0 ref/fnx_logref MODEL ref/nano1.bin 32 ref/lgr/nano1-cpu.lgr` its CPU reference, while the
+  service holds the cards.
 
 ## Engine settings
 
