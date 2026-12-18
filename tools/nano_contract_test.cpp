@@ -131,6 +131,20 @@ int main() {
                "draft GGUF: draft GGUF: no tensor blk.40.nextn.eh_proj.weight");
         broken("a draft GGUF of another eps", [](Layout&, Layout& d) { d.floats["nemochonk.attention.layer_norm_rms_epsilon"] = 1e-6; },
                "layer_norm_rms_epsilon: differs from the main GGUF's");
+        // the layout reader: a number past int64 or with text after it is refused, never read short
+        for (const char* line : {"t x Q8_0 3072 1536 1 18446744073709551615", "t x Q8_0 3072 15x36",
+                                 "kv nemochonk.block_count int 40 junk", "kv a ints 1 2 99999999999999999999"}) {
+            const std::string f = std::string(FNX_DIR) + "/bin/nano_layout_bad.txt";
+            std::FILE* o = std::fopen(f.c_str(), "w");
+            if (!o) throw std::runtime_error("cannot write " + f);
+            std::fprintf(o, "%s\n", line);
+            std::fclose(o);
+            try {
+                read_layout(f);
+                failed(std::string("layout line read: ") + line);
+            } catch (const std::runtime_error&) {
+            }
+        }
         refused("two draft blocks", go, &ud, 3, "carries a draft block (nextn_predict_layers 1) and a draft GGUF was given too");
     } catch (const std::exception& e) {
         failed(std::string("threw: ") + e.what());
