@@ -75,6 +75,19 @@ void router_chunk(const float * w, const float * x, const float * b, int n_tok, 
     chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX, 0, st>>>(prob, sel, NE, KT, CHONK_ROUTER_SCALE, ids, wts);
 }
 
+void router_chunk_exact(const float * w, const float * x, const float * b, int n_tok, const Cfg & c, float * prob,
+                        float * sel, int * ids, float * wts, cudaStream_t st = nullptr) {
+    chonk_router_scores_chunk_exact(w, x, b, n_tok, NE, N, c.warps, c.m, c.ctas, prob, sel, st);
+    chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX, 0, st>>>(prob, sel, NE, KT, CHONK_ROUTER_SCALE, ids, wts);
+}
+
+void router_chunk_mma(const float * w, const float * x, const float * b, int n_tok, const Cfg & c, float * prob,
+                      float * sel, int * ids, float * wts, cudaStream_t st = nullptr) {
+    (void) c;
+    chonk_router_scores_chunk_mma_launch(w, x, b, n_tok, NE, prob, sel, st);
+    chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX, 0, st>>>(prob, sel, NE, KT, CHONK_ROUTER_SCALE, ids, wts);
+}
+
 // ---- comparison ---------------------------------------------------------------------------------
 
 struct Buffers {
@@ -103,7 +116,7 @@ Result compare(const float * d_w, const float * d_b, const std::vector<float> & 
         ck(cudaMemset(p->wts, 0xff, nk * sizeof(float)), "memset");
     }
     router_rows(d_w, a.x, d_b, T, a.prob, a.sel, a.ids, a.wts);
-    router_chunk(d_w, g.x, d_b, T, c, g.prob, g.sel, g.ids, g.wts);
+    router_chunk_exact(d_w, g.x, d_b, T, c, g.prob, g.sel, g.ids, g.wts);
     ck(cudaDeviceSynchronize(), "run");
     std::vector<float> pa(ns), pb(ns), sa(ns), sb(ns), wa(nk), wb(nk);
     std::vector<int>   ia(nk), ib(nk);
@@ -142,6 +155,61 @@ Result compare(const float * d_w, const float * d_b, const std::vector<float> & 
     return r;
 }
 
+// MMA variant: not bitwise (f16 hi+lo operands, f32 HMMA accumulation), so report the rounding class and the
+// selected-id/wt differences instead of memcmp'ing. The token-identity gate (chonk_tiled_gen --gen 32) is what
+// ships an arithmetic change; these fields show how far any score moves.
+struct MmaResult {
+    double max_prob = 0.0, max_sel = 0.0, max_wt = 0.0;
+    long id_diff = 0, wt_diff = 0, total_ids = 0;
+    bool finite = true;
+};
+
+MmaResult compare_mma(const float * d_w, const float * d_b, const std::vector<float> & X, int T, const char * name,
+                      const Cfg & c, Buffers & a, Buffers & g) {
+    const size_t ns = (size_t) T * NE, nk = (size_t) T * KT;
+    ck(cudaMemcpy(a.x, X.data(), X.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(g.x, X.data(), X.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    for (Buffers * p : {&a, &g}) {
+        ck(cudaMemset(p->prob, 0x7f, ns * sizeof(float)), "memset");
+        ck(cudaMemset(p->sel, 0x7f, ns * sizeof(float)), "memset");
+        ck(cudaMemset(p->ids, 0xff, nk * sizeof(int)), "memset");
+        ck(cudaMemset(p->wts, 0xff, nk * sizeof(float)), "memset");
+    }
+    router_rows(d_w, a.x, d_b, T, a.prob, a.sel, a.ids, a.wts);
+    router_chunk_mma(d_w, g.x, d_b, T, c, g.prob, g.sel, g.ids, g.wts);
+    ck(cudaDeviceSynchronize(), "run");
+    std::vector<float> pa(ns), pb(ns), sa(ns), sb(ns), wa(nk), wb(nk);
+    std::vector<int> ia(nk), ib(nk);
+    ck(cudaMemcpy(pa.data(), a.prob, ns * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(pb.data(), g.prob, ns * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(sa.data(), a.sel, ns * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(sb.data(), g.sel, ns * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(ia.data(), a.ids, nk * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(ib.data(), g.ids, nk * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(wa.data(), a.wts, nk * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(wb.data(), g.wts, nk * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    MmaResult r;
+    for (size_t i = 0; i < ns; ++i) {
+        if (!std::isfinite(pa[i]) || !std::isfinite(sa[i]) || !std::isfinite(pb[i]) || !std::isfinite(sb[i])) {
+            r.finite = false;
+        }
+        r.max_prob = std::max(r.max_prob, (double) std::fabs(pa[i] - pb[i]));
+        r.max_sel = std::max(r.max_sel, (double) std::fabs(sa[i] - sb[i]));
+    }
+    for (size_t i = 0; i < nk; ++i) {
+        if (ia[i] != ib[i]) {
+            if (r.id_diff == 0) {
+                std::printf("  %s [mma]: first id slot %zu: row kernel %d | mma %d\n", name, i, ia[i], ib[i]);
+            }
+            ++r.id_diff;
+        }
+        if (std::memcmp(&wa[i], &wb[i], sizeof(float)) != 0) ++r.wt_diff;
+        r.max_wt = std::max(r.max_wt, (double) std::fabs(wa[i] - wb[i]));
+        ++r.total_ids;
+    }
+    return r;
+}
+
 // ---- timing -------------------------------------------------------------------------------------
 
 double time_pair(bool new_path, const Cfg & c, const float * w, const float * x, const float * b, int T,
@@ -176,12 +244,30 @@ double time_scores(bool new_path, const Cfg & c, const float * w, const float * 
     ck(cudaEventCreate(&t1), "event");
     auto one = [&] {
         if (new_path) {
-            chonk_router_scores_chunk(w, x, b, T, NE, N, c.warps, c.m, c.ctas, p.prob, p.sel);
+            chonk_router_scores_chunk_exact(w, x, b, T, NE, N, c.warps, c.m, c.ctas, p.prob, p.sel);
         } else {
             const dim3 grid((NE + chonk_router_warps - 1) / chonk_router_warps, T);
             chonk_router_scores_kernel<<<grid, 32 * chonk_router_warps>>>(w, x, b, NE, N, p.prob, p.sel);
         }
     };
+    for (int i = 0; i < 5; ++i) one();
+    ck(cudaStreamSynchronize(nullptr), "warm");
+    ck(cudaEventRecord(t0), "event");
+    for (int i = 0; i < reps; ++i) one();
+    ck(cudaEventRecord(t1), "event");
+    ck(cudaEventSynchronize(t1), "event");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, t0, t1), "event");
+    ck(cudaEventDestroy(t0), "event");
+    ck(cudaEventDestroy(t1), "event");
+    return (double) ms / (double) reps;
+}
+
+double time_mma_scores(const float * w, const float * x, const float * b, int T, Buffers & p, int reps) {
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event");
+    ck(cudaEventCreate(&t1), "event");
+    auto one = [&] { chonk_router_scores_chunk_mma_launch(w, x, b, T, NE, p.prob, p.sel, nullptr); };
     for (int i = 0; i < 5; ++i) one();
     ck(cudaStreamSynchronize(nullptr), "warm");
     ck(cudaEventRecord(t0), "event");
@@ -480,6 +566,55 @@ int main(int argc, char ** argv) {
         ok = ok && rnd_ok;
     }
 
+    // ---- MMA rounding class on the same real fields at chunk widths 256 and 1024 ------------------------
+    if (gp != nullptr && !layers.empty()) {
+        MmaResult s256, s1024;
+        bool mma_ok = true;
+        for (const std::string & p : layers) {
+            W = read_tensor_f32(*gp, p + "ffn_gate_inp.weight", NE * N);
+            B = read_tensor_f32(*gp, p + "exp_probs_b.bias", NE);
+            ck(cudaMemcpy(d_w, W.data(), W.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+            ck(cudaMemcpy(d_b, B.data(), B.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+            for (int set = 0; set < 2; ++set) {
+                std::vector<float> X((size_t) 256 * N);
+                for (int r = 0; r < 256; ++r)
+                    std::memcpy(X.data() + (size_t) r * N, vecs[(size_t) (set * 256 + r)].data(),
+                                (size_t) N * sizeof(float));
+                const MmaResult r0 = compare_mma(d_w, d_b, X, 256, p.c_str(), ship, a, g);
+                s256.id_diff += r0.id_diff;
+                s256.wt_diff += r0.wt_diff;
+                s256.total_ids += r0.total_ids;
+                s256.max_prob = std::max(s256.max_prob, r0.max_prob);
+                s256.max_sel = std::max(s256.max_sel, r0.max_sel);
+                s256.max_wt = std::max(s256.max_wt, r0.max_wt);
+                mma_ok = mma_ok && r0.finite;
+            }
+            std::vector<float> X((size_t) 1024 * N);
+            for (int r = 0; r < 1024; ++r)
+                std::memcpy(X.data() + (size_t) r * N, vecs[(size_t) (256 + r % 256)].data(),
+                            (size_t) N * sizeof(float));
+            const MmaResult r1 = compare_mma(d_w, d_b, X, 1024, p.c_str(), ship, a, g);
+            s1024.id_diff += r1.id_diff;
+            s1024.wt_diff += r1.wt_diff;
+            s1024.total_ids += r1.total_ids;
+            s1024.max_prob = std::max(s1024.max_prob, r1.max_prob);
+            s1024.max_sel = std::max(s1024.max_sel, r1.max_sel);
+            s1024.max_wt = std::max(s1024.max_wt, r1.max_wt);
+            mma_ok = mma_ok && r1.finite;
+        }
+        auto report = [&](const char * what, const MmaResult & s) {
+            std::printf("mma rounding: %s (%ld id slots): prob maxdiff %.3g, sel maxdiff %.3g, wt maxdiff %.3g, "
+                        "id slots differ %ld (%.3f%%), wt slots differ %ld\n", what, s.total_ids, s.max_prob,
+                        s.max_sel, s.max_wt, s.id_diff, 100.0 * s.id_diff / (double) s.total_ids, s.wt_diff);
+        };
+        report("real fields width 256", s256);
+        report("real fields width 1024", s1024);
+        if (!mma_ok || s256.max_sel > 1e-4 || s1024.max_sel > 1e-4) {
+            std::printf("identity: MMA rounding outside the f16 hi+lo class: FAIL\n");
+            ok = false;
+        }
+    }
+
     if (!ok) {
         std::printf("chonk_router_chunk_test: FAIL (arithmetic)\n");
         return 1;
@@ -516,8 +651,8 @@ int main(int argc, char ** argv) {
     const double mb_w = (double) NE * (double) N * 4.0 / 1e6;
     std::printf("\nscores: %.2f MB of router matrix a layer; the row kernel reads it once a row, the chunk kernel "
                 "once a chunk (x the row splits)\n", mb_w);
-    std::printf("%6s %10s %10s %10s %10s %10s %7s %9s %7s %7s %6s\n", "T", "old pair", "new pair", "old sc",
-                "new sc", "select", "speedup", "new GB/s", "Wread", "Xread", "CTAs");
+    std::printf("%6s %10s %10s %10s %10s %10s %10s %7s %9s %7s %7s %6s\n", "T", "old pair", "new pair",
+                "old sc", "exact sc", "mma sc", "select", "speedup", "new GB/s", "Wread", "Xread", "CTAs");
     for (int T : {64, 256, 1024, 2418, 4096}) {
         const double ms_old0 = time_scores(false, ship, d_w, a.x, d_b, T, a, 2);
         const int reps = reps_for(ms_old0 * 2.5, 400.0);   // pair: row scores + select vs chunk scores + select
@@ -525,6 +660,7 @@ int main(int argc, char ** argv) {
         const double ms_newp = time_pair(true, ship, d_w, a.x, d_b, T, g, reps);
         const double ms_olds = time_scores(false, ship, d_w, a.x, d_b, T, a, reps);
         const double ms_news = time_scores(true, ship, d_w, a.x, d_b, T, g, reps);
+        const double ms_mma = time_mma_scores(d_w, a.x, d_b, T, g, reps);
         const double ms_sel = time_select(g.prob, g.sel, T, g, reps);
         const int exb = (NE + ship.warps * ship.m - 1) / (ship.warps * ship.m);
         const int splits = std::max(1, (ship.ctas + exb - 1) / exb);
@@ -532,9 +668,9 @@ int main(int argc, char ** argv) {
         const int ncta = exb * (int) ((T + rpc - 1) / rpc);
         const double r_w = (double) ((T + rpc - 1) / rpc);
         const double gb_x = (double) exb * (double) T * (double) N * 4.0 / 1e9;
-        std::printf("%6d %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %6.2fx %8.1f %6.2fGB %6.3fGB %6d\n", T, ms_oldp,
-                    ms_newp, ms_olds, ms_news, ms_sel, ms_oldp / ms_newp, mb_w * r_w / ms_news, mb_w * r_w, gb_x,
-                    ncta);
+        std::printf("%6d %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %6.2fx %8.1f %6.2fGB %6.3fGB %6d\n",
+                    T, ms_oldp, ms_newp, ms_olds, ms_news, ms_mma, ms_sel, ms_oldp / ms_newp,
+                    mb_w * r_w / ms_news, mb_w * r_w, gb_x, ncta);
     }
 
     // the knobs, at the two widths the engine runs (2418 = a whole prompt, 1024 = its chunk)
