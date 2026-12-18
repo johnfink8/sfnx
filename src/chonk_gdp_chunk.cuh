@@ -777,6 +777,20 @@ inline cudaError_t gdp_groups_rows_pipe(const GdpRowsArgs& ra, int ngroups, cuda
     if (ngroups <= 0 || ra.T <= 0) {
         return cudaSuccess;
     }
+    // one row is decode's shape: no row parallelism to spread the prologue over, so the T=1 form uses a wide prep
+    // block and the single-row chain (whose state store is staged), not the chunk's 128-thread prep and parked u
+    if (ra.T == 1) {
+        gdppipe::GdpPipeArgs p{};
+        p.row = ra.row;
+        p.T = 1;
+        p.ng = ngroups;
+        p.conv_row = ra.conv_row;
+        p.alpha_row = ra.alpha_row;
+        p.beta_row = ra.beta_row;
+        p.z_row = ra.z_row;
+        p.y_row = ra.y_row;
+        return gdppipe::gdp_pipe_run_t1(p, stream);
+    }
     // a chunk wider than one chain CTA's u park is stepped as slices, each starting from the state the last one left
     constexpr int kSlice = gdppipe::kPipeT;
     const int ns = (ra.T + kSlice - 1) / kSlice;
@@ -816,6 +830,44 @@ inline cudaError_t gdp_groups_rows_pipe(const GdpRowsArgs& ra, int ngroups, cuda
         }
     }
     return cudaGetLastError();
+}
+
+// ---- the decode dispatch: the ticket single launch, or the per-row step (CHONK_GDP_DECODE_PIPE) -----------------
+// The pipe is a win when its prologue has rows to spread over (one wide launch); at T=1 the two-launch form pays a
+// second launch and a scratch round trip for no extra parallelism, so it is opt-in. CHONK_GDP_DECODE_PIPE=1 runs the
+// ticket form (prep and chain blocks in one launch), =2 the two-launch form, unset/0 the production per-row step.
+// Measured on the decode shape in tools/chonk_gdp_decode_test.cu (32 layers x 4 positions, bit-identical): per-row
+// 14.72 us/layer, fused one launch 16.30, two-launch 18.72, ticket 18.50; end to end 116.88 / 114.29 / 110.76 tok/s.
+// The pipe needs rows to pay for its launches and decode has one, so unset/0 stays the default.
+inline int gdp_decode_pipe_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("CHONK_GDP_DECODE_PIPE");
+        if (v == nullptr || *v == '\0' || *v == '0') {
+            return 0;
+        }
+        return *v == '2' && v[1] == '\0' ? 2 : 1;
+    }();
+    return mode;
+}
+
+inline cudaError_t gdp_groups_step_decode_pipe(const GdpGroupsArgs& a, int ngroups, cudaStream_t stream = nullptr) {
+    return gdppipe::gdp_pipe_fused1_run(a, ngroups, stream);
+}
+
+// the call site's dispatch: the ticket launch, the two-launch pipe, or the production per-row step
+inline cudaError_t gdp_groups_step_decode(const GdpGroupsArgs& a, int ngroups, cudaStream_t stream = nullptr) {
+    const int mode = gdp_decode_pipe_mode();
+    if (mode == 2) {
+        GdpRowsArgs ra{};
+        ra.row = a;
+        ra.T = 1;
+        ra.conv_row = a.ld;
+        return gdp_groups_rows_pipe(ra, ngroups, stream);
+    }
+    if (mode == 1) {
+        return gdp_groups_step_decode_pipe(a, ngroups, stream);
+    }
+    return gdpfast::gdp_groups_step_fast(a, ngroups, stream);
 }
 
 // The self-check (CHONK_GDN_WY_CHECK=1): run the per-row step on a copy of the same state from the same inputs and
