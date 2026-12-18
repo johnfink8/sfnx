@@ -144,6 +144,11 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // the 27B's pages hold S27_PP positions in S27_SLOTS slots, laid out as s27_attn.cuh says. The blocks and slots here are
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
+#elif FNX_NANO
+// Nano's pages hold 256 positions of its MQA blocks and draft block (nano_kernels.hpp's NANO_PP): what the shared page
+// arithmetic (batch.cpp, sfnx) counts. The blocks and slots here are Flash-Next's, for the attention kernels of
+// kernels.cu a Nano build compiles and never launches
+constexpr int KVP_BLOCKS = 48, KVP_POS = 256, KVP_SLOTS = NL / 4 + 1;
 #else
 // slots: the attention layers (every fourth, is_attn) + the draft layer: Flash-Next's 13, the 35B's 11
 constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;

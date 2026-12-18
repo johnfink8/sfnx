@@ -33,6 +33,7 @@ constexpr int gdp_ch(int g) { return gdp_gate_off(g); }   // the conv's channels
 // MQA's K/V: a page holds NANO_PP positions of every MQA block and the draft block (a slot each), a position's K (256),
 // V (256) and indexer key (128) f16 side by side
 constexpr int NANO_PP = 256;
+static_assert(NANO_PP == KVP_POS, "the shared page arithmetic (batch.cpp, sfnx, engine_common) counts KVP_POS positions a page");
 constexpr int NANO_MQA = 8;
 constexpr int NANO_SLOTS = NANO_MQA + 1;
 constexpr int NANO_KVW = 2 * HD + nano::IDX_D;

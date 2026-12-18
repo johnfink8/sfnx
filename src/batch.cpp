@@ -266,7 +266,11 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
         const int pos = e_.lane_pos(L.lane), ctx_room = std::max(0, e_.max_ctx() - pos - 1);
-        chain_room[g] = std::min({K_, e_.lane_pages(L.lane) * KVP_POS - pos, ctx_room});
+        const int page_room = e_.lane_pages(L.lane) * KVP_POS - pos;
+        if (page_room < 0)
+            throw std::logic_error("batch: lane " + std::to_string(L.lane) + " at position " + std::to_string(pos) + " holds " +
+                                   std::to_string(e_.lane_pages(L.lane)) + " pages of " + std::to_string(KVP_POS) + " positions");
+        chain_room[g] = std::min({K_, page_room, ctx_room});
         RowOffer& of = offers[g];
         if (!look[g].empty() || !mtp) {
             of.avail = std::min({(int) look[g].size(), MAXT - 1, ctx_room});

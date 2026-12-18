@@ -1822,12 +1822,16 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
 }
 // int8 K/V is prod's and the default; FNX_KV8=0: f16
 bool kv_q8() {
+#if FNX_NANO
+    return false;   // Nano's K/V is f16 (nano_kernels.hpp); its engine refuses FNX_KV8
+#else
     static const bool q8 = [] {
         const char* s = std::getenv("FNX_KV8");
         if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
         return !s || !std::strcmp(s, "1");
     }();
     return q8;
+#endif
 }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
