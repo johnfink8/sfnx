@@ -51,7 +51,10 @@ differs in the math:
   `src/gguf.hpp:22`. Q4_K_M is not a way around it: its expert-down tensors are Q6_K, which the down
   dispatch does not take (`docs/design.md`, "Quants"). The Q8_0 build is ~98 GB.
 - **Tokenizer and front.** tekken (262,144) and the `[INST]` / `[MODEL_SETTINGS]` template, against
-  the Qwen pack and stops the front assumes.
+  the Qwen pack and stops the front assumes. The GGUF's tokenizer is `gpt2` + `tekken-num3` with
+  532,391 merges and `ignore_merges=true`; `front/vendor/strata_tokenizer.py` now has that
+  pre-tokenizer and `tools/tekken_pack.py` writes `data/tokenizer-chonk` from the GGUF (15 MB,
+  round-trip and digit grouping tested in `front/test_tokenizer_chonk.py`).
 
 The loader refuses the file at `src/model.cpp:1212` before any of this matters.
 
@@ -102,11 +105,23 @@ Estimates, not measurements: the 27B engine is ~1,200 lines plus shared `#if` bl
 size plus four new math paths. Weeks of focused work; the two risks are GDP-3 exactness and the latent
 MoE's routing/normalization.
 
+## Fetched on 2026-12-17
+
+- `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`, `MXFP4_MOE`: 31.3 GB + 22.1 GB.
+- `DevQuasar/mistralai.NemoChonk-Nano-95B-A7B-Preview-GGUF`: `mtp-*.f16.gguf` 5.1 GB,
+  `mmproj-*.f16.gguf` 3.3 GB.
+- All in `/home/joe/models/nemochonk/`; the tokenizer pack in `data/tokenizer-chonk`.
+- llama.cpp `80ca635` in `/home/joe/llama-nemochonk`, building for sm_70. CUDA 12.9 rejects the box's
+  default GCC; configure with `CC=gcc-14 CXX=g++-14 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14`.
+- `src/gguf.hpp` has no `GGML_TYPE_MXFP4` (39), so the loader will refuse the MXFP4 build until the
+  type and its 32-value e8m0 blocks are added.
+
 ## Open questions
 
 - MXFP4 CUDA on sm_70: llama.cpp has the type in `ggml-cuda`; not run on these cards yet.
 - Whether the indexer's per-layer sharing (the release's `sharing` pattern) is already folded into the
-  GGUF tensors or needs engine logic.
+  GGUF tensors or needs engine logic. The GGUF carries distinct `indexer.*` tensors on each of the 8
+  attention layers, so a first build can treat them as ordinary.
 - Draft-layer q4_0 build: the provided MTP file is f16 (5 GB); sfnx's draft path wants its own
   quantized expert file.
 - 3- and 4-card splits: 16 q heads divide by 2 and 4, not 3; 1 KV head aside, the attention split
