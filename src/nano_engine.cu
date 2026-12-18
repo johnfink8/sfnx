@@ -164,7 +164,10 @@ void stage_mark(int c, CardBuf& b, const char* name) {
     }
     s.name[s.k] = name;
     s.dev = b.dev;
-    ck(cudaEventRecordWithFlags(s.ev[s.k++], b.st, cudaEventRecordExternal), "stage mark");   // a node of the graph
+    cudaStreamCaptureStatus cs;
+    ck(cudaStreamIsCapturing(b.st, &cs), "stage capture");
+    // in a graph an external record (a node of it); a prompt chunk runs uncaptured
+    ck(cudaEventRecordWithFlags(s.ev[s.k++], b.st, cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault), "stage mark");
 }
 
 // work on the card's second stream beside its main one: side_begin(b) forks it (b.st is then the second stream),
