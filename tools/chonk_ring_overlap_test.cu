@@ -329,6 +329,89 @@ static void part_identity(const std::vector<std::pair<int, int>> & shapes, ring_
     }
 }
 
+// The row path alternates widths inside one pass (the 3072-wide residual sum and the 768-wide latent sum), and a
+// narrow exchange's slot is a quarter of a wide one: with slots indexed by rows * width a narrow slot can land inside
+// a still-live wide slot at another index.  This runs the same mixed width sequence through push() and the Pipe from
+// the same partials and compares the whole partial buffer.
+static void part_mixed(ring_chunk::Pipe * pipe) {
+    std::printf("\npart 1b mixed widths in one session (the pass's 3072 / 768 alternation), full upd compared\n");
+    const int rows = 1024;
+    static const int seqw[] = {LAT, N, LAT, LAT, N, N, LAT, N, LAT, N, LAT, N};
+    const int nseq = (int) (sizeof(seqw) / sizeof(seqw[0]));
+    for (int k = 0; k < 2; ++k) reset(g_c[k], 23u + (unsigned) k * 37u, rows);
+    // the reference: push() for the whole sequence, the result saved in upd2, the initial partial restored into upd
+    for (int t = 0; t < nseq; ++t)
+        for (int k = 0; k < 2; ++k) {
+            Card & cd = g_c[k];
+            CK(cudaSetDevice(cd.dev));
+            ring_chunk::push(cd.upd, cd.send, g_c[1 - k].send, g_c[1 - k].flags, cd.flags, cd.cnt, cd.tag, rows,
+                             seqw[t], N, 8, 512, cd.st);
+        }
+    for (int k = 0; k < 2; ++k) {
+        Card & cd = g_c[k];
+        CK(cudaSetDevice(cd.dev));
+        CK(cudaMemcpyAsync(cd.upd2, cd.upd, (size_t) rows * N * sizeof(float), cudaMemcpyDefault, cd.st));
+        k_fill<<<(rows * N + 255) / 256, 256, 0, cd.st>>>(cd.upd, rows * N, 23u + (unsigned) k * 37u);
+    }
+    for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+    // the Pipe for the same sequence, its tags from 1 against zeroed flags
+    for (int k = 0; k < 2; ++k) CK(cudaMemsetAsync(g_c[k].dflags, 0, 2 * sizeof(unsigned), g_c[k].st));
+    for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+    unsigned tag = 0;
+    for (int t = 0; t < nseq; ++t) {
+        ++tag;
+        for (int k = 0; k < 2; ++k) {
+            CK(cudaSetDevice(g_c[k].dev));
+            ring_chunk::pipe_publish(pipe[k], g_c[k].upd, rows, seqw[t], N, tag, g_c[k].st, 8, 512);
+        }
+        for (int k = 0; k < 2; ++k) {
+            CK(cudaSetDevice(g_c[k].dev));
+            const int e = ring_chunk::pipe_fetch(pipe[k], rows, seqw[t], tag);
+            if (e != 0) {
+                std::printf("    fetch failed on dev %d: %d\n", k, e);
+                std::exit(2);
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            CK(cudaSetDevice(g_c[k].dev));
+            if (ring_chunk::pipe_consume(pipe[k], g_c[k].upd, rows, seqw[t], N, tag, g_c[k].st, 8, 512) != 0) {
+                std::printf("    consume failed\n");
+                std::exit(2);
+            }
+        }
+    }
+    for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+    int bad = 0;
+    std::vector<float> hr((size_t) rows * N), hc((size_t) rows * N);
+    for (int k = 0; k < 2; ++k) {
+        Card & cd = g_c[k];
+        CK(cudaSetDevice(cd.dev));
+        CK(cudaMemcpy(hr.data(), cd.upd2, (size_t) rows * N * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hc.data(), cd.upd, (size_t) rows * N * sizeof(float), cudaMemcpyDeviceToHost));
+        int first = -1;
+        double mx = 0;
+        for (int r = 0; r < rows; ++r)
+            for (int i = 0; i < N; ++i) {
+                const size_t o = (size_t) r * N + i;
+                if (std::memcmp(&hr[o], &hc[o], sizeof(float)) != 0) {
+                    if (first < 0) first = (int) o;
+                    mx = std::max(mx, (double) std::fabs(hr[o] - hc[o]));
+                    ++bad;
+                }
+            }
+        if (first >= 0)
+            std::printf("    dev %d: %d of %d words differ, first at %d (ref %.9g pipe %.9g), max |d| %.3g\n", k, bad,
+                        rows * N, first, hr[(size_t) first], hc[(size_t) first], mx);
+    }
+    std::printf("    %d exchanges of %d / %d wide: %s\n", nseq, N, LAT, bad == 0 ? "identical" : "DIFFER");
+    if (bad != 0) g_fail = 1;
+    for (int k = 0; k < 2; ++k) {
+        CK(cudaSetDevice(g_c[k].dev));
+        CK(cudaMemsetAsync(g_c[k].dflags, 0, 2 * sizeof(unsigned), g_c[k].st));
+    }
+    for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+}
+
 // ---- part 2 ------------------------------------------------------------------------------------------
 //
 // One exchange in lockstep (both cards entering together, nothing else on either card), the SM pull against the Pipe,
@@ -589,6 +672,7 @@ int main() {
         }
     unsigned seq = 0;
     part_identity({{64, N}, {64, LAT}, {256, N}, {1024, N}, {2418, N}}, pipe, &seq);
+    part_mixed(pipe);
     if (g_fail) {
         std::printf("identity failed; no timing\n");
         return 1;

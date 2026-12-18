@@ -384,13 +384,16 @@ inline void pipe_close(Pipe & p) {
     p.ok = false;
 }
 
+// The slots are indexed by fixed cap * n strides, not rows * width: the row path alternates widths (3072 and 768), and
+// a narrow exchange's slot would otherwise land inside a wide exchange's slot at another index (a 768-wide slot is a
+// quarter of a 3072-wide one), so the tag chain that protects slot k against k+2 / k+4 would not cover it.
 // on the compute stream: my rows into my slot, the tag into the peer's flag
 inline void pipe_publish(Pipe & p, float * upd, int rows, int width, int stride, unsigned tag, cudaStream_t compute,
                          int blocks, int threads) {
     if (rows <= 0 || width <= 0) return;
     const unsigned slot = tag & 1u;
-    ovl_publish_launch(p.slots + (size_t) slot * (size_t) rows * width, upd, rows, width, stride, p.nflags + slot,
-                       p.cnt + slot, tag, blocks, threads, compute);
+    ovl_publish_launch(p.slots + (size_t) slot * (size_t) p.cap * (size_t) p.n, upd, rows, width, stride,
+                       p.nflags + slot, p.cnt + slot, tag, blocks, threads, compute);
 }
 
 // on the dma stream: wait for the peer's tag, copy its slot into recv, record the done event
@@ -399,9 +402,9 @@ inline int pipe_fetch(Pipe & p, int rows, int width, unsigned tag) {
     if (rows <= 0 || width <= 0) return 0;
     if (rows > p.cap || width > p.n) return 1;
     const unsigned slot = tag & 1u, rs = tag & 3u;
+    const size_t sstride = (size_t) p.cap * (size_t) p.n;
     k_ovl_gate<<<1, 32, 0, p.dma>>>(p.flags + slot, tag);
-    if (cudaMemcpyPeerAsync(p.recv + (size_t) rs * (size_t) rows * width, p.dev,
-                            p.nslots + (size_t) slot * (size_t) rows * width, 1 - p.dev,
+    if (cudaMemcpyPeerAsync(p.recv + (size_t) rs * sstride, p.dev, p.nslots + (size_t) slot * sstride, 1 - p.dev,
                             (size_t) rows * (size_t) width * sizeof(float), p.dma) != cudaSuccess) {
         cudaGetLastError();
         return 2;
@@ -429,7 +432,8 @@ inline int pipe_add(Pipe & p, float * upd, int rows, int width, int stride, unsi
                     int blocks, int threads) {
     if (rows <= 0 || width <= 0) return 0;
     const unsigned rs = tag & 3u;
-    ovl_add_launch(upd, p.recv + (size_t) rs * (size_t) rows * width, rows, width, stride, blocks, threads, compute);
+    ovl_add_launch(upd, p.recv + (size_t) rs * (size_t) p.cap * (size_t) p.n, rows, width, stride, blocks, threads,
+                   compute);
     return 0;
 }
 
