@@ -58,6 +58,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <vector>
+
 #include "chonk_gdp_fast.cuh"
 
 namespace fnx::chonk {
@@ -546,7 +549,7 @@ __global__ void __launch_bounds__(kRPB * kV) gdp_chunk_epi_kernel(GdpChunkArgs a
 
 // ---- launchers ------------------------------------------------------------------------------------------------
 // the column split rec runs with (one CTA per group and slice); A/B knob for tools/chonk_gdp_chunk_test.cu
-inline int gdp_chunk_split = 4;
+inline int gdp_chunk_split = 8;
 
 template <int SPLIT>
 inline cudaError_t gdp_chunk_launch_split(const GdpChunkArgs& a, int ngroups, cudaStream_t stream) {
@@ -587,9 +590,32 @@ inline cudaError_t gdp_groups_chunk(const GdpChunkArgs& a, int ngroups, cudaStre
     switch (gdp_chunk_split) {
         case 1: return gdp_chunk_launch_split<1>(a, ngroups, stream);
         case 2: return gdp_chunk_launch_split<2>(a, ngroups, stream);
-        case 8: return gdp_chunk_launch_split<8>(a, ngroups, stream);
-        default: return gdp_chunk_launch_split<4>(a, ngroups, stream);
+        case 4: return gdp_chunk_launch_split<4>(a, ngroups, stream);
+        default: return gdp_chunk_launch_split<8>(a, ngroups, stream);
     }
+}
+
+// ---- the chunk's scratch, kept per device for the process (one Forward drives a device at a time) --------------
+inline float* gdp_chunk_scratch(int dev, int ngroups) {
+    static float* p[16] = {};
+    static int have[16] = {};
+    if (dev < 0 || dev >= 16) {
+        return nullptr;
+    }
+    const int need = (int) gdp_chunk_scratch_floats(kChunkMax, ngroups);
+    if (have[dev] < need) {
+        void* q = nullptr;
+        if (cudaMalloc(&q, (size_t) need * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        if (p[dev] != nullptr) {
+            cudaFree(p[dev]);
+        }
+        p[dev] = (float*) q;
+        have[dev] = need;
+    }
+    return p[dev];
 }
 
 // ---- the whole chunk in one launch, bit for bit the reference's per-row step ---------------------------------
@@ -634,10 +660,20 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
     __shared__ float s_beta[kR];
     __shared__ float s_scale[kR + 1];
 
-    const float* state_in = a.row.state + (std::size_t) gl * kState;
-    float* state_out = a.row.state_out + (std::size_t) gl * kState;
+    const float* state_in = a.row.state + (std::size_t) gl * kGdpState;
+    float* state_out = a.row.state_out + (std::size_t) gl * kGdpState;
 
     gdpfast::stair_load_f4<kV, kS>(state_in, 0, lane, s_state);
+    // this lane's state column, in registers for the whole chunk: the per-row call loaded and stored it every row,
+    // and a shared-memory round trip a row measured no better than the launch it replaced
+    float m[kS];
+    float* col = s_state + (std::size_t) (lane < kV ? lane : 0) * (kS + 1);
+    if (lane < kV) {
+#pragma unroll
+        for (int i = 0; i < kS; ++i) {
+            m[i] = col[i];
+        }
+    }
     for (int t = 0; t < a.T; ++t) {
         GdpGroupsArgs r = a.row;
         r.conv_win = a.row.conv_win + (std::size_t) t * a.conv_row;
@@ -647,32 +683,37 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
         r.y = a.row.y + (std::size_t) t * a.y_row;
         // the previous row's epilogue reads s_u and s_nw; no barrier after it, so this one orders the rewrite
         __syncthreads();
-        gdpfast::prologue_par<kS, true>(r, gl, ch, lane, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta,
-                                                    s_scale);
+        gdpfast::prologue_par<kS, true>(r, gl, ch, lane, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta, s_scale);
         if (lane < kV) {
-            float m[kS];
-            float* col = s_state + (std::size_t) lane * (kS + 1);
-#pragma unroll
-            for (int i = 0; i < kS; ++i) {
-                m[i] = col[i];
-            }
             gdpfast::updates<1>(s_q, s_k, s_v, s_beta, expf(s_g), lane, m, s_u);
-#pragma unroll
-            for (int i = 0; i < kS; ++i) {
-                col[i] = m[i];
-            }
         }
         gdpfast::epilogue_par<true>(r, gl, lane, s_u, s_z, s_nw, s_scale);
+    }
+    if (lane < kV) {
+#pragma unroll
+        for (int i = 0; i < kS; ++i) {
+            col[i] = m[i];
+        }
     }
     __syncthreads();
     gdpfast::stair_store_f4<kV, kS>(state_out, 0, lane, s_state);
 }
 
-// A/B knob for tools/chonk_rows64 --check and the profiler: 0 keeps the per-row loop.
+// The WY solve's switch: opt-in until its rows wiring clears the gate.
+inline bool gdp_wy_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("CHONK_GDN_WY");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+// A/B knob for tools/chonk_rows64 --check and the profiler. The per-group CTA is opt-in (CHONK_GDP_ROWS=1) until its
+// rows wiring clears the gate: as wired it faults with an illegal memory access at T=64, which the loop does not.
 inline bool gdp_rows_on() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDP_ROWS");
-        return v == nullptr || *v == '\0' || *v != '0';
+        return v != nullptr && *v != '\0' && *v != '0';
     }();
     return on;
 }
@@ -694,6 +735,148 @@ inline cudaError_t gdp_groups_rows(const GdpRowsArgs& a, int ngroups, cudaStream
     }
     gdp_groups_rows_kernel<<<ngroups, kS, gdpfast::kStagedSmem, stream>>>(a);
     return cudaGetLastError();
+}
+
+// The self-check (CHONK_GDN_WY_CHECK=1): run the per-row step on a copy of the same state from the same inputs and
+// report where the chunk and it disagree -- per row on y, and on the final state. It is the only way to see the call
+// site's real data, which tools/chonk_gdp_chunk_test.cu's synthetic fill cannot reach.
+inline bool gdp_wy_check() {
+    static const bool on = [] {
+        const char* v = std::getenv("CHONK_GDN_WY_CHECK");
+        return v != nullptr && *v != '\0' && *v != '0';
+    }();
+    return on;
+}
+
+// ---- the chunks rows entry: the WY solve above, for rows_gdp ---------------------------------------------------
+// Same GdpRowsArgs as gdp_groups_rows, same call site. It is NOT bit-identical to the per-row loop (a sub-chunk's
+// solve reassociates the deltas it applies together, 7.4e-6 on y and 2.1e-6 on the state at worst over T = 16..64,
+// tools/chonk_gdp_chunk_test.cu) but it is 8x cheaper a row at T = 64: 2.07 us against 16.6, where the bit-identical
+// per-group CTA is ~10.5 (the 128-deep delta dot stays a serial chain per column). Pick per bar: the logits' 5e-4
+// admits the WY solve.
+inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaStream_t stream = nullptr) {
+    if (ngroups <= 0 || ra.T <= 0) {
+        return cudaSuccess;
+    }
+    if (ra.T > kChunkMax) {
+        return cudaErrorInvalidValue;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        return cudaGetLastError();
+    }
+    float* scr = gdp_chunk_scratch(dev, ngroups);
+    if (scr == nullptr) {
+        return cudaErrorMemoryAllocation;
+    }
+    const GdpGroupsArgs& r = ra.row;
+    GdpChunkArgs a{};
+    a.conv_win = r.conv_win;
+    a.conv_w = r.conv_w;
+    a.ldw = r.ldw;
+    a.ld = ra.conv_row;
+    a.q = r.q;
+    a.q_stride = r.q_stride;
+    a.k = r.k;
+    a.k_stride = r.k_stride;
+    a.k_step = r.k_step;
+    a.v = r.v;
+    a.v_stride = r.v_stride;
+    a.v_step = r.v_step;
+    a.alpha = r.alpha;
+    a.alpha_row = ra.alpha_row;
+    a.alpha_stride = r.alpha_stride;
+    a.beta = r.beta;
+    a.beta_row = ra.beta_row;
+    a.beta_stride = r.beta_stride;
+    a.beta_step = r.beta_step;
+    a.dt = r.dt;
+    a.dt_stride = r.dt_stride;
+    a.a = r.a;
+    a.a_stride = r.a_stride;
+    a.state = r.state;
+    a.z = r.z;
+    a.z_row = ra.z_row;
+    a.nw = r.nw;
+    a.eps_norm = r.eps_norm;
+    a.state_out = r.state_out;
+    a.y = r.y;
+    a.y_row = ra.y_row;
+    a.mixed = r.mixed;
+    a.mixed_row = 0;   // the per-row loop writes one row's dump block a call; every row lands in the same buffer
+    a.scr = scr;
+    a.T = ra.T;
+    const bool check = gdp_wy_check();
+    static float* st_cpy[16] = {};
+    static float* y_ref[16] = {};
+    static float* h_ref[16] = {};
+    if (check && (st_cpy[dev] == nullptr || y_ref[dev] == nullptr || h_ref[dev] == nullptr)) {
+        if (cudaMalloc((void**) &st_cpy[dev], (size_t) ngroups * kGdpState * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &y_ref[dev], (size_t) kChunkMax * ngroups * kV * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &h_ref[dev], (size_t) 3 * ra.conv_row * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return cudaErrorMemoryAllocation;
+        }
+    }
+    if (check) {
+        if (cudaMemcpyAsync(st_cpy[dev], r.state, (size_t) ngroups * kGdpState * sizeof(float),
+                            cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+            return cudaGetLastError();
+        }
+    }
+    const cudaError_t err = gdp_groups_chunk(a, ngroups, stream);
+    if (err != cudaSuccess || !check) {
+        return err;
+    }
+    for (int t = 0; t < ra.T; ++t) {
+        GdpGroupsArgs rr = r;
+        rr.state = rr.state_out = st_cpy[dev];
+        rr.conv_win = r.conv_win + (std::size_t) t * ra.conv_row;
+        rr.alpha = r.alpha + (std::size_t) t * ra.alpha_row;
+        rr.beta = r.beta + (std::size_t) t * ra.beta_row;
+        rr.z = r.z + (std::size_t) t * ra.z_row;
+        rr.y = y_ref[dev] + (std::size_t) t * ngroups * kV;
+        rr.hist_out = h_ref[dev];   // the per-row step writes the history; the chunk's rows path copies gwin instead
+        gdpfast::gdp_groups_step_fast(rr, ngroups, stream);
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+        return cudaGetLastError();
+    }
+    static std::vector<float> h_y, h_yr, h_s, h_sr;
+    h_y.resize((size_t) ra.T * ngroups * kV);
+    h_yr.resize(h_y.size());
+    h_s.resize((size_t) ngroups * kGdpState);
+    h_sr.resize(h_s.size());
+    cudaMemcpy(h_y.data(), r.y, h_y.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_yr.data(), y_ref[dev], h_yr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_s.data(), r.state_out, h_s.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_sr.data(), st_cpy[dev], h_sr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    std::fprintf(stderr, "gdp wy check: T=%d ngroups=%d\n", ra.T, ngroups);
+    for (int t = 0; t < ra.T; ++t) {
+        float worst = 0.0f;
+        int wg = -1;
+        float per[32] = {};
+        for (int gl = 0; gl < ngroups && gl < 32; ++gl) {
+            float e = 0.0f;
+            for (int c = 0; c < kV; ++c) {
+                const size_t i = ((size_t) t * ngroups + gl) * kV + c;
+                e = std::max(e, std::fabs(h_y[i] - h_yr[i]));
+            }
+            per[gl] = e;
+            if (e > worst) {
+                worst = e, wg = gl;
+            }
+        }
+        if (t < 4 || worst > 1e-4f) {
+            std::fprintf(stderr, "  row %2d: y max abs %.3e (group %d)", t, worst, wg);
+            for (int gl = 0; gl < ngroups && gl < 8; ++gl) std::fprintf(stderr, " %d:%.1e", gl, per[gl]);
+            std::fprintf(stderr, "\n");
+        }
+    }
+    float es = 0.0f;
+    for (size_t i = 0; i < h_s.size(); ++i) es = std::max(es, std::fabs(h_s[i] - h_sr[i]));
+    std::fprintf(stderr, "  state max abs %.3e\n", es);
+    return err;
 }
 
 }  // namespace gdpchunk

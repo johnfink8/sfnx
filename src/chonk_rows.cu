@@ -55,6 +55,8 @@
 #include "chonk_ring.cuh"
 #include "chonk_rows.cuh"
 #include "chonk_router.cuh"
+#include "chonk_spec.cuh"
+#include "chonk_topk.cuh"
 
 namespace fnx::chonk {
 
@@ -374,14 +376,175 @@ void rows_mm_f32(const Lin& L, const float* x, int xstride, float* y, int n_rows
     rows_q8p_f32_mm(pack_view(L), x, xstride, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
 }
 
+// ---- a window's device buffers, one set a device (lazy, kept for the process, as RowsBuf is) -------------------
+// What a rollback needs beyond the state the pass started from: the rows' step inputs (jour), the end state the pass
+// writes aside (state), and every row's logits and best token (slogits, sbestv/sbesti).
+struct SpecBuf {
+    float* state = nullptr;   // [n_layer][ngroup][GS]: the window's end state; b.state keeps the start state
+    float* jour = nullptr;    // [n_layer][spec_jour_layer]: each layer's conv rows and its rows' alpha, beta, z
+    float* yscr = nullptr;    // [LAT]: the replay's y, then [3*ld]: its discarded history rows
+    float* slogits = nullptr; // [kSpecWinMax][vn]: every row's logits, this card's slice
+    float* sbestv = nullptr;  // [kSpecWinMax]: each row's best logit
+    int* sbesti = nullptr;    // [kSpecWinMax]: and its row inside the slice
+    int64_t nstate = 0, jl = 0, nlog = 0, nysc = 0;
+    int vn = 0;               // the logits slice these buffers were sized for
+};
+
+SpecBuf* spec_buf(int dev) {
+    static SpecBuf all[16];
+    if (dev < 0 || dev >= 16) rbad("device " + std::to_string(dev));
+    return &all[dev];
+}
+
+// A layer's journal: its T+3 conv rows (a step reads 4 rows and starts one row later, so T rows touch T+3 of them),
+// then each row's alpha (24 of the model's groups), beta (72) and z (768). Nothing else a step reads changes with the
+// row -- nw, dt and a are the layer's -- and the update reads only q, k, v, alpha, beta, dt and a; z and nw feed y
+// alone, which a rollback throws away but keeps journaled so a replayed row's arguments are the pass's exactly.
+constexpr int64_t spec_jour_layer(int T, int ld) {
+    return (int64_t) (T + 3) * ld + (int64_t) T * (24 + 72 + LAT);
+}
+
+struct SpecJour {
+    float* gw = nullptr;
+    float* alph = nullptr;
+    float* bet = nullptr;
+    float* zg = nullptr;
+};
+
+SpecJour spec_jour(SpecBuf* s, int l, int T, int ld) {
+    float* p = s->jour + (int64_t) l * spec_jour_layer(T, ld);
+    SpecJour j;
+    j.gw = p;
+    j.alph = p + (int64_t) (T + 3) * ld;
+    j.bet = j.alph + (int64_t) T * 24;
+    j.zg = j.bet + (int64_t) T * 72;
+    return j;
+}
+
+// grow this device's window buffers for a T-row window and this card's vocabulary slice
+void spec_reserve(CardState& b, int n_layer, int T, int vn) {
+    SpecBuf* s = spec_buf(b.dev);
+    const int64_t nstate = (int64_t) n_layer * b.ngroup * GS;
+    const int64_t jl = (int64_t) n_layer * spec_jour_layer(T, (int) b.ld);
+    const int64_t nlog = (int64_t) kSpecWinMax * vn;
+    const int64_t nysc = LAT + 3 * (int64_t) b.ld;
+    int saved = 0;
+    rck(cudaGetDevice(&saved), "cudaGetDevice");
+    rck(cudaSetDevice(b.dev), "cudaSetDevice");
+    auto buf = [](void** p, int64_t& have, int64_t want, size_t width, const char* what) {
+        if (*p != nullptr && have >= want) return;
+        if (*p != nullptr) cudaFree(*p);
+        *p = nullptr;
+        have = 0;
+        rck(cudaMalloc(p, (size_t) want * width), what);
+        have = want;
+    };
+    buf((void**) &s->state, s->nstate, nstate, sizeof(float), "spec state");
+    buf((void**) &s->jour, s->jl, jl, sizeof(float), "spec journal");
+    buf((void**) &s->slogits, s->nlog, nlog, sizeof(float), "spec logits");
+    buf((void**) &s->yscr, s->nysc, nysc, sizeof(float), "spec y");
+    if (s->sbestv == nullptr) rck(cudaMalloc((void**) &s->sbestv, (size_t) kSpecWinMax * sizeof(float)), "spec best v");
+    if (s->sbesti == nullptr) rck(cudaMalloc((void**) &s->sbesti, (size_t) kSpecWinMax * sizeof(int)), "spec best i");
+    s->vn = vn;
+    rck(cudaSetDevice(saved), "cudaSetDevice");
+}
+
+// the rows' step inputs, copied out of the chunk's own buffers while they still hold them
+void spec_journal(CardState& b, int l, int T, const RowsBuf& rb, cudaStream_t st) {
+    const int ld = (int) b.ld;
+    const SpecJour j = spec_jour(spec_buf(b.dev), l, T, ld);
+    rck(cudaMemcpyAsync(j.gw, rb.gwin, (size_t) (T + 3) * ld * sizeof(float), cudaMemcpyDeviceToDevice, st),
+        "spec journal win");
+    rck(cudaMemcpyAsync(j.alph, rb.alph, (size_t) T * 24 * sizeof(float), cudaMemcpyDeviceToDevice, st),
+        "spec journal alpha");
+    rck(cudaMemcpyAsync(j.bet, rb.bet, (size_t) T * 72 * sizeof(float), cudaMemcpyDeviceToDevice, st),
+        "spec journal beta");
+    rck(cudaMemcpyAsync(j.zg, rb.zg, (size_t) T * LAT * sizeof(float), cudaMemcpyDeviceToDevice, st),
+        "spec journal z");
+}
+
+// One GDN layer's step over T rows: the arguments gdp_mix builds for one token, for rows. One place builds them for
+// both the chunk pass (rows_gdp, from the chunk's own buffers) and a rollback's replay (commit, from the journal), so
+// a replayed row reads exactly what the pass's row read.
+void rows_gdp_args(const CardState& b, const LayerW& w, int l, int n_groups, float eps, int T, const float* gwin,
+                   const float* alph, const float* bet, const float* zg, const float* state_in, float* state_out,
+                   float* y, float* hist, gdpchunk::GdpRowsArgs& ra) {
+    const int ld = (int) b.ld, ng = b.ngroup;
+    const float* gates = b.gdp_gates + (int64_t) l * 2 * n_groups;   // [layer][2][n_groups]: dt, then a
+    GdpGroupsArgs a{};
+    a.conv_win = gwin;
+    a.conv_w = w.conv_w;
+    a.ldw = a.ld = ld;
+    a.q = 0;
+    a.q_stride = S;
+    a.k = (int) b.kbase;
+    a.k_stride = S;
+    a.k_step = ng * S;
+    a.v = (int) b.vbase;
+    a.v_stride = kGdpV;
+    a.v_step = ng * kGdpV;
+    a.alpha = alph + b.group0;
+    a.alpha_stride = 1;
+    a.dt = gates;
+    a.dt_stride = 1;
+    a.a = gates + n_groups;
+    a.a_stride = 1;
+    a.beta = bet + b.group0;
+    a.beta_stride = 1;
+    a.beta_step = n_groups;
+    a.state = state_in;
+    a.state_out = state_out;
+    a.z = zg;
+    a.nw = w.ssm_norm;
+    a.eps_norm = eps;
+    a.y = y;
+    a.hist_out = hist;
+    a.mixed = nullptr;
+    ra = gdpchunk::GdpRowsArgs{};
+    ra.row = a;
+    ra.T = T;
+    ra.conv_row = ld;
+    ra.alpha_row = 24;
+    ra.beta_row = 72;
+    ra.z_row = LAT;
+    ra.y_row = LAT;
+}
+
+// One launch for the chunk, three forms in chonk_gdp_chunk.cuh (see rows_gdp's note): the per-group CTA that steps
+// the rows itself with the per-row code's own arithmetic, the T-launch loop, and the opt-in WY solve.
+void rows_gdp_step(CardState& b, gdpchunk::GdpRowsArgs& ra, int T, cudaStream_t st) {
+    if (gdpchunk::gdp_wy_on()) {
+        ++rows_launches;
+        rck(gdpchunk::gdp_groups_rows_wy(ra, b.ngroup, st), "gdp_groups_rows_wy");
+    } else if (gdpchunk::gdp_rows_on()) {
+        ++rows_launches;
+        rck(gdpchunk::gdp_groups_rows(ra, b.ngroup, st), "gdp_groups_rows");
+    } else {
+        for (int t = 0; t < T; ++t) {
+            GdpGroupsArgs r = ra.row;
+            r.conv_win = ra.row.conv_win + (int64_t) t * ra.conv_row;
+            r.alpha = ra.row.alpha + (int64_t) t * ra.alpha_row;
+            r.beta = ra.row.beta + (int64_t) t * ra.beta_row;
+            r.z = ra.row.z + (int64_t) t * ra.z_row;
+            r.y = ra.row.y + (int64_t) t * ra.y_row;
+            ++rows_launches;
+            rck(gdpfast::gdp_groups_step_fast(r, b.ngroup, st), "gdp_groups_step_fast");
+        }
+    }
+}
+
 // One GDN layer's ten projections over T rows and then its state stepped once per row, in row order: gdp_mix's
-// descriptor set as T-row matmuls into the chunk's conv rows, then gdp_groups_step_fast with each row's window and
-// gates (the same kernel and arguments gdp_mix builds), and the history the chunk leaves in win[0..2].
-void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float eps, cudaStream_t st) {
+// descriptor set as T-row matmuls into the chunk's conv rows, then the step with each row's window and gates (the
+// same kernel and arguments gdp_mix builds), and the history the chunk leaves in win[0..2].
+//
+// A window (`spec`) changes two things and nothing else: the step's end state goes to the window's own buffer, so the
+// state the window started from stays in place for a rollback, and the conv rows go to the journal instead of win,
+// for the same reason. The arithmetic is the pass's in both cases.
+void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float eps, SpecCtx* spec, int n_groups,
+              cudaStream_t st) {
     const int ld = (int) b.ld, ng = b.ngroup;
     const int64_t ldo = (int64_t) ld;
     const int64_t win = (int64_t) l * 4 * ldo;
-    const float* gates = b.gdp_gates + (int64_t) l * 2 * 24;   // [layer][2][24]: dt, then a
     rck(cudaMemcpyAsync(rb.gwin, b.win + win, (size_t) 3 * ldo * sizeof(float), cudaMemcpyDeviceToDevice, st),
         "rows gdp history");
     float* row3 = rb.gwin + 3 * ldo;
@@ -393,78 +556,48 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
     rows_mm(w.wg, rb.xq_n, rb.zg, T, LAT, st);
     rows_mm(w.alpha_w, rb.xq_n, rb.alph, T, 24, st);
     rows_mm(w.beta_w, rb.xq_n, rb.bet, T, 72, st);
-    GdpGroupsArgs a{};
-    a.conv_win = rb.gwin;
-    a.conv_w = w.conv_w;
-    a.ldw = a.ld = ld;
-    a.q = 0;
-    a.q_stride = S;
-    a.k = (int) b.kbase;
-    a.k_stride = S;
-    a.k_step = ng * S;
-    a.v = (int) b.vbase;
-    a.v_stride = kGdpV;
-    a.v_step = ng * kGdpV;
-    a.alpha = rb.alph + b.group0;
-    a.alpha_stride = 1;
-    a.dt = gates;
-    a.dt_stride = 1;
-    a.a = gates + 24;
-    a.a_stride = 1;
-    a.beta = rb.bet + b.group0;
-    a.beta_stride = 1;
-    a.beta_step = 24;
-    float* state = b.state + (int64_t) l * ng * GS;
-    a.state = state;
-    a.state_out = state;
-    a.z = rb.zg;
-    a.nw = w.ssm_norm;
-    a.eps_norm = eps;
-    a.y = rb.gdp_y;
-    a.hist_out = rb.gwin + (int64_t) (T + 3) * ldo;   // scratch: the row's window already holds these rows
-    a.mixed = nullptr;
-    // One launch for the chunk (chonk_gdp_chunk.cuh's gdp_groups_rows): a group's state columns are independent, so a
-    // CTA per group steps the T rows itself with the per-row code's own arithmetic -- bit-identical to the T calls
-    // below, which measured 64 dependent 12-CTA launches a layer (2446.7 ms of 8929.2 ms at T=64, 13.2 us a launch).
-    // CHONK_GDP_ROWS=0 keeps the loop for an A/B.
-    if (gdpchunk::gdp_rows_on()) {
-        gdpchunk::GdpRowsArgs ra{};
-        ra.row = a;
-        ra.T = T;
-        ra.conv_row = ld;
-        ra.alpha_row = 24;
-        ra.beta_row = 72;
-        ra.z_row = LAT;
-        ra.y_row = LAT;
-        ++rows_launches;
-        rck(gdpchunk::gdp_groups_rows(ra, ng, st), "gdp_groups_rows");
+    const float* state = b.state + (int64_t) l * ng * GS;
+    float* state_out = spec != nullptr ? spec_buf(b.dev)->state + (int64_t) l * ng * GS
+                                       : b.state + (int64_t) l * ng * GS;
+    gdpchunk::GdpRowsArgs ra;
+    rows_gdp_args(b, w, l, n_groups, eps, T, rb.gwin, rb.alph, rb.bet, rb.zg, state, state_out, rb.gdp_y,
+                  rb.gwin + (int64_t) (T + 3) * ldo, ra);   // that buffer is scratch: the row's window already
+                                                            // holds those rows
+    rows_gdp_step(b, ra, T, st);
+    if (spec != nullptr) {
+        spec_journal(b, l, T, rb, st);
     } else {
-        for (int t = 0; t < T; ++t) {
-            GdpGroupsArgs r = a;
-            r.conv_win = a.conv_win + (int64_t) t * ld;
-            r.alpha = a.alpha + (int64_t) t * 24;
-            r.beta = a.beta + (int64_t) t * 72;
-            r.z = a.z + (int64_t) t * LAT;
-            r.y = a.y + (int64_t) t * LAT;
-            ++rows_launches;
-            rck(gdpfast::gdp_groups_step_fast(r, ng, st), "gdp_groups_step_fast");
-        }
+        rck(cudaMemcpyAsync(b.win + win, rb.gwin + (int64_t) T * ldo, (size_t) 3 * ldo * sizeof(float),
+                            cudaMemcpyDeviceToDevice, st), "rows gdp history out");
     }
-    rck(cudaMemcpyAsync(b.win + win, rb.gwin + (int64_t) T * ldo, (size_t) 3 * ldo * sizeof(float),
-                        cudaMemcpyDeviceToDevice, st), "rows gdp history out");
     rows_q8_quant(rb.gdp_y, LAT, rb.xq_lat, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_lat, rb.upd, T, N, st);
 }
 
-// One attention layer's q/k/v projections over T rows, one append and one attend per row, then attn_output. The
-// attend is a one-token call per row (n_tok = 1), so a row's split count -- and therefore its rounding -- is the
-// decode path's; the Q/K/V projection matmuls are the ones a chunk shares. Each row attends as token()'s attn_mix
-// does at its position: dense, and the indexer's key for the row written (chonk_dsa_key on the normed activation),
-// below CHONK_ATTN_MAXPOS; from there up the indexer's selected attention -- chonk_dsa_step_fused (which also writes
-// the row's key) into the card's ids, then chonk_attn_gather_mma over the kept K/V columns, the decode path's own two
-// calls. A chunk that straddles CHONK_ATTN_MAXPOS takes the dense path for its rows below it and the selected path
-// for the rest, which is the split at the boundary and needs no second pass: the rows are append-then-attend in row
-// order either way, and no row reads a position after its own.
+// One GDN layer's step replayed over the first n rows of a T-row window, from the state the window started at: the
+// journal's inputs for those rows, y discarded (a rollback needs the state and the conv window, not the layer's
+// output). Bit-identical to the pass's own rows n-1 down: same kernel, same argument set, same start state.
+void spec_replay(CardState& b, const LayerW& w, int l, int n, int T, int n_groups, float eps, cudaStream_t st) {
+    SpecBuf* s = spec_buf(b.dev);
+    const int ld = (int) b.ld;
+    const SpecJour j = spec_jour(s, l, T, ld);
+    float* state = b.state + (int64_t) l * b.ngroup * GS;
+    gdpchunk::GdpRowsArgs ra;
+    rows_gdp_args(b, w, l, n_groups, eps, n, j.gw, j.alph, j.bet, j.zg, state, state, s->yscr, s->yscr + LAT, ra);
+    rows_gdp_step(b, ra, n, st);
+}
+
+// One attention layer's q/k/v projections over T rows, one append per row, one batched attend, then attn_output. The
+// attend is a single chonk_attn_mma over the chunk's dense rows (n_tok = nd): the kernel is gridded (split, token) and
+// gives token tt the causal range 0..pos0+tt, and its splits are absolute 128-position windows, so a chunk that hands a
+// row more splits than token() would only add empty ones (weight 0, dropped by the fold's add) -- measured
+// bit-identical, 64 of 64 rows. The Q/K/V projection matmuls are the ones a chunk shares. Each row attends as
+// token()'s attn_mix does at its position: dense, and the indexer's key for the row written (chonk_dsa_key on the
+// normed activation) below CHONK_ATTN_MAXPOS; from there up the indexer's selected attention -- chonk_dsa_step_fused
+// (which also writes the row's key) into the card's ids, then chonk_attn_gather_mma over the kept K/V columns, the
+// decode path's own two calls. A chunk that straddles CHONK_ATTN_MAXPOS takes the dense path for its rows below it and
+// the selected path for the rest, which is the split at the boundary and needs no second pass: the rows are
+// append-then-attend in row order either way, and no row reads a position after its own.
 void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, bool dsa,
                cudaStream_t st) {
     rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
@@ -645,9 +778,19 @@ inline void rows_ring_shape(int & blocks, int & threads) {
 }  // namespace
 
 void Forward::rows(const int* toks, int n) {
+    spec_rows_ = 0;   // a plain pass consumes the window: its state is the pre-window state
+    rows_run(toks, n, nullptr);
+}
+
+// The chunk pass itself: rows(), or a speculative window when `spec` is set (verify()). A window is one chunk (so one
+// weight read for all its rows) and keeps the state it started from, the rows' step inputs and every row's logits.
+void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
     if (n <= 0) return;
+    if (spec != nullptr && n > kSpecWinMax)
+        rbad("a window of " + std::to_string(n) + " rows: the row path takes " + std::to_string(kSpecWinMax));
     // A diagnostic trace/dump is a one-token stage: run it as token() does, so this pass never changes what it shows.
     if (trace_ || dump_pos_ != -1) {
+        if (spec != nullptr) rbad("a window with a trace or a dump: it is a one-token pass");
         for (int i = 0; i < n; ++i) token(toks[i], cur_pos_ + 1);
         return;
     }
@@ -672,6 +815,8 @@ void Forward::rows(const int* toks, int n) {
         if (want > 0 && want < cap) cap = want;
         for (CardState& b : cards_) cap = std::min(cap, rows_buf(b.dev, (int) b.ld)->cap);
     }
+    if (spec != nullptr && n > cap)
+        rbad("a window of " + std::to_string(n) + " rows: the scratch holds " + std::to_string(cap));
     RProf& prof = rows_prof();
     if (prof.on) prof.t0 = std::chrono::steady_clock::now();
     const char* dump_path = std::getenv("CHONK_ROWS_LOGITS");
@@ -795,7 +940,7 @@ void Forward::rows(const int* toks, int n) {
                     prof.end(b.dev, P_ATTN, b.stream);
                 } else {
                     prof.begin(b.dev, P_GDN, b.stream);
-                    rows_gdp(b, w, rb, l, T, geo_.eps, b.stream);
+                    rows_gdp(b, w, rb, l, T, geo_.eps, spec, geo_.n_ssm_groups, b.stream);
                     prof.end(b.dev, P_GDN, b.stream);
                 }
             }
@@ -937,11 +1082,30 @@ void Forward::rows(const int* toks, int n) {
         // The head for the chunk's last row: the three streams' weighted read, its norm, this card's vocabulary rows.
         // With CHONK_ROWS_LOGITS set it runs for every row of the chunk and each row's logits are gathered to the host,
         // so the per-row contract against token() can be measured (the tool compares them).
+        //
+        // A window takes every row, through the row path: one weight read of the head for the window's rows instead
+        // of a head_matvec a row (427.8 MB a card for each row, the token's largest single weight read). Its per-row
+        // arithmetic is q8_0_matvec_dp4a's, which head_matvec_kernel's is too, and tools/chonk_spec_test.cu holds a
+        // window's rows to token()'s logits bit for bit.
         const bool dump_all = dump_path != nullptr;
         static std::vector<float> hlog;   // one row's logits, the cards' shards spliced together
         static bool wrote_any = false;
         if (dump_all && hlog.size() < (size_t) geo_.n_vocab) hlog.resize((size_t) geo_.n_vocab);
-        for (int t = dump_all ? 0 : T - 1; t < T; ++t) {
+        if (spec != nullptr) {
+            for (CardState& b : cards_) {
+                RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                cudaSetDevice(b.dev);
+                const size_t c = (size_t) b.card;
+                prof.begin(b.dev, P_HEAD, b.stream);
+                for (int t = 0; t < T; ++t)
+                    elem_hc_read_norm_f4(rb.x + (int64_t) t * 3 * N, head_read_[c], out_norm_[c],
+                                         rb.cur + (int64_t) t * N, N, geo_.eps, b.stream);
+                rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
+                rows_mm(output_[c], rb.xq_n, spec_buf(b.dev)->slogits, T, (int) vn_[c], b.stream);
+                prof.end(b.dev, P_HEAD, b.stream);
+            }
+        }
+        for (int t = dump_all ? 0 : T - 1; spec == nullptr && t < T; ++t) {
             for (CardState& b : cards_) {
                 RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
                 cudaSetDevice(b.dev);
@@ -970,10 +1134,159 @@ void Forward::rows(const int* toks, int n) {
             wrote_any = true;
         }
         sync();
-        cur_pos_ = pos0 + T - 1;
+        cur_pos_ = spec != nullptr ? pos0 - 1 : pos0 + T - 1;
         off += T;
     }
     if (prof.on) prof.report();
+}
+
+// ---- the speculative window ---------------------------------------------------------------------------------
+// verify() runs the window through the row path (rows_run above) and answers each row's greedy token; commit() keeps
+// the window's first n rows and drops the rest. What the sequence keeps between two tokens -- the GDN state and the
+// conv windows, and why nothing else -- is chonk_spec.cuh's note; the state is kept once, where the window started,
+// and a rollback replays the rows it keeps (spec_replay) rather than copying a snapshot at every row boundary.
+//
+// A pass's rows are one chunk, so a row's arithmetic is what token() would do at that position (rows_run's contract:
+// every kernel is the one-token path's own or a bit-identical row twin), and one row's state step does not depend on
+// how many rows the chunk holds: the replay of rows 0..n-1 from the window's start state is the state the pass itself
+// would be at had it stopped there. That is what makes a commit's next token the sequential decode's next token.
+
+std::vector<int> Forward::verify(const std::vector<int>& rows, bool want_logits) {
+    const int T = (int) rows.size();
+    if (T < 1) rbad("verify: an empty window");
+    if (T > kSpecWinMax)
+        rbad("verify: a window of " + std::to_string(T) + " rows (the row path takes " + std::to_string(kSpecWinMax) +
+             ")");
+    if (spec_rows_ > 0)
+        rbad("verify: the previous " + std::to_string(spec_rows_) + "-row window is still open (commit it)");
+    if (cur_pos_ + T >= max_pos_)
+        rbad("verify: a window at " + std::to_string(cur_pos_ + 1) + ".." + std::to_string(cur_pos_ + T) +
+             " beyond the cache (" + std::to_string(max_pos_) + ")");
+    // The WY solve reassociates the deltas a sub-chunk applies together, so its rows are not the one-token path's and
+    // a rollback could not be bit-exact; a window needs the bit-identical form.
+    if (gdpchunk::gdp_wy_on())
+        rbad("verify: CHONK_GDN_WY=1 reassociates the GDN step and a window needs the bit-identical form");
+    for (CardState& b : cards_) spec_reserve(b, geo_.n_layer, T, (int) vn_[(size_t) b.card]);
+
+    SpecCtx spec;
+    spec.T = T;
+    spec.pos0 = cur_pos_ + 1;
+    spec.logits = want_logits;
+    spec_pos0_ = spec.pos0;
+    spec_logits_.clear();
+    rows_run(rows.data(), T, &spec);
+
+    // every row's greedy token, merged here: 8 bytes a card a row across the bus
+    std::vector<float> bv((size_t) T), bbest((size_t) T, -INFINITY);
+    std::vector<int> bi((size_t) T), best((size_t) T, 0);
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        SpecBuf* s = spec_buf(b.dev);
+        const int vn = (int) vn_[(size_t) b.card];
+        spec_row_argmax(s->slogits, vn, vn, T, s->sbestv, s->sbesti, b.stream);
+        rck(cudaMemcpyAsync(bv.data(), s->sbestv, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost, b.stream),
+            "spec best v");
+        rck(cudaMemcpyAsync(bi.data(), s->sbesti, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost, b.stream),
+            "spec best i");
+        rck(cudaStreamSynchronize(b.stream), "spec best sync");
+        for (int t = 0; t < T; ++t) {   // the merge argmax() makes: the greater logit, and a tie keeps the lower id
+            if (bv[(size_t) t] > bbest[(size_t) t]) {
+                bbest[(size_t) t] = bv[(size_t) t];
+                best[(size_t) t] = (int) v0_[(size_t) b.card] + bi[(size_t) t];
+            }
+        }
+    }
+    spec_best_.swap(best);
+
+    if (want_logits) {
+        spec_logits_.assign((size_t) T * (size_t) geo_.n_vocab, 0.0f);
+        for (CardState& b : cards_) {
+            cudaSetDevice(b.dev);
+            const size_t c = (size_t) b.card;
+            rck(cudaMemcpy2DAsync(spec_logits_.data() + (size_t) v0_[c], (size_t) geo_.n_vocab * sizeof(float),
+                                  spec_buf(b.dev)->slogits, (size_t) vn_[c] * sizeof(float),
+                                  (size_t) vn_[c] * sizeof(float), (size_t) T, cudaMemcpyDeviceToHost, b.stream),
+                "spec logits");
+        }
+        sync();
+    }
+    spec_rows_ = T;
+    cur_pos_ = spec.pos0 - 1;   // an open window leaves the sequence where it was
+    return spec_best_;
+}
+
+int Forward::row_best(int row) const {
+    if (row < 0 || row >= spec_rows_)
+        rbad("row_best: row " + std::to_string(row) + " of a " + std::to_string(spec_rows_) + "-row window");
+    return spec_best_[(size_t) row];
+}
+
+void Forward::row_logits(int row, std::vector<float>& out) const {
+    if (row < 0 || row >= spec_rows_)
+        rbad("row_logits: row " + std::to_string(row) + " of a " + std::to_string(spec_rows_) + "-row window");
+    const size_t nv = (size_t) geo_.n_vocab;
+    if (spec_logits_.size() != nv * (size_t) spec_rows_)
+        rbad("row_logits: the window was verified without logits (verify(rows, true))");
+    out.assign(spec_logits_.begin() + (int64_t) row * (int64_t) nv, spec_logits_.begin() + (int64_t) (row + 1) * (int64_t) nv);
+}
+
+int Forward::row_topk(int row, int k, std::vector<int>& ids, std::vector<float>& vals) {
+    if (row < 0 || row >= spec_rows_)
+        rbad("row_topk: row " + std::to_string(row) + " of a " + std::to_string(spec_rows_) + "-row window");
+    float* lg[16] = {};   // one pointer a card: the sampler's machinery over a window's row
+    for (CardState& b : cards_)
+        lg[b.card] = spec_buf(b.dev)->slogits + (int64_t) row * vn_[(size_t) b.card];
+    merged_topk(lg);
+    const int n = k > 0 && k < CHONK_TOPK_N ? k : CHONK_TOPK_N;
+    ids.assign(h_top_i_, h_top_i_ + n);
+    vals.assign(h_top_v_, h_top_v_ + n);
+    return n;
+}
+
+int Forward::row_sample(int row, float temp, float top_p, int top_k, float min_p, double u) {
+    if (row < 0 || row >= spec_rows_)
+        rbad("row_sample: row " + std::to_string(row) + " of a " + std::to_string(spec_rows_) + "-row window");
+    float* lg[16] = {};
+    for (CardState& b : cards_)
+        lg[b.card] = spec_buf(b.dev)->slogits + (int64_t) row * vn_[(size_t) b.card];
+    return sample_lists(lg, temp, top_p, top_k, min_p, u);
+}
+
+void Forward::commit(int n) {
+    if (n < 0) rbad("commit: " + std::to_string(n) + " rows");
+    if (spec_rows_ <= 0) {
+        if (n != 0) rbad("commit: " + std::to_string(n) + " rows with no window open");
+        return;
+    }
+    const int T = spec_rows_;
+    if (n > T) rbad("commit: " + std::to_string(n) + " rows of a " + std::to_string(T) + "-row window");
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        SpecBuf* s = spec_buf(b.dev);
+        if (n == T) {
+            // every row stood: the end state the pass kept aside is the sequence's, one copy
+            rck(cudaMemcpyAsync(b.state, s->state,
+                                (size_t) ((int64_t) geo_.n_layer * b.ngroup * GS * sizeof(float)),
+                                cudaMemcpyDeviceToDevice, b.stream), "spec state keep");
+        } else if (n > 0) {
+            // the accepted prefix's state, replayed from the state the window started at (still in place)
+            for (int l = 0; l < geo_.n_layer; ++l) {
+                if ((geo_.kinds[(size_t) l] & ATTN) != 0) continue;
+                spec_replay(b, lw_[(size_t) b.card][(size_t) l], l, n, T, geo_.n_ssm_groups, geo_.eps, b.stream);
+            }
+        }
+        // the conv windows: per layer, the three rows the prefix's last token leaves (rows 0..2 of the journal are
+        // the window's own start, so n == 0 restores them as they were)
+        for (int l = 0; l < geo_.n_layer; ++l) {
+            const SpecJour j = spec_jour(s, l, T, (int) b.ld);
+            rck(cudaMemcpyAsync(b.win + (int64_t) l * 4 * b.ld, j.gw + (int64_t) n * b.ld,
+                                (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
+                "spec win keep");
+        }
+    }
+    cur_pos_ = spec_pos0_ + n - 1;
+    sync();
+    spec_rows_ = 0;
 }
 
 }  // namespace fnx::chonk
