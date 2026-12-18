@@ -96,7 +96,7 @@ __global__ __launch_bounds__(1024) void k_argmax(const float* __restrict__ x, in
     for (int w = 16; w > 0; w >>= 1) {
         const float o = __shfl_down_sync(0xffffffffu, v, w);
         const int oi = __shfl_down_sync(0xffffffffu, id, w);
-        if (o > v) { v = o; id = oi; }
+        if (o > v || (o == v && oi < id)) { v = o; id = oi; }  // the host's max_element rule: the lowest id wins
     }
     const int lane = (int) (threadIdx.x & 31), warp = (int) (threadIdx.x >> 5);
     if (lane == 0) { sv[warp] = v; si[warp] = id; }
