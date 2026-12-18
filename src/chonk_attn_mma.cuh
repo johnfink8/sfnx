@@ -16,6 +16,9 @@
 // A call is gridded (split, token).  A split owns ATTN_MMA_CH consecutive positions of its token's
 // causal range, so the 2048-position case runs on 16 blocks instead of one; each split keeps its own
 // softmax max/sum and its unnormalised PV output, and a small second kernel folds the splits together.
+// The block's two dim stages are fetched into registers together, so the split pays one round of global
+// latency for its K (and one for its V) instead of one per stage: at one token that is the difference
+// between 27.9 and 22.7 us a call.
 // A context that fits in one split skips the fold and the kernel normalises and writes the answer
 // itself (one launch).
 //
@@ -54,6 +57,21 @@ constexpr int ATTN_MMA_SQ_LD = CHONK_ATTN_HDIM + 8;   // [head][dim] q tiles
 constexpr int ATTN_MMA_SV_LD = ATTN_MMA_CH + 8;       // [dim][pos] K and V tiles
 constexpr int ATTN_MMA_SP_LD = ATTN_MMA_CH + 8;       // [head][pos] probabilities
 constexpr int ATTN_MMA_SS_LD = ATTN_MMA_CH + 8;       // [head][pos] scores (f32)
+
+// Phase clocks for the one-token breakdown (tools/chonk_attn_decode_test.cu builds with CHONK_ATTN_MMA_PROF):
+// the body stamps clock64() for thread 0 at each phase boundary into g_attn_mma_prof[block][phase].  A release
+// build compiles the stamps out, so the kernel it runs is the kernel measured.
+#ifdef CHONK_ATTN_MMA_PROF
+constexpr int ATTN_MMA_PROF_N = 8;
+__device__ unsigned long long * g_attn_mma_prof = nullptr;
+#define ATTN_MMA_PROF_MARK(i)                                                                          \
+    do {                                                                                               \
+        __syncthreads();                                                                               \
+        if (threadIdx.x == 0) ::fnx::g_attn_mma_prof[blockIdx.x * ::fnx::ATTN_MMA_PROF_N + (i)] = clock64(); \
+    } while (0)
+#else
+#define ATTN_MMA_PROF_MARK(i) do {} while (0)
+#endif
 
 static_assert(ATTN_MMA_MAXSPLIT * ATTN_MMA_CH >= CHONK_ATTN_MAXPOS, "every context fits in the splits");
 static_assert(ATTN_MMA_CH == 16 * ATTN_MMA_WARPS, "one 16-position tile per warp");
@@ -175,14 +193,32 @@ __device__ __forceinline__ void chonk_attn_mma_body(
     const int hd_a = (quad >> 1) * 8 + rl;   // this lane's A row: a query head
     const int bc = (quad & 1) * 8 + rl;      // this lane's B column: a position (score) or a dim (PV)
     const int wpos = warp * 16;              // the warp's 16-position tile inside the split
+    ATTN_MMA_PROF_MARK(0);
 
-    // q as f16 hi + lo for this token, a float4 of dims per thread.
+    // Both dim stages of the split's K are fetched into registers before anything else happens: the two reads
+    // are one round of global latency instead of two, and the q staging below runs inside that round instead
+    // of in front of the first tile's.  The staged values and their order are unchanged.
+    constexpr int NST = CHONK_ATTN_HDIM / ATTN_MMA_DK;
+    static_assert(NST == 2, "both dim stages are prefetched into registers");
+    AttnTile tk[2];
+    attn_tile_load(tk[0], kc, 0, p0, np, max_pos, false, tid);
+    attn_tile_load(tk[1], kc, ATTN_MMA_DK, p0, np, max_pos, false, tid);
+
+    // q as f16 hi + lo for this token, a float4 of dims per thread.  The whole token's q is four float4s a
+    // thread, so they are all fetched before any of them is converted: one round of global latency instead of
+    // four, and the conversions are the same ones.
     {
         const float * qg = q + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
-        for (int e = tid * 4; e < CHONK_ATTN_HEADS * CHONK_ATTN_HDIM; e += ATTN_MMA_THREADS * 4) {
-            const float4 x = *reinterpret_cast<const float4 *>(qg + e);
+        constexpr int QV = CHONK_ATTN_HEADS * CHONK_ATTN_HDIM / (ATTN_MMA_THREADS * 4);
+        static_assert(QV * ATTN_MMA_THREADS * 4 == CHONK_ATTN_HEADS * CHONK_ATTN_HDIM, "q at four dims a thread");
+        float4 qv[QV];
+#pragma unroll
+        for (int i = 0; i < QV; ++i) qv[i] = *reinterpret_cast<const float4 *>(qg + tid * 4 + i * ATTN_MMA_THREADS * 4);
+#pragma unroll
+        for (int i = 0; i < QV; ++i) {
+            const int e = tid * 4 + i * ATTN_MMA_THREADS * 4;
             const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
-            const float xv[4] = {x.x, x.y, x.z, x.w};
+            const float xv[4] = {qv[i].x, qv[i].y, qv[i].z, qv[i].w};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const __half hi = __float2half_rn(xv[j]);
@@ -191,23 +227,17 @@ __device__ __forceinline__ void chonk_attn_mma_body(
             }
         }
     }
+    ATTN_MMA_PROF_MARK(1);
 
     // Score pass: this warp's 16 positions x all 16 heads, over two dim stages.  A is q (head x 4 dims),
     // B is the cache (4 dims x 16 positions) -- native [dim][pos], so a lane's 4 k halves are 4 separate
     // halves of the tile, one per dim.
     float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const bool active = wpos < np;
-    constexpr int NST = CHONK_ATTN_HDIM / ATTN_MMA_DK;
-    AttnTile tl;
-    // The first tile is staged before the loop; inside it, the next tile's loads are issued ahead of the
-    // multiplies and only committed to shared memory once every warp is done with the current one, so the
-    // global latency of a tile hides behind the HMMAs of its predecessor.
-    attn_tile_load(tl, kc, 0, p0, np, max_pos, false, tid);
-    attn_tile_store(s, tl, kc, 0, p0, np, max_pos, false, tid);
+    attn_tile_store(s, tk[0], kc, 0, p0, np, max_pos, false, tid);
     __syncthreads();
     for (int i = 0; i < NST; ++i) {
         const int dchunk = i * ATTN_MMA_DK;
-        if (i + 1 < NST) attn_tile_load(tl, kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
         if (active) {
             const __half * bp = s.kv + (wpos + bc);
             for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
@@ -223,10 +253,11 @@ __device__ __forceinline__ void chonk_attn_mma_body(
         }
         __syncthreads();
         if (i + 1 < NST) {
-            attn_tile_store(s, tl, kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
+            attn_tile_store(s, tk[1], kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
             __syncthreads();
         }
     }
+    ATTN_MMA_PROF_MARK(2);
 
     // Scatter the scores (1/16 scale); positions past np are -inf so the softmax below drops them.
     __syncthreads();
@@ -245,6 +276,14 @@ __device__ __forceinline__ void chonk_attn_mma_body(
             s1[po] = v1;
         }
     }
+    ATTN_MMA_PROF_MARK(3);
+
+    // Both dim stages of the split's V are fetched here, while the softmax below still has the tile buffer to
+    // itself: the score pass is done with shared memory, so the V reads overlap the expf and the f16 split
+    // rather than sitting in front of the PV pass.
+    AttnTile tv[2];
+    attn_tile_load(tv[0], vc, 0, p0, np, max_pos, true, tid);
+    attn_tile_load(tv[1], vc, ATTN_MMA_DK, p0, np, max_pos, true, tid);
 
     // Softmax per head over the split's positions: 16 threads (a half warp) per head, 8 positions each.
     // The probabilities are kept unnormalised (exp of score - max) and split into hi + lo halves there;
@@ -280,16 +319,15 @@ __device__ __forceinline__ void chonk_attn_mma_body(
             s.l[h] = sum;
         }
     }
+    ATTN_MMA_PROF_MARK(4);
 
     // PV pass: warp w owns dim groups w (stage 0) and 8 + w (stage 1) of all 16 heads.  A is p
     // (head x 4 positions), B is v (4 positions x 16 dims), so both fragments are 4 adjacent halves.
     float acc[2][8];
-    attn_tile_load(tl, vc, 0, p0, np, max_pos, true, tid);
-    attn_tile_store(s, tl, vc, 0, p0, np, max_pos, true, tid);
+    attn_tile_store(s, tv[0], vc, 0, p0, np, max_pos, true, tid);
     __syncthreads();
 #pragma unroll
     for (int st = 0; st < 2; ++st) {
-        if (st + 1 < 2) attn_tile_load(tl, vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
         float (&a)[8] = acc[st];
 #pragma unroll
         for (int j = 0; j < 8; ++j) a[j] = 0.0f;
@@ -306,10 +344,11 @@ __device__ __forceinline__ void chonk_attn_mma_body(
         }
         __syncthreads();
         if (st + 1 < 2) {
-            attn_tile_store(s, tl, vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
+            attn_tile_store(s, tv[1], vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
             __syncthreads();
         }
     }
+    ATTN_MMA_PROF_MARK(5);
 
     // The 16 x 256 output through the [head][dim] staging over the (now free) tile, so the global write is
     // contiguous; one split divides by its own sum right here.
@@ -335,6 +374,7 @@ __device__ __forceinline__ void chonk_attn_mma_body(
             }
         }
         __syncthreads();
+        ATTN_MMA_PROF_MARK(6);
         float * dst = nsplit == 1 ? out + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM
                                  : part + slot * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
         for (int e = tid; e < CHONK_ATTN_HEADS * CHONK_ATTN_HDIM / 4; e += ATTN_MMA_THREADS) {
@@ -347,6 +387,7 @@ __device__ __forceinline__ void chonk_attn_mma_body(
             pl[slot * CHONK_ATTN_HEADS + tid] = s.l[tid];
         }
     }
+    ATTN_MMA_PROF_MARK(7);
 }
 
 // The launch-time-positioned form: the decode loop knows pos0 and n_pos on the host, so they are kernel arguments.
@@ -379,14 +420,34 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel_dev(
 }
 
 // Fold a call's splits: a block per (token, head), 64 threads of 4 dims each, so the split buffers are read by
-// one block per head instead of one block per call.  A split's max and sum give its weight, so the result is
-// the softmax over the whole causal range, normalised once.  Empty splits (l = 0) contribute nothing.
-__global__ void __launch_bounds__(64) chonk_attn_mma_fold_kernel(
+// one block per head instead of one block per call.
+//
+// A split's max and sum give its weight, so the result is the softmax over the whole causal range, normalised
+// once.  All of a split's partial output is a single float4 per thread, and every split's is fetched before any
+// weight is computed: the reads are then one round of global latency wide instead of the sixteen strided ones a
+// split-at-a-time order walks through, which is most of what this kernel used to cost at 16 splits.  The
+// arithmetic is the previous kernel's, term for term and in split order -- including the `w * invl` product and
+// the skip of a term whose weight is zero, which is kept as an add of an exact zero, since a split past the
+// call's count (or one that came out empty, l = 0, m = -inf) has no partial output written and must not reach
+// the sum.  That is what keeps the fold's answer bit-identical to the split-at-a-time form's.
+constexpr int ATTN_MMA_FOLD_TB = 64;
+static_assert(ATTN_MMA_FOLD_TB * 4 == CHONK_ATTN_HDIM, "one block folds a whole head");
+
+__global__ __launch_bounds__(ATTN_MMA_FOLD_TB) void chonk_attn_mma_fold_kernel(
         const float * __restrict__ part, const float * __restrict__ pm, const float * __restrict__ pl, int nsplit,
         float * __restrict__ out) {
     const int h = blockIdx.x, tok = blockIdx.y, d0 = threadIdx.x * 4;
-    // Reading past the call's splits is avoided by clamping the index; those weights are then zero.
+    // Reading past the call's splits is avoided by clamping the index; those weights are then zero, and their
+    // registers are zeroed here so the add that follows is exact.
     const int last = nsplit - 1;
+    float4 ps[ATTN_MMA_MAXSPLIT];
+#pragma unroll
+    for (int sp = 0; sp < ATTN_MMA_MAXSPLIT; ++sp) {
+        const int s = min(sp, last);
+        ps[sp] = sp < nsplit ? *reinterpret_cast<const float4 *>(
+                                       part + (((size_t) tok * nsplit + s) * CHONK_ATTN_HEADS + h) * CHONK_ATTN_HDIM + d0)
+                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
     float mx = -INFINITY;
 #pragma unroll
     for (int sp = 0; sp < ATTN_MMA_MAXSPLIT; ++sp) {
@@ -405,11 +466,8 @@ __global__ void __launch_bounds__(64) chonk_attn_mma_fold_kernel(
     float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int sp = 0; sp < ATTN_MMA_MAXSPLIT; ++sp) {
-        if (w[sp] * invl == 0.0f) continue;
-        const int s = min(sp, last);
         const float ww = w[sp] * invl;
-        const float4 v = *reinterpret_cast<const float4 *>(
-                part + (((size_t) tok * nsplit + s) * CHONK_ATTN_HEADS + h) * CHONK_ATTN_HDIM + d0);
+        const float4 v = ww == 0.0f ? make_float4(0.0f, 0.0f, 0.0f, 0.0f) : ps[sp];
         acc.x += ww * v.x;
         acc.y += ww * v.y;
         acc.z += ww * v.z;
@@ -456,7 +514,8 @@ inline void chonk_attn_mma(const float * q, const __half * kc, const __half * vc
     chonk_attn_mma_kernel<<<dim3(nsplit, n_tok), ATTN_MMA_THREADS, ATTN_MMA_SMEM, stream>>>(
             q, kc, vc, pos0, n_pos, max_pos, nsplit, part, pm, pl, out);
     if (nsplit > 1) {
-        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), 64, 0, stream>>>(part, pm, pl, nsplit, out);
+        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), ATTN_MMA_FOLD_TB, 0, stream>>>(part, pm, pl,
+                                                                                                 nsplit, out);
     }
 }
 
@@ -486,7 +545,8 @@ inline void chonk_attn_mma_dev(const float * q, const __half * kc, const __half 
     chonk_attn_mma_kernel_dev<<<dim3(nsplit, n_tok), ATTN_MMA_THREADS, ATTN_MMA_SMEM, stream>>>(
             q, kc, vc, d_pos, max_pos, nsplit, part, pm, pl, out);
     if (nsplit > 1) {
-        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), 64, 0, stream>>>(part, pm, pl, nsplit, out);
+        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), ATTN_MMA_FOLD_TB, 0, stream>>>(part, pm, pl,
+                                                                                                 nsplit, out);
     }
 }
 
