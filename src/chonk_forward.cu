@@ -926,11 +926,13 @@ void Forward::sum_across(int n) {
 // chonk_graph2.cuh's constraint on what a replay cannot see). Both cards take the same index in the same order.
 //
 // ring_fused() is false when there is no peer to exchange with (the host fallback), when a dump or a trace wants the
-// summed upd between the sum and the consumer, or under CHONK_NOSUM -- the exchange's timing probe, which makes
-// sum_across() return at once so the consumer sees this card's own partial. All three keep the pair.
+// summed upd between the sum and the consumer, under CHONK_NOSUM -- the exchange's timing probe, which makes
+// sum_across() return at once so the consumer sees this card's own partial -- or under CHONK_NORING, which is the
+// fused form's A/B: the pair exactly as it was, tags and all. All of them keep the pair.
 bool Forward::ring_fused() const {
     static const bool nosum = std::getenv("CHONK_NOSUM") != nullptr;
-    return peer_ && cards_.size() == 2 && !nosum && !trace_ && !dump_now_;
+    static const bool noring = std::getenv("CHONK_NORING") != nullptr;
+    return peer_ && cards_.size() == 2 && !nosum && !noring && !trace_ && !dump_now_;
 }
 
 Forward::RingTag Forward::ring_tag() {
