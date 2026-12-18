@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../src/chonk_moe_fused.cuh"
+#include "../src/chonk_moe_fused2.cuh"
 
 #ifndef FNX_27B
 #define FNX_27B 0
@@ -335,6 +336,25 @@ void pool_stack(const fnx::Tensor & t, int n_pool, bool rows_split, int begin, i
     if (stride_out) *stride_out = stride;
 }
 
+// One row range of a Q8_0 tensor, the loader's ROWS slice (rows compacted, row_bytes = n_in / 32 * 34).
+std::vector<uint8_t> q8_rows(const fnx::Tensor & t, int64_t row0, int64_t nrows) {
+    const int64_t rb = (int64_t) t.row_bytes();
+    std::vector<uint8_t> v((size_t) (rb * nrows));
+    for (int64_t r = 0; r < nrows; ++r) std::memcpy(v.data() + (size_t) (r * rb), t.data + (size_t) ((row0 + r) * rb), (size_t) rb);
+    return v;
+}
+
+// Every row's columns [col0, col0 + ncols), compacted, the loader's COLS slice.
+std::vector<uint8_t> q8_cols(const fnx::Tensor & t, int64_t col0, int64_t ncols) {
+    const int64_t rb = (int64_t) t.row_bytes();
+    const int64_t cbyte = col0 / fnx::Q8_0_QK * (int64_t) sizeof(fnx::q8_0_block);
+    const int64_t w = ncols / fnx::Q8_0_QK * (int64_t) sizeof(fnx::q8_0_block);
+    std::vector<uint8_t> v((size_t) (w * t.nrows()));
+    for (int64_t r = 0; r < t.nrows(); ++r)
+        std::memcpy(v.data() + (size_t) (r * w), t.data + (size_t) (r * rb + cbyte), (size_t) w);
+    return v;
+}
+
 // The two layouts' arrays must be the same floats, byte for byte.
 bool same_float_array(const dev_buf & a, const dev_buf & b, size_t n, const char * what) {
     std::vector<float> ha(n), hb(n);
@@ -549,6 +569,55 @@ int main(int argc, char ** argv) {
             layer_fixture a(n_ff_card, lat, n_all, up_all, down_all, all_ids, all_wts, x);
             layer_fixture b(n_ff_card, lat, n_all, up_all_p, down_all_p, all_ids, all_wts, x, true);
             check_packed(a, b, "all 512 experts, packed");
+
+            // The decode path's pair (chonk_moe_fused2.cuh's up and down launches) on the same 512 experts: the routed
+            // up rows, the per-expert down rows and the mix, byte for byte against the call above -- which is
+            // moe_up_act_kernel's and moe_down_mix_kernel's arithmetic -- so this is every expert's every block
+            // through both paths, not ten of them. The second launch wants the shared expert's Q8 slices as well; they
+            // are this card's, and their own output (sh_gu) is checked in tools/chonk_moe_fused2_test.cu.
+            {
+                const size_t ngu = (size_t) n_ff_card * (size_t) n_all;
+                const size_t ny = (size_t) lat * (size_t) n_all;
+                dev_buf gu2((size_t) n_ff_card * (size_t) n_all * sizeof(float));
+                dev_buf y2((size_t) lat * (size_t) n_all * sizeof(float));
+                dev_buf acc2((size_t) lat * sizeof(float));
+                dev_buf tic2((size_t) fnx::moe_down_blocks(lat) * sizeof(int));
+                const std::vector<uint8_t> up_sh_b = q8_rows(g.t("blk.10.ffn_up_shexp.weight"), 0, n_ff_card);
+                const std::vector<uint8_t> dn_sh_b = q8_cols(g.t("blk.10.ffn_down_shexp.weight"), 0, n_ff_card);
+                const std::vector<uint8_t> lat_b = q8_rows(g.t("blk.10.ffn_latent_up.weight"), 0, fnx::ELEM_N / 2);
+                dev_buf sh_up(up_sh_b.size()), sh_down(dn_sh_b.size()), sh_lat(lat_b.size());
+                dev_buf sh_cur((size_t) fnx::ELEM_N * sizeof(float)), sh_gu((size_t) n_ff_card * sizeof(float));
+                ck(cudaMemcpy(sh_up.p, up_sh_b.data(), up_sh_b.size(), cudaMemcpyHostToDevice), "sh up H2D");
+                ck(cudaMemcpy(sh_down.p, dn_sh_b.data(), dn_sh_b.size(), cudaMemcpyHostToDevice), "sh down H2D");
+                ck(cudaMemcpy(sh_lat.p, lat_b.data(), lat_b.size(), cudaMemcpyHostToDevice), "lat up H2D");
+                ck(cudaMemset(sh_cur.p, 0, (size_t) fnx::ELEM_N * sizeof(float)), "cur zero");
+                ck(cudaMemcpy(sh_cur.p, x.data(), (size_t) lat * sizeof(float), cudaMemcpyHostToDevice), "cur H2D");
+                fnx::MoeSharedSlice s;
+                s.up = sh_up.p;
+                s.up_rows = n_ff_card;
+                s.up_in = fnx::ELEM_N;
+                s.up_x = sh_cur.as<const float>();
+                s.down = sh_down.p;
+                s.down_in = n_ff_card;
+                s.down_out = fnx::ELEM_N;
+                s.lat_up = sh_lat.p;
+                s.lat_rows = fnx::ELEM_N / 2;
+                s.lat_in = lat;
+                s.lat_row0 = 0;
+                s.gu = sh_gu.as<float>();
+                fnx::moe_fused2_up(a.up.p, a.up_stride, a.ids.as<const int>(), a.x.as<const float>(),
+                                   gu2.as<float>(), n_ff_card, lat, n_all, tic2.as<int>());
+                fnx::moe_fused2_down(a.down.p, a.down_stride, a.ids.as<const int>(), gu2.as<const float>(),
+                                     n_ff_card, a.wts.as<const float>(), y2.as<float>(), acc2.as<float>(), lat,
+                                     n_all, tic2.as<int>(), s);
+                ck(cudaDeviceSynchronize(), "decode pair sync");
+                bool ok = same_float_array(a.gu, gu2, ngu, "decode up differs from moe_fused's gu");
+                ok = same_float_array(a.y, y2, ny, "decode down differs from moe_fused's y") && ok;
+                ok = same_float_array(a.accum, acc2, (size_t) lat, "decode mix differs from moe_fused's accum") && ok;
+                std::printf("all %d experts, decode pair: gu %zu + y %zu + accum %d floats, byte for byte\n", n_all,
+                            ngu, ny, lat);
+                if (ok) std::printf("  moe_fused2's launches == moe_fused's: bit-identical on every expert's rows\n");
+            }
         }
 
         // One MoE layer on two cards, the plan's split: card 0's rows/columns [0, 2048) and card 1's [2048, 4096), both

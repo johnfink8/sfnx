@@ -62,15 +62,16 @@
 // Exactness. Every value here is the reference's, not merely close to it:
 //   * the q8_1 blocks are q8_1_quantize_kernel's: one warp to a 32-value block, the same five xor-shuffled fmaxf
 //     steps, d = m / 127, d == 0 stored as 1 and inverted to 0, rintf and the +-127 clamp;
-//   * the q8_0 rows are q8_0_matvec_dp4a_kernel's: a lane takes every 32nd block of its row, eight 16-bit loads and
-//     eight dp4a per block, the block scale as q8_0_scale_kb(row) * xq.d, fmaf into the f32 accumulator, then the same
-//     five-step shuffle reduce;
+//   * the q8_0 rows are q8_0_matvec_dp4a_kernel's: a lane takes every 32nd block of its row, dp4a into an int
+//     accumulator, the block scale as q8_0_scale_kb(row) * xq.d, fmaf into the f32 accumulator, then the same
+//     five-step shuffle reduce -- the same value, though the block is read as ten four-byte loads and its dp4a groups
+//     are the loads' (moe2_q8_row says why that is the same sum);
 //   * the activation is elem_sqrelu_clamp's own function, on the up row's f32 result;
 //   * the add is the reference's order: upd[row] = (latent | 0.0f) + sh, the memset's +0 for the rows this card's
 //     latent up does not write, then `a[i] += b[i]`.
-// The redundant quantization (one per block, from an activation that is L2-resident -- 12 KB for cur, 8 KB for gu,
-// 3 KB for ln) is what buys the launches: the blocks that pay it write the blocks their own rows read, so no kernel
-// barrier and no host round trip is needed.
+// The redundant quantization (one per block, from an activation that is L2-resident -- 4.2 KB for cur, 2.8 KB for gu,
+// 1 KB for ln as moe2_quantize stages them) is what buys the launches: the blocks that pay it write the blocks their own
+// rows read, so no kernel barrier and no host round trip is needed.
 //
 // The weights are the plan's slices: a card's up_sh rows [row0, row0 + up_rows), its latent up rows [lat_row0,
 // lat_row0 + lat_rows), and all of down_sh's output rows over its columns [col0, col0 + down_in). The shared up's rows
@@ -95,8 +96,8 @@
 namespace fnx {
 
 // A card's slice of the shared expert and of the latent up projection, all Q8_0, rows compacted as chonk_load's ROWS
-// and COLS slices write them (row_bytes = n_in / 32 * 34, so a block is 2-byte aligned and moe2_q8_row's 16-bit loads
-// are legal: the arena's slices are 32-byte aligned).
+// and COLS slices write them (row_bytes = n_in / 32 * 34, so a block is 2-byte aligned: the arena's slices are 32-byte
+// aligned and a row's length a multiple of 4, which is what moe2_q8_row's four-byte groups need).
 struct MoeSharedSlice {
     const void * up = nullptr;      // ffn_up_shexp: up_rows rows of up_in values
     int up_rows = 0, up_in = 0;
@@ -113,15 +114,41 @@ struct MoeSharedSlice {
 // tail's 7.94 MB a call came out 21.5 / 19.4 / 19.5 / 19.5 us at 8 / 16 / 32 warps and 16 warps two rows a warp, so 16
 // warps one row (its quantization is what a wider block amortizes); the shared up's half of launch 2 rides the routed
 // down's 16, and two rows a warp for it measured nothing (29.6 against 29.7 a call) so it keeps one.
+//
+// What the launches cost, per card and per MoE layer, as the served path runs them (tools/chonk_bench.cpp's decode,
+// nsys's per-kernel mean of 1008 calls -- 28 MoE layers x 2 cards x 18 tokens -- of the same binary as HEAD but for
+// these two headers, load average 3.9-5.0): down + shared up 30.1 us [29.3] at 500 GB/s, tail 18.5 [19.9] at 429 GB/s
+// [400]. The tail's improvement is the read: its down rows with no arithmetic are 12.2 us (548 GB/s) with ten four-byte
+// loads a block against 15.0 (446) for the sixteen 2-byte ones, and a 34-byte block is 2-byte aligned so that is as wide
+// as an aligned load can be. The same call timed alone, interleaved with HEAD's in one session, reads 18.4 [21.5].
+//
+// The up pass is still moe_up_act_kernel's. An eight-lanes-a-row variant (24 blocks over 8 lanes, 4 rows a warp, the cup
+// pass's geometry from chonk_moe_chunk.cuh) came out 20.5 us against HEAD's 22.5 when the two launches were timed alone
+// -- but 23.3 against 20.6 in the served path, where every demo reads cold weights: it needs 64 registers against 40,
+// so an SM holds 32 warps instead of 51, and that is worth more than the quarter of the lanes the geometry recovers.
+// The clamp batching it would buy is ~1 us of the 6.7 the up spends beside its loads (13.9 us of the 20.6 with no
+// decode at all), so the up keeps its shape.
 constexpr int MOE2_SHARED_WARPS = MOE_FUSED_DOWN_WARPS;  // the shared up's blocks, appended to launch 2
 constexpr int MOE2_TAIL_WARPS = 16;                      // the tail's blocks, one per WARPS output rows
 constexpr int moe2_up_blocks(int up_rows) { return (up_rows + MOE2_SHARED_WARPS - 1) / MOE2_SHARED_WARPS; }
 
 constexpr int moe2_tail_blocks(int n_out) { return (n_out + MOE2_TAIL_WARPS - 1) / MOE2_TAIL_WARPS; }
 
-// The activation as q8_1 blocks, the bytes q8_1_quantize_kernel writes: warp `warp` takes block b = warp, warp + warps,
-// ... and its 32 lanes take the block's 32 values, with the kernel's xor-shuffled fmaxf tree. Callers synchronize.
-__device__ __forceinline__ void moe2_quantize(q8_1_block * __restrict__ dst, const float * __restrict__ x, int nb,
+// A Q8_0 block as the staged activation this header reads: MOE2_QSTRIDE bytes, its 32 int8 codes at the offset where
+// they start in the block's own 4-byte-aligned window (MOE2_QE(b), 2 or 4), zeros either side, and its d in the last
+// word. 44 bytes is 11 words, so a warp's per-lane blocks (44 bytes apart) land in distinct shared banks, and the group
+// words moe2_q8_row reads are the slot's own words 0..8, four-byte aligned and at compile-time offsets.
+constexpr int MOE2_QSTRIDE = 44;  // bytes a block: 9 group words, d, pad
+__host__ __device__ constexpr int MOE2_QE(int b) { return (int) (((size_t) b * sizeof(q8_0_block)) & 3u) + 2; }
+constexpr int MOE2_QD = 36;  // the block's d, as a float
+__host__ __device__ constexpr size_t moe2_q_smem(int nb) { return (size_t) nb * MOE2_QSTRIDE; }
+
+// The activation as those slots, the values and scales q8_1_quantize_kernel writes: warp `warp` takes block b = warp,
+// warp + warps, ... and its 32 lanes take the block's 32 values, with the kernel's xor-shuffled fmaxf tree, and lane 0
+// of each block writes the zeros either side of its codes (it alone, and before its own code byte, so no lane's store is
+// raced). MOE2_QE assumes every row of the matrix starts 4-byte aligned, i.e. that a row's 34 * nb bytes are, i.e. nb
+// even -- moe2_q8_ok's `n_in % 64`, which the two callers below check. Callers synchronize.
+__device__ __forceinline__ void moe2_quantize(uint8_t * __restrict__ dst, const float * __restrict__ x, int nb,
                                              int warp, int warps, int lane) {
     for (int b = warp; b < nb; b += warps) {
         const float v = x[(size_t) b * Q8_0_QK + lane];
@@ -131,66 +158,91 @@ __device__ __forceinline__ void moe2_quantize(q8_1_block * __restrict__ dst, con
             m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
         }
         const float d = m / 127.0f;
+        uint8_t * blk = dst + (size_t) b * MOE2_QSTRIDE;
+        const int e = MOE2_QE(b);
         if (lane == 0) {
-            dst[b].d = d == 0.0f ? 1.0f : d;
+            const float dd = d == 0.0f ? 1.0f : d;
+            memcpy(blk + MOE2_QD, &dd, sizeof dd);
+            // the zeros before the codes and after them: lane 0 owns them, and it writes the codes' first byte
+            // after, so no other lane's store is raced
+            blk[0] = 0;
+            blk[1] = 0;
+            if (e == 4) {
+                blk[2] = 0;
+                blk[3] = 0;
+            } else {
+                blk[MOE2_QD - 2] = 0;
+                blk[MOE2_QD - 1] = 0;
+            }
         }
         const float inv = d == 0.0f ? 0.0f : 1.0f / d;
         int q = (int) rintf(v * inv);
         q = q > 127 ? 127 : (q < -127 ? -127 : q);
-        dst[b].qs[lane] = (int8_t) q;
+        blk[e + lane] = (int8_t) q;
     }
 }
 
-// A block's 32 codes as the eight 32-bit words dp4a wants, and its scale. A 34-byte block is 2-byte aligned and no
-// more, so 16-bit is the widest load the layout allows: the bytes go out as sixteen `LDG.E.U16` here rather than the
-// thirty-four `LDG.E.U8` a byte-wise struct copy becomes (a lane's block is 1088 bytes apart from its neighbours', so
-// each of those spreads over the warp's whole span).
-__device__ __forceinline__ void moe2_q8_block(const uint8_t * __restrict__ row_w, int kb, uint32_t wq[8], float & d) {
-    const uint16_t * wp = (const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block) + 2);
+// A block's ten 32-bit words: eight aligned loads from the block's own 4-byte-aligned base (a 34-byte block starts 0 or
+// 2 bytes into it, so its 32 codes start 2 or 4 bytes in, and 32 bytes from there stay inside the block), and a ninth
+// built from the two 16-bit loads that cover its last four bytes. Sixteen loads per block become ten, and none of them
+// reaches past the block.
+__device__ __forceinline__ void moe2_q8_load(const uint8_t * __restrict__ row_w, int kb, uint32_t c[9]) {
+    const uint8_t * p = row_w + (size_t) kb * sizeof(q8_0_block);
+    const uint32_t * w = (const uint32_t *) (const void *) ((uintptr_t) p & ~(uintptr_t) 3);
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        wq[k] = (uint32_t) __ldcs(wp + 2 * k) | ((uint32_t) __ldcs(wp + 2 * k + 1) << 16);
+    for (int m = 0; m < 8; ++m) {
+        c[m] = __ldcs(w + m);
     }
-    // the block's 2-byte scale: a 34-byte block is 2-byte aligned, so one 16-bit load, not the two byte loads a
-    // struct copy leaves
-    d = q8_0_f16_to_f32(__ldcs((const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block))));
+    const uint16_t * lo = (const uint16_t *) (const void *) (p + 32 - ((uintptr_t) p & 3));
+    const uint16_t * hi = (const uint16_t *) (const void *) (p + 32);
+    c[8] = (uint32_t) __ldcs(lo) | ((uint32_t) __ldcs(hi) << 16);
 }
 
-// One row of a Q8_0 matrix times the quantized activation, the value q8_0_matvec_dp4a_kernel writes (and the same
-// arithmetic: every lane's blocks in ascending order, the warp reduce as the kernel's). The next block's codes and
-// scale are loaded before this block's dp4a run, so a lane has two blocks in flight.
-__device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w, const q8_1_block * __restrict__ xq,
-                                            int nb, int lane) {
+// One row of a Q8_0 matrix times the staged activation, the value q8_0_matvec_dp4a_kernel writes.
+//
+// A 34-byte block is 2-byte aligned, so the sixteen 2-byte loads a lane used to need were four times the load
+// instructions the bytes want, and each spread over the warp's whole 1088-byte span. Ten 4-byte loads replace them:
+// eight from the block's own 4-byte-aligned window, one built from the two 16-bit loads that cover the window's last
+// four bytes, and the block's scale as a shift of the first. The dp4a groups are then the *loads'* four-byte groups,
+// not the codes': group m holds the block's code bytes 4m - e .. 4m - e + 4 for e = MOE2_QE(kb). dp4a's integer sum is
+// exact whatever the grouping, so the row is still q8_0_matvec_dp4a_kernel's value as long as the fmaf chain over
+// ascending blocks and the warp reduce are kept, which they are. Group m's activation word is the staged slot's word
+// m -- exactly the values at that shift, the slot's zeros standing in for the two partial groups.
+//
+// The next block's ten words are loaded before this block's dp4a run, so a lane has two blocks in flight.
+__device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w, const uint32_t * __restrict__ aq,
+                                             int nb, int lane) {
     float acc = 0.0f;
     int kb = lane;
-    uint32_t wq[8];
-    float sc = 0.0f;
+    uint32_t c[9];
     if (kb < nb) {
-        moe2_q8_block(row_w, kb, wq, sc);
+        moe2_q8_load(row_w, kb, c);
     }
     while (kb < nb) {
         const int kb_next = kb + 32;
-        uint32_t wqn[8];
-        float scn = 0.0f;
+        uint32_t cn[9];
         if (kb_next < nb) {
-            moe2_q8_block(row_w, kb_next, wqn, scn);
+            moe2_q8_load(row_w, kb_next, cn);
         }
-        uint32_t xq4[8];
-        memcpy(xq4, xq[kb].qs, sizeof xq4);
+        const uint32_t * blk = aq + (size_t) kb * (MOE2_QSTRIDE / 4);
+        const int o = (int) ((uintptr_t) (row_w + (size_t) kb * sizeof(q8_0_block)) & 3);
         int isum = 0;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            isum = __dp4a((int) wq[k], (int) xq4[k], isum);
+        for (int m = 0; m < 9; ++m) {
+            isum = __dp4a((int) c[m], (int) blk[m], isum);
         }
-        acc = fmaf((float) isum, sc * xq[kb].d, acc);
+        const uint32_t dw = blk[MOE2_QD / 4];
+        float ad;
+        memcpy(&ad, &dw, sizeof ad);
+        const float d = q8_0_f16_to_f32((uint16_t) (c[0] >> (8 * o))) * ad;
+        acc = fmaf((float) isum, d, acc);
         if (kb_next >= nb) {
             break;
         }
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            wq[k] = wqn[k];
+        for (int m = 0; m < 9; ++m) {
+            c[m] = cn[m];
         }
-        sc = scn;
         kb = kb_next;
     }
 #pragma unroll
@@ -204,7 +256,9 @@ __device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w,
 // blocks [0, n_routed_blocks * n_exp) are the routed down/mix (block b: expert b / n_routed_blocks, row group
 // b % n_routed_blocks), the rest are the shared up: gu[row] = sqrelu(W_up_sh[row] cur) for row block (b -
 // n_routed_blocks * n_exp). Both halves stage into the same dynamic shared memory: the routed half its transposed
-// half2 activation (mxfp4_half2_smem(gu_n) bytes), the shared half its q8_1 activation ((up_in / 32) * 36 bytes).
+// half2 activation (mxfp4_half2_smem(gu_n) bytes, moe2_down_smem), the shared half its q8 activation
+// (moe2_q_smem(up_in / 32) bytes). The shared up's WARPS rows reach the activation one to a lane, so a block pays one
+// clamp's latency rather than one a warp.
 template <int WARPS, int ROWS = 1>
 __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
@@ -217,18 +271,28 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
 
     if (blockIdx.x >= (unsigned) (n_routed_blocks * n_exp)) {
         // the shared up: this block's warps quantize `sh_in` values, then each takes a row
-        q8_1_block * xq = (q8_1_block *) xs;
+        uint32_t * xq = (uint32_t *) xs;
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
         const int nb = sh_in / Q8_0_QK;
-        moe2_quantize(xq, sh_x, nb, warp, WARPS, lane);
+        moe2_quantize((uint8_t *) xq, sh_x, nb, warp, WARPS, lane);
         __syncthreads();
-        const int row = ((int) blockIdx.x - n_routed_blocks * n_exp) * WARPS + warp;
-        if (row >= sh_rows) {
-            return;
+        const int row0 = ((int) blockIdx.x - n_routed_blocks * n_exp) * WARPS;
+        const int row = row0 + warp;
+        float acc = 0.0f;
+        if (row < sh_rows) {
+            acc = moe2_q8_row(sh_w + (size_t) row * (size_t) nb * sizeof(q8_0_block), xq, nb, lane);
         }
-        const float acc = moe2_q8_row(sh_w + (size_t) row * (size_t) nb * sizeof(q8_0_block), xq, nb, lane);
+        // one row a lane: the block's WARPS sums go through one clamp each, in parallel
+        __shared__ float s_acc[WARPS];
         if (lane == 0) {
-            sh_gu[row] = elem_sqrelu_clamp(acc);
+            s_acc[warp] = acc;
+        }
+        __syncthreads();
+        if (threadIdx.x < WARPS) {
+            const int r = row0 + (int) threadIdx.x;
+            if (r < sh_rows) {
+                sh_gu[r] = elem_sqrelu_clamp(s_acc[threadIdx.x]);
+            }
         }
         return;
     }
@@ -291,12 +355,12 @@ __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
         int n_out, int lat_row0, int lat_rows,
         float * __restrict__ upd) {
     extern __shared__ __half2 smem[];
-    q8_1_block * xg = (q8_1_block *) smem;      // gu, down_nb blocks
-    q8_1_block * xl = xg + down_nb;             // ln, lat_nb blocks
+    uint32_t * xg = (uint32_t *) smem;                     // gu, down_nb blocks
+    uint32_t * xl = xg + moe2_q_smem(down_nb) / 4;         // ln, lat_nb blocks
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 
-    moe2_quantize(xg, gu, down_nb, warp, WARPS, lane);
-    moe2_quantize(xl, ln, lat_nb, warp, WARPS, lane);
+    moe2_quantize((uint8_t *) xg, gu, down_nb, warp, WARPS, lane);
+    moe2_quantize((uint8_t *) xl, ln, lat_nb, warp, WARPS, lane);
     __syncthreads();
 
     const int row0 = blockIdx.x * (WARPS * ROWS) + warp;
@@ -321,24 +385,28 @@ __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
 
 constexpr size_t moe2_down_smem(int n_in, int sh_in) {
     const size_t half2 = mxfp4_half2_smem(n_in);
-    const size_t q8 = (size_t) (sh_in / Q8_0_QK) * sizeof(q8_1_block);
+    const size_t q8 = moe2_q_smem(sh_in / Q8_0_QK);
     return half2 > q8 ? half2 : q8;
 }
 
 constexpr size_t moe2_tail_smem(int down_in, int lat_in) {
-    return (size_t) (down_in / Q8_0_QK + lat_in / Q8_0_QK) * sizeof(q8_1_block);
+    return moe2_q_smem(down_in / Q8_0_QK + lat_in / Q8_0_QK);
 }
 
+// A Q8_0 matrix this header's reader can stage: a row is n_in / 32 blocks of 34 bytes, so a row's byte length is a
+// multiple of 4 (which moe2_q8_row's four-byte groups need) iff n_in is a multiple of 64.
+__host__ __device__ constexpr bool moe2_q8_ok(int n_in) { return n_in > 0 && (n_in % 64) == 0; }
+
 // Whether this path can take the shapes: the routed pair's (n_ff and lat multiples of 32) and the shared expert's
-// (every activation a multiple of 32, at least one row, and no wider than ELEM_N). The last bound is the reference's
-// own: matvec only takes Q8_0's dp4a path for n_in <= ELEM_N and falls back to the f32 kernel above it, which this
-// path does not reproduce -- so a split that leaves a card with more than ELEM_N down columns must not use it. A
-// false answer is the reference's no-op.
+// (every activation moe2_q8_ok and no wider than ELEM_N, at least one row). The width bound is the reference's own:
+// matvec only takes Q8_0's dp4a path for n_in <= ELEM_N and falls back to the f32 kernel above it, which this path
+// does not reproduce -- so a split that leaves a card with more than ELEM_N down columns must not use it. A false
+// answer is the reference's no-op.
 inline bool moe2_shapes_ok(int n_ff, int lat, const MoeSharedSlice & s) {
     return n_ff > 0 && lat > 0 && (n_ff % MXFP4_QK) == 0 && (lat % MXFP4_QK) == 0 &&
-           s.up_rows > 0 && s.up_in > 0 && (s.up_in % Q8_0_QK) == 0 && s.up_in <= ELEM_N &&
-           s.down_out > 0 && s.down_in > 0 && (s.down_in % Q8_0_QK) == 0 && s.down_in <= ELEM_N &&
-           s.lat_rows > 0 && s.lat_in > 0 && (s.lat_in % Q8_0_QK) == 0;
+           s.up_rows > 0 && s.up_in > 0 && moe2_q8_ok(s.up_in) && s.up_in <= ELEM_N &&
+           s.down_out > 0 && s.down_in > 0 && moe2_q8_ok(s.down_in) && s.down_in <= ELEM_N &&
+           s.lat_rows > 0 && s.lat_in > 0 && moe2_q8_ok(s.lat_in);
 }
 
 // Launch 1 (chonk_moe_fused.cuh's up kernel, which also zeroes the down launch's tickets).
@@ -359,7 +427,7 @@ inline void moe_fused2_up(const void * up_w, int64_t up_stride, const int * ids,
 inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int * ids, const float * gu, int n_ff,
                             const float * wts, float * y, float * accum, int lat, int n_exp, int * tickets,
                             const MoeSharedSlice & s, cudaStream_t stream = nullptr) {
-    if (n_exp <= 0 || s.up_rows <= 0 || (s.up_in % Q8_0_QK) != 0 || down_w == nullptr || ids == nullptr ||
+    if (n_exp <= 0 || s.up_rows <= 0 || !moe2_q8_ok(s.up_in) || down_w == nullptr || ids == nullptr ||
         gu == nullptr || wts == nullptr || y == nullptr || accum == nullptr || tickets == nullptr ||
         s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
         return;
@@ -391,8 +459,7 @@ inline void moe_shared_tail(const MoeSharedSlice & s, const float * ln, float * 
     if (s.down == nullptr || s.lat_up == nullptr || s.gu == nullptr || ln == nullptr || upd == nullptr) {
         return;
     }
-    if (n_out <= 0 || s.down_in <= 0 || s.lat_in <= 0 || (s.down_in % Q8_0_QK) != 0 || (s.lat_in % Q8_0_QK) != 0 ||
-        s.down_in > ELEM_N || s.up_in > ELEM_N) {
+    if (n_out <= 0 || !moe2_q8_ok(s.down_in) || !moe2_q8_ok(s.lat_in) || s.down_in > ELEM_N || s.up_in > ELEM_N) {
         return;
     }
     moe_shared_tail_kernel<MOE2_TAIL_WARPS>
