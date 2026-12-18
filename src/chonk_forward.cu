@@ -23,6 +23,7 @@
 #include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
+#include "chonk_q8_pack.cuh"
 #include "chonk_router.cuh"
 
 namespace fnx::chonk {
@@ -101,6 +102,7 @@ q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st, int slot = 0) {
     if (dev < 0 || dev >= MAX_DEVS || n_in > N || slot < 0 || slot > 1) return nullptr;
     if (xq[slot][dev] == nullptr &&
             cudaMalloc((void**) &xq[slot][dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)) != cudaSuccess) {
+        std::fprintf(stderr, "quant_act: cudaMalloc on dev %d: %s\n", dev, cudaGetErrorString(cudaGetLastError()));
         cudaGetLastError();
         return nullptr;
     }
@@ -108,11 +110,49 @@ q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st, int slot = 0) {
     return xq[slot][dev];
 }
 
+// CHONK_QTIME=1: the q8 matvecs' device time, per device, accumulated across tokens (a probe, off by default)
+struct QClock { cudaEvent_t a = nullptr, b = nullptr; double q8 = 0.0; long nq8 = 0; };
+QClock g_clock[MAX_DEVS];
+bool qtime() { static const bool on = std::getenv("CHONK_QTIME") != nullptr; return on; }
+void qt_begin(int dev) {
+    if (!qtime() || dev < 0 || dev >= MAX_DEVS) return;
+    QClock& c = g_clock[dev];
+    if (c.a == nullptr) { cudaEventCreate(&c.a); cudaEventCreate(&c.b); }
+    cudaEventRecord(c.a);
+}
+void qt_end(int dev) {
+    if (!qtime() || dev < 0 || dev >= MAX_DEVS) return;
+    QClock& c = g_clock[dev];
+    cudaEventRecord(c.b);
+    cudaEventSynchronize(c.b);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, c.a, c.b);
+    c.q8 += ms;
+    ++c.nq8;
+}
+
+// a T_Q8_PACK slice as chonk_q8_pack.cuh's view: the int8 plane then the block-scale plane (q8_pack_carve splits
+// one allocation at nblocks * 32 bytes, which is how Forward's ctor lays the per-card arena out)
+q8_pack_view pack_view(const Lin& L) {
+    return q8_pack_carve(const_cast<void*>(L.w), L.n_out * (L.n_in / Q8P_QK));
+}
+
+int cur_dev() { int d = -1; cudaGetDevice(&d); return d; }
+
+struct QScope {
+    int dev;
+    QScope() : dev(cur_dev()) { qt_begin(dev); }
+    ~QScope() { qt_end(dev); }
+};
+
 // matvec with the activation already quantized (one q8_1_quantize per activation instead of one per tensor)
 void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec_q on an empty slice");
+    QScope qs;
     if (L.type == T_Q8_0) {
         q8_0_matvec_dp4a((const q8_0_block*) L.w, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
+    } else if (L.type == T_Q8_PACK) {
+        q8_pack_matvec_dp4a(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, st);
     } else {
         bad("matvec_q of a " + type_name(L.type) + " tensor");
     }
@@ -120,6 +160,7 @@ void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
 
 void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec on an empty slice");
+    QScope qs;
     if (L.type == T_MXFP4) {
         // the half2 kernel stages the activation in shared memory: 6x the f32/dp4a paths on this shape
         mxfp4_matvec_half2((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
@@ -130,12 +171,29 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
         q8_0_matvec_dp4a((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
         return;
     }
+    if (L.type == T_Q8_PACK) {
+        static int dbg[4] = {0,0,0,0};
+        if (getenv("CHONK_QDBG")) {
+            const int k = (xq != nullptr) ? 0 : 1;
+            if (dbg[k]++ < 2) std::fprintf(stderr, "matvec packed%s: %lld x %lld\n", k ? " f32" : " dp4a",
+                                           (long long) L.n_out, (long long) L.n_in);
+        }
+        if (xq != nullptr) {
+            q8_pack_matvec_dp4a(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, st);
+        } else {
+            // n_in past the q8_1 scratch (the dense FFN's down projection): packed weights, f32 activation, the
+            // same fmaf order q8_0_matvec would have run
+            q8_pack_matvec_f32(pack_view(L), x, y, (int) L.n_out, (int) L.n_in, st);
+        }
+        return;
+    }
     if (L.type == T_Q8_0) {
         q8_0_matvec((const q8_0_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_MXFP4) {
         mxfp4_matvec((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
     } else {
-        bad("matvec of a " + type_name(L.type) + " tensor: this path reads Q8_0 and MXFP4");
+        bad("matvec of a " + type_name(L.type) + " tensor (" + std::to_string((long long) L.n_out) + " x " +
+            std::to_string((long long) L.n_in) + "): this path reads Q8_0 and MXFP4");
     }
 }
 
@@ -164,6 +222,61 @@ void expert_matvec(const Lin& L, int64_t stride, int expert, const float* x, flo
     } else {
         bad("expert matvec of a " + type_name(L.type) + " tensor: this path reads MXFP4 and Q8_0");
     }
+}
+
+// ---- the packed Q8_0 arena ---------------------------------------------------------------------------------------
+// Every Q8_0 slice a matvec reads is copied once into one per-card arena of 32+4 blocks (chonk_q8_pack.cuh): a
+// 34-byte block's qs starts at 4k+2, which is never 128-bit aligned, so the packed copy is what lets the matvec
+// read the weights with uint4 loads. The loader compacts each slice (a COLS slice row by row into ncols/32 blocks,
+// a ROWS slice block by block), so a slice is always n_out rows of n_in/32 contiguous 34-byte blocks and one
+// contiguous q8_pack pass covers it: there is no strided source to walk here.
+//
+// Two Q8_0 readers stay on the 34-byte layout, both because their kernel is written for that row: the GDN layers'
+// wq / three wk / three wv / wg / ssm_alpha / ssm_beta, which the single descriptor launch of chonk_gdp_mixer.cuh
+// reads (the descriptors hold the arena pointers), and the head's output.weight slice (chonk_head.cuh streams the
+// 34-byte row at 861 GB/s, so a +5.9%-byte packed copy would cost bytes for no gain there).
+void card_q8_lins(std::vector<LayerW>& ws, std::vector<Lin*>& v) {
+    v.clear();
+    auto add = [&](Lin& L) {
+        if (L.w != nullptr && L.n_out > 0 && L.type == T_Q8_0) v.push_back(&L);
+    };
+    for (LayerW& w : ws) {
+        add(w.wo);           // the mixer's output projection: matvec on both layer kinds
+        if (w.is_attn) {
+            add(w.wq);
+            add(w.wk);
+            add(w.wv);
+        }
+        add(w.ffn_up);       // the dense FFN
+        add(w.ffn_down);
+        add(w.latent_down);  // the MoE latent, its up projection and the shared expert
+        add(w.latent_up);
+        add(w.up_sh);
+        add(w.down_sh);
+    }
+}
+
+// Pack them into one arena: a slice starts 32 bytes after the previous one's end (the qs plane's uint4 loads need
+// 16), and its scale plane sits nblocks * 32 bytes past its start. base is the allocation, the return its bytes.
+int64_t pack_card_q8(std::vector<Lin*>& v, void*& base, cudaStream_t st) {
+    std::vector<int64_t> nb(v.size()), off(v.size());
+    int64_t total = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        nb[i] = v[i]->n_out * (v[i]->n_in / Q8P_QK);
+        total = (total + 31) & ~(int64_t) 31;
+        off[i] = total;
+        total += (int64_t) q8_pack_bytes(nb[i]);
+    }
+    if (total == 0) return 0;
+    ck(cudaMalloc(&base, (size_t) total), "cudaMalloc packed q8");
+    uint8_t* arena = (uint8_t*) base;
+    for (size_t i = 0; i < v.size(); ++i) {
+        void* dst = arena + off[i];
+        q8_pack((const q8_0_block*) v[i]->w, q8_pack_carve(dst, nb[i]), nb[i], st);
+        v[i]->w = dst;
+        v[i]->type = T_Q8_PACK;
+    }
+    return total;
 }
 
 float* dev_alloc(int dev, int64_t n) {
@@ -645,6 +758,12 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         output_[(size_t) c] = rows_lin(ld_, c, g_, "output.weight");
         need(output_[(size_t) c], vn_[(size_t) c], N, "output.weight");
         ck(cudaMemcpy(b.small, sh.data(), (size_t) small_n * sizeof(float), cudaMemcpyHostToDevice), "small weights");
+
+        // the packed Q8 arena, after the GDN descriptors are built (they keep the 34-byte arena's pointers)
+        std::vector<Lin*> q8l;
+        card_q8_lins(lw_[(size_t) c], q8l);
+        const int64_t q8bytes = std::getenv("CHONK_Q8P_OFF") ? 0 : pack_card_q8(q8l, b.q8p, b.stream);
+        std::fprintf(stderr, "card %d: %zu q8 slices packed, %.1f MB\n", c, q8l.size(), (double) q8bytes / 1e6);
     }
 
     (void) cudaGetLastError();   // clear any probe-style error (e.g. an optional smem opt-in) before the first token
@@ -665,6 +784,7 @@ Forward::~Forward() {
                          b.small, b.routers};
         for (float* p : bufs)
             if (p != nullptr) cudaFree(p);
+        if (b.q8p != nullptr) cudaFree(b.q8p);
         if (b.kc != nullptr) cudaFree(b.kc);
         if (b.vc != nullptr) cudaFree(b.vc);
         if (b.ids != nullptr) cudaFree(b.ids);
@@ -1028,6 +1148,12 @@ void Forward::token(int id, int pos) {
     }
     sync();
     if (dump_now_) put(0, "result_norm", -1, cards_[0].cur, N);
+    if (qtime() && (cur_pos_ & 7) == 7) {
+        for (int d = 0; d < MAX_DEVS; ++d)
+            if (g_clock[d].nq8 > 0)
+                std::fprintf(stderr, "q8 matvecs dev %d: %.1f ms/token over %ld calls\n", d,
+                             g_clock[d].q8 / (double) (cur_pos_ + 1), g_clock[d].nq8);
+    }
 }
 
 void Forward::logits(std::vector<float>& out) const {

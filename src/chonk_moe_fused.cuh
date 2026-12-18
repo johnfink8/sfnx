@@ -7,11 +7,25 @@
 //   launch 1  moe_up_act_kernel     grid (blocks(n_ff), 1, n_exp)    gu[k] = sqrelu(clamp(W_up[ids[k]] x))
 //   launch 2  moe_down_mix_kernel   grid (blocks(lat), 1, n_exp)     accum  = sum_k wts[k] * W_down[ids[k]] gu[k]
 //
-// The row arithmetic is mxfp4_matvec_half2_kernel's (chonk_mxfp4.cuh, the fastest of this model's expert paths): the
-// activation staged once per block as transposed half2, a warp's lane taking every 32nd block of its row, four half2
-// accumulators per block so the four f16 chains stay independent, the block scale in f32 and a warp shuffle reduce.
-// It is copied rather than called because that kernel is one launch per matrix; the values are bit for bit its own,
-// so this path is exact against the loop it replaces rather than merely close (the test checks the two agree).
+// The activation is staged once per block as transposed half2 (moe_stage_half2), a warp's lane takes every 32nd
+// block of its row, four half2 accumulators per block so the four f16 chains stay independent, the block scale in
+// f32 and a warp shuffle reduce.
+//
+// The weights are the GGUF's own 17-byte MXFP4 blocks: a card's expert stack is 24 of the 26.8 GB its arena holds,
+// so a packed copy (codes and scales in separate arrays, 17 bytes a block still) does not fit, and the layout is not
+// repacked in place because the arena is the loader's and other paths may read it. What the 17-byte block costs a
+// kernel is the *shape* of its load: `mxfp4_block` is 1-byte aligned, so a struct copy compiles to 17 `LDG.E.U8`
+// (17 memory instructions for 17 bytes, each spreading over the warp's 544-byte span). moe_codes16 instead takes
+// the block's 16 code bytes as five 4-byte-aligned `LDG.E.U32` and four PRMT byte gathers, so a block is 5 aligned
+// 32-bit loads.
+//
+// The nibbles are then decoded with the PRMT table trick (mxfp4p_decode8 in chonk_mxfp4_pack.cuh): the doubled E2M1
+// magnitudes 0,1,2,3,4,6,8,12 fit the high byte of their f16 pattern, so 10 PRMT + 5 integer ops turn 4 packed
+// nibble bytes into the four __half2 pairs of their 8 values, with no lookup in memory and no indexed constant load
+// (the half2 kernel's mxfp4_e2m1_half_bits serializes the warp on a per-lane table index). The f16 rounding per
+// product is unchanged, and the eight accumulation steps are fed to the four h0..h3 chains in the half2 kernel's
+// order, so a row is bit for bit mxfp4_matvec_half2_kernel's own but for nibble 8 (the decoder's -0.0 against the
+// int8 table's +0.0, which no f16 sum can tell apart).
 //
 // Launch 2's weighted add is the reference's order: the axpy loop adds expert k with fmaf(y_k, wts[k], accum) for k
 // ascending, so the block that finishes an output row group last sums the ten experts' rows in that same order. The
@@ -30,20 +44,23 @@
 
 #include "chonk_elem.cuh"
 #include "chonk_mxfp4.cuh"
+#include "chonk_mxfp4_pack.cuh"
 
 namespace fnx {
 
-// One warp per row, WARPS rows per block, on ten real blk.10 experts and the two shapes (a card's 2048/2048 slice and
-// the whole 4096/4096 expert), GPU0, min of five blocks each (tools/chonk_moe_fused_test.cu -sweep):
+// One warp per row, WARPS rows per block. tools/chonk_moe_fused_test.cu -sweep on ten real blk.10 experts, GPU1, min
+// of five blocks each, the card's 2048 / 2048 slice (up / down, us):
 //
 //   warps/block    4       8      16      32
-//   up  2048    32.3    33.3    34.6    42.4 us      up  4096    59.2    60.8    63.1    79.5 us
-//   down 2048   31.1    28.4    31.0    32.4 us      down 4096   52.7    48.5    50.1    50.8 us
+//   up          20.3    19.8    20.3    22.0
+//   down        21.5    18.9    16.8    16.5
 //
-// The up matvec's rows are 24 blocks wide, so its blocks want to be small and numerous (5120 blocks at 4 warps); the
-// down matvec's are 64 wide and stage 8 KB per block, and 8 warps brings each block's rows up to that stage's cost.
-constexpr int MOE_FUSED_UP_WARPS = 4;
-constexpr int MOE_FUSED_DOWN_WARPS = 8;
+// The up matvec's rows are 24 blocks wide, so its 256 blocks an expert keep the grid wide and it gains nothing from
+// wider blocks; the down matvec stages twice the activation (2048 values against 768) for half as many rows, so its
+// per-block cost falls with width, and 16 keeps the whole 4096-row expert shape near its own best (31.8 us at 16
+// against 37.9 at 4).
+constexpr int MOE_FUSED_UP_WARPS = 8;
+constexpr int MOE_FUSED_DOWN_WARPS = 16;
 
 // A block's staged activation as half2: xs[p * (nb + 1) + kb] for half2 p of block kb, the odd stride putting lanes on
 // distinct banks. The same bytes mxfp4_matvec_half2_kernel stages, from a float4 read of x (16-byte aligned, n_in a
@@ -62,40 +79,65 @@ __device__ __forceinline__ void moe_stage_half2(__half2 * xs, const float * __re
     __syncthreads();
 }
 
+// A block's 16 code bytes from the 17-byte layout, p pointing at the first of them: an aligned LDG.E.128 needs a
+// 16-byte boundary the block does not have (its codes start at 17 * kb + 1), so read the five 32-bit words from the
+// 4-byte-aligned base and gather each output word with one PRMT (the byte selector is that base's offset, 0..3, so
+// the four bytes always come from one 8-byte window). Five aligned 32-bit loads per block against the 17 bytes of a
+// struct copy. The fifth word is only needed when the codes start off a 4-byte boundary; its load is clamped to the
+// fourth word otherwise, which the same selector turns into the fourth word again. Note the fifth word reaches at
+// most 3 bytes past the block's codes (the next block's scale byte and codes) -- the last block of an expert stack
+// reads its last 4 bytes from whatever the caller's stack is followed by.
+__device__ __forceinline__ uint4 moe_codes16(const uint8_t * __restrict__ p) {
+    const unsigned o = (unsigned) ((uintptr_t) p & 3u);
+    const uint32_t * w = (const uint32_t *) ((uintptr_t) p & ~(uintptr_t) 3u);
+    const uint32_t sel = 0x3210u + o * 0x1111u;  // bytes o..o+3, o+4.. of the two operands
+    const uint32_t w0 = __ldcs(w + 0), w1 = __ldcs(w + 1), w2 = __ldcs(w + 2);
+    const uint32_t w3 = __ldcs(w + 3), w4 = w3;
+    uint4 c;
+    c.x = __byte_perm(w0, w1, sel);
+    c.y = __byte_perm(w1, w2, sel);
+    c.z = __byte_perm(w2, w3, sel);
+    c.w = __byte_perm(w3, w4, sel);
+    return c;
+}
+
 // One row of an MXFP4 matrix times the staged activation; the sum is the row's dot product on lane 0 (a warp takes a
-// row), the value mxfp4_matvec_half2_kernel writes.
-__device__ __forceinline__ float moe_half2_row(const mxfp4_block * __restrict__ row_w,
-                                               const __half2 * __restrict__ xs, int nb, int lane) {
+// row). The block's 32 products are 16 __hfma2 against the staged half2 pairs, the four f16 chains fed in the
+// mxfp4_matvec_half2_kernel/step order (steps i = 0..7: the low nibbles of code word i for i < 4, the high nibbles of
+// word i - 4 above that, half2 pairs 2i and 2i + 1), and the block scale multiplies the chain sum in f32.
+__device__ __forceinline__ float moe_row_packed(const uint8_t * __restrict__ row_w, const __half2 * __restrict__ xs,
+                                                int nb, int lane) {
     const int stride = nb + 1;
     float acc = 0.0f;
     for (int kb = lane; kb < nb; kb += 32) {
-        const mxfp4_block b = row_w[kb];
-        __half2 h0 = __floats2half2_rn(0.0f, 0.0f), h1 = h0, h2 = h0, h3 = h0;
-#pragma unroll
-        for (int i = 0; i < MXFP4_QK / 4; ++i) {
-            // 4 nibble bytes per step: bytes 4q..4q+3 hold values 4q..4q+3 in their low nibbles for i < 4 and values
-            // 16+4q..16+4q+3 in their high nibbles for i >= 4, lining up with the staged half2 pair (2i, 2i + 1).
-            const int q = i & 3;
-            const int sh = (i & 4) ? 4 : 0;
-            const unsigned n0 = b.qs[4 * q + 0] >> sh, n1 = b.qs[4 * q + 1] >> sh;
-            const unsigned n2 = b.qs[4 * q + 2] >> sh, n3 = b.qs[4 * q + 3] >> sh;
-            const __half2 w0 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n0)),
-                                              __ushort_as_half(mxfp4_e2m1_half_bits(n1)));
-            const __half2 w1 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n2)),
-                                              __ushort_as_half(mxfp4_e2m1_half_bits(n3)));
-            const __half2 xa = xs[(2 * i) * stride + kb];
-            const __half2 xv = xs[(2 * i + 1) * stride + kb];
-            if ((i & 1) == 0) {  // two accumulator pairs, so the four f16 chains stay independent
-                h0 = __hfma2(w0, xa, h0);
-                h1 = __hfma2(w1, xv, h1);
-            } else {
-                h2 = __hfma2(w0, xa, h2);
-                h3 = __hfma2(w1, xv, h3);
-            }
-        }
+        const uint8_t * blk = row_w + (size_t) kb * sizeof(mxfp4_block);
+        const uint4 c = moe_codes16(blk + 1);
+        __half2 w[16];  // word j: values 4j,4j+1 | 4j+2,4j+3 | 16+4j,16+4j+1 | 16+4j+2,16+4j+3
+        mxfp4p_decode8(c.x, w[0], w[1], w[2], w[3]);
+        mxfp4p_decode8(c.y, w[4], w[5], w[6], w[7]);
+        mxfp4p_decode8(c.z, w[8], w[9], w[10], w[11]);
+        mxfp4p_decode8(c.w, w[12], w[13], w[14], w[15]);
+        const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
+        __half2 h0 = zero, h1 = zero, h2 = zero, h3 = zero;
+        h0 = __hfma2(w[0], xs[0 * stride + kb], h0);   // i = 0: word 0, values 0..3
+        h1 = __hfma2(w[1], xs[1 * stride + kb], h1);
+        h2 = __hfma2(w[4], xs[2 * stride + kb], h2);   // i = 1: word 1, values 4..7
+        h3 = __hfma2(w[5], xs[3 * stride + kb], h3);
+        h0 = __hfma2(w[8], xs[4 * stride + kb], h0);   // i = 2: word 2, values 8..11
+        h1 = __hfma2(w[9], xs[5 * stride + kb], h1);
+        h2 = __hfma2(w[12], xs[6 * stride + kb], h2);  // i = 3: word 3, values 12..15
+        h3 = __hfma2(w[13], xs[7 * stride + kb], h3);
+        h0 = __hfma2(w[2], xs[8 * stride + kb], h0);   // i = 4: word 0, values 16..19
+        h1 = __hfma2(w[3], xs[9 * stride + kb], h1);
+        h2 = __hfma2(w[6], xs[10 * stride + kb], h2);  // i = 5: word 1, values 20..23
+        h3 = __hfma2(w[7], xs[11 * stride + kb], h3);
+        h0 = __hfma2(w[10], xs[12 * stride + kb], h0);  // i = 6: word 2, values 24..27
+        h1 = __hfma2(w[11], xs[13 * stride + kb], h1);
+        h2 = __hfma2(w[14], xs[14 * stride + kb], h2);  // i = 7: word 3, values 28..31
+        h3 = __hfma2(w[15], xs[15 * stride + kb], h3);
         const float s = ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
                         ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
-        acc = fmaf(s, mxfp4_scale(b.e), acc);
+        acc = fmaf(s, mxfp4_scale(__ldg(blk)), acc);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -123,9 +165,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
     }
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
-    const mxfp4_block * row_w =
-            (const mxfp4_block *) (w + (size_t) ids[blockIdx.z] * (size_t) w_stride) + (size_t) row * nb;
-    const float acc = moe_half2_row(row_w, xs, nb, lane);
+    const uint8_t * row_w = w + (size_t) ids[blockIdx.z] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
+    const float acc = moe_row_packed(row_w, xs, nb, lane);
     if (lane == 0) {
         gu[(size_t) blockIdx.z * n_out + row] = elem_sqrelu_clamp(acc);
     }
@@ -147,9 +188,9 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
     if (row < n_out) {
-        const mxfp4_block * row_w =
-                (const mxfp4_block *) (w + (size_t) ids[k] * (size_t) w_stride) + (size_t) row * nb;
-        const float acc = moe_half2_row(row_w, xs, nb, lane);
+        const uint8_t * row_w =
+                w + (size_t) ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
+        const float acc = moe_row_packed(row_w, xs, nb, lane);
         if (lane == 0) {
             y[(size_t) k * n_out + row] = acc;
         }

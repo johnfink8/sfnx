@@ -48,6 +48,11 @@
 
 namespace fnx {
 
+// fnx's own tag for a slice held in this layout, never a GGUF type (ggml's Q8_0 is 8, Q8_1 is 9): a Lin whose w
+// points into a packed arena carries it so the dispatchers route to the kernels below. type_name() has no name for
+// it and reports "type 4104" in the errors that print a type.
+constexpr uint32_t T_Q8_PACK = 0x1008u;
+
 constexpr int Q8P_QK = Q8_0_QK;              // 32 values per block
 constexpr int Q8P_BLOCK_BYTES = Q8P_QK + 4;  // 32 int8 + one fp32 scale (in the d plane)
 
@@ -219,11 +224,18 @@ __device__ __forceinline__ int q8p_dp4a8(const uint4 wa, const uint4 wb, const u
 
 // One warp per output row; lane kb = lane, lane + 32, ... so a warp reads 32 consecutive blocks
 // (1024 contiguous bytes) and 32 consecutive scales per step.
-__global__ __launch_bounds__(32) void q8_pack_matvec_dp4a_kernel(
+//
+// Q8P_MATVEC_WARPS rows per CTA: a warp's row is its own, so the reduction below is unchanged (bit-identical), but
+// an SM runs at most 32 CTAs, so a one-warp CTA caps a card at 32 of its 64 warps per SM. In the forward these
+// slices cost 5.0 ms/token at 168 GB/s with one warp per CTA (chonk_forward.cu's probe) -- latency bound, not
+// bandwidth bound -- and four warps per CTA is the same lever gdp_mix's fused launch uses to reach 720 GB/s.
+constexpr int Q8P_MATVEC_WARPS = 4;
+
+__global__ __launch_bounds__(32 * Q8P_MATVEC_WARPS) void q8_pack_matvec_dp4a_kernel(
         const int8_t * __restrict__ wq, const float * __restrict__ wd,
         const q8_1_block * __restrict__ xq, float * __restrict__ y, int n_out, int n_in) {
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x;
+    const int row = blockIdx.x * Q8P_MATVEC_WARPS + (int) (threadIdx.x >> 5);
     if (row >= n_out) {
         return;
     }
@@ -240,6 +252,49 @@ __global__ __launch_bounds__(32) void q8_pack_matvec_dp4a_kernel(
         const uint4 xb = make_uint4(xw[4], xw[5], xw[6], xw[7]);
         const int isum = q8p_dp4a8(wa, wb, xa, xb);
         acc = fmaf((float) isum, rd[kb] * xq[kb].d, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// y = W * x with x still f32: the slices wider than a q8_1 scratch (chonk_forward.cu's dense FFN down projection
+// is a COLS slice of a 2N-wide FF). Same rounding as q8_0_matvec_kernel, which is what the 34-byte path runs on
+// these: the block's 32 values enter an fmaf chain in ascending order, then fmaf(s, scale, acc) -- the packed
+// scale is q8_0_f16_to_f32 of the same f16 -- so the result is bit-identical. Only the weight loads change, from a
+// 34-byte block's 34 byte loads to two uint4 ones (206 us/call vs 31 for the same bytes on the integer path).
+__global__ __launch_bounds__(32 * Q8P_MATVEC_WARPS) void q8_pack_matvec_f32_kernel(
+        const int8_t * __restrict__ wq, const float * __restrict__ wd, const float * __restrict__ x,
+        float * __restrict__ y, int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * Q8P_MATVEC_WARPS + (int) (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8P_QK;
+    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
+    const float * rd = wd + (size_t) row * nb;
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
+        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
+        const int8_t * qa = reinterpret_cast<const int8_t *>(&wa);
+        const int8_t * qb = reinterpret_cast<const int8_t *>(&wb);
+        const float * xb = x + (size_t) kb * Q8P_QK;
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s = fmaf((float) qa[j], xb[j], s);
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            s = fmaf((float) qb[j], xb[16 + j], s);
+        }
+        acc = fmaf(s, rd[kb], acc);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -285,7 +340,15 @@ __global__ __launch_bounds__(32) void q8_pack_matvec_dp4a_p1_kernel(
 inline void q8_pack_matvec_dp4a(const q8_pack_view & w, const q8_1_block * xq, float * y,
                                int n_out, int n_in, cudaStream_t stream = nullptr) {
     if (n_out <= 0 || n_in <= 0) return;
-    q8_pack_matvec_dp4a_kernel<<<n_out, 32, 0, stream>>>(w.qs, w.d, xq, y, n_out, n_in);
+    const int rows = (n_out + Q8P_MATVEC_WARPS - 1) / Q8P_MATVEC_WARPS;
+    q8_pack_matvec_dp4a_kernel<<<rows, 32 * Q8P_MATVEC_WARPS, 0, stream>>>(w.qs, w.d, xq, y, n_out, n_in);
+}
+
+inline void q8_pack_matvec_f32(const q8_pack_view & w, const float * x, float * y, int n_out, int n_in,
+                               cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0) return;
+    const int rows = (n_out + Q8P_MATVEC_WARPS - 1) / Q8P_MATVEC_WARPS;
+    q8_pack_matvec_f32_kernel<<<rows, 32 * Q8P_MATVEC_WARPS, 0, stream>>>(w.qs, w.d, x, y, n_out, n_in);
 }
 
 // Same, with planar Q8_1 activations.

@@ -72,6 +72,7 @@ struct CardState {
     float *wts = nullptr;      // [10] the router's weights
     float *logits = nullptr;   // this card's vocabulary rows
     float *small = nullptr;    // the gathered conv weights, ssm_norm rows and hc mixes (see Forward's ctor)
+    void *q8p = nullptr;       // the packed 32+4 Q8 arena: every T_Q8_PACK Lin's w points into it
     float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
     // the ring: this card's partial (two slots by tag parity) and the tag flags, both reachable by the peer
     float *ring_send = nullptr;
@@ -130,6 +131,11 @@ public:
 
     // one token at position pos (0 for the first); the head's logits are on the cards when it returns
     void token(int id, int pos);
+    // The same trunk for a chunk of n = 1..16 tokens fed at consecutive positions from cur_pos_ + 1, batched so each
+    // weight is read once for the chunk (src/chonk_rows.cu). Per row the values are token()'s; the head is computed
+    // for the chunk's last row, whose logits are on the cards when it returns.
+    void rows(const int* toks, int n);
+    void rows(const std::vector<int>& toks) { rows(toks.data(), (int) toks.size()); }
     // the vocabulary's logits on the host, in id order [n_vocab]
     void logits(std::vector<float>& out) const;
     // clear every cache and recurrent state: a new sequence can start at position 0
