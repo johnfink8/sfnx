@@ -33,6 +33,30 @@ Sources: the release's `params.json`; the GGUF metadata and tensor list of
 `params.json` says `n_layers: 72`; the converter folds `hybrid_layer_pattern` into 40 compute blocks.
 The GGUF is authoritative for the engine.
 
+### Tensor map
+
+Shapes are `ne0 × ne1` (GGUF order, last dim first). The right column is the sfnx role.
+
+| GGUF tensor | shape | role |
+| --- | --- | --- |
+| `token_embd`, `output` | 3072 × 262144, Q8_0 | embeddings, split vocabulary |
+| `output_norm`, `hc_head_read` | 3072; 3 | final read of the 3 streams |
+| `attn_norm`, `ffn_norm` | 3072 | pre-norms |
+| `hc_attn_read/write`, `hc_attn_mix` | 3; 3; 3 × 3 | wide residual (read, write, mix) |
+| `ffn_pre_exp_norm`, `hc_moe_read` | 3072; 3 | MoE input (the shared expert reads `ffn_norm`) |
+| `ffn_gate_inp`, `exp_probs_b` | 3072 × 512; 512 | router, score-space bias |
+| `ffn_latent_down`, `ffn_latent_up` | 3072 × 768; 768 × 3072 | layer-wide latent bottleneck |
+| `ffn_up_exps`, `ffn_down_exps` | 768 × 4096 × 512; 4096 × 768 × 512, MXFP4 | routed experts, FF split by card |
+| `ffn_up_shexp`, `ffn_down_shexp` | 3072 × 4096; 4096 × 3072, Q8_0 | shared expert, 3072-wide |
+| `ffn_routed_norm` | 768 | after the experts, before `latent_up` |
+| `ffn_up`, `ffn_down` (dense blocks) | 3072 × 12288; 12288 × 3072 | squared ReLU FFN |
+| `attn_q/k/v`, `attn_output`, `attn_gate` (recurrent) | 3072 × 3072; 3072 × 9216; 3072 × 4608; 1536 × 3072; 3072 × 1536 | GDP projections, 24 groups, 3 updates |
+| `ssm_conv1d` | 4 × 16896 | conv over q/k/v (3072 + 3×(3072+1536)) |
+| `ssm_alpha`, `ssm_beta`, `ssm_a`, `ssm_dt.bias`, `ssm_norm` | 3072 × 24; 3072 × 72; 24; 24; 1536 | decay, beta, state, DT, head norm |
+| `attn_q/k/v`, `attn_output` (attention) | 3072 × 4096; 3072 × 256; 3072 × 256; 4096 × 3072 | 16 q heads, 1 KV head |
+| `indexer.attn_q_b`, `attn_k`, `proj`, `q_norm`, `k_norm` | 3072 × 512; 3072 × 128; 3072 × 4; 3072 + 3072; 128 + 128 | DSA mask |
+| `blk.40.nextn.*` | 6144 × 3072 + norms | MTP draft head |
+
 ## Why it is not a constants change
 
 The 35B was Flash-Next's engine with smaller constants (nine `FNX_35B` sites in five files). NemoChonk
