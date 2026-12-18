@@ -5,7 +5,9 @@
   "--gpus",
   "0,1",
   "--max-context",
-  "262144"
+  "262144",
+  "--lookup-k",
+  "0"
  ],
  "cwd": ".",
  "tokenizer": "data/tokenizer-chonk",
