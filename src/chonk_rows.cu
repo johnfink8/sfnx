@@ -66,6 +66,7 @@
 #include "chonk_moe_chunk.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_q8.cuh"
+#include "chonk_dense_down_mma.cuh"
 #include "chonk_q8_proj_mma.cuh"
 #include "chonk_ring.cuh"
 #include "chonk_ring_chunk.cuh"
@@ -454,18 +455,37 @@ void rows_mm_q8_mma(const Lin& L, const q8_1_block* xq, float* y, int n_rows, in
 //
 // This is exact -- token() takes it for the same slices -- and it used to be the slowest stage of the batched pass:
 // until the tile rewrite it re-read the f32 activation once per output row, 6.42 ms a call for the 3072x12288 dense
-// down at T=64 (8.75x slower than the tiled form). chonk_rows_mm.cuh now stages the activation in shared memory, so
-// the same call is 0.734 ms at 646 MB of traffic = 880 GB/s, exactly the card's read ceiling, and the in-situ dense
-// phase went 549.6 -> 95.5 ms per prompt (shared 433.4 -> 298.5). Quantising the activation instead (rows_q8p_mm over the same 6144-wide
-// slice, which rows_mm above allows) measures +9.9% end to end at T=64 -- 283.1 -> 311.1 tok/s on 1024 tokens -- but
-// it is a different sum from token()'s: int8 activations are ~0.4% each and 32 layers of that compound, measured at up
-// to 3.3 in the logits with one top-1 flip in a 64-row chunk (tools/chonk_rows64 --check --skip 100). Over the 5e-4
-// bar, so the down projections stay f32 and the q8 form stays a documented lever for a caller who accepts it.
+// down at T=64 (8.75x slower than the tiled form). chonk_rows_mm.cuh stages the activation in shared memory, and
+// chonk_dense_down_mma.cuh tiles the f32 activation over output-row super-tiles and (for chunks >= 256 tokens) an
+// f16 hi+lo tensor-core GEMM. That tile stays in the f32 accuracy class -- the dense down's token() path is
+// q8_pack_matvec_f32 when n_in > N (6144 > 3072), not the Q8-proj double-scale q8_1 path that n_in <= N takes; the
+// hi+lo split is f32 to ~2^-22 a value and its dot is ~2e-8 of L1 vs fp64, vs ~5-8e-9 for the f32 chain (the Q8-proj
+// tile's f16 class), while single-f16 would be ~6e-6 of L1. Quantising the activation to int8 instead (rows_q8p_mm
+// over the same 6144-wide slice, which rows_mm above allows) measures +9.9% end to end at T=64 -- 283.1 -> 311.1
+// tok/s on 1024 tokens -- but it is a different sum from token()'s: int8 activations are ~0.4% each and 32 layers of
+// that compound, measured at up to 3.3 in the logits with one top-1 flip in a 64-row chunk (tools/chonk_rows64
+// --check --skip 100). Over the 5e-4 bar, so the down projections stay in the f32 accuracy class. Shapes below 256
+// rows, n_in <= N and CHONK_DENSE_DOWN_MMA=0 take the exact f32 tile (CHONK_DENSE_DOWN_BLOCKED=0 the previous
+// schedule).
 void rows_mm_f32(const Lin& L, const float* x, int xstride, float* y, int n_rows, int ystride, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) rbad("rows f32 matmul on an empty slice");
     if (L.type != T_Q8_PACK)
         rbad("rows f32 matmul of a " + type_name(L.type) + " tensor: only the packed arena takes f32 activations");
-    rows_q8p_f32_mm(pack_view(L), x, xstride, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+    const q8_pack_view wv = pack_view(L);
+    const int n_out = (int) L.n_out, n_in = (int) L.n_in;
+    // The dense down's n_in > N (6144 > 3072) puts token() on q8_pack_matvec_f32 (the f32 arithmetic class, not the
+    // Q8-proj double-scale q8_1 path that n_in <= N takes). The tensor-core tile's hi+lo f16 activation keeps that
+    // class (chonk_dense_down_mma.cuh); shapes it does not cover, n_in <= N, and CHONK_DENSE_DOWN_MMA=0 take the
+    // exact f32 tile (with CHONK_DENSE_DOWN_BLOCKED=1 the super-tiled f32 schedule, bit-identical to today's).
+    if (n_in > N && densedown::mma_on() && densedown::mma_shape(n_out, n_in, n_rows, xstride, x)) {
+        densedown::rows_q8p_f32_mm_mma(wv, x, xstride, y, n_out, n_in, n_rows, ystride, st);
+        return;
+    }
+    if (n_in > N && densedown::blocked_on()) {
+        densedown::rows_q8p_f32_mm_blocked(wv, x, xstride, y, n_out, n_in, n_rows, ystride, st);
+        return;
+    }
+    rows_q8p_f32_mm(wv, x, xstride, y, n_out, n_in, n_rows, ystride, st);
 }
 
 // ---- a window's device buffers, one set a device (lazy, kept for the process, as RowsBuf is) -------------------

@@ -175,6 +175,12 @@ bin/chonk_q8_quant_test: tools/chonk_q8_quant_test.cu src/chonk_rows.cuh src/cho
 		src/chonk_q8_pack.cuh src/chonk_elem.cuh
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
 	    $(MODEL_DEFS) -o $@ $<
+# the dense FFN's f32-activation down projection (src/chonk_dense_down_mma.cuh): the super-tiled f32 tile and the
+# hi+lo f16 tensor-core tile against rows_mm_f32 and a host fp64 dot on the real dense ffn_down card slice
+bin/chonk_dense_down_test: tools/chonk_dense_down_test.cu src/chonk_dense_down_mma.cuh src/chonk_gdp_proj_mma.cuh \
+		src/chonk_rows_mm.cuh src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -I src \
+	    -o $@ tools/chonk_dense_down_test.cu src/gguf.cpp
 
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
 # the one-warp-per-row form it replaced, memcmp on every shape, then us a call and the weight slice's GB/s
