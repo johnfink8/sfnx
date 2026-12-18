@@ -141,12 +141,18 @@ bin/chonk_attn_test: tools/chonk_attn_test.cu src/chonk_attn.cuh src/chonk_elem.
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_dsa_test: tools/chonk_dsa_test.cu src/chonk_dsa.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+bin/chonk_attn_long_test: tools/chonk_attn_long_test.cu src/chonk_attn_long.cuh build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the width-split loader: allocates both arenas and copies every slice (MXFP4; K-quant columns refuse by name)
 bin/chonk_load: tools/chonk_load.cpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) $(NVFLAGS) -o $@ tools/chonk_load.cpp src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
 .PHONY: chonk-test chonk-load
-chonk-test: bin/chonk_probe bin/chonk_mxfp4_test bin/chonk_elem_test bin/chonk_router_test bin/chonk_q8_test bin/chonk_gdp_test bin/chonk_attn_test bin/chonk_dsa_test
+chonk-test: bin/chonk_probe bin/chonk_mxfp4_test bin/chonk_elem_test bin/chonk_router_test bin/chonk_q8_test bin/chonk_gdp_test bin/chonk_attn_test bin/chonk_dsa_test bin/chonk_attn_long_test
 chonk-load: bin/chonk_load
+# the first forward: one sequence, llama.cpp's graph order, the per-card width split, the cross-card sums through the
+# host (no fast-math: the elementwise kernels' expf/tanhf are the reference's)
+bin/chonk_run: tools/chonk_run.cpp tools/ref_tokens.hpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -Xcompiler -pthread -o $@ tools/chonk_run.cpp src/chonk_forward.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
