@@ -12,7 +12,7 @@
 // with two tokens the merged list removes the duplicated experts' reads outright. Both forms need the same scratch as
 // the fused path (gu, y, tickets) plus the small id tables; a call still copies nothing to the host.
 //
-// The row arithmetic is moe_half2_row's (four f16 chains, f32 block scale, warp shuffle); the two-token row
+// The row arithmetic is moe_row_packed's (four f16 chains, f32 block scale, warp shuffle); the two-token row
 // (moe_half2_row2) reads each weight block once and feeds both tokens' chains from it, so its per-token sums are the
 // one-token kernel's exactly.
 //
@@ -132,9 +132,9 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_sorted_kernel(
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
     if (row < n_out) {
-        const mxfp4_block * row_w =
-                (const mxfp4_block *) (w + (size_t) s_ids[k] * (size_t) w_stride) + (size_t) row * nb;
-        const float acc = moe_half2_row(row_w, xs, nb, lane);
+        const uint8_t * row_w =
+                w + (size_t) s_ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
+        const float acc = moe_row_packed(row_w, xs, nb, lane);
         if (lane == 0) {
             y[(size_t) k * n_out + row] = acc;
         }
@@ -170,7 +170,7 @@ __host__ __device__ __forceinline__ int moe_stage_half2s(int n_in) {
 }
 
 // One weight block, two staged activations: b is read once and both tokens' four f16 chains are fed from it. The
-// per-token sum is moe_half2_row's (same block order, same chain assignment, same scale fma and warp reduce).
+// per-token sum is moe_row_packed's (same block order, same chain assignment, same scale fma and warp reduce).
 __device__ __forceinline__ void moe_half2_row2(const mxfp4_block * __restrict__ row_w,
                                                const __half2 * __restrict__ xs0, const __half2 * __restrict__ xs1,
                                                int nb, int lane, float & out0, float & out1) {
@@ -258,7 +258,7 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_b2_kernel(
     const mxfp4_block * row_w =
             (const mxfp4_block *) (w + (size_t) e_ids[e] * (size_t) w_stride) + (size_t) row * nb;
     if (ko < 0) {
-        const float a = moe_half2_row(row_w, xs, nb, lane);
+        const float a = moe_row_packed((const uint8_t *) row_w, xs, nb, lane);
         if (lane == 0) {
             gu[(size_t) (pt * n_exp + kp) * n_out + row] = elem_sqrelu_clamp(a);
         }
@@ -302,7 +302,7 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_b2_kernel(
         const mxfp4_block * row_w =
                 (const mxfp4_block *) (w + (size_t) e_ids[e] * (size_t) w_stride) + (size_t) row * nb;
         if (ko < 0) {
-            const float a = moe_half2_row(row_w, xs, nb, lane);
+            const float a = moe_row_packed((const uint8_t *) row_w, xs, nb, lane);
             if (lane == 0) {
                 y[(size_t) (pt * n_exp + kp) * n_out + row] = a;
             }

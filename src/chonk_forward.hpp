@@ -48,7 +48,6 @@ struct CardState {
     float *cur = nullptr;      // [N] a read after its RMS norm
     float *sc = nullptr;       // [N] the MoE shortcut (the pre-attention read)
     float *upd = nullptr;      // [N] a stage's partial, then the cards' sum
-    float *sh = nullptr;       // [N] the shared expert's local partial
     float *ln = nullptr;       // [768] the routed latent after ffn_routed_norm
     float *latent = nullptr;   // [768] the latent down projection (whole on every card)
     float *accum = nullptr;    // [768] the selected experts' weighted sum
@@ -114,6 +113,9 @@ struct LayerW {
     const float *router_bias = nullptr;
     const float *routed_norm = nullptr;
     int64_t up_exps_stride = 0, down_exps_stride = 0, latent_up_row0 = 0;
+    // the shared expert and the latent up on the loader's 34-byte Q8_0 blocks (chonk_moe_fused2.cuh's tail reads
+    // that layout); the Lins above hold the same slices repacked into the card's arena, which the rows path uses
+    const void *up_sh_q8 = nullptr, *down_sh_q8 = nullptr, *lat_up_q8 = nullptr;
     Lin ffn_up, ffn_down;
     DsaW idx{};                           // attention layers only
     float *idx_kc = nullptr;              // this layer's [max_pos][128] f32 key cache

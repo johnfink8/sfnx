@@ -15,6 +15,7 @@
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_moe_fused.cuh"
+#include "chonk_moe_fused2.cuh"
 #include "chonk_gdp.cuh"
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
@@ -40,13 +41,6 @@ constexpr int GCH = kGdpCh;           // 704: one group's conv channels
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) bad(std::string(what) + ": " + cudaGetErrorString(e));
-}
-
-__global__ void k_add_kernel(float* __restrict__ a, const float* __restrict__ b, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        a[i] += b[i];
-    }
 }
 
 __global__ void k_axpy_scalar_kernel(float* __restrict__ a, const float* __restrict__ y,
@@ -111,12 +105,6 @@ __global__ __launch_bounds__(1024) void k_argmax(const float* __restrict__ x, in
         }
         if (lane == 0) { *bv = v; *bi = id; }
     }
-}
-
-void k_add(float* a, const float* b, int n, cudaStream_t st) {
-    if (n <= 0) return;
-    const int threads = 256, blocks = (n + threads - 1) / threads;
-    k_add_kernel<<<blocks, threads, 0, st>>>(a, b, n);
 }
 
 void k_axpy(float* a, const float* y, const float* s, int n, cudaStream_t st) {
@@ -434,7 +422,6 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.cur = dev_alloc(b.dev, N);
         b.sc = dev_alloc(b.dev, N);
         b.upd = dev_alloc(b.dev, N);
-        b.sh = dev_alloc(b.dev, N);
         b.ln = dev_alloc(b.dev, LAT);
         b.latent = dev_alloc(b.dev, LAT);
         b.accum = dev_alloc(b.dev, LAT);
@@ -727,6 +714,19 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
                 w.down_sh = cols_lin(ld_, c, g_, p + "ffn_down_shexp.weight");
                 need(w.up_sh, ff, N, p + "ffn_up_shexp.weight");
                 need(w.down_sh, N, ff, p + "ffn_down_shexp.weight");
+                // the tail reads the 34-byte rows, so keep the pre-pack pointers: pack_card_q8 below rewrites the
+                // three Lins' w into the card's arena
+                w.up_sh_q8 = w.up_sh.w;
+                w.down_sh_q8 = w.down_sh.w;
+                w.lat_up_q8 = w.latent_up.w;
+                {
+                    MoeSharedSlice s{};   // shapes only; moe2_shapes_ok reads no pointer
+                    s.up_rows = (int) w.up_sh.n_out;      s.up_in = (int) w.up_sh.n_in;
+                    s.down_in = (int) w.down_sh.n_in;     s.down_out = (int) w.down_sh.n_out;
+                    s.lat_rows = (int) w.latent_up.n_out; s.lat_in = (int) w.latent_up.n_in;
+                    if (!moe2_shapes_ok((int) w.up_exps.n_out, LAT, s))
+                        bad(p + "the shared expert's split does not fit the fused part 2");
+                }
             }
         }
         for (int l = 0; l < geo_.n_layer; ++l) {
@@ -783,7 +783,7 @@ Forward::~Forward() {
     for (CardState& b : cards_) {
         if (b.dev < 0) continue;
         cudaSetDevice(b.dev);
-        float* bufs[] = {b.x, b.m, b.cur, b.sc, b.upd, b.sh, b.ln, b.latent, b.accum, b.eout, b.gu, b.q, b.k, b.v,
+        float* bufs[] = {b.x, b.m, b.cur, b.sc, b.upd, b.ln, b.latent, b.accum, b.eout, b.gu, b.q, b.k, b.v,
                          b.att, b.alph, b.bet, b.zg, b.gdp_y, b.gdp_mixed, b.win, b.hist, b.state, b.logits,
                          b.small, b.routers};
         for (float* p : bufs)
@@ -976,6 +976,23 @@ void Forward::dense_ffn(CardState& b, const LayerW& w, int l) {
     matvec(w.ffn_down, b.gu, b.upd, b.stream);
 }
 
+// one card's slice of the shared expert and of the latent up for chonk_moe_fused2.cuh: the three Lins' pre-pack
+// 34-byte Q8_0 rows, this card's FF norm as the shared up's activation, and b.gu for its rows
+void moe_shared_slice(const CardState& b, const LayerW& w, MoeSharedSlice& s) {
+    s.up = w.up_sh_q8;
+    s.up_rows = (int) w.up_sh.n_out;
+    s.up_in = (int) w.up_sh.n_in;
+    s.up_x = b.cur;
+    s.down = w.down_sh_q8;
+    s.down_in = (int) w.down_sh.n_in;
+    s.down_out = (int) w.down_sh.n_out;
+    s.lat_up = w.lat_up_q8;
+    s.lat_rows = (int) w.latent_up.n_out;
+    s.lat_in = (int) w.latent_up.n_in;
+    s.lat_row0 = (int) w.latent_up_row0;
+    s.gu = b.gu;
+}
+
 void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
     chonk_router((const float*) w.router.w, b.sc, w.router_bias, 1, geo_.n_exp, N, geo_.n_topk, CHONK_ROUTER_SCALE,
                  b.ids, b.wts, b.stream);
@@ -984,8 +1001,12 @@ void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
     sc.gu = b.moe_gu;
     sc.y = b.moe_y;
     sc.tickets = b.moe_tickets;
-    moe_fused(w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, (int) w.up_exps.n_out, LAT,
-              b.ids, b.wts, geo_.n_topk, b.latent, b.upd, sc, b.stream);
+    MoeSharedSlice s;
+    moe_shared_slice(b, w, s);
+    // the routed pair with the shared up appended to the down/mix launch: same grid, its blocks after
+    // n_routed_blocks * n_topk. gu (this card's up_sh rows) is written here; moe_part2's tail reads it
+    moe_fused2(w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, (int) w.up_exps.n_out, LAT,
+               b.ids, b.wts, geo_.n_topk, b.latent, b.upd, sc, s, b.stream);
     if (dump_now_) {
         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
         putf(b.card, "moe_accum" + tag, b.upd, LAT);
@@ -995,13 +1016,12 @@ void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
 }
 
 void Forward::moe_part2(CardState& b, const LayerW& w, int l) {
+    // the cards' 768-wide sum is in upd; norm it, then one launch for the latent up rows, the shared expert's down
+    // rows and their sum into upd (the memset, the three quantizes, the sqrelu and the add are inside it)
     elem_rms_norm(b.upd, w.routed_norm, b.ln, 1, LAT, geo_.eps, b.stream);
-    cudaMemsetAsync(b.upd, 0, (size_t) N * sizeof(float), b.stream);
-    matvec(w.latent_up, b.ln, b.upd + w.latent_up_row0, b.stream);
-    matvec(w.up_sh, b.cur, b.gu, b.stream);
-    elem_sqrelu_clamp(b.gu, b.gu, (int) w.up_sh.n_out, b.stream);
-    matvec(w.down_sh, b.gu, b.sh, b.stream);
-    k_add(b.upd, b.sh, N, b.stream);
+    MoeSharedSlice s;
+    moe_shared_slice(b, w, s);
+    moe_shared_tail(s, b.ln, b.upd, N, b.stream);
 }
 
 void Forward::dump(const std::string& dir, int pos) {

@@ -33,6 +33,10 @@
 //     two cards (plan's split)   62.6 -> 79.6     50.0 -> 28.7               112.6 -> 108.3 us
 //     four cards                 37.6 -> 52.6     39.9 -> 17.0                77.6 ->  69.5 us
 //
+// The same run on a quiet card reads two cards 39.5 -> 55.6 and 50.0 -> 29.2, 89.6 -> 84.8 a layer, and four cards
+// 24.3 -> 38.5 and 39.2 -> 17.0, 63.5 -> 55.5. The table above was taken while GPU0 was shared, so its absolutes are
+// high; its deltas (+17 part 1, -21 part 2) are the quiet card's own.
+//
 // Part 2's 49-50 us is the reference's ten launches: its norm is 3.5 us and its three q8 matvecs (13.8 MB of weights)
 // run at 280 GB/s, which is not bandwidth but the 34-byte blocks' sixteen 2-byte loads a block -- matvec's shape, not
 // this fold's (a whole 2048-wide q8 row takes that path at the same rate). The tail is 23.8 us for the same rows from
@@ -98,9 +102,9 @@ struct MoeSharedSlice {
 
 // One warp per row, so a block of 32 * WARPS threads takes WARPS rows. The widths are the test's sweep (min of five
 // blocks of 400 calls, V100, tools/chonk_moe_fused2_test.cu -sweep): the down/mix launch with the shared up came out
-// 80.8 / 81.6 / 85.7 us at 4 / 8 / 16 warps, so the shared up keeps the routed down's 8; the tail's 7.5 MB a
-// call (card split) came out 31.8 / 25.4 / 24.9 us, so it takes 16 -- its quantization is what the wider block
-// amortizes.
+// 80.8 / 81.6 / 85.7 us at 4 / 8 / 16 warps on the shared card, and 57.1 / 56.1 / 55.9 on a quiet one -- the width is
+// noise there -- so the shared up keeps the routed down's 8; the tail's 7.5 MB a call (card split) came out
+// 31.1 / 24.9 / 24.0 us, so it takes 16: its quantization is what the wider block amortizes.
 constexpr int MOE2_SHARED_WARPS = MOE_FUSED_DOWN_WARPS;  // the shared up's blocks, appended to launch 2
 constexpr int MOE2_TAIL_WARPS = 16;                      // the tail's blocks, one per WARPS output rows
 
@@ -203,9 +207,9 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
     const int lane = threadIdx.x & 31;
     const int nb = n_in >> 5;
     if (row < n_out) {
-        const mxfp4_block * row_w =
-                (const mxfp4_block *) (w + (size_t) ids[k] * (size_t) w_stride) + (size_t) row * nb;
-        const float acc = moe_half2_row(row_w, xs, nb, lane);
+        const uint8_t * row_w =
+                w + (size_t) ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
+        const float acc = moe_row_packed(row_w, xs, nb, lane);
         if (lane == 0) {
             y[(size_t) k * n_out + row] = acc;
         }
