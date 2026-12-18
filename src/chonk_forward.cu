@@ -15,6 +15,7 @@
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_gdp.cuh"
+#include "chonk_gdp_dev.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_router.cuh"
@@ -47,6 +48,30 @@ __global__ void k_axpy_scalar_kernel(float* __restrict__ a, const float* __restr
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         a[i] = fmaf(y[i], *s, a[i]);
+    }
+}
+
+// One block: publish this card's partial into its send slot (fenced), signal the tag, wait for the peer's tag, add the
+// peer's slot. Both cards run it on their own streams; the only synchronisation is the two flags, so the host never
+// blocks and the cards proceed as soon as the peer is ready.
+__global__ __launch_bounds__(1024) void k_ring_sum(float* __restrict__ upd, float* __restrict__ send,
+                                                  const float* __restrict__ recv, unsigned* my_flag,
+                                                  const volatile unsigned* peer_flag, int n, unsigned tag) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        send[i] = upd[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *my_flag = tag;
+        __threadfence_system();
+        while (*peer_flag != tag) {
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        upd[i] += recv[i];
     }
 }
 
@@ -219,6 +244,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     output_.resize((size_t) nc);
 
     host_emb_.assign((size_t) N, 0.f);
+    peer_ = nc == 2;
 
     for (int c = 0; c < nc; ++c) {
         CardState& b = cards_[(size_t) c];
@@ -286,9 +312,11 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaStreamCreate(&b.stream), "cudaStreamCreate");
         // the GDN step's 66 KB of shared memory needs the opt-in on every device it runs on (the header's own
         // one-shot setup only covers the device current at its first call)
-        ck(cudaFuncSetAttribute(gdp_group_step_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                (int) ((std::size_t) kGdpS * (kGdpS + 1) * sizeof(float))),
-           "gdp shared memory");
+        for (const void* fn : {(const void*) gdp_group_step_kernel, (const void*) gdp_group_step_dev_kernel}) {
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    (int) ((std::size_t) kGdpS * (kGdpS + 1) * sizeof(float))),
+               "gdp shared memory");
+        }
 
         b.x = dev_alloc(b.dev, 3 * N);
         b.m = dev_alloc(b.dev, N);
@@ -310,6 +338,18 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.zg = dev_alloc(b.dev, LAT);
         b.gdp_y = dev_alloc(b.dev, LAT);
         b.gdp_mixed = dev_alloc(b.dev, 4 * b.ld);
+        ck(cudaMalloc((void**) &b.ring_send, 2 * (size_t) N * sizeof(float)), "ring_send");
+        ck(cudaMalloc((void**) &b.ring_flag, 2 * sizeof(unsigned)), "ring_flag");
+        ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
+           "gdp_gates");
+        ck(cudaMemset(b.ring_flag, 0, 2 * sizeof(unsigned)), "ring_flag init");
+        ck(cudaMemset(b.ring_send, 0, 2 * (size_t) N * sizeof(float)), "ring_send init");
+        for (int d = 0; d < nc; ++d) {
+            if (d == c) continue;
+            const cudaError_t e = cudaDeviceEnablePeerAccess(ld_.cards[(size_t) d].dev, 0);
+            if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) peer_ = false;
+            cudaGetLastError();
+        }
         b.small = dev_alloc(b.dev, small_n);
         b.routers = dev_alloc(b.dev, (int64_t) geo_.n_moe * geo_.n_exp * N);
         int moe_slot = 0;
@@ -614,6 +654,19 @@ void Forward::sum_across(int n) {
     const int nc = (int) cards_.size();
     if (n <= 0 || n > 3072) bad("sum_across: " + std::to_string(n));
     if (std::getenv("CHONK_NOSUM")) return;   // timing probe only
+    if (peer_ && nc == 2) {
+        // device-side ring: publish, signal, spin for the peer, add. One launch per card, no host blocking.
+        const unsigned tag = ++tag_;
+        const size_t slot = (size_t) (tag & 1u);
+        for (int c = 0; c < nc; ++c) {
+            CardState& b = cards_[(size_t) c];
+            CardState& p = cards_[(size_t) (1 - c)];
+            cudaSetDevice(b.dev);
+            k_ring_sum<<<1, 1024, 0, b.stream>>>(b.upd, b.ring_send + slot * N, p.ring_send + slot * N,
+                                                 b.ring_flag + slot, p.ring_flag + slot, n, tag);
+        }
+        return;
+    }
     // async D2H on each card's own stream, one event to wait for the copies: no full stream drain
     static cudaEvent_t ev[16] = {};
     for (int c = 0; c < nc; ++c) {
@@ -710,14 +763,9 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     matvec_q(w.alpha_w, xq, b.alph, b.stream);
     matvec_q(w.beta_w, xq, b.bet, b.stream);
 
-    // the GDN step takes this token's gate scalars by value: alpha and the three beta logits per group
-    float ha[24] = {}, hb[72] = {};
-    ck(cudaMemcpy(ha, b.alph, sizeof ha, cudaMemcpyDeviceToHost), "gdp alpha");
-    ck(cudaMemcpy(hb, b.bet, sizeof hb, cudaMemcpyDeviceToHost), "gdp beta");
-
     for (int gl = 0; gl < ng; ++gl) {
         const int gg = b.group0 + gl;
-        GdpStepArgs a{};
+        GdpDevStepArgs a{};
         a.conv_win = win;
         a.conv_w = w.conv_w;
         a.ldw = (int) b.ld;
@@ -727,10 +775,12 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
         a.ch.v = (int) (b.vbase + (int64_t) gl * kGdpV);
         a.ch.v_step = ng * kGdpV;
         a.ch.ld = (int) b.ld;
-        a.alpha = ha[gg];
+        a.alpha_dev = b.alph;
+        a.beta_dev = b.bet;
+        a.group = gg;
+        a.beta_stride = geo_.n_ssm_groups;
         a.dt = w.dt[gl];
         a.a = w.a[gl];
-        for (int r = 0; r < kGdpR; ++r) a.beta[r] = hb[gg + geo_.n_ssm_groups * r];
         a.state_in = state + (int64_t) gl * GS;
         a.z = b.zg + gl * kGdpV;
         a.nw = w.ssm_norm + gl * kGdpV;
@@ -739,7 +789,7 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
         a.y = b.gdp_y + gl * kGdpV;
         a.hist_out = hist;
         a.mixed = (dump_now_) ? b.gdp_mixed + (int64_t) gl * kGdpCh : nullptr;
-        ck(gdp_group_step(a, b.stream), "gdp_group_step");
+        ck(gdp_group_step_dev(a, b.stream), "gdp_group_step_dev");
     }
     ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
        "gdp history");
