@@ -142,6 +142,22 @@ Flash-Next setting applies. What differs:
 - **The front end** knows the 35B's chat template (its tool-call ids, its `xhigh` reasoning effort) and refuses a
   template it does not know.
 
+**Mistral 5 Nano** (`make FNX_MODEL=nano`; NemoChonk-Nano-95B-A7B, GGUF architecture `nemochonk`) has its loader's
+contract and no engine yet: the build makes `bin/nano_probe` and `bin/nano_contract_test` (the bare `make`'s goal there),
+the model-free CPU tests and the reference tools, and refuses every other program by name. Its shapes and how it
+divides over the cards are `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a gated delta rule of 3 updates a token,
+24 heads) and 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer keeping 2,048 positions), 28 with
+512 experts (top 10, MXFP4, in a 768-wide latent) and 4 with a dense FFN, three residual streams of 3072.
+
+- `bin/nano_probe MODEL.gguf [DRAFT.gguf]` holds a file to the contract on the CPU (every tensor's type and shape,
+  every key the engine reads, a tensor it does not know refused) and prints the blocks and each card's share. Unsloth
+  ships the draft block as a GGUF of its own (`mtp-…-Q8_0.gguf`): its output head and embeddings must be the main
+  file's byte for byte. ggml-org's MXFP4 GGUF carries the draft block inside.
+- `bin/nano_contract_test` runs the contract on the layouts of those files (`data/nano-layout/*.txt`, written by
+  `tools/gguf_layout.py` from their headers) on every card count, and on copies broken one way at a time.
+- Its references come from llama.cpp 3ea58b12 or later (Nano's support and its draft block in the GGUF): the
+  reference tools link `llama.cpp-nano/`.
+
 ## Engine settings
 
 The ones that change results or are worth knowing. The rest are kernel-level tuning knobs — `grep -rn 'FNX_' src tools`

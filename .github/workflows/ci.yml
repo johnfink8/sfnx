@@ -1,6 +1,6 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's loader contract), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
 # picture encoder and the reference tools, which need llama.cpp's CUDA libraries. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
@@ -43,6 +43,11 @@ jobs:
             arch: 70
             ncard: 4
             targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
+          # Nano: its loader contract (bin/nano_probe, bin/nano_contract_test), no engine yet
+          - model: nano
+            arch: 70
+            ncard: 3
+            targets: nano bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -87,9 +92,14 @@ jobs:
         run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
       - run: bin/sfnx_input_test
       - run: bin/batch_plan_test
+        if: matrix.model != 'nano'
       - run: bin/pf_ring_plan_test
+        if: matrix.model != 'nano'
       - run: bin/rope_test
       - run: bin/card_check_test
+        if: matrix.model != 'nano'
+      - run: bin/nano_contract_test
+        if: matrix.model == 'nano'
       - run: tools/build_guards_check.sh
 
   front:
