@@ -701,7 +701,7 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
                             cudaMemcpyDeviceToDevice, st), "rows gdp history out");
     }
     rows_q8_quant(rb.gdp_y, LAT, rb.xq_lat, (int) w.wo.n_in, T, st);
-    rows_mm(w.wo, rb.xq_lat, rb.upd, T, N, st);
+    rows_mm_q8_mma(w.wo, rb.xq_lat, rb.upd, T, N, st, false);
 }
 
 // One GDN layer's step replayed over the first n rows of a T-row window, from the state the window started at: the
@@ -1148,7 +1148,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     chonk_router_select_kernel<<<T, CHONK_ROUTER_MAX, 0, b.stream>>>(
                         rb.prob, rb.sel, geo_.n_exp, geo_.n_topk, CHONK_ROUTER_SCALE, rb.ids, rb.wts);
                     rows_q8_quant(rb.sc, N, rb.xq_s, N, T, b.stream);
-                    rows_mm(w.latent_down, rb.xq_s, rb.latent, T, LAT, b.stream);
+                    rows_mm_q8_mma(w.latent_down, rb.xq_s, rb.latent, T, LAT, b.stream, false);
                     // The chunk's pairs on the union of their experts (chonk_moe_chunk.cuh): one histogram CTA over
                     // the router's device ids, then one up and one down launch over the T * 10 selections' distinct
                     // experts instead of the T rows' per-row fused launches, whose 10 T weight reads the union

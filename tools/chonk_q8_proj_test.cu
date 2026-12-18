@@ -63,6 +63,7 @@ const char* kDefaultGguf =
 constexpr int N = 3072;
 constexpr int kGuMax = 12288;
 constexpr int kAttRow = 4096;
+constexpr int kLat = 768;
 
 // One output row slice of a Q8_0 tensor: for rows mode rows [row0, row0+n_out) of every column; for cols mode all rows
 // with columns [col0, col0+n_in) (col0 a multiple of the 32-value block).
@@ -103,8 +104,8 @@ struct Proj {
 };
 
 Proj make_proj(const std::string& name, int layer, const fnx::Gguf& gg, bool rows, int row0, int col0, int n_out,
-               int n_in, bool packed, int ystride, int ycol) {
-    const fnx::Tensor& t = gg.t("blk." + std::to_string(layer) + "." + name + ".weight");
+               int n_in, bool packed, int ystride, int ycol, const std::string& tensor = "") {
+    const fnx::Tensor& t = gg.t("blk." + std::to_string(layer) + "." + (tensor.empty() ? name : tensor) + ".weight");
     if (t.type != fnx::T_Q8_0) {
         std::fprintf(stderr, "%s: type %s, not Q8_0\n", name.c_str(), fnx::type_name(t.type).c_str());
         std::exit(1);
@@ -202,8 +203,9 @@ int main(int argc, char** argv) {
     }
     fnx::Gguf gg(path);
 
-    // the model's layers: one dense (ffn_up), one MoE (shared expert), one attention (attn_k 256 rows, not GDN's 9216)
-    int dense_l = -1, moe_l = -1, attn_l = -1;
+    // the model's layers: one dense (ffn_up), one MoE (shared expert), one attention (attn_k 256 rows, not GDN's 9216),
+    // one GDN mixer (attn_output with the SSM inner width, not attention's 4096 columns)
+    int dense_l = -1, moe_l = -1, attn_l = -1, gdn_l = -1;
     for (int l = 0; l < 64; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         if (dense_l < 0 && gg.tensors().count(p + "ffn_up.weight")) dense_l = l;
@@ -212,12 +214,17 @@ int main(int argc, char** argv) {
             const fnx::Tensor& k = gg.t(p + "attn_k.weight");
             if (attn_l < 0 && k.ne[0] == N && k.nrows() == 256) attn_l = l;
         }
+        if (gg.tensors().count(p + "attn_output.weight")) {
+            const fnx::Tensor& o = gg.t(p + "attn_output.weight");
+            if (gdn_l < 0 && o.ne[0] == 1536 && o.nrows() == N) gdn_l = l;
+        }
     }
-    if (dense_l < 0 || moe_l < 0 || attn_l < 0) {
-        std::fprintf(stderr, "model: dense %d, moe %d, attn %d: missing a layer kind\n", dense_l, moe_l, attn_l);
+    if (dense_l < 0 || moe_l < 0 || attn_l < 0 || gdn_l < 0) {
+        std::fprintf(stderr, "model: dense %d, moe %d, attn %d, gdn %d: missing a layer kind\n", dense_l, moe_l,
+                     attn_l, gdn_l);
         return 1;
     }
-    std::printf("layers: dense %d, MoE+shared %d, attention %d; N=%d\n", dense_l, moe_l, attn_l, N);
+    std::printf("layers: dense %d, MoE+shared %d, attention %d, GDN %d; N=%d\n", dense_l, moe_l, attn_l, gdn_l, N);
 
     // Card 1's slices (the second half of every row/column split), matching chonk_forward.cu's plan, so the row/column
     // offsets are not zero by accident. K/V are the replicated 1-KV-head tensors.
@@ -235,10 +242,13 @@ int main(int argc, char** argv) {
         const auto& lu = gg.t(p + "ffn_latent_up.weight");
         const auto& us = gg.t(p + "ffn_up_shexp.weight");
         const auto& ds = gg.t(p + "ffn_down_shexp.weight");
+        const auto& ld = gg.t(p + "ffn_latent_down.weight");
         const int lu_half = (int) (lu.nrows() / 2), us_half = (int) (us.nrows() / 2), ds_half = (int) (ds.ne[0] / 2);
         add(make_proj("ffn_latent_up", moe_l, gg, true, lu_half, 0, lu_half, (int) lu.ne[0], false, N, lu_half));
         add(make_proj("ffn_up_shexp", moe_l, gg, true, us_half, 0, us_half, N, false, kGuMax, 0));
         add(make_proj("ffn_down_shexp", moe_l, gg, false, 0, ds_half, (int) ds.nrows(), ds_half, false, N, 0));
+        // the MoE latent down: whole on each card (COPY), 768 output rows of 3072 values, packed 32+4
+        add(make_proj("ffn_latent_down", moe_l, gg, true, 0, 0, (int) ld.nrows(), N, true, kLat, 0));
     }
     {
         const std::string p = "blk." + std::to_string(attn_l) + ".";
@@ -252,6 +262,14 @@ int main(int argc, char** argv) {
         add(make_proj("attn_k", attn_l, gg, true, 0, 0, (int) wk.nrows(), N, true, 256, 0));
         add(make_proj("attn_v", attn_l, gg, true, 0, 0, (int) wv.nrows(), N, true, 256, 0));
         add(make_proj("attn_output", attn_l, gg, false, 0, wo_half, (int) wo.nrows(), wo_half, true, N, 0));
+    }
+    {
+        // the GDN output projection: COLS-split card 1's 768 of 1536 columns, 3072 output rows, packed 32+4
+        const std::string p = "blk." + std::to_string(gdn_l) + ".";
+        const auto& wo = gg.t(p + "attn_output.weight");
+        const int wo_half = (int) (wo.ne[0] / 2);
+        add(make_proj("gdn_output", gdn_l, gg, false, 0, wo_half, (int) wo.nrows(), wo_half, true, N, 0,
+                      "attn_output"));
     }
 
     const int ts[2] = {64, 1024};
