@@ -98,10 +98,11 @@ New code: GDP-3 in `gdn_core.cuh`/`gdn_prompt.cuh`, a 3-stream wide residual, la
 ReLU and normalized-sigmoid routing, MXFP4 expert dequant, and per-layer-kind dispatch in the window
 and prompt planners.
 
-## Memory, two cards
+## Memory across the cards
 
-This box's usable budget is two V100-32GB cards: the 16 GB card cannot join an equal split, and
-`sfnx-q4` holds both 32 GB cards while it serves. The 1M context is not reachable at these sizes.
+`sfnx-q4` holds both 32 GB cards while it serves. The 16 GB card can join a weighted split (16,32,32):
+it takes ~9–11 GB of layers, the 32 GB cards ~20–24 GB each, which leaves the latter room for the K/V
+pool. Its ASR, TTS, ComfyUI and dashboard server must be stopped for that.
 
 | quant | weights | 256k KV (int8) + draft + buffers | on 2×32 GB |
 | --- | --- | --- | --- |
@@ -117,8 +118,9 @@ at int8; 1M tokens is 6–10 GB before weights. The GDP state is ~50 MB a lane.
 
 1. **Reference.** llama.cpp `80ca635` built for sm_70, MXFP4 + MTP + mmproj on two cards. Gives the
    logits oracle and a stopgap server. Needs `sfnx-q4` stopped.
-2. **Loader.** `FNX_MODEL=chonk`, the constants above, per-layer `ff`/`eff`/`kvh` arrays from the GGUF,
-   tensor map, type whitelist (Q8_0, F32, F16, MXFP4), no PLE. Tokenizer export from tekken.
+2. **Loader.** Done for the host contract: `FNX_MODEL=chonk`, the per-layer `ff`/`eff`/`kvh` arrays,
+   tensor map, type whitelist (Q8_0/Q4_K/Q6_K, F32, F16, MXFP4); `bin/chonk_probe` checks it. Still to come:
+   device allocation and per-card slicing, no PLE.
 3. **Math.** GDP-3, wide residual, latent MoE (latent down/up, routed norm, squared ReLU, routing),
    MXFP4 experts. Gate: per-layer logits against llama.cpp.
 4. **Attention/indexer.** 16 q / 1 KV, DSA mask; gate: 62k prompt top-1.
@@ -173,6 +175,22 @@ llama.cpp `80ca635`, sm_70, no draft, greedy, 32 tokens, one request. `-ngl 999`
 - Q8_0 is 98 GB, above the three cards' 80 GiB, and was not tried.
 - The 16 GB card's services (ASR, TTS, ComfyUI, its dashboard llama-server) were stopped for the Q6
   attempt and started again after.
+
+## Stage 1: loader probe
+
+`make FNX_MODEL=chonk` builds `bin/chonk_probe` from `src/chonk_model.{hpp,cpp}`: the GGUF's keys, the
+per-layer kinds, every trunk tensor's type and shape, and a byte-balanced, contiguous layer range per
+card (`--split 16,32,32` for the box). The Flash-Next binaries refuse `FNX_MODEL=chonk`.
+
+Checked on both published trunks:
+
+| trunk | tensors | bytes | MXFP4 | layers on 16/32/32 GB |
+| --- | --- | --- | --- | --- |
+| MXFP4 | 1048 | 53.36 GB | 56 | 9.43 / 21.87 / 20.35 GB, layers [0,9) [9,24) [24,40) |
+| Q4_K_M | 1048 | 59.03 GB | 0 | 10.83 / 24.18 / 22.92 GB, same ranges |
+
+The Q4 trunk's linears are Q4_K and its expert downs Q6_K; the probe accepts both and MXFP4, but the
+device kernels so far are planned for MXFP4 and Q8_0 only.
 
 ## Open questions
 

@@ -23,11 +23,14 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#if !defined(FNX_27B) || !defined(FNX_35B)
-#error "FNX_27B or FNX_35B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b or 27b)"
+#if !defined(FNX_27B) || !defined(FNX_35B) || !defined(FNX_CHONK)
+#error "FNX_27B, FNX_35B or FNX_CHONK is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b or chonk)"
 #endif
 #if FNX_27B && FNX_35B
 #error "FNX_27B and FNX_35B are both set"
+#endif
+#if FNX_CHONK
+#error "FNX_MODEL=chonk: the Flash-Next Model is not NemoChonk; the loader and probe are src/chonk_model.hpp and bin/chonk_probe"
 #endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;

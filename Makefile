@@ -1,6 +1,7 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
 #   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
-#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B
+#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B,
+#                   FNX_MODEL=chonk for NemoChonk (the host loader/probe bin/chonk_probe; no engine yet)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
@@ -87,11 +88,16 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # (src/s27_attn.cuh: every card reads as many KV heads), other counts refused
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 35b 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b or 27b, not '$(FNX_MODEL)'))
+$(if $(filter fnx 35b 27b chonk,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b or chonk, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
-MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B)
+FNX_CHONK := $(if $(filter chonk,$(FNX_MODEL)),1,0)
+MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_CHONK=$(FNX_CHONK)
+# NemoChonk has no engine yet: its default goal is the host loader/probe, and the Flash-Next programs refuse it
+.DEFAULT_GOAL := $(if $(filter chonk,$(FNX_MODEL)),bin/chonk_probe,build)
+$(if $(and $(filter chonk,$(FNX_MODEL)),$(filter build bin/sfnx bin/sfnx-vision lab bin/fnx_lab bin/fnx_hold,$(MAKECMDGOALS))),\
+    $(error FNX_MODEL=chonk: no Flash-Next engine; the NemoChonk loader/probe is bin/chonk_probe))
 NVFLAGS += $(MODEL_DEFS)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
@@ -117,6 +123,9 @@ STAMPS := build/ncard build/arch build/cuda build/model
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
+# NemoChonk's geometry and tensor contract, on the CPU alone (src/chonk_model.cpp): the loader's first stage
+bin/chonk_probe: tools/chonk_probe.cpp src/chonk_model.cpp src/chonk_model.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/chonk_probe.cpp src/chonk_model.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
