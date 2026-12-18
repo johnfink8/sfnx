@@ -549,11 +549,17 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
             stage_mark(c, b, "streams");
-            if (moe) {
+            if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
+                ck(cudaEventRecord(b.fork, b.st), "fork");
+                ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
+                std::swap(b.st, b.st2);
                 latent_up(b, L, T, eps);
-                stage_mark(c, b, "latent up");
+                ck(cudaEventRecord(b.join, b.st), "join");
+                std::swap(b.st, b.st2);
                 ffn_slice(b, L.sh_up, L.sh_dn, T);
                 stage_mark(c, b, "shared expert");
+                ck(cudaStreamWaitEvent(b.st, b.join, 0), "join");
+                stage_mark(c, b, "latent up (wait)");
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
                 stage_mark(c, b, "dense ffn");
