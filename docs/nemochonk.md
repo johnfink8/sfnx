@@ -47,9 +47,10 @@ differs in the math:
 - **The experts are latent.** A layer-wide 3072→768 down, 768→4096→768 experts, a routed norm, then
   768→3072 up; the shared expert runs 3072→4096→3072 from the FFN input. `moe.cuh` reads direct
   gate/up matrices.
-- **Quantization.** The release is MXFP4 (32-value blocks, e8m0 scale), absent from
-  `src/gguf.hpp:22`. Q4_K_M is not a way around it: its expert-down tensors are Q6_K, which the down
-  dispatch does not take (`docs/design.md`, "Quants"). The Q8_0 build is ~98 GB.
+- **Quantization.** The release is MXFP4 (32-value blocks, e8m0 scale); the parser now reads it
+  (`src/gguf.hpp`, 39, 32/17), but no kernel does. Q4_K_M is not a way around it: its expert-down
+  tensors are Q6_K, which the down dispatch does not take (`docs/design.md`, "Quants"). The Q8_0
+  build is ~98 GB.
 - **Tokenizer and front.** tekken (262,144) and the `[INST]` / `[MODEL_SETTINGS]` template, against
   the Qwen pack and stops the front assumes. The GGUF's tokenizer is `gpt2` + `tekken-num3` with
   532,391 merges and `ignore_merges=true`; `front/vendor/strata_tokenizer.py` now has that
@@ -113,8 +114,9 @@ MoE's routing/normalization.
 - All in `/home/joe/models/nemochonk/`; the tokenizer pack in `data/tokenizer-chonk`.
 - llama.cpp `80ca635` in `/home/joe/llama-nemochonk`, building for sm_70. CUDA 12.9 rejects the box's
   default GCC; configure with `CC=gcc-14 CXX=g++-14 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14`.
-- `src/gguf.hpp` has no `GGML_TYPE_MXFP4` (39), so the loader will refuse the MXFP4 build until the
-  type and its 32-value e8m0 blocks are added.
+- `src/gguf.hpp` now parses MXFP4 (39, 32 values / 17 bytes). Checked against the shards: 1048
+  tensors, 53.363 GB of tensor bytes against 53.383 GB of files; 56 MXFP4 tensors, 28 MoE layers ×
+  up/down, 47.92 GB of the total.
 
 ## Open questions
 
