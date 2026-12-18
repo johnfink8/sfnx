@@ -33,6 +33,7 @@ TypeInfo type_info(uint32_t t) {
         case T_Q5_K: return {256, 176};
         case T_Q6_K: return {256, 210};
         case T_IQ4_NL: return {32, 18};
+        case T_MXFP4: return {32, 17};
     }
     throw std::runtime_error("gguf: unknown ggml type " + std::to_string(t));
 }
@@ -55,6 +56,7 @@ std::string type_name(uint32_t t) {
         case T_Q6_K: return "Q6_K";
         case T_Q8_K: return "Q8_K";
         case T_IQ4_NL: return "IQ4_NL";
+        case T_MXFP4: return "MXFP4";
     }
     return "type " + std::to_string(t);
 }

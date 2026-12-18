@@ -23,11 +23,15 @@ namespace fnx {
 constexpr int NCARD = FNX_NCARD;
 // the model a build is for (make FNX_MODEL=27b: Qwen3.8-27B, dense, src/s27.*; the default: Flash-Next). Unset is a
 // build made outside the Makefile, as with FNX_NCARD
-#if !defined(FNX_27B) || !defined(FNX_35B)
-#error "FNX_27B or FNX_35B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b or 27b)"
+#if !defined(FNX_27B) || !defined(FNX_35B) || !defined(FNX_NANO)
+#error "FNX_27B, FNX_35B or FNX_NANO is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b or nano)"
 #endif
-#if FNX_27B && FNX_35B
-#error "FNX_27B and FNX_35B are both set"
+#if FNX_27B + FNX_35B + FNX_NANO > 1
+#error "more than one of FNX_27B, FNX_35B and FNX_NANO is set"
+#endif
+// Nano's shapes are not these (src/nano_model.hpp): a Nano build includes nothing written for the Qwen layers
+#if FNX_NANO
+#error "src/model.hpp is Flash-Next's, the 35B's and the 27B's: Nano's shapes are src/nano_model.hpp"
 #endif
 #if FNX_27B
 constexpr int N = 5120, HC = 4, D = N * HC, LR = 320;
