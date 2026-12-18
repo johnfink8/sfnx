@@ -614,12 +614,19 @@ void Forward::sum_across(int n) {
     const int nc = (int) cards_.size();
     if (n <= 0 || n > 3072) bad("sum_across: " + std::to_string(n));
     if (std::getenv("CHONK_NOSUM")) return;   // timing probe only
+    // async D2H on each card's own stream, one event to wait for the copies: no full stream drain
+    static cudaEvent_t ev[16] = {};
     for (int c = 0; c < nc; ++c) {
         CardState& b = cards_[(size_t) c];
         cudaSetDevice(b.dev);
-        ck(cudaStreamSynchronize(b.stream), "sum_across sync");
-        ck(cudaMemcpy(hpart_ + (int64_t) c * 3072, b.upd, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost),
-           "sum_across D2H");
+        if (ev[b.dev] == nullptr) ck(cudaEventCreateWithFlags(&ev[b.dev], cudaEventDisableTiming), "sum event");
+        ck(cudaMemcpyAsync(hpart_ + (int64_t) c * 3072, b.upd, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost,
+                           b.stream), "sum_across D2H");
+        ck(cudaEventRecord(ev[b.dev], b.stream), "sum event record");
+    }
+    for (int c = 0; c < nc; ++c) {
+        cudaSetDevice(cards_[(size_t) c].dev);
+        ck(cudaEventSynchronize(ev[cards_[(size_t) c].dev]), "sum event sync");
     }
     for (int i = 0; i < n; ++i) {
         float s = 0.0f;
@@ -629,7 +636,8 @@ void Forward::sum_across(int n) {
     for (int c = 0; c < nc; ++c) {
         CardState& b = cards_[(size_t) c];
         cudaSetDevice(b.dev);
-        ck(cudaMemcpy(b.upd, hsum_, (size_t) n * sizeof(float), cudaMemcpyHostToDevice), "sum_across H2D");
+        ck(cudaMemcpyAsync(b.upd, hsum_, (size_t) n * sizeof(float), cudaMemcpyHostToDevice, b.stream),
+           "sum_across H2D");
     }
 }
 

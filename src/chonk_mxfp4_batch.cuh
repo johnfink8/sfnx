@@ -7,6 +7,11 @@
 // are taken by lane (kb = lane, lane + 32, ...) and the warp reduces by shuffles, so a row's accumulation order is
 // the single-expert kernel's and the outputs are bit-identical to it.
 //
+// The decode is mxfp4_batch_value: the doubled magnitudes 0,1,2,3,4,6,8,12 as one hex digit each in a 64-bit
+// constant, shifted by the nibble, rather than MXFP4_VALUES' constant array. A __constant__ load indexed by each
+// lane's own nibble serializes the warp's lookups (measured on ten experts of blk.10.ffn_up_exps, 16.7 MB of
+// weights: 309 us per step with the array against 50 us with the shift).
+//
 // blockIdx.z is the expert's position in `experts` (a device list: the router's ids stay on the device), and the
 // launch is the one place the ten experts' rows meet: one grid instead of ten, and one reading of the activation
 // instead of ten.
@@ -23,7 +28,16 @@
 
 namespace fnx {
 
-constexpr int MXFP4_BATCH_WARPS = 8;  // one warp per output row; WARPS rows per block
+// One warp per output row; WARPS rows per block. 4 measured fastest by 1-3% on the ten experts below (2, 4 and 8
+// within 4% of each other; the row work is a warp either way), so the block stays small and the grid wide.
+constexpr int MXFP4_BATCH_WARPS = 4;
+
+// The doubled E2M1 magnitude for a nibble's low three bits, 0,1,2,3,4,6,8,12, one hex digit each in a 64-bit
+// constant; nibble bit 3 is the sign (ggml's kvalues_mxfp4, whose negative zero is +0).
+__host__ __device__ __forceinline__ int mxfp4_batch_value(unsigned nibble) {
+    const int mag = (int) ((0x0000C8643210ull >> (4 * (nibble & 7u))) & 0xFull);
+    return (nibble & 8u) ? -mag : mag;
+}
 
 // The block's 32 products with the activation's block as one integer sum: wq[0..3] are the low nibbles' doubled
 // values (x[0..15]), wq[4..7] the high nibbles' (x[16..31]). Integer sums are exact (|isum| <= 32 * 127 * 12), so
@@ -35,10 +49,10 @@ __device__ __forceinline__ int mxfp4_q8_dots(const uint8_t * __restrict__ blk,
     for (int k = 0; k < 4; ++k) {
         uint32_t v;
         memcpy(&v, blk + 1 + 4 * k, 4);
-        const int v0 = MXFP4_VALUES[v & 0xF], v1 = MXFP4_VALUES[(v >> 8) & 0xF];
-        const int v2 = MXFP4_VALUES[(v >> 16) & 0xF], v3 = MXFP4_VALUES[(v >> 24) & 0xF];
-        const int h0 = MXFP4_VALUES[(v >> 4) & 0xF], h1 = MXFP4_VALUES[(v >> 12) & 0xF];
-        const int h2 = MXFP4_VALUES[(v >> 20) & 0xF], h3 = MXFP4_VALUES[(v >> 28) & 0xF];
+        const int v0 = mxfp4_batch_value(v & 0xF), v1 = mxfp4_batch_value((v >> 8) & 0xF);
+        const int v2 = mxfp4_batch_value((v >> 16) & 0xF), v3 = mxfp4_batch_value((v >> 24) & 0xF);
+        const int h0 = mxfp4_batch_value((v >> 4) & 0xF), h1 = mxfp4_batch_value((v >> 12) & 0xF);
+        const int h2 = mxfp4_batch_value((v >> 20) & 0xF), h3 = mxfp4_batch_value((v >> 28) & 0xF);
         wq[k] = (uint32_t) (uint8_t) v0 | ((uint32_t) (uint8_t) v1 << 8) |
                 ((uint32_t) (uint8_t) v2 << 16) | ((uint32_t) (uint8_t) v3 << 24);
         wq[k + 4] = (uint32_t) (uint8_t) h0 | ((uint32_t) (uint8_t) h1 << 8) |

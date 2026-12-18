@@ -6,14 +6,13 @@
 // f32-activation mxfp4_matvec kernel, and against a double-precision CPU reference for the Q8_1 path. Measures the
 // three on the real blk.10.ffn_up_exps weights, whose MXFP4 slices the MoE's up projection reads.
 //
-// Build (synthetic checks only):
-//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -o /tmp/chonk_mxfp4_batch_test \
-//       tools/chonk_mxfp4_batch_test.cu
-// Build and run with the real weights (one shard; the reader maps its siblings):
-//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 \
-//       -DCHONK_MXFP4_BATCH_GGUF -I src -o /tmp/chonk_mxfp4_batch_test tools/chonk_mxfp4_batch_test.cu src/gguf.cpp
-//   CUDA_VISIBLE_DEVICES=0 /tmp/chonk_mxfp4_batch_test \
-//       /home/joe/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
+// Build (synthetic checks only): /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14
+//   -o /tmp/chonk_mxfp4_batch_test tools/chonk_mxfp4_batch_test.cu
+// Build and run on the real weights (one shard; the reader maps its siblings):
+//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1
+//   -DCHONK_MXFP4_BATCH_GGUF -I src -o /tmp/chonk_mxfp4_batch_test tools/chonk_mxfp4_batch_test.cu src/gguf.cpp
+//   CUDA_VISIBLE_DEVICES=0 /tmp/chonk_mxfp4_batch_test /home/joe/models/nemochonk/
+//   NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,11 +52,21 @@ uint32_t fbits(float f) {
     return u;
 }
 
+size_t g_dev_bytes = 0, g_dev_peak = 0;   // what this program holds on the device, and the most it ever held
+
 struct device_buffer {
     void * p = nullptr;
-    explicit device_buffer(size_t bytes) { check_cuda(cudaMalloc(&p, bytes ? bytes : 1), "cudaMalloc"); }
+    size_t bytes = 0;
+    explicit device_buffer(size_t n) : bytes(n ? n : 1) {
+        check_cuda(cudaMalloc(&p, bytes), "cudaMalloc");
+        g_dev_bytes += bytes;
+        g_dev_peak = std::max(g_dev_peak, g_dev_bytes);
+    }
     ~device_buffer() {
-        if (p) cudaFree(p);
+        if (p) {
+            cudaFree(p);
+            g_dev_bytes -= bytes;
+        }
     }
     device_buffer(const device_buffer &) = delete;
     device_buffer & operator=(const device_buffer &) = delete;
@@ -289,20 +298,39 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
         }, iters);
     }
     const double gb = (double) wbytes / 1e9;
+    char l_f32[64], l_dp4a[64];
+    std::snprintf(l_f32, sizeof(l_f32), "%d x mxfp4_matvec (f32 activation)", n_exp);
+    std::snprintf(l_dp4a, sizeof(l_dp4a), "q8_1_quantize + %d x dp4a", n_exp);
     std::printf("  timing over %d iterations, %.1f MB of weights per iteration:\n", iters, gb * 1000.0);
-    std::printf("    %-34s %8.2f us  (%6.1f GB/s)   10 launches\n", "10 x mxfp4_matvec (f32 activation)", t_f32,
-                gb / (t_f32 * 1e-6));
-    std::printf("    %-34s %8.2f us  (%6.1f GB/s)   11 launches\n", "q8_1_quantize + 10 x dp4a", t_dp4a,
-                gb / (t_dp4a * 1e-6));
+    std::printf("    %-34s %8.2f us  (%6.1f GB/s)   %d launches\n", l_f32, t_f32, gb / (t_f32 * 1e-6), n_exp);
+    std::printf("    %-34s %8.2f us  (%6.1f GB/s)   %d launches\n", l_dp4a, t_dp4a, gb / (t_dp4a * 1e-6), n_exp + 1);
     for (int v = 0; v < 3; ++v) {
         std::printf("    %-34s %8.2f us  (%6.1f GB/s)   2 launches  %.2fx the f32 path, %.2fx the dp4a path\n",
                     (std::string("q8_1_quantize + 1 x ") + variants[v].label).c_str(), t_batch[v],
                     gb / (t_batch[v] * 1e-6), t_f32 / t_batch[v], t_dp4a / t_batch[v]);
     }
-    std::printf("    (q8_1_quantize alone: %.2f us)\n", t_q);
+    std::printf("    (q8_1_quantize alone: %.2f us; this case's buffers: %.1f MB, peak held %.1f MB)\n", t_q,
+                (double) (wbytes + 5 * out_vals * sizeof(float) + x.size() * sizeof(float) +
+                          (size_t) (n_in / 32) * sizeof(fnx::q8_1_block) + experts.size() * sizeof(int)) /
+                    (1024.0 * 1024.0),
+                (double) g_dev_peak / (1024.0 * 1024.0));
 }
 
 void test_synthetic() {
+    // The kernel's constant-shift decode equals ggml's doubled E2M1 table for all 16 nibbles (nibble 8 is +0).
+    int bad_nibble = -1;
+    for (unsigned n = 0; n < 16; ++n) {
+        if (fnx::mxfp4_batch_value(n) != fnx::mxfp4_e2m1_doubled(n)) bad_nibble = (int) n;
+    }
+    if (bad_nibble >= 0) {
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "mxfp4_batch_value(%d) = %d, ggml's table says %d", bad_nibble,
+                      fnx::mxfp4_batch_value((unsigned) bad_nibble), fnx::mxfp4_e2m1_doubled((unsigned) bad_nibble));
+        fail(msg);
+    } else {
+        std::printf("PASS: mxfp4_batch_value matches the doubled E2M1 table for 16/16 nibbles\n");
+    }
+
     // Odd geometry: an expert list out of order, a row count that leaves the last block's warps idle.
     {
         constexpr int n_in = 64, n_out = 5;
@@ -365,9 +393,6 @@ void test_gguf(const char * path) {
     std::vector<float> x768((size_t) n_in);
     for (float & v : x768) v = nd(rng);
 
-    // Accumulate the peak device allocation so the report can state it.
-    size_t free0 = 0, total0 = 0;
-    check_cuda(cudaMemGetInfo(&free0, &total0), "cudaMemGetInfo");
 
     {
         // The layer's own geometry: the first ten experts of the stack, contiguously, as the loader lays them out.
@@ -409,10 +434,7 @@ void test_gguf(const char * path) {
                  (int64_t) n_out * (int64_t) dst_row_bytes, experts, n_out, n_req, x3072, 100);
     }
 
-    size_t free1 = 0, total1 = 0;
-    check_cuda(cudaMemGetInfo(&free1, &total1), "cudaMemGetInfo");
-    std::printf("device allocations held at peak: %.1f MB of %.1f MB total\n",
-                (double) (free0 - free1) / (1024.0 * 1024.0), (double) total1 / (1024.0 * 1024.0));
+    std::printf("this program's device allocations peaked at %.1f MB\n", (double) g_dev_peak / (1024.0 * 1024.0));
 }
 #endif
 
