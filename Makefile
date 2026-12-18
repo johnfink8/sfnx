@@ -175,6 +175,12 @@ bin/chonk_q8_quant_test: tools/chonk_q8_quant_test.cu src/chonk_rows.cuh src/cho
 		src/chonk_q8_pack.cuh src/chonk_elem.cuh
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
 	    $(MODEL_DEFS) -o $@ $<
+# the prep stage's fused hyper-connection read + RMSNorm + Q8_1 quantization kernels (src/chonk_rows.cuh): bit-exact
+# memcmp against the three-launch sequence over the pass's shapes and edge rows, then the prep mix's ms and GB/s
+bin/chonk_prep_test: tools/chonk_prep_test.cu src/chonk_rows.cuh src/chonk_rows_mm.cuh src/chonk_q8.cuh \
+		src/chonk_q8_pack.cuh src/chonk_elem.cuh src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
+	    $(MODEL_DEFS) -o $@ tools/chonk_prep_test.cu src/gguf.cpp
 # the dense FFN's f32-activation down projection (src/chonk_dense_down_mma.cuh): the super-tiled f32 tile and the
 # hi+lo f16 tensor-core tile against rows_mm_f32 and a host fp64 dot on the real dense ffn_down card slice
 bin/chonk_dense_down_test: tools/chonk_dense_down_test.cu src/chonk_dense_down_mma.cuh src/chonk_gdp_proj_mma.cuh \

@@ -225,7 +225,6 @@ struct RowsBuf {
     int cap = 0;                   // rows of scratch this device holds
     int pass = 0;                  // rows of residual streams this device holds (the pass's width)
     float* x = nullptr;            // [P][3N] the pass's residual streams (P = the pass's rows, <= cap)
-    float* m = nullptr;            // [T][N] a read's weighted stream sum
     float* cur = nullptr;          // [T][N] a read after its RMS norm
     float* sc = nullptr;           // [T][N] the MoE shortcut (the pre-attention read, normed)
     float* upd = nullptr;          // [T][N] a stage's partial, then the cards' sum
@@ -274,7 +273,7 @@ struct RowsBuf {
 };
 
 void rows_free(RowsBuf& b) {
-    void** all[] = {(void**) &b.x,        (void**) &b.m,     (void**) &b.cur,     (void**) &b.sc,
+    void** all[] = {(void**) &b.x,        (void**) &b.cur,   (void**) &b.sc,
                     (void**) &b.upd,      (void**) &b.sh,    (void**) &b.gu,      (void**) &b.ln,
                     (void**) &b.latent,   (void**) &b.q,     (void**) &b.att,     (void**) &b.k,
                     (void**) &b.v,        (void**) &b.alph,  (void**) &b.bet,     (void**) &b.zg,
@@ -313,7 +312,7 @@ bool rows_try_alloc(RowsBuf& b, int T) {
         }
     };
     a((void**) &b.x, (int64_t) T * 3 * N * sizeof(float));
-    for (float** p : {&b.m, &b.cur, &b.sc, &b.upd, &b.sh}) a((void**) p, t * N * sizeof(float));
+    for (float** p : {&b.cur, &b.sc, &b.upd, &b.sh}) a((void**) p, t * N * sizeof(float));
     a((void**) &b.gu, t * kGuMax * sizeof(float));
     for (float** p : {&b.ln, &b.latent, &b.zg, &b.gdp_y}) a((void**) p, t * LAT * sizeof(float));
     a((void**) &b.q, t * kAttRow * sizeof(float));
@@ -1084,14 +1083,19 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                 const float* xc = rb.x + (int64_t) c0 * 3 * N;   // this chunk's rows of the pass
+                // Only the attention layers' DSA indexer still reads the normed floats (rows_dsa_key/index);
+                // the mixer/FFN stages quantize them and never read rb.cur.
+                const bool need_cur = attn && dsa;
                 prof.begin(b.dev, P_PREP, b.stream);
                 if (moe) {
-                    rows_hc_read(xc, w.moe_read, rb.m, T, N, b.stream);
-                    rows_rms_norm(rb.m, N, w.pre_exp_norm, rb.sc, N, T, N, geo_.eps, b.stream);
+                    // the shortcut and the attention read see the same three streams: one read builds both
+                    rows_hc_norm2_q8(xc, 3 * N, w.moe_read, w.pre_exp_norm, rb.sc, N, rb.xq_s,
+                                     w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N, rb.xq_n,
+                                     T, N, geo_.eps, b.stream);
+                } else {
+                    rows_hc_norm_q8(xc, 3 * N, w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N,
+                                    rb.xq_n, T, N, geo_.eps, b.stream);
                 }
-                rows_hc_read(xc, w.hc_attn_read, rb.m, T, N, b.stream);
-                rows_rms_norm(rb.m, N, w.attn_norm, rb.cur, N, T, N, geo_.eps, b.stream);
-                rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
                 prof.end(b.dev, P_PREP, b.stream);
                 if (attn) {
                     rows_attn(b, w, rb, attn_slot, pos0 + c0, T, max_pos_, dsa, b.stream);
@@ -1120,9 +1124,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
                 prof.begin(b.dev, P_PREP, b.stream);
-                rows_hc_read(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_read, rb.m, T, N, b.stream);
-                rows_rms_norm(rb.m, N, w.ffn_norm, rb.cur, N, T, N, geo_.eps, b.stream);
-                rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
+                rows_hc_norm_q8(rb.x + (int64_t) c0 * 3 * N, 3 * N, w.hc_ffn_read, w.ffn_norm, nullptr, N,
+                                rb.xq_n, T, N, geo_.eps, b.stream);
                 prof.end(b.dev, P_PREP, b.stream);
                 prof.begin(b.dev, (kind & DENSE) != 0 ? P_DENSE : P_MOE, b.stream);
                 if ((kind & DENSE) != 0) {
@@ -1147,7 +1150,6 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     ++rows_launches;
                     chonk_router_select_kernel<<<T, CHONK_ROUTER_MAX, 0, b.stream>>>(
                         rb.prob, rb.sel, geo_.n_exp, geo_.n_topk, CHONK_ROUTER_SCALE, rb.ids, rb.wts);
-                    rows_q8_quant(rb.sc, N, rb.xq_s, N, T, b.stream);
                     rows_mm_q8_mma(w.latent_down, rb.xq_s, rb.latent, T, LAT, b.stream, false);
                     // The chunk's pairs on the union of their experts (chonk_moe_chunk.cuh): one histogram CTA over
                     // the router's device ids, then one up and one down launch over the T * 10 selections' distinct
