@@ -33,6 +33,8 @@ static_assert(NANO_XQ_COLS >= NANO_NQ_MAX * HD && NANO_XQ_COLS >= nano::GH * GV 
 struct CardBuf {
     int dev = 0;
     cudaStream_t st = nullptr;
+    cudaStream_t st2 = nullptr;                          // the routed experts, beside the mixer (fork / join)
+    cudaEvent_t fork = nullptr, join = nullptr;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     float* R = nullptr;       // [MAXT][N]: the window's token embeddings as uploaded (ROW_W)
     float* Rs = nullptr;      // [MAXT][3][N]: the three streams

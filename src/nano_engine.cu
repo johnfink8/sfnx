@@ -153,6 +153,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             }
         ck(cudaStreamCreateWithFlags(&b->st, cudaStreamNonBlocking), "stream");
         own_stream(b->st);
+        ck(cudaStreamCreateWithFlags(&b->st2, cudaStreamNonBlocking), "stream");
+        own_stream(b->st2);
+        for (cudaEvent_t* e : {&b->fork, &b->join}) {
+            ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "event");
+            own_event(*e);
+        }
         ck(cudaEventCreate(&b->ev0), "event");
         own_event(b->ev0);
         ck(cudaEventCreate(&b->ev1), "event");
@@ -507,6 +513,14 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
             const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
             stage_mark(c, b, "streams");
+            if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
+                ck(cudaEventRecord(b.fork, b.st), "fork");
+                ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
+                std::swap(b.st, b.st2);
+                routed_partial(b, w, L, m_.expert_scale, T);
+                ck(cudaEventRecord(b.join, b.st), "join");
+                std::swap(b.st, b.st2);
+            }
             if (nano_mqa(l)) {
                 mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
                 stage_mark(c, b, "mqa");
@@ -519,8 +533,8 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 stage_mark(c, b, "gdp out");
             }
             if (moe) {
-                routed_partial(b, w, L, m_.expert_scale, T, c);
-                stage_mark(c, b, "experts down");
+                ck(cudaStreamWaitEvent(b.st, b.join, 0), "join");
+                stage_mark(c, b, "routed experts (wait)");
             }
             sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
             stage_mark(c, b, "ring");
