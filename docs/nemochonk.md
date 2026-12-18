@@ -347,8 +347,9 @@ per two tokens, 48 KiB swizzled shared, 2 blocks/SM, coalesced gather; at.core 5
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
 Seven non-bit-identical paths (five tensor-core kernels, the GDN WY solve and the decode attention fast kernel) are admitted by
-*token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
-first 32 tokens, 1..32) and `--ref` 8/8, not by logits;
+*token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (default: generated tokens 2..32 equal
+llama.cpp's, 31 tokens, with token 1 the leading-whitespace near-tie 1266 against 2733; with `CHONK_ATTN_MMA_FAST=0`
+the first 32 tokens are identical, 1..32) and `--ref` 8/8, not by logits;
 against a host fp64 reference they are the same class or closer than the chain they replace:
 
 | path | switch back to dp4a / scalar | accuracy vs host fp64 |
@@ -368,7 +369,9 @@ bit-identical by design (with `CHONK_MOE_TILED=0`, the rest on: 1014/1024 top-1,
 
 Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.28 ms
 (120.8 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
-before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the router's prefetch/stream form
+before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the DSA gather kernels'
+8-head range path (`chonk_attn_gather_fused.cuh`, bit-identical owned heads: 30.0 → 21.5 µs at cache 2048, 34.4 →
+24.9 at 4096; 2418-context decode 106.1 → 106.4-106.7 tok/s), the router's prefetch/stream form
 (20.4 → 13.2 µs a layer), the MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
 reader's U16 tail gone), gdp_proj at 91% of the stream, head at 96% of DRAM. 147 tok/s is the stream roofline at
 5.53 GB/token and 815 GB/s. The per-step tables from the earlier milestones, the roofline arithmetic and the
