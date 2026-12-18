@@ -13,6 +13,9 @@
 //   part 3   cost: two cards, real spins and real peer reads, us per exchange, min of 6 rounds of 200; the baseline
 //            k_ring_sum, the memcpyPeerAsync + add alternative, and the single-card floor (nothing waits across cards).
 //   part 4   two real cards, 40 consecutive tags through both slots on the best config.
+//   part 4b  the decode path's own widths (3072, 768 and 576 floats) as a captured graph node replayed EX times --
+//            the forward's regime -- with push and pull and two shapes, each bit-compared against the in-situ config
+//            over 40 tags; and the in-situ config launched from the host, for the launch cost the graph removes.
 //   part 5   1e5 random vectors on the best configs (the acceptance's 1e5 vectors, n = 3072 and 768 included).
 //   part 6   whether cudaMemcpyPeerAsync is legal inside a stream capture.
 //
@@ -575,6 +578,135 @@ int main() {
                 }
             }
             std::printf("  %-40s %s\n", "n = 768, same tags", bad == 0 ? "bit-identical" : "MISMATCH");
+            if (bad) ++g_fail;
+        }
+
+        // ---- part 4b: the decode widths, and what a graph replay does to the exchange ------------------
+        //
+        // sum_across's real widths are 3072 floats (12 288 B, the mixer's and the FFN's partials) and 768 (3 072 B,
+        // the MoE's latent sum); 576 floats (2 304 B) is here for the record.  Decode issues ~100 of them a token,
+        // and the forward captures them into a whole-token graph, so the cost that matters is a node's, not a host
+        // launch's: this part measures the same exchange both ways, min of 8 rounds of 50.
+        {
+            const int dn[] = {N, LAT, 576};
+            const int nw = (int) (sizeof dn / sizeof dn[0]);
+            struct Dv {
+                const char* nm;
+                RingCfg c;
+            };
+            const Dv dv[] = {
+                {"push/push 1x256", {1, 256, RingFence::RelAcq, true, true, true}},
+                {"push/push 1x512", {1, 512, RingFence::RelAcq, true, true, true}},
+                {"pull/push 1x512", {1, 512, RingFence::RelAcq, false, true, true}},
+                {"pull/push 1x1024", {1, 1024, RingFence::RelAcq, false, true, true}},
+                {"push/push 2x512", {2, 512, RingFence::RelAcq, true, true, true}},
+                {"push/push 4x256", {4, 256, RingFence::RelAcq, true, true, true}},
+            };
+            const int nv = (int) (sizeof dv / sizeof dv[0]);
+            const int EX = 50, ROUNDS = 8;
+            const unsigned init = BASE - 1u;
+
+            // one card's whole body as a graph: EX exchange nodes, replayed ROUNDS times
+            auto graph_us = [&](const RingCfg& cfg, int n) {
+                cudaGraph_t g[2] = {nullptr, nullptr};
+                cudaGraphExec_t e[2] = {nullptr, nullptr};
+                for (int k = 0; k < 2; ++k) {
+                    CK(cudaSetDevice(k));
+                    CK(cudaStreamBeginCapture(c[k].s, cudaStreamCaptureModeThreadLocal));
+                    for (int it = 0; it < EX; ++it)
+                        ring_exchange(cfg, c[k].upd, c[k].send, c[k].peer_send, c[k].flag, c[k].peer_flag, c[k].cnt,
+                                      c[k].tagw, (unsigned) it, n, N, c[k].s);
+                    CK(cudaStreamEndCapture(c[k].s, &g[k]));
+                    CK(cudaGraphInstantiate(&e[k], g[k], nullptr, nullptr, 0));
+                }
+                double best = 1e9;
+                for (int r = 0; r < ROUNDS; ++r) {
+                    for (int k = 0; k < 2; ++k) {
+                        CK(cudaSetDevice(k));
+                        CK(cudaMemcpy(c[k].tagw, &init, sizeof(unsigned), cudaMemcpyHostToDevice));
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int k = 0; k < 2; ++k) {
+                        CK(cudaSetDevice(k));
+                        CK(cudaGraphLaunch(e[k], c[k].s));
+                    }
+                    pair_sync();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    best = std::min(best, std::chrono::duration<double, std::micro>(t1 - t0).count() / EX);
+                }
+                for (int k = 0; k < 2; ++k) {
+                    CK(cudaSetDevice(k));
+                    CK(cudaGraphExecDestroy(e[k]));
+                    CK(cudaGraphDestroy(g[k]));
+                }
+                return best;
+            };
+
+            // the same body launched from the host, so the two regimes are in the same table
+            auto eager_us = [&](const RingCfg& cfg, int n) {
+                double best = 1e9;
+                for (int r = 0; r < ROUNDS; ++r) {
+                    for (int k = 0; k < 2; ++k) {
+                        CK(cudaSetDevice(k));
+                        CK(cudaMemcpy(c[k].tagw, &init, sizeof(unsigned), cudaMemcpyHostToDevice));
+                    }
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < EX; ++it)
+                        for (int k = 0; k < 2; ++k) {
+                            CK(cudaSetDevice(k));
+                            ring_exchange(cfg, c[k].upd, c[k].send, c[k].peer_send, c[k].flag, c[k].peer_flag, c[k].cnt,
+                                          c[k].tagw, (unsigned) it, n, N, c[k].s);
+                        }
+                    pair_sync();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    best = std::min(best, std::chrono::duration<double, std::micro>(t1 - t0).count() / EX);
+                }
+                return best;
+            };
+
+            // the tags' worth of exchanges through both slots, eager, read back for a memcmp
+            auto tags_of = [&](const RingCfg& cfg, int n, int tags, std::vector<float> out[2]) {
+                reset_pair();
+                for (int it = 0; it < tags; ++it)
+                    for (int k = 0; k < 2; ++k) {
+                        CK(cudaSetDevice(k));
+                        ring_exchange(cfg, c[k].upd, c[k].send, c[k].peer_send, c[k].flag, c[k].peer_flag, c[k].cnt,
+                                      c[k].tagw, (unsigned) it, n, N, c[k].s);
+                    }
+                pair_sync();
+                for (int k = 0; k < 2; ++k) {
+                    CK(cudaSetDevice(k));
+                    out[k] = to_host(c[k].upd, (size_t) n);
+                }
+            };
+
+            std::printf("\npart 4b: the decode widths, us per exchange under graph replay, min of %d rounds of %d:\n",
+                        ROUNDS, EX);
+            std::printf("  %-18s", "config");
+            for (int w = 0; w < nw; ++w) std::printf(" %5d B", dn[w] * 4);
+            std::printf("   %s\n", "(graph / host)");
+            std::vector<float> ref[2], got[2];
+            int bad = 0;
+            for (int v = 0; v < nv; ++v) {
+                std::printf("  %-18s", dv[v].nm);
+                for (int w = 0; w < nw; ++w) {
+                    reset_pair();
+                    std::printf(" %5.2f", graph_us(dv[v].c, dn[w]));
+                    // the same 40 tags as the in-situ config, on the same data: memcmp
+                    tags_of(dv[v].c, dn[w], 40, got);
+                    tags_of(RING_SUM_CFG, dn[w], 40, ref);
+                    for (int k = 0; k < 2; ++k)
+                        if (!bit_same(got[k], ref[k])) ++bad;
+                }
+                std::printf("\n");
+            }
+            std::printf("  %-18s", "host-launched");
+            for (int w = 0; w < nw; ++w) {
+                reset_pair();
+                std::printf(" %5.2f", eager_us(RING_SUM_CFG, dn[w]));
+            }
+            std::printf("\n  %-18s %s (%d width/variant pairs, 40 tags each, both cards, vs the in-situ config)\n",
+                        "decode widths", bad == 0 ? "bit-identical" : "MISMATCH", nw * nv);
             if (bad) ++g_fail;
         }
 

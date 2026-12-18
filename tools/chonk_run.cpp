@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
             while (fed < upto) {
                 int chunk[16];
                 int n = 0;
+                const size_t start = fed;
                 for (; fed < upto && n < 16; ++fed, ++n) {
                     if (fed < prompt.size()) {
                         chunk[n] = prompt[fed];
@@ -236,7 +237,14 @@ int main(int argc, char** argv) {
                         chunk[n] = ours.back().id.empty() ? 0 : ours.back().id[0];
                     }
                 }
-                fwd.rows(chunk, n);
+                // A continuation token is decoded the way the server decodes it: Forward::token, not a one-row chunk.
+                // The two agree on every token but not on speed -- rows(T=1) measures 1.84x token() on this tree
+                // (17.5 vs 9.45 ms/token at 92f0d79), so a rate taken through rows() is not the decode rate.
+                if (n == 1) {
+                    fwd.token(chunk[0], (int) start);
+                } else {
+                    fwd.rows(chunk, n);
+                }
             }
             fwd.logits(lg);
             Top t = top_of(lg, 64);

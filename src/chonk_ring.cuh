@@ -93,6 +93,34 @@
 //
 // sum_across's own share of the profile was 3.07 ms of a 11.4 ms token; what is left of the exchange's cost after
 // this is the other card's arrival, which the sum k+1 cannot start without.
+//
+// The decode widths, and the direction at them.  The chunk path's pick (pull) does NOT carry over: 12 KB is not the
+// regime the 1.34 GB/s store measurement describes.  tools/chonk_ring_test.cu's part 4b sends the exchange to a
+// captured graph -- the forward's regime, where a node costs 0.95 us and a host launch does not exist -- replayed 8
+// rounds of 50, and gets (us an exchange, one run of three; the two push shapes swap places inside the run-to-run
+// spread of ~0.7 us, the pulls never do):
+//
+//          config            12 288 B   3 072 B   2 304 B     what the phases say
+//   push/push 1x256              7.90      5.19      5.19     publish 1 us (posted: the store returns, the bytes
+//   push/push 1x512              8.08      5.33      5.28     leave inside the tag's release), tag 2 us, wait 1 us,
+//   pull/push 1x512              9.06      6.43      6.40     add 1 us
+//   pull/push 1x1024             7.70      6.52      6.55
+//   push/push 2x512             11.90      9.16      9.08     the multi-block fence at these widths: the arrival
+//   push/push 4x256             13.79      9.37      9.28     chain costs more than the payload is worth
+//   push/push 1x512, host      9.88      7.22      7.12       what the 9.3 us figure above is made of
+//
+// A pull's add phase is a peer read: synchronous, issued after the wake, 3-5 us for 12 KB at 1x256-1x1024 against the
+// 1 us local add a push leaves.  So the pull costs 1.0-1.4 us more at 3 KB and 1.1-1.8 us more at 12 KB, and its best
+// shape is not the in-situ one.  In situ the direction is neutral -- interleaved runs of the same sources, 3 each:
+// push 9.84 / 9.77 / 9.80 ms a token, pull 9.83 / 9.85 / 9.83 -- because what an exchange costs the token there is
+// the other card's arrival, not the transfer.  nsys on the same bench (24 tokens + a 10-token prompt) counts 6800
+// k_ring_sum_par<1,512,RelAcq,true> launches, i.e. 100 exchanges a forward at 2 cards, median 8.42 us and mean
+// 8.63 us of kernel; against a CHONK_NOSUM run of the same tree 9.87 -> 8.89 ms a token, 0.98 ms of the 9.87.  Of
+// that 8.4 us only 7.2-7.9 is the exchange with an otherwise empty graph -- the rest is the peer's node arriving --
+// so the shape's own floor is ~5 us of work plus the rendezvous, and neither direction nor thread count moves the
+// token: 1x256 9.81 / 9.82 / 9.83, 1x1024 9.81 / 9.85 / 9.82 ms a token.  Keeping the payload local (pull) is what a
+// 786 KB chunk wants; at these widths it buys nothing and costs the wake.  (Both directions stay wired and
+// bit-identical: part 4b memcmps every shape against this config over 40 tags at the three widths.)
 
 #pragma once
 
