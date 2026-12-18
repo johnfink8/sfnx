@@ -600,18 +600,32 @@ __device__ __forceinline__ float mx_dot(const block_mxfp4* w, const block_q8_1* 
 }
 
 constexpr int MX_WARPS = 8;
-// grid (T * TOPK, rows / MX_WARPS): a warp a row of the card's slice, a lane a block of the latent's 24
+constexpr int UP_ROWS = 4;   // rows a warp of k_nano_up: their UP_ROWS * 24 blocks, three a lane
+// grid (T * TOPK, rows / (MX_WARPS * UP_ROWS)): a warp UP_ROWS rows of the card's slice (contiguous blocks), each lane
+// three of them; each row's 24 blocks summed in block order
 __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, size_t stride, int ffs, const int* topi, const block_q8_1* latq,
                                                            float* h) {
-    constexpr int NB = LAT / 32;
-    static_assert(NB <= 32, "a lane a block of the latent");
-    const int tk = blockIdx.x, r = blockIdx.y * MX_WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (r >= ffs) return;
+    constexpr int NB = LAT / 32, NW = UP_ROWS * NB;
+    static_assert(NW % 32 == 0, "a warp's blocks split evenly over its lanes");
+    __shared__ float part[MX_WARPS][NW];
+    const int tk = blockIdx.x, wi = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
     const int t = tk / TOPK, e = topi[tk];
-    const block_mxfp4* w = (const block_mxfp4*) (up + (size_t) e * stride) + (size_t) r * NB;
-    const float a = lane < NB ? mx_dot(w + lane, latq + (size_t) t * NB + lane) : 0.f;
-    const float x = wsum(a);
-    if (lane == 0) h[(size_t) tk * ffs + r] = act_(x);
+    const int nrow = min(UP_ROWS, ffs - r0);
+    if (nrow <= 0) return;
+    const block_mxfp4* w = (const block_mxfp4*) (up + (size_t) e * stride) + (size_t) r0 * NB;
+    const block_q8_1* y = latq + (size_t) t * NB;
+#pragma unroll
+    for (int m = 0; m < NW / 32; ++m) {
+        const int j = lane + 32 * m;
+        part[wi][j] = j < nrow * NB ? mx_dot(w + j, y + j % NB) : 0.f;
+    }
+    __syncwarp();
+    if (lane < nrow) {
+        float x = 0.f;
+        for (int b = 0; b < NB; ++b) x += part[wi][lane * NB + b];
+        h[(size_t) tk * ffs + r0 + lane] = act_(x);
+    }
 }
 
 constexpr int DN_ROWS = 4;   // output rows a block of k_nano_down
@@ -755,7 +769,7 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
 
 void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st) {
     need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT, "nano_experts_up: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows");
-    k_nano_up<<<dim3(T * TOPK, (ffs + MX_WARPS - 1) / MX_WARPS), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ffs, topi,
+    k_nano_up<<<dim3(T * TOPK, (ffs + MX_WARPS * UP_ROWS - 1) / (MX_WARPS * UP_ROWS)), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ffs, topi,
                                                                                          (const block_q8_1*) latq, h);
     ck("nano_experts_up");
 }
