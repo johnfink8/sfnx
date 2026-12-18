@@ -258,13 +258,22 @@ is the model, not the port (llama.cpp gives the same text).
 
 ## Speed
 
-The Q8_0 matvecs now quantize the activation once per call and use `__dp4a` int8 dots (llama.cpp's
-CUDA path), which took the 17-position run from 124.3 to **93.2 ms/token (8.0 -> 10.7 tok/s)** with 8/8
-top-1 unchanged. A peer-access cross-card sum (reading the other card's partial in place) was tried and
-removed: it raced with the source overwriting `upd` and is not faster than the host path, since each sum
-is a barrier (31 of the 93 ms). The remaining costs are the 68 host-staged sums per token (~31 ms), the
-MXFP4 expert matvecs (~30 ms) and kernel launches; the fix for the first is the Engine's ring sums and
-graph replay, not a standalone tweak.
+The 17-position run is now **58.6 ms/token (17.1 tok/s)**, 8/8 top-1 unchanged, from 124.3 ms:
+
+| change | ms/token |
+| --- | --- |
+| baseline (scalar f32) | 124.3 |
+| Q8_0 and MXFP4 `__dp4a` int8 dots | 90.5 |
+| one activation quantize per stage (was 1 per tensor: 588 redundant launches) | 67.4 |
+| MXFP4 expert half2 kernel with the activation staged in shared memory (6.2x the f32 kernel) | 59.5 |
+| async cross-card sum transfers | 58.6 |
+
+The cross-card sums are 100 per token (40 mixer + 28 latent + 32 FF) and now cost ~11 ms; the rest is
+~4,000 kernel launches and the kernels themselves. The measured roofline on 2x V100 is 162 tok/s
+(5.53 GB/token at 900 GB/s); llama.cpp's 58.6 tok/s is 36% of it. A width split at 70% efficiency is
+114 tok/s, so the remaining work is the Engine's ring sums and graph replay, not more scalar kernel
+tweaks. A peer-access cross-card sum was tried and removed: it raced with the source overwriting `upd`
+and did not beat the host path.
 
 Next: the Engine integration (lanes/windows/batch, ring sums, lookup/MTP speculation, graph replay).
 Flash-Next's own 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the
