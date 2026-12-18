@@ -1057,8 +1057,7 @@ void Model::restore(const std::string&, const Store&) { throw std::runtime_error
 
 // the draft block: "nextn" for the main GGUF's own (blk.NL), else the path of a GGUF holding it (Unsloth's mtp-*.gguf),
 // held to the same contract beside the main one. Split as the trunk's blocks are, with its input projection and norms
-// copied, and the draft head: this card's share of output.weight's rows for the draft vocabulary (vocab_file's int32
-// ids; none given: the whole vocabulary)
+// copied, and the draft head: this card's share of output.weight's rows (the whole vocabulary; vocab_file must be empty)
 Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) {
     std::unique_ptr<Gguf> own;
     const Gguf* src = &m.g;
@@ -1069,29 +1068,21 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         const nano::Layout dl = nano::layout_of(*own);
         const nano::Plan p = nano::plan(nano::layout_of(m.g), &dl, NCARD);
         if (p.draft != nano::Draft::FILE) throw std::runtime_error("mtp: " + dir + " is not a draft GGUF of this model");
+        // the same checkpoint's: the draft GGUF carries the embeddings and the head it was trained with, byte for byte
+        // the main GGUF's (a draft block of another release or fine-tune loads with the same shapes and drafts poorly)
+        for (const char* name : {"token_embd.weight", "output.weight"}) {
+            const Tensor& a = m.g.t(name);
+            const Tensor& b = own->t(name);
+            if (a.type != b.type || a.nbytes != b.nbytes || std::memcmp(a.data, b.data, a.nbytes) != 0)
+                throw std::runtime_error("mtp: " + dir + "'s " + name + " is not the main GGUF's: a draft block of another checkpoint");
+        }
         src = own.get();
     }
-    if (vocab_file.empty()) {
-        for (int i = 0; i < m.vocab; ++i) vocab.push_back(i);
-    } else {
-        std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
-        if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
-        struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
-            std::fclose(f);
-            throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
-        }
-        int32_t id;
-        while (std::fread(&id, 4, 1, f) == 1) vocab.push_back(id);
-        const bool io_bad = std::ferror(f) != 0;
-        std::fclose(f);
-        if (io_bad || vocab.size() * 4 != (size_t) stb.st_size)
-            throw std::runtime_error("mtp: " + vocab_file + " stopped at " + std::to_string(vocab.size() * 4) + " of its " +
-                                     std::to_string((long long) stb.st_size) + " bytes");
-        if (vocab.empty()) throw std::runtime_error("mtp: " + vocab_file + " is empty");
-        for (int id2 : vocab)
-            if (id2 < 0 || id2 >= m.vocab) throw std::runtime_error("mtp: " + vocab_file + " holds a token outside the vocabulary");
-    }
+    // the draft head reads the whole vocabulary: no draft vocabulary file is made for Nano yet, and a file of another
+    // model's ids (Flash-Next's are all inside Nano's range) would pass every id check
+    if (!vocab_file.empty())
+        throw std::runtime_error("mtp: Nano has no draft vocabulary files yet (its draft head reads the whole vocabulary): " + vocab_file);
+    for (int i = 0; i < m.vocab; ++i) vocab.push_back(i);
     const std::string blk = "blk." + std::to_string(m.plan.draft_block) + ".";
     const Tensor& out_w = m.g.t("output.weight");
     cards.resize(NCARD);
