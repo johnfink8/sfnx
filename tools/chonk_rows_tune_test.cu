@@ -8,22 +8,42 @@
 // 5 reps) and the reported number is the min over reps. Each variant is checked against the
 // baseline kernel's output on the same buffers before it is timed.
 //
+// The exact rows-in-flight variants at the end (run_exact_rows) are the exception to the "L2 rel"
+// checks: mxfp4_half2_rpw and mxfp4_half2_trow keep the one-warp-per-row mapping, so they are
+// compared bit for bit (every f32 bit pattern) against mxfp4_half2_rows<1, 4, 1>, on real blk.10
+// routed experts from the GGUF (random weights if the shard is not readable), for 1..4 rows per warp
+// and WARPS 1..32 at T = 16 activation rows.
+//
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 \
-//            tools/chonk_rows_tune_test.cu -o bin/chonk_rows_tune_test
-// Run:   CUDA_VISIBLE_DEVICES=0 bin/chonk_rows_tune_test [reps]
+//            -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 \
+//            tools/chonk_rows_tune_test.cu src/gguf.cpp -o bin/chonk_rows_tune_test
+// Run:   CUDA_VISIBLE_DEVICES=1 bin/chonk_rows_tune_test [reps] [first GGUF shard]
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
+#ifndef FNX_27B
+#define FNX_27B 0
+#endif
+#ifndef FNX_35B
+#define FNX_35B 0
+#endif
+#ifndef FNX_CHONK
+#define FNX_CHONK 1
+#endif
+
 #include "../src/chonk_rows_tune.cuh"
+#include "../src/gguf.hpp"
 
 namespace {
 
@@ -66,6 +86,44 @@ diff_stats compare(const std::vector<float> & ref, const std::vector<float> & te
     }
     s.l2_rel = std::sqrt(l2 / (l2_ref + 1e-300));
     return s;
+}
+
+// Bit-for-bit comparison: the exact rows-in-flight variants must reproduce the reference's f32 bits,
+// which the 1e-3 L2 check above cannot tell from a merely close result.
+struct bit_diff {
+    size_t n = 0;      // differing f32
+    size_t first = 0;  // index of the first one
+    uint32_t a = 0, b = 0;
+};
+
+bit_diff compare_bits(const std::vector<float> & ref, const std::vector<float> & got) {
+    bit_diff d;
+    const size_t n = std::min(ref.size(), got.size());
+    if (ref.size() != got.size()) d.n = std::max(ref.size(), got.size());
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t a, b;
+        std::memcpy(&a, &ref[i], 4);
+        std::memcpy(&b, &got[i], 4);
+        if (a != b) {
+            if (d.n == 0) {
+                d.first = i;
+                d.a = a;
+                d.b = b;
+            }
+            ++d.n;
+        }
+    }
+    return d;
+}
+
+void report_bits(const std::string & name, const bit_diff & d, size_t n) {
+    if (d.n == 0) {
+        std::printf("  %-34s bit-identical (%zu f32)\n", name.c_str(), n);
+        return;
+    }
+    std::printf("  %-34s %zu of %zu f32 differ; first at %zu: %08x vs reference %08x\n", name.c_str(),
+                d.n, n, d.first, d.b, d.a);
+    ++g_failures;
 }
 
 struct result {
@@ -555,6 +613,244 @@ void run_mxfp4(int reps, int n_out, int n_in, int experts) {
     print_table(res, title, (double) expert_bytes * experts, res[0].ms);
 }
 
+// ---------------------------------------------------------------- exact rows-in-flight variants
+
+// mxfp4_half2_rpw keeps the one-warp-per-row mapping and gives a warp RPW output rows (the rows are
+// different weight rows, so only the staged activation is shared); mxfp4_half2_trow gives a warp
+// T = 16 activation rows of one weight row (block kb is the same 17 bytes for all of them, so it is
+// loaded and decoded once). Both are bit-identical to the one-row kernel by construction, so they are
+// checked bit for bit, not with the 1e-3 L2 bound.
+constexpr int kRows = 16;  // T: the prompt pass's widest chunk
+
+template <int RPW, int WARPS>
+inline void launch_rpw(const fnx::mxfp4_block * w, const float * x, float * y, int n_out, int n_in) {
+    fnx::tune::mxfp4_half2_rpw<RPW, WARPS, 1>(w, x, y, n_out, n_in);
+}
+
+template <int RPW>
+void rpw_warps(int warps, const fnx::mxfp4_block * w, const float * x, float * y, int n_out, int n_in) {
+    switch (warps) {
+        case 4: launch_rpw<RPW, 4>(w, x, y, n_out, n_in); break;
+        case 8: launch_rpw<RPW, 8>(w, x, y, n_out, n_in); break;
+        case 16: launch_rpw<RPW, 16>(w, x, y, n_out, n_in); break;
+        default: launch_rpw<RPW, 32>(w, x, y, n_out, n_in); break;
+    }
+}
+
+void rpw_call(int rpw, int warps, const fnx::mxfp4_block * w, const float * x, float * y, int n_out,
+              int n_in) {
+    switch (rpw) {
+        case 1: rpw_warps<1>(warps, w, x, y, n_out, n_in); break;
+        case 2: rpw_warps<2>(warps, w, x, y, n_out, n_in); break;
+        case 3: rpw_warps<3>(warps, w, x, y, n_out, n_in); break;
+        default: rpw_warps<4>(warps, w, x, y, n_out, n_in); break;
+    }
+}
+
+template <int ROWS, int WARPS>
+inline void launch_trow(const fnx::mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
+                        int xstride, int ystride) {
+    fnx::tune::mxfp4_half2_trow<ROWS, WARPS, kRows>(w, x, y, n_out, n_in, xstride, ystride);
+}
+
+template <int ROWS>
+void trow_warps(int warps, const fnx::mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
+                int xstride, int ystride) {
+    switch (warps) {
+        case 4: launch_trow<ROWS, 4>(w, x, y, n_out, n_in, xstride, ystride); break;
+        case 8: launch_trow<ROWS, 8>(w, x, y, n_out, n_in, xstride, ystride); break;
+        case 16: launch_trow<ROWS, 16>(w, x, y, n_out, n_in, xstride, ystride); break;
+        default: launch_trow<ROWS, 32>(w, x, y, n_out, n_in, xstride, ystride); break;
+    }
+}
+
+void trow_call(int rows, int warps, const fnx::mxfp4_block * w, const float * x, float * y, int n_out,
+               int n_in, int xstride, int ystride) {
+    switch (rows) {
+        case 1: trow_warps<1>(warps, w, x, y, n_out, n_in, xstride, ystride); break;
+        case 2: trow_warps<2>(warps, w, x, y, n_out, n_in, xstride, ystride); break;
+        case 3: trow_warps<3>(warps, w, x, y, n_out, n_in, xstride, ystride); break;
+        default: trow_warps<4>(warps, w, x, y, n_out, n_in, xstride, ystride); break;
+    }
+}
+
+// One expert's matrix: every variant bit-checked against the single-row kernel (T = 16 activation
+// rows), then timed on ten replicas of that expert so the matrix outlives L2.
+void run_exact_shape(const char * name, const std::vector<fnx::mxfp4_block> & w, int n_out, int n_in,
+                     int reps, bool time_it) {
+    const int nb = n_in / fnx::MXFP4_QK;
+    const size_t mat_bytes = w.size() * sizeof(fnx::mxfp4_block);
+    const int experts = 10;
+    std::vector<float> x((size_t) kRows * n_in);
+    std::mt19937_64 rng(0x1234u);
+    std::uniform_real_distribution<float> u(-1.0f, 1.0f);
+    for (float & v : x) v = u(rng);
+
+    device_buffer dw(mat_bytes * experts), dx(x.size() * sizeof(float)),
+            dy((size_t) kRows * n_out * sizeof(float));
+    for (int e = 0; e < experts; ++e) {
+        check_cuda(cudaMemcpy((uint8_t *) dw.p + (size_t) e * mat_bytes, w.data(), mat_bytes,
+                              cudaMemcpyHostToDevice),
+                   "H2D expert");
+    }
+    check_cuda(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
+    const fnx::mxfp4_block * wbase = (const fnx::mxfp4_block *) dw.p;
+    const float * xp = (const float *) dx.p;
+    float * yp = (float *) dy.p;
+    const size_t blocks = (size_t) n_out * nb;
+    const size_t out_f32 = (size_t) kRows * n_out;
+
+    std::printf("\n%s: %dx%d, %d blocks/row, %.2f MB per expert, T = %d rows\n", name, n_out, n_in, nb,
+                (double) mat_bytes / 1048576.0, kRows);
+
+    // The reference: one row per warp, one call per activation row, on one expert.
+    std::vector<float> y_ref(out_f32), y_got(out_f32);
+    for (int t = 0; t < kRows; ++t) {
+        fnx::tune::mxfp4_half2_rows<1, 4, 1>(wbase, xp + (size_t) t * n_in, yp, n_out, n_in);
+        check_cuda(cudaGetLastError(), "reference");
+        check_cuda(cudaMemcpy(y_ref.data() + (size_t) t * n_out, yp, (size_t) n_out * sizeof(float),
+                              cudaMemcpyDeviceToHost),
+                   "D2H reference");
+    }
+
+    using fn = std::function<void()>;
+    std::vector<std::pair<std::string, fn>> rv, tv;
+    char label[80];
+    rv.emplace_back("ref rows1 w4", [&]() {
+        for (int e = 0; e < experts; ++e)
+            fnx::tune::mxfp4_half2_rows<1, 4, 1>(wbase + (size_t) e * blocks, xp, yp, n_out, n_in);
+    });
+    for (int warps : {4, 8, 16, 32}) {
+        for (int rpw = 1; rpw <= 4; ++rpw) {
+            std::snprintf(label, sizeof label, "rpw%d w%d", rpw, warps);
+            rv.emplace_back(label, [&, rpw, warps]() {
+                for (int e = 0; e < experts; ++e)
+                    rpw_call(rpw, warps, wbase + (size_t) e * blocks, xp, yp, n_out, n_in);
+            });
+        }
+    }
+    tv.emplace_back("ref 16 single-row calls", [&]() {
+        for (int e = 0; e < experts; ++e) {
+            for (int t = 0; t < kRows; ++t)
+                fnx::tune::mxfp4_half2_rows<1, 4, 1>(wbase + (size_t) e * blocks,
+                                                    xp + (size_t) t * n_in, yp, n_out, n_in);
+        }
+    });
+    for (int warps : {4, 8, 16, 32}) {
+        for (int rows = 1; rows <= 4; ++rows) {
+            std::snprintf(label, sizeof label, "trow%d w%d", rows, warps);
+            tv.emplace_back(label, [&, rows, warps]() {
+                for (int e = 0; e < experts; ++e)
+                    trow_call(rows, warps, wbase + (size_t) e * blocks, xp, yp, n_out, n_in, n_in, n_out);
+            });
+        }
+    }
+
+    // Correctness on one expert, in the timing lists' own order. rpw takes one activation row per
+    // call (16 calls, stitched at t * n_out); trow takes the whole chunk in one call.
+    std::vector<double> rels;
+    for (int warps : {4, 8, 16, 32}) {
+        for (int rpw = 1; rpw <= 4; ++rpw) {
+            for (int t = 0; t < kRows; ++t) {
+                rpw_call(rpw, warps, wbase, xp + (size_t) t * n_in, yp, n_out, n_in);
+                check_cuda(cudaGetLastError(), "rpw");
+                check_cuda(cudaMemcpy(y_got.data() + (size_t) t * n_out, yp, (size_t) n_out * sizeof(float),
+                                      cudaMemcpyDeviceToHost),
+                           "D2H rpw");
+            }
+            std::snprintf(label, sizeof label, "rpw%d w%d", rpw, warps);
+            report_bits(label, compare_bits(y_ref, y_got), out_f32);
+            rels.push_back(compare(y_ref, y_got).l2_rel);
+        }
+    }
+    const size_t n_rpw = rels.size();
+    for (int warps : {4, 8, 16, 32}) {
+        for (int rows = 1; rows <= 4; ++rows) {
+            trow_call(rows, warps, wbase, xp, yp, n_out, n_in, n_in, n_out);
+            check_cuda(cudaGetLastError(), "trow");
+            check_cuda(cudaMemcpy(y_got.data(), yp, out_f32 * sizeof(float), cudaMemcpyDeviceToHost),
+                       "D2H trow");
+            std::snprintf(label, sizeof label, "trow%d w%d", rows, warps);
+            report_bits(label, compare_bits(y_ref, y_got), out_f32);
+            rels.push_back(compare(y_ref, y_got).l2_rel);
+        }
+    }
+
+    if (!time_it) {
+        std::printf("\n");
+        return;
+    }
+    std::vector<result> rres, tres;
+    bench(rres, rv, reps, 1);
+    bench(tres, tv, reps, 1);
+    for (size_t i = 1; i < rres.size(); ++i) rres[i].l2_rel = rels[i - 1];
+    for (size_t i = 1; i < tres.size(); ++i) tres[i].l2_rel = rels[n_rpw + i - 1];
+    std::snprintf(label, sizeof label, "MXFP4 exact rpw %dx%d (one matvec per call)", n_out, n_in);
+    print_table(rres, label, (double) mat_bytes * experts, rres[0].ms);
+    std::snprintf(label, sizeof label, "MXFP4 exact trow %dx%d (16 rows per call)", n_out, n_in);
+    print_table(tres, label, (double) mat_bytes * experts, tres[0].ms);
+    std::printf("  (trow's GB/s is the weight bytes it reads for 16 rows; \"vs base\" is the 16-row speedup)\n");
+}
+
+// One routed expert's MXFP4 matrix from the GGUF, or random weights when it is not readable (the timing
+// then still runs, and the bit checks still prove the variants agree with the reference).
+bool load_expert(const char * gguf, const char * tensor, int which, int n_out, int n_in,
+                 std::vector<fnx::mxfp4_block> & w) {
+    const size_t row_blocks = (size_t) (n_in / fnx::MXFP4_QK);
+    w.assign((size_t) n_out * row_blocks, fnx::mxfp4_block{});
+    if (gguf != nullptr) {
+        try {
+            fnx::Gguf g(gguf);
+            const fnx::Tensor & t = g.t(tensor);
+            const size_t row_bytes = t.row_bytes();
+            const size_t expert_off = (size_t) which * (size_t) t.ne[1] * row_bytes;
+            if (t.type == fnx::T_MXFP4 && (int) t.ne[0] == n_in && (int) t.ne[1] >= n_out &&
+                row_bytes == row_blocks * sizeof(fnx::mxfp4_block) &&
+                expert_off + (size_t) n_out * row_bytes <= t.nbytes) {
+                std::memcpy(w.data(), t.data + expert_off, w.size() * sizeof(fnx::mxfp4_block));
+                std::printf("real bytes: %s expert %d%s, e8m0 of its first block %u\n", t.name.c_str(),
+                            which, n_out < (int) t.ne[1] ? " (first rows)" : "",
+                            (unsigned) t.data[expert_off]);
+                return true;
+            }
+            std::printf("NOTE: %s is not a usable MXFP4 %dx%d tensor; random weights\n", tensor, n_out,
+                        n_in);
+        } catch (const std::exception & e) {
+            std::printf("NOTE: reading %s from %s: %s; random weights\n", tensor, gguf, e.what());
+        }
+    }
+    std::mt19937_64 rng(0x5EEDu + (uint64_t) which);
+    for (size_t i = 0; i < w.size(); ++i) {
+        const uint64_t r = rng();
+        w[i].e = (uint8_t) (124 + ((r >> 8) % 9));
+        for (int j = 0; j < 16; ++j) w[i].qs[j] = (uint8_t) rng();
+    }
+    return false;
+}
+
+void run_exact_rows(int reps, const char * gguf) {
+    struct shape {
+        const char * tensor;
+        int expert;
+        int n_out;
+        int n_in;
+    };
+    // The routed experts' real shapes: 4096 rows of 768 (24 blocks/row) up, 768 rows of 4096 (128
+    // blocks/row) down.
+    const shape shapes[2] = {{"blk.10.ffn_up_exps.weight", 7, 4096, 768},
+                             {"blk.10.ffn_down_exps.weight", 3, 768, 4096}};
+    for (const shape & s : shapes) {
+        std::vector<fnx::mxfp4_block> w;
+        load_expert(gguf, s.tensor, s.expert, s.n_out, s.n_in, w);
+        run_exact_shape(s.tensor, w, s.n_out, s.n_in, reps, true);
+    }
+    // Row guards: 137 rows is not a multiple of any (rows per warp) * (warps per CTA) above, so every
+    // variant's dead-row path runs on real blocks. Exactness only.
+    std::vector<fnx::mxfp4_block> guard;
+    load_expert(gguf, "blk.10.ffn_up_exps.weight", 7, 137, 768, guard);
+    run_exact_shape("blk.10.ffn_up_exps.weight, first 137 rows", guard, 137, 768, reps, false);
+}
+
 // ---------------------------------------------------------------- calibration
 
 // Weight-read probes: the same bytes through the pattern a variant uses, with no decode at all.
@@ -727,10 +1023,15 @@ int main(int argc, char ** argv) {
     run_q8(reps);
     run_mxfp4(reps, 4096, 768, 10);
     run_mxfp4(reps, 3072, 4096, 10);
+    // The exact rows-in-flight variants: bit-for-bit checks and timing on real blk.10 routed experts.
+    const char * gguf = argc > 2 ? argv[2]
+                                : "/home/joe/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-"
+                                  "00001-of-00002.gguf";
+    run_exact_rows(reps, gguf);
     if (g_failures) {
         std::printf("\n%d FAILURES\n", g_failures);
         return 1;
     }
-    std::printf("\nall variants match their baselines\n");
+    std::printf("\nall variants match their baselines (and the rows-in-flight ones bit for bit)\n");
     return 0;
 }

@@ -1,17 +1,32 @@
 // The vocabulary head's GEMV (src/chonk_head.cuh) against q8_0_matvec_dp4a, the engine's generic head path, on the real
 // output.weight slice a card holds: the first 131072 rows of NemoChonk's output.weight (262144 x 3072, Q8_0), 427.8 MB of
-// weights, on one GPU. Timing is interleaved with a rotating order and min-of-window (GPU0 is shared): every variant meets
-// the same neighbours and keeps its best window. Three read-only probes give the context: a streaming read of the whole
-// slice, one warp per row reading 16-byte chunks, and one warp per row reading the q8_0 blocks with the kernel's own
-// 2-byte strided loads -- so the report separates DRAM, access-pattern and arithmetic costs.
+// weights, on one GPU. Timing is interleaved with a rotating order and min-of-window (these cards are shared): every
+// variant meets the same neighbours and keeps its best window. Five read-only probes give the context: a streaming read of
+// the whole slice, one warp per row reading coalesced 16-byte chunks, one warp per row reading the q8_0 blocks with the
+// kernel's own 2-byte strided loads, and the two wider-load decodes the head was measured against (4 blocks per lane from
+// 34 four-byte loads, 8 blocks per lane from 17 sixteen-byte loads) -- so the report separates DRAM, access-pattern and
+// arithmetic costs.
+//
+// This harness also measured the rewrites that lost, all of them against this kernel's 510.6 us on a V100-PCIE-32GB:
+// 1/2/4/8 warps per CTA 524.5 / 521.8 / 643.1 / 622.4 us, the 4-block four-byte decode 734.2 us, the 8-block sixteen-byte
+// decode 698.6 us (and 693.5 us decoded in two 4-block halves), split-K at 2 and 4 splits 552.8 / 830.7 us, and a
+// coalesced 16-byte prewarm pass before the lane-strided loads 752.4 us. They are gone from this file; chonk_head.cuh's
+// header keeps the table.
 //
 // Correctness: 64 random rows against a double-precision CPU dot over the same q8_1 activation the card computes
-// (rel <= 1e-3), plus a bit-for-bit comparison with the generic path.
+// (rel <= 1e-3), plus a bit-for-bit comparison with the generic path, and a 37 x 3200 case whose 100 blocks exercise the
+// tail loop.
 //
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -Wno-deprecated-gpu-targets \
 //          -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 -I src tools/chonk_head_test.cu src/gguf.cpp -o /tmp/chonk_head_test
-// Run:   CUDA_VISIBLE_DEVICES=0 /tmp/chonk_head_test [model.gguf] [rows]
+// Run:   CUDA_VISIBLE_DEVICES=1 /tmp/chonk_head_test [model.gguf] [rows]
+//        CUDA_VISIBLE_DEVICES=1 /tmp/chonk_head_test model.gguf 0 --ids DIR
+// where DIR holds result_norm-p<N>.bin files from `chonk_run --dump DIR --dump-at -2`: one step's head input each. That
+// second form runs the whole vocabulary through the shipped head and through q8_0_matvec_dp4a (which produced the
+// reference .lgr) and reports the top-1 and top-64 id agreement per step -- the id-level impact of any head change.
 #include <cuda_runtime.h>
+
+#include <dirent.h>
 
 #include <algorithm>
 #include <cmath>
@@ -100,6 +115,139 @@ __global__ __launch_bounds__(32) void read_row_u16_kernel(const uint8_t * __rest
     if (s == 0x7FFFFFFF) sink[blockIdx.x] = 1.0f;
 }
 
+// One warp per row, the 4-block decode's read pattern: 24 lanes, 34 four-byte loads per lane (a 136-byte block group is
+// four-byte aligned).
+__global__ __launch_bounds__(32) void read_row_u32g_kernel(const uint8_t * __restrict__ w, size_t row_bytes,
+                                                           float * sink) {
+    const int lane = threadIdx.x & 31;
+    const int ng = (int) (row_bytes / 136);
+    const uint32_t * p = (const uint32_t *) (const void *) (w + (size_t) blockIdx.x * row_bytes);
+    uint32_t s = 0;
+    for (int g = lane; g < ng; g += 32) {
+        for (int k = 0; k < 34; ++k) s ^= __ldg(p + (size_t) g * 34 + k);
+    }
+    if (s == 0xDEADBEEFu) sink[blockIdx.x] = 1.0f;
+}
+
+// One warp per row, the 8-block decode's read pattern: 12 lanes, 17 sixteen-byte loads per lane (272 bytes = 17 uint4, and
+// 34 * 8k is a multiple of 16).
+__global__ __launch_bounds__(32) void read_row_u4g_kernel(const uint8_t * __restrict__ w, size_t row_bytes,
+                                                          float * sink) {
+    const int lane = threadIdx.x & 31;
+    const int ng = (int) (row_bytes / 272);
+    const uint4 * p = (const uint4 *) (const void *) (w + (size_t) blockIdx.x * row_bytes);
+    uint32_t s = 0;
+    for (int g = lane; g < ng; g += 32) {
+        for (int k = 0; k < 17; ++k) {
+            const uint4 v = __ldg(p + (size_t) g * 17 + k);
+            s ^= v.x ^ v.y ^ v.z ^ v.w;
+        }
+    }
+    if (s == 0xDEADBEEFu) sink[blockIdx.x] = 1.0f;
+}
+
+// ---- id-level impact on the reference prompt ---------------------------------------------------------------------------
+// Each result_norm-p<N>.bin (Forward::dump with --dump-at -2) is one step's head input. Run the whole vocabulary through
+// q8_0_matvec_dp4a, which produced the reference .lgr, and through the shipped head, then compare the ids: top-1 equal,
+// and how many of the top 64 agree. The vocabulary is streamed in two halves so the tool stays inside a card's spare
+// memory, and ties resolve by ascending id as the engine's argmax does.
+int ids_report(const fnx::Tensor & out, const std::string & dir, int n_in, int nb, int vn_total) {
+    const size_t row_bytes = (size_t) nb * sizeof(fnx::q8_0_block);
+    std::vector<int> pos;
+    std::vector<std::string> files;
+    DIR * d = opendir(dir.c_str());
+    if (d == nullptr) {
+        std::printf("FAIL: cannot read %s\n", dir.c_str());
+        return 1;
+    }
+    while (const dirent * e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n.rfind("result_norm-p", 0) != 0) continue;
+        if (n.size() < 5 || n.substr(n.size() - 4) != ".bin") continue;
+        pos.push_back(std::atoi(n.c_str() + 14));
+        files.push_back(n);
+    }
+    closedir(d);
+    if (files.empty()) {
+        std::printf("FAIL: no result_norm-p*.bin in %s\n", dir.c_str());
+        return 1;
+    }
+    std::vector<size_t> order(files.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pos[a] < pos[b]; });
+
+    const int rows0 = vn_total / 2;
+    device_buffer dw((size_t) rows0 * row_bytes), dx((size_t) n_in * sizeof(float)),
+            dxq((size_t) nb * sizeof(fnx::q8_1_block)), dy((size_t) vn_total * sizeof(float));
+    std::vector<float> x((size_t) n_in), yg((size_t) vn_total), yh((size_t) vn_total);
+    int worst_overlap = 64;
+    int top1_diff = 0;
+    std::printf("\nid-level impact of the shipped head against q8_0_matvec_dp4a (the path that made the reference):\n");
+    for (size_t oi : order) {
+        std::FILE * f = std::fopen((dir + "/" + files[oi]).c_str(), "rb");
+        if (f == nullptr) {
+            std::printf("FAIL: cannot open %s\n", files[oi].c_str());
+            return 1;
+        }
+        const size_t got = std::fread(x.data(), sizeof(float), x.size(), f);
+        std::fclose(f);
+        if (got != x.size()) {
+            std::printf("FAIL: %s holds %zu floats, not %d\n", files[oi].c_str(), got, n_in);
+            return 1;
+        }
+        check_cuda(cudaMemcpy(dx.p, x.data(), dx.bytes, cudaMemcpyHostToDevice), "H2D step x");
+        fnx::q8_1_quantize((const float *) dx.p, (fnx::q8_1_block *) dxq.p, n_in);
+        check_cuda(cudaDeviceSynchronize(), "step quantize sync");
+        for (int pass = 0; pass < 2; ++pass) {
+            const int first = pass == 0 ? 0 : rows0;
+            const int rows = pass == 0 ? rows0 : vn_total - rows0;
+            const uint8_t * src = out.data + (size_t) first * row_bytes;
+            check_cuda(cudaMemcpy(dw.p, src, (size_t) rows * row_bytes, cudaMemcpyHostToDevice), "H2D half");
+            fnx::q8_0_matvec_dp4a((const fnx::q8_0_block *) dw.p, (fnx::q8_1_block *) dxq.p, (float *) dy.p, rows,
+                                  n_in);
+            check_cuda(cudaDeviceSynchronize(), "generic sync");
+            check_cuda(cudaMemcpy(yg.data() + first, dy.p, (size_t) rows * sizeof(float), cudaMemcpyDeviceToHost),
+                       "D2H generic");
+            fnx::head_matvec(dw.p, (const fnx::q8_1_block *) dxq.p, (float *) dy.p, rows, n_in);
+            check_cuda(cudaDeviceSynchronize(), "head sync");
+            check_cuda(cudaMemcpy(yh.data() + first, dy.p, (size_t) rows * sizeof(float), cudaMemcpyDeviceToHost),
+                       "D2H head");
+        }
+        auto top = [&](const std::vector<float> & y, int k, std::vector<int> * out_ids) {
+            std::vector<int> id((size_t) vn_total);
+            for (int i = 0; i < vn_total; ++i) id[(size_t) i] = i;
+            std::partial_sort(id.begin(), id.begin() + k, id.end(), [&](int a, int b) {
+                const float va = y[(size_t) a], vb = y[(size_t) b];
+                return va != vb ? va > vb : a < b;
+            });
+            out_ids->assign(id.begin(), id.begin() + k);
+        };
+        std::vector<int> ga, ha;
+        top(yg, 64, &ga);
+        top(yh, 64, &ha);
+        int overlap = 0;
+        for (int a : ha) {
+            for (int b : ga) {
+                if (a == b) {
+                    ++overlap;
+                    break;
+                }
+            }
+        }
+        double max_abs = 0.0;
+        for (int i = 0; i < vn_total; ++i) {
+            max_abs = std::max(max_abs, std::fabs((double) yh[(size_t) i] - yg[(size_t) i]));
+        }
+        const bool same_top1 = ga[0] == ha[0];
+        top1_diff += same_top1 ? 0 : 1;
+        worst_overlap = std::min(worst_overlap, overlap);
+        std::printf("  pos %2d  top-1 %6d -> %6d %s  top-64 overlap %2d/64  max|dlogit| %.4g\n", pos[oi], ga[0], ha[0],
+                    same_top1 ? "same" : "DIFFERS", overlap, max_abs);
+    }
+    std::printf("steps with a different top-1: %d; worst top-64 overlap: %d/64\n", top1_diff, worst_overlap);
+    return 0;
+}
+
 // ---- CPU reference ----------------------------------------------------------------------------------------------------
 // The engine's q8_1_quantize_kernel on the host, block for block: same fmax reduction, d = m / 127, rintf.
 void host_q8_1(const std::vector<float> & x, std::vector<fnx::q8_1_block> & q) {
@@ -171,6 +319,9 @@ int main(int argc, char ** argv) {
     if (out.ne[0] % fnx::Q8_0_QK != 0) {
         std::printf("FAIL: output.weight rows are not whole q8_0 blocks\n");
         return 1;
+    }
+    if (argc > 4 && std::string(argv[3]) == "--ids") {
+        return ids_report(out, argv[4], (int) out.ne[0], (int) out.ne[0] / fnx::Q8_0_QK, (int) out.ne[1]);
     }
     if ((int64_t) rows > out.ne[1]) {
         std::printf("FAIL: %d rows is past output.weight's %lld\n", rows, (long long) out.ne[1]);
@@ -262,6 +413,10 @@ int main(int argc, char ** argv) {
                   false});
     vs.push_back({"row reads, 16-bit blocks",
                   [&] { read_row_u16_kernel<<<n_out, 32>>>(wd, row_bytes, nb, (float *) dsink.p); }, false});
+    vs.push_back({"row reads, 4-block pattern",
+                  [&] { read_row_u32g_kernel<<<n_out, 32>>>(wd, row_bytes, (float *) dsink.p); }, false});
+    vs.push_back({"row reads, 8-block pattern",
+                  [&] { read_row_u4g_kernel<<<n_out, 32>>>(wd, row_bytes, (float *) dsink.p); }, false});
     vs.push_back({"q8_0_matvec_dp4a (generic)",
                   [&] {
                       fnx::q8_0_matvec_dp4a((const fnx::q8_0_block *) wd, (fnx::q8_1_block *) dxq.p, (float *) dy.p,
@@ -273,7 +428,8 @@ int main(int argc, char ** argv) {
 
     // ---- correctness --------------------------------------------------------------------------------------------------
     std::vector<float> y((size_t) n_out), y_gen;
-    for (size_t i = 3; i < vs.size(); ++i) {
+    for (size_t i = 0; i < vs.size(); ++i) {
+        if (!vs[i].check) continue;
         vs[i].run();
         check_cuda(cudaGetLastError(), "correctness launch");
         check_cuda(cudaDeviceSynchronize(), "correctness sync");
@@ -320,13 +476,14 @@ int main(int argc, char ** argv) {
     for (size_t i = 0; i < vs.size(); ++i) vs[i].us = best[i] * 1000.0f;
 
     const double gb = (double) w_bytes / 1e9;
-    const float base = vs[3].us;   // the generic head path; 0..2 are the read-only probes
+    const float base = vs[5].us;   // the generic head path; 0..4 are the read-only probes
     std::printf("\nweights read per run: %.1f MB (%.3f GB), timings interleaved, min of %d windows\n",
                 (double) w_bytes / 1e6, gb, WINDOWS);
     for (const variant & v : vs) {
         std::printf("  %-32s %8.1f us  %7.1f GB/s  %.3fx\n", v.name, v.us, gb / (v.us * 1e-6), base / v.us);
     }
-    if (!(vs[4].us < base)) fail("head_matvec is not faster than q8_0_matvec_dp4a");
+    std::printf("head_matvec reads the slice at %.1f%% of the streaming probe\n", 100.0 * vs[0].us / vs[6].us);
+    if (!(vs[6].us < base)) fail("head_matvec is not faster than q8_0_matvec_dp4a");
 
     std::printf("\ndevice buffers: %.1f MB (cap 2 GB)\n",
                 (double) (dw.bytes + dx.bytes + dxq.bytes + dy.bytes + dsink.bytes) / 1e6);

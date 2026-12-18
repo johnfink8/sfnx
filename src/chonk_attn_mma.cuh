@@ -19,6 +19,11 @@
 // A context that fits in one split skips the fold and the kernel normalises and writes the answer
 // itself (one launch).
 //
+// The block's work lives in one device function with two entry points: chonk_attn_mma_kernel takes (pos0, n_pos) as
+// arguments, and chonk_attn_mma_kernel_dev reads them from a device int2 so a captured launch graph replays at any
+// position (any lane, any decode step) without host work.  The split count is the grid's x, so it is a launch-time
+// value in both.
+//
 // The HMMA's A operands are f16, and one f16 rounding of q or of the softmax probabilities is worth
 // ~3e-4 in the logits and therefore in the outputs, which the 5e-4 exactness bar leaves no room for.
 // Both are split into a hi + lo f16 pair (q = qh + ql, p = ph + pl, ~22 significant bits together) and
@@ -139,13 +144,13 @@ __device__ __forceinline__ void attn_tile_store(AttnMmaSmem & s, const AttnTile 
 // blockIdx.x = split, blockIdx.y = token.  Token tok sits at position pos0 + tok and attends positions
 // 0..pos0+tok; this block takes the split's slice of them and writes its unnormalised output plus its
 // softmax max and sum to the split buffers, or (nsplit == 1) the normalised answer to out.
-__global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
+//
+// The one body both kernels below run, as a device function so their math cannot drift apart: the only thing
+// that differs between chonk_attn_mma_kernel and chonk_attn_mma_kernel_dev is where pos0 and n_pos come from.
+__device__ __forceinline__ void chonk_attn_mma_body(
         const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         int pos0, int n_pos, int max_pos, int nsplit, float * __restrict__ part, float * __restrict__ pm,
-        float * __restrict__ pl, float * __restrict__ out) {
-    extern __shared__ __align__(16) char smem_raw[];
-    AttnMmaSmem & s = *reinterpret_cast<AttnMmaSmem *>(smem_raw);
-
+        float * __restrict__ pl, float * __restrict__ out, AttnMmaSmem & s) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int spl = blockIdx.x, tok = blockIdx.y;
     const int pos = pos0 + tok;
@@ -344,6 +349,35 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
     }
 }
 
+// The launch-time-positioned form: the decode loop knows pos0 and n_pos on the host, so they are kernel arguments.
+__global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
+        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        int pos0, int n_pos, int max_pos, int nsplit, float * __restrict__ part, float * __restrict__ pm,
+        float * __restrict__ pl, float * __restrict__ out) {
+    extern __shared__ __align__(16) char smem_raw[];
+    chonk_attn_mma_body(q, kc, vc, pos0, n_pos, max_pos, nsplit, part, pm, pl, out,
+                        *reinterpret_cast<AttnMmaSmem *>(smem_raw));
+}
+
+// The graph form: (pos0, n_pos) is one int2 in device memory, so a captured launch replays for whatever position
+// the device holds -- a different lane, the next decode step -- with no host work.  nsplit stays a launch-time
+// value (the grid's x is it): it must be chonk_attn_mma_splits() for the *largest* range any lane will pass
+// (i.e. ceil of longest valid range over ATTN_MMA_CH, ATTN_MMA_MAXSPLIT at the cap).  Both roundings are safe:
+// a split whose slice starts past the range is empty and writes m = -inf, l = 0, which the fold drops (it costs
+// the launch, not the answer), while one split too few would silently drop the tail of the softmax -- so the
+// caller sizes for the maximum, which is what the 2048-position case always needs anyway.
+__global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel_dev(
+        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        const int2 * __restrict__ pos, int max_pos, int nsplit, float * __restrict__ part,
+        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out) {
+    extern __shared__ __align__(16) char smem_raw[];
+    // One 8-byte load, uniform across the grid.  n_pos is clamped to the cache's length, the one read bound the
+    // host wrapper used to enforce; pos0 + n_tok <= max_pos stays the caller's promise (as it always was).
+    const int2 pv = *pos;
+    chonk_attn_mma_body(q, kc, vc, pv.x, min(pv.y, max_pos), max_pos, nsplit, part, pm, pl, out,
+                        *reinterpret_cast<AttnMmaSmem *>(smem_raw));
+}
+
 // Fold a call's splits: a block per (token, head), 64 threads of 4 dims each, so the split buffers are read by
 // one block per head instead of one block per call.  A split's max and sum give its weight, so the result is
 // the softmax over the whole causal range, normalised once.  Empty splits (l = 0) contribute nothing.
@@ -421,6 +455,36 @@ inline void chonk_attn_mma(const float * q, const __half * kc, const __half * vc
     float * pl = pm + (size_t) n_tok * nsplit * CHONK_ATTN_HEADS;
     chonk_attn_mma_kernel<<<dim3(nsplit, n_tok), ATTN_MMA_THREADS, ATTN_MMA_SMEM, stream>>>(
             q, kc, vc, pos0, n_pos, max_pos, nsplit, part, pm, pl, out);
+    if (nsplit > 1) {
+        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), 64, 0, stream>>>(part, pm, pl, nsplit, out);
+    }
+}
+
+// One-time opt-in to the shared memory the graph form wants, done outside capture (call it at setup).
+inline cudaError_t chonk_attn_mma_dev_init() {
+    return cudaFuncSetAttribute((const void *) chonk_attn_mma_kernel_dev,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ATTN_MMA_SMEM);
+}
+
+// The graph-capturable form of chonk_attn_mma: d_pos holds (pos0, n_pos), so the same captured launches serve every
+// lane and every decode step.  nsplit -- the grid's x, hence fixed for the life of the graph -- is the split count
+// for the longest range that will be passed (chonk_attn_mma_splits of it); see chonk_attn_mma_kernel_dev for
+// what the rounding costs.  ws must hold chonk_attn_mma_workspace(n_tok, nsplit) bytes when nsplit > 1.  The
+// device side must keep pos0 >= 0, n_pos >= 1 and pos0 + n_tok <= max_pos, and n_pos is clamped to max_pos.
+inline void chonk_attn_mma_dev(const float * q, const __half * kc, const __half * vc, const int2 * d_pos, int max_pos,
+                               int n_tok, int nsplit, float * out, float * ws, cudaStream_t stream = nullptr) {
+    if (n_tok <= 0 || nsplit <= 0 || nsplit > ATTN_MMA_MAXSPLIT || d_pos == nullptr || max_pos <= 0) {
+        return;
+    }
+    static const cudaError_t init = chonk_attn_mma_dev_init();
+    if (init != cudaSuccess) {
+        return;
+    }
+    float * part = ws;
+    float * pm = ws + (size_t) n_tok * nsplit * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+    float * pl = pm + (size_t) n_tok * nsplit * CHONK_ATTN_HEADS;
+    chonk_attn_mma_kernel_dev<<<dim3(nsplit, n_tok), ATTN_MMA_THREADS, ATTN_MMA_SMEM, stream>>>(
+            q, kc, vc, d_pos, max_pos, nsplit, part, pm, pl, out);
     if (nsplit > 1) {
         chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, n_tok), 64, 0, stream>>>(part, pm, pl, nsplit, out);
     }

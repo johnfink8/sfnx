@@ -33,6 +33,7 @@
 #include "chonk_attn_mma.cuh"
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
+#include "chonk_elem_fused.cuh"
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
 #include "chonk_head.cuh"
@@ -51,7 +52,7 @@ constexpr int kGuMax = 12288;  // the widest FF up slice a row can need (a dense
 constexpr int kHd = CHONK_ATTN_HDIM;
 constexpr int kAttRow = CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
 constexpr int S = kGdpS;
-constexpr int GS = kGdpS * kGdpS;
+constexpr int GS = kGdpState;   // [kGdpS][kGdpV]: columns 64..127 of the state are dead
 
 [[noreturn]] void rbad(const std::string& s) { throw std::runtime_error("chonk rows: " + s); }
 
@@ -486,8 +487,7 @@ void Forward::rows(const int* toks, int n) {
             RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
             cudaSetDevice(b.dev);
             const size_t c = (size_t) b.card;
-            elem_hc_read(rb.x + (int64_t) (T - 1) * 3 * N, head_read_[c], b.m, N, b.stream);
-            elem_rms_norm(b.m, out_norm_[c], b.cur, 1, N, geo_.eps, b.stream);
+            elem_hc_read_norm_f4(rb.x + (int64_t) (T - 1) * 3 * N, head_read_[c], out_norm_[c], b.cur, N, geo_.eps, b.stream);
             rows_q8_quant(b.cur, N, rb.xq_n, N, 1, b.stream);
             head_matvec(output_[c].w, rb.xq_n, b.logits, (int) vn_[c], N, b.stream);
         }

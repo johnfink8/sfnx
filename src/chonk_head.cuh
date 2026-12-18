@@ -1,5 +1,5 @@
-// The vocabulary head's GEMV: y = output.weight[rows] * x for the vocabulary rows one card holds. The head split follows the
-// plan's run_lo, so each card has n_vocab / ncard = 131072 consecutive rows of a 262144 x 3072 Q8_0 matrix: 427.8 MB of
+// The vocabulary head's GEMV: y = output.weight[rows] * x for the vocabulary rows one card holds. The head split follows
+// the plan's run_lo, so each card has n_vocab / ncard = 131072 consecutive rows of a 262144 x 3072 Q8_0 matrix: 427.8 MB of
 // weights per card per token (855.6 MB over two cards, 15% of the token's bytes). This kernel's job is to read those bytes
 // once at streaming speed; the output is 131072 floats.
 //
@@ -20,11 +20,37 @@
 //   q8_0_matvec_dp4a (the generic head path)   518.8 us   825 GB/s
 //   this kernel                               496.8 us   861 GB/s
 //   pure streaming read of the same bytes     482.1 us   887 GB/s
-// and bit-identical output. Tried and slower here: 4 rows per warp with the activation shared across them (543.5 us; the
-// row interleaving itself is free -- a load-only 4-row probe matches 1 row -- but the four dp4a chains per lane cost more
-// than the saved activation reads), 4/8 lanes per block to widen each load (555.0 / 639.4 us), shared-memory staging of
-// 16-byte global loads (653.1 us: the barriers serialize the copy against the dots), and __ldcs / __ldcg hints on the
-// weight loads (553.6 / 3086.3 us: evict-first and L2-only both lose the L1 hits the 34-byte pattern needs).
+// and bit-identical output.
+//
+// The same sweep on a quiet V100-PCIE-32GB (1380 MHz SM, tools/chonk_head_test.cu, 131072 rows, interleaved min of 10
+// windows) puts the kernel at the card's roofline and every wider-load rewrite behind it:
+//   streaming read, 16-byte, coalesced (DRAM ceiling)   490.7 us   872 GB/s
+//   row reads, coalesced uint4 (row->warp mapping)      490.9 us   872 GB/s
+//   row reads, this kernel's 2-byte lane striding       521.0 us   821 GB/s
+//   row reads, 4 blocks/lane, aligned u32 (24 lanes)    562.6 us   761 GB/s
+//   row reads, 8 blocks/lane, aligned uint4 (12 lanes)  490.7 us   872 GB/s
+//   q8_0_matvec_dp4a (the generic head path)            551.1 us   776 GB/s
+//   this kernel                                         510.6 us   838 GB/s   (96% of the ceiling)
+//   q8_0_matvec_dp4a_splitk, split 2 / 4                552.8 / 830.7 us
+//   2 / 4 / 8 warps per CTA, same per-row order         520.0 - 657.6 us
+//   4 blocks/lane, 4-byte decode, 1/2/4 warps per CTA   734.2 / 777.6 / 759.8 us
+//   8 blocks/lane, 16-byte decode, 1/2/4 warps          698.6 / 734.2 / 736.9 us
+//     ... the same decoded in two 4-block halves        693.5 us (no spill: ptxas reports 0 bytes stack frame)
+//   coalesced 16-byte prewarm, then the 2-byte loads    752.4 us
+// Two cards running it at once (the engine's per-token configuration) keep 510.2 and 511.0 us, i.e. 1.67 TB/s over the
+// pair. Both split and both wider-load decodes change the lane->block mapping, so they reorder the summation; none of them
+// is close enough to be worth that.
+//
+// Why the gap is small and why it stays: the head is at the DRAM roofline, 4% above a pure streaming read of the same
+// bytes. The 8-block decode reads at exactly the streaming rate (490.7 us) but needs 12 lanes per row, so its per-lane
+// dp4a/byte_perm count is 2.7x this kernel's; the 4-block decode keeps 24 lanes and pays with 4-byte loads at a 136-byte
+// lane stride (562.6 us for the reads alone). The two remaining levers were measured and lose: __ldcs / __ldcg hints on
+// the weight loads (553.6 / 3086.3 us on SXM: evict-first and L2-only both lose the L1 hits the 34-byte pattern needs),
+// 4 rows per warp with the activation shared across them (543.5 us), 4/8 lanes per block to widen each load (555.0 /
+// 639.4 us), shared-memory staging of 16-byte global loads (653.1 us: the barriers serialize the copy against the dots),
+// and a coalesced 16-byte prewarm pass over the row before the lane-strided loads (752.4 us: it doubles the L1 traffic
+// instead of saving DRAM time). A packed 32-byte-aligned layout (chonk_q8_pack.cuh) is not an option here either: its
+// +5.9% bytes are 453 MB per card, which at the 872 GB/s ceiling is 519 us, slower than this kernel's 510.6 us.
 
 #pragma once
 

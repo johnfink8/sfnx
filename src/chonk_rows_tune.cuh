@@ -78,6 +78,55 @@
 //     3 blocks/lane, so all 32 lanes work) plus issuing the ten experts as one launch over their
 //     contiguous row range (n_out = 10 * 4096): 1.60x from the batching alone.
 //   * Unrolling the per-lane block loop never paid: u1 was best or tied everywhere, u3/u6 lost.
+//
+// Exact rows-in-flight variants (the new section at the bottom of the file). ROWS above trades a row
+// away to 8 or 16 lanes and reduces each row over fewer lanes, so it cannot be bit-identical to the
+// one-row kernel; the two variants below keep one warp per row (lane L owns blocks L, L + 32, ...) and
+// are bit-identical by construction. tools/chonk_rows_tune_test.cu's run_exact_rows checks the f32
+// bits (not a tolerance) of every variant at RPW / rows 1..4 and WARPS 4, 8, 16, 32 on real blk.10
+// routed experts at T = 16, plus a 137-row guard shape. Measured on GPU1, 10 replicas of that expert
+// per timed region, min of 3, quiet (the reference moves 0.094-0.107 ms between shapes and runs; the
+// ratios do not):
+//
+//   up 4096x768, expert 7 (24 blocks/row, 15.94 MB/call)            ms      GB/s   vs 1 row/warp
+//     reference mxfp4_half2_rows<1,4,1> (2.17x path is NOT exact)  0.0942   177.3      1.00x
+//     rpw<1,8>                                                     0.0942   177.4      1.00x  <-- best RPW
+//     rpw<2,8>                                                     0.0993   168.2      0.95x
+//     rpw<3,8>                                                     0.1096   152.5      0.86x
+//     rpw<4,8>                                                     0.1116   149.7      0.84x
+//     trow<rows=4,warps=16>, 16 rows per call                      0.3820    43.8      3.62x
+//       (the same 16 rows as 16 single-row calls: 1.3834 ms, i.e. 12.1 GB/s of weights per row)
+//
+//   down 768x4096, expert 3 (128 blocks/row, 15.94 MB/call)         ms      GB/s   vs 1 row/warp
+//     reference mxfp4_half2_rows<1,4,1>                            0.1075   155.4      1.00x
+//     rpw<1,4>                                                     0.1085   154.0      0.99x  <-- best RPW
+//     rpw<2,4>                                                     0.1475   113.3      0.73x
+//     rpw<3,4>                                                     0.1864    89.7      0.58x
+//     rpw<4,4>                                                     0.2294    72.8      0.47x
+//     trow<rows=4,warps=16>, 16 rows per call                      0.5069    33.0      3.12x
+//       (the same 16 rows as 16 single-row calls: 1.5790 ms, i.e. 10.6 GB/s of weights per row)
+//
+// What the rows sweep says:
+//   * More output rows per warp does not pay on this GPU. The warps in flight are n_out / RPW whatever
+//     the CTA width, so RPW buys ILP by taking warps away from a matvec that already has ~40 warps/SM
+//     at RPW = 1 (4096 rows is 4096 warps), and RPW = 4 costs 127 registers (16 warps/SM): rpw<4>
+//     loses 16-19% at 24 blocks/row and 53-88% at 128, and 32 warps per CTA with RPW = 4 collapses to
+//     0.35 / 0.87 ms. RPW = 1 is the best point, i.e. the reference's mapping with the staged pair
+//     read inline (hoisting it into 16 registers costs 2-8% there). The 8-lane ROWS = 4 winner above
+//     is faster for a different reason: one launch over ten experts' rows, which RPW cannot change.
+//   * The 17-byte weight block *is* shareable, but only across activation rows: for the prompt pass's
+//     rows path (y[t] = W x_t, one expert) block kb of a weight row is the same 17 bytes for all
+//     T = 16 rows, so it is loaded and decoded once and feeds 16 f16 chains. That is 3.6x / 3.1x the
+//     16 single-row matvecs, and the arithmetic per row is the reference's (the f16 chain order, the
+//     4-way partial-sum tree and the per-block scale fma are unchanged). ROWS (1..4 chains in
+//     flight) is worth 0-2%: 3.62x at rows=4 vs 3.59x at rows=1 up the short 24-block rows, 3.12x vs
+//     3.11x down the long 128-block rows; WARPS is the real lever (4 -> 16 warps per CTA: 1.59x ->
+//     3.62x), because the T-row staging (33.8 KB at T = 16) holds one CTA per SM.
+//   * Sharing across *experts* is not bit-safe and would be wrong: expert e and expert e' each own the
+//     17 bytes at (row, kb), so one load cannot serve both and the rows of different experts must
+//     still reduce separately. mxfp4_half2_trow is therefore a rows-path kernel (T activation rows of
+//     one expert), not a decode matvec; mxfp4_half2_rpw is the one that can replace the decode matvec
+//     bit for bit, and it does not pay.
 
 #pragma once
 
@@ -551,6 +600,265 @@ inline void mxfp4_half2_tbl(const mxfp4_block * w, const float * x, float * y, i
     mxfp4_half2_tbl_kernel<ROWS, WARPS, UNROLL>
             <<<(n_out + per - 1) / per, 32 * WARPS, mxfp4_half2_tbl_smem(n_in), stream>>>(w, x, y, n_out,
                                                                                            n_in);
+}
+
+// ------------------------------------------------------- exact rows-in-flight variants (MXFP4)
+
+// Both variants below keep the single-row kernel's row mapping exactly -- one warp per row, lane L
+// owning blocks L, L + 32, ... and the 32-lane shfl_down tree -- so every row is bit-identical to
+// mxfp4_half2_rows_kernel<1, W, U> (mxfp4_rows<1, *, *>) on the same activation. The sweep's ROWS=4
+// (8 lanes per row) variant above is 2.16x but each row spans 8 lanes and is reduced over 8, so it is
+// not. Neither kernel below stages the activation differently from the reference: xs[p][kb] is that
+// block's half2 (x[kb*32 + 2p], x[kb*32 + 2p + 1]) for p = 0..15, exactly as mxfp4_half2_rows_kernel
+// stages it, so the f16 rounding of every operand is the reference's.
+
+// RPW *output* rows per warp: the rows of a matvec are different weight rows of (possibly) different
+// experts, so block kb is different 17 bytes for every row and nothing can be shared across them; what
+// the variant buys is RPW independent block loads and decode chains in flight per lane at the same kb.
+// The staged activation pair at kb is shared by the RPW rows -- the same x, loaded once, bit-safe.
+// Drop-in for the one-row-per-warp MXFP4 half2 matvec: same signature, bit-identical output.
+template <int RPW, int WARPS, int UNROLL>
+__global__ __launch_bounds__(32 * WARPS) void mxfp4_half2_rpw_kernel(
+        const mxfp4_block * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int nb = n_in >> 5;
+    const int stride = nb + 1;
+    extern __shared__ __half2 xs[];
+    const int tid = threadIdx.x;
+    {
+        const int n4 = n_in / 4;
+        const float4 * x4 = (const float4 *) x;
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            const int kb = i >> 3;
+            const int p = 2 * (i & 7);
+            xs[p * stride + kb] = __floats2half2_rn(v.x, v.y);
+            xs[(p + 1) * stride + kb] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncthreads();
+    }
+
+    const int lane = tid & 31;
+    const int row0 = blockIdx.x * (WARPS * RPW) + (tid >> 5) * RPW;
+    const mxfp4_block * row_w[RPW];
+    bool live[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        live[r] = row0 + r < n_out;
+        row_w[r] = w + (size_t) (row0 + r) * nb;
+    }
+
+    float acc[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        acc[r] = 0.0f;
+    }
+
+#pragma unroll(UNROLL)
+    for (int kb = lane; kb < nb; kb += 32) {
+        // All RPW rows' 17-byte blocks are loaded before any is decoded, so the loads overlap.
+        mxfp4_block b[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (live[r]) {
+                b[r] = row_w[r][kb];
+            }
+        }
+        // The activation pair at kb is the same for every row. Hoisting it into registers pays for
+        // RPW > 1 (one shared read feeds RPW chains); with one row per warp it is the reference's own
+        // inline read, and holding 16 registers there only costs occupancy.
+        __half2 xa[16];
+        if (RPW > 1) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                xa[j] = xs[j * stride + kb];
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            if (!live[r]) {
+                continue;
+            }
+            __half2 h0 = __floats2half2_rn(0.0f, 0.0f), h1 = h0, h2 = h0, h3 = h0;
+#pragma unroll
+            for (int i = 0; i < MXFP4_QK / 4; ++i) {
+                const int q = i & 3;
+                const int sh = (i & 4) ? 4 : 0;
+                const unsigned n0 = b[r].qs[4 * q + 0] >> sh, n1 = b[r].qs[4 * q + 1] >> sh;
+                const unsigned n2 = b[r].qs[4 * q + 2] >> sh, n3 = b[r].qs[4 * q + 3] >> sh;
+                const __half2 w0 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n0)),
+                                                 __ushort_as_half(mxfp4_e2m1_half_bits(n1)));
+                const __half2 w1 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n2)),
+                                                 __ushort_as_half(mxfp4_e2m1_half_bits(n3)));
+                const __half2 a0 = RPW > 1 ? xa[2 * i] : xs[(2 * i) * stride + kb];
+                const __half2 a1 = RPW > 1 ? xa[2 * i + 1] : xs[(2 * i + 1) * stride + kb];
+                if ((i & 1) == 0) {
+                    h0 = __hfma2(w0, a0, h0);
+                    h1 = __hfma2(w1, a1, h1);
+                } else {
+                    h2 = __hfma2(w0, a0, h2);
+                    h3 = __hfma2(w1, a1, h3);
+                }
+            }
+            const float s =
+                    ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
+                    ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
+            acc[r] = fmaf(s, mxfp4_scale(b[r].e), acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (live[r] && lane == 0) {
+            y[row0 + r] = v;
+        }
+    }
+}
+
+// T *activation* rows per weight row -- the prompt pass's rows path (y[t] = W x_t for one expert). Here
+// block kb of the weight row is the same 17 bytes for all T rows, so it is loaded and decoded once and
+// feeds T f16 chains: the load and the nibble decode per row drop by up to T. That sharing is bit-safe
+// precisely because the T rows are one expert's same weight row -- the values are the reference's, read
+// once. It is NOT bit-safe, or even possible, across different experts: expert e and expert e' each have
+// their own 17-byte block at the same (row, kb), so a shared load would be the wrong weights, and the
+// rows of one warp must still reduce independently. ROWS keeps 1..4 of the T rows' chains in flight
+// (T need not be a multiple of ROWS: a short last group's rows are dropped at compile time).
+//
+// Activations are staged transposed in 32-block chunks, one block per lane, so a lane's block order
+// stays lane, lane + 32, ... (a smaller chunk would reorder the f16 sums). Smem: T * 16 * 33 half2 =
+// 33.8 KB at T = 16, i.e. one CTA per SM; the launcher falls back to one row at a time above 48 KB.
+template <int ROWS, int WARPS, int T>
+__global__ __launch_bounds__(32 * WARPS) void mxfp4_half2_trow_kernel(
+        const mxfp4_block * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        int n_out, int n_in, int xstride, int ystride) {
+    static_assert(ROWS >= 1 && ROWS <= 4, "ROWS in 1..4");
+    constexpr int CH = 32;  // blocks per chunk: one block per lane, so a lane's block order is kept
+    constexpr int PAD = CH + 1;
+    const int nb = n_in >> 5;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int row = blockIdx.x * WARPS + (tid >> 5);
+    extern __shared__ __half2 xs[];  // [T][16][PAD]
+    const bool live = row < n_out;
+    const mxfp4_block * row_w = w + (size_t) row * nb;
+
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int c0 = 0; c0 < nb; c0 += CH) {
+        const int nch = (nb - c0) < CH ? (nb - c0) : CH;
+        for (int t = 0; t < T; ++t) {
+            const float * xt = x + (size_t) t * xstride + (size_t) c0 * MXFP4_QK;
+            for (int i = tid; i < nch * 16; i += 32 * WARPS) {
+                const int p = i & 15, c = i >> 4;
+                const float * xb = xt + (size_t) c * MXFP4_QK + 2 * p;
+                xs[(t * 16 + p) * PAD + c] = __floats2half2_rn(xb[0], xb[1]);
+            }
+        }
+        __syncthreads();
+        if (live && lane < nch) {
+            const mxfp4_block b = row_w[c0 + lane];
+            __half2 wv[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int i = j >> 1, q = i & 3, sh = (i & 4) ? 4 : 0;
+                const unsigned n0 = b.qs[4 * q + 2 * (j & 1) + 0] >> sh;
+                const unsigned n1 = b.qs[4 * q + 2 * (j & 1) + 1] >> sh;
+                wv[j] = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n0)),
+                                       __ushort_as_half(mxfp4_e2m1_half_bits(n1)));
+            }
+            const float sc = mxfp4_scale(b.e);
+#pragma unroll
+            for (int tg = 0; tg < T; tg += ROWS) {
+                __half2 h[ROWS][4];
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    h[r][0] = __floats2half2_rn(0.0f, 0.0f);
+                    h[r][1] = h[r][0];
+                    h[r][2] = h[r][0];
+                    h[r][3] = h[r][0];
+                }
+                // Rows past T in a short last group do not exist; the guards fold away for full groups.
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+#pragma unroll
+                    for (int r = 0; r < ROWS; ++r) {
+                        if (tg + r < T) {
+                            h[r][j & 3] =
+                                    __hfma2(wv[j], xs[((tg + r) * 16 + j) * PAD + lane], h[r][j & 3]);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < ROWS; ++r) {
+                    if (tg + r < T) {
+                        const float s = ((__low2float(h[r][0]) + __high2float(h[r][0])) +
+                                         (__low2float(h[r][1]) + __high2float(h[r][1]))) +
+                                        ((__low2float(h[r][2]) + __high2float(h[r][2])) +
+                                         (__low2float(h[r][3]) + __high2float(h[r][3])));
+                        acc[tg + r] = fmaf(s, sc, acc[tg + r]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (live && lane == 0) {
+            y[(size_t) t * ystride + row] = v;
+        }
+    }
+}
+
+// Dynamic shared memory both variants need: the staged activation row for rpw (the reference's size) and
+// the T-row chunked staging for trow.
+inline size_t mxfp4_half2_rpw_smem(int n_in) { return mxfp4_half2_smem(n_in); }
+
+inline size_t mxfp4_half2_trow_smem(int T) { return (size_t) T * 16 * 33 * sizeof(__half2); }
+
+template <int RPW, int WARPS, int UNROLL>
+inline void mxfp4_half2_rpw(const mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
+                            cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % MXFP4_QK) != 0) return;
+    const size_t smem = mxfp4_half2_rpw_smem(n_in);
+    if (smem > 48 * 1024) {
+        mxfp4_half2_rows<1, WARPS, UNROLL>(w, x, y, n_out, n_in, stream);
+        return;
+    }
+    const int per = WARPS * RPW;
+    mxfp4_half2_rpw_kernel<RPW, WARPS, UNROLL>
+            <<<(n_out + per - 1) / per, 32 * WARPS, smem, stream>>>(w, x, y, n_out, n_in);
+}
+
+template <int ROWS, int WARPS, int T>
+inline void mxfp4_half2_trow(const mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
+                             int xstride, int ystride, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % MXFP4_QK) != 0) return;
+    const size_t smem = mxfp4_half2_trow_smem(T);
+    if (smem > 48 * 1024) {
+        for (int t = 0; t < T; ++t) {
+            mxfp4_half2_rows<1, WARPS, 1>(w, x + (size_t) t * xstride, y + (size_t) t * ystride, n_out,
+                                          n_in, stream);
+        }
+        return;
+    }
+    mxfp4_half2_trow_kernel<ROWS, WARPS, T>
+            <<<(n_out + WARPS - 1) / WARPS, 32 * WARPS, smem, stream>>>(w, x, y, n_out, n_in, xstride,
+                                                                       ystride);
 }
 
 }  // namespace tune

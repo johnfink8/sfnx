@@ -14,6 +14,7 @@
 #include "chonk_attn.cuh"
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
+#include "chonk_elem_fused.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_moe_fused2.cuh"
 #include "chonk_gdp.cuh"
@@ -34,7 +35,7 @@ constexpr int N = ELEM_N;
 constexpr int MAX_DEVS = 16;   // the quantized-activation scratch, one per device ordinal             // 3072: the embedding, the streams, every residual width
 constexpr int LAT = 768;              // the MoE latent
 constexpr int S = kGdpS;              // 128: the GDN state's dim
-constexpr int GS = kGdpS * kGdpS;     // one group's state
+constexpr int GS = kGdpState;         // one group's state, [kGdpS][kGdpV]: columns 64..127 are dead
 constexpr int GCH = kGdpCh;           // 704: one group's conv channels
 
 [[noreturn]] void bad(const std::string& s) { throw std::runtime_error("nemochonk forward: " + s); }
@@ -101,7 +102,8 @@ __global__ __launch_bounds__(1024) void k_argmax(const float* __restrict__ x, in
         for (int w = 16; w > 0; w >>= 1) {
             const float o = __shfl_down_sync(0xffffffffu, v, w);
             const int oi = __shfl_down_sync(0xffffffffu, id, w);
-            if (o > v) { v = o; id = oi; }
+            // the same rule across warps: a tie between two warps keeps the lower id, not the lower lane
+            if (o > v || (o == v && oi < id)) { v = o; id = oi; }
         }
         if (lane == 0) { *bv = v; *bi = id; }
     }
@@ -409,13 +411,16 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         // the router's score scratch, allocated here and never inside the token: that call runs under graph
         // capture, which refuses a cudaMalloc (chonk_graph.cuh:20-32)
         chonk_router_reserve(1, geo_.n_exp);   // token() always passes n_tok 1; rows() owns its own prob/sel
-        // the GDN step's 66 KB of shared memory needs the opt-in on every device it runs on (the header's own
-        // one-shot setup only covers the device current at its first call)
+        // the GDN step's shared memory needs the opt-in on every device it runs on: cudaFuncSetAttribute records a
+        // per-(function, device) limit, so a one-shot setup covers only the device current at its first call
         for (const void* fn : {(const void*) gdp_groups_step_kernel}) {
             ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int) ((std::size_t) kGdpS * (kGdpS + 1) * sizeof(float))),
                "gdp shared memory");
         }
+        ck(cudaFuncSetAttribute((const void*) gdpfast::gdp_groups_fast_st_kernel,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) gdpfast::kStagedSmem),
+           "gdp staged shared memory");
 
         b.x = dev_alloc(b.dev, 3 * N);
         b.m = dev_alloc(b.dev, N);
@@ -780,6 +785,12 @@ Forward::~Forward() {
     if (hsum_ != nullptr) cudaFreeHost(hsum_);
     if (h_bv_ != nullptr) cudaFreeHost(h_bv_);
     if (h_bi_ != nullptr) cudaFreeHost(h_bi_);
+    for (const std::vector<char*>& ring : ckpt_)
+        for (size_t c = 0; c < ring.size() && c < cards_.size(); ++c) {
+            if (ring[c] == nullptr) continue;
+            cudaSetDevice(cards_[c].dev);
+            cudaFree(ring[c]);
+        }
     for (CardState& b : cards_) {
         if (b.dev < 0) continue;
         cudaSetDevice(b.dev);
@@ -886,8 +897,8 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
         if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
     } else {
         chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
-        chonk_dsa_step(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n, b.dsa_work,
-                       b.stream);
+        chonk_dsa_step_fused(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
+                             b.dsa_work, b.stream);
         // n is a host-side constant: this branch runs only at pos >= CHONK_ATTN_MAXPOS, and the top-k keeps
         // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
         static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
@@ -910,6 +921,62 @@ void Forward::reset() {
         ck(cudaMemset(b.state, 0, (size_t) geo_.n_layer * b.ngroup * GS * sizeof(float)), "reset state");
     }
     cur_pos_ = -1;
+}
+
+// One checkpoint is the two buffers a position's continuation needs and nothing else: the GDN states (`state`) and the
+// conv windows (`win`).  K/V and the indexer keys are kept in place: chonk_attn_append/chonk_dsa_key write one position,
+// and every reader of the caches is bounded by the position in flight, so a prefix under it is exactly what the tokens
+// below it produced.  `hist` is the GDP prologue's output, overwritten before it is read.
+int64_t Forward::ckpt_bytes() const {
+    int64_t n = 0;
+    for (const CardState& b : cards_)
+        n = std::max(n, (int64_t) geo_.n_layer * b.ngroup * GS + (int64_t) geo_.n_layer * 4 * b.ld);
+    return n * (int64_t) sizeof(float);
+}
+
+void Forward::ckpt_reserve(int slots) {
+    if (slots <= (int) ckpt_.size()) return;
+    const int64_t bytes = ckpt_bytes();
+    if (bytes <= 0) bad("ckpt_reserve: no card to checkpoint");
+    const size_t had = ckpt_.size();
+    ckpt_.resize((size_t) slots);
+    for (size_t s = had; s < ckpt_.size(); ++s) {
+        ckpt_[s].assign(cards_.size(), nullptr);
+        for (CardState& b : cards_) {
+            use(b.card);
+            void* p = nullptr;
+            ck(cudaMalloc(&p, (size_t) bytes), "cudaMalloc ckpt");
+            ckpt_[s][(size_t) b.card] = (char*) p;
+        }
+    }
+}
+
+void Forward::ckpt_save(int slot) {
+    if (slot < 0 || slot >= (int) ckpt_.size()) bad("ckpt_save: no such slot " + std::to_string(slot));
+    for (CardState& b : cards_) {
+        use(b.card);
+        char* p = ckpt_[(size_t) slot][(size_t) b.card];
+        const size_t st = (size_t) geo_.n_layer * (size_t) b.ngroup * GS * sizeof(float);
+        const size_t win = (size_t) geo_.n_layer * 4 * (size_t) b.ld * sizeof(float);
+        ck(cudaMemcpyAsync(p, b.state, st, cudaMemcpyDeviceToDevice, b.stream), "ckpt state");
+        ck(cudaMemcpyAsync(p + st, b.win, win, cudaMemcpyDeviceToDevice, b.stream), "ckpt win");
+    }
+}
+
+void Forward::ckpt_load(int slot, int pos) {
+    if (slot < 0 || slot >= (int) ckpt_.size()) bad("ckpt_load: no such slot " + std::to_string(slot));
+    if (pos <= 0 || pos > max_pos_)
+        bad("ckpt_load: position " + std::to_string(pos) + " outside 1.." + std::to_string(max_pos_));
+    for (CardState& b : cards_) {
+        use(b.card);
+        const char* p = ckpt_[(size_t) slot][(size_t) b.card];
+        const size_t st = (size_t) geo_.n_layer * (size_t) b.ngroup * GS * sizeof(float);
+        const size_t win = (size_t) geo_.n_layer * 4 * (size_t) b.ld * sizeof(float);
+        ck(cudaMemcpyAsync(b.state, p, st, cudaMemcpyDeviceToDevice, b.stream), "ckpt state");
+        ck(cudaMemcpyAsync(b.win, p + st, win, cudaMemcpyDeviceToDevice, b.stream), "ckpt win");
+    }
+    cur_pos_ = pos - 1;
+    sync();
 }
 
 void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
@@ -1100,11 +1167,9 @@ void Forward::token(int id, int pos) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
             if ((w.kind & MOE) != 0) {
-                elem_hc_read(b.x, w.moe_read, b.m, N, b.stream);
-                elem_rms_norm(b.m, w.pre_exp_norm, b.sc, 1, N, geo_.eps, b.stream);
+                elem_hc_read_norm_f4(b.x, w.moe_read, w.pre_exp_norm, b.sc, N, geo_.eps, b.stream);
             }
-            elem_hc_read(b.x, w.hc_attn_read, b.m, N, b.stream);
-            elem_rms_norm(b.m, w.attn_norm, b.cur, 1, N, geo_.eps, b.stream);
+            elem_hc_read_norm_f4(b.x, w.hc_attn_read, w.attn_norm, b.cur, N, geo_.eps, b.stream);
             if (dump_now_ && b.card == 0) put(b.card, "attn_norm", l, b.cur, N);
             if (attn) {
                 attn_mix(b, w, pos, l);
@@ -1130,8 +1195,7 @@ void Forward::token(int id, int pos) {
         for (CardState& b : cards_) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-            elem_hc_read(b.x, w.hc_ffn_read, b.m, N, b.stream);
-            elem_rms_norm(b.m, w.ffn_norm, b.cur, 1, N, geo_.eps, b.stream);
+            elem_hc_read_norm_f4(b.x, w.hc_ffn_read, w.ffn_norm, b.cur, N, geo_.eps, b.stream);
             if (dump_now_ && b.card == 0) put(b.card, "ffn_norm", l, b.cur, N);
             if ((w.kind & DENSE) != 0) {
                 dense_ffn(b, w, l);
@@ -1163,8 +1227,7 @@ void Forward::token(int id, int pos) {
     for (CardState& b : cards_) {
         cudaSetDevice(b.dev);
         const int c = b.card;
-        elem_hc_read(b.x, head_read_[(size_t) c], b.m, N, b.stream);
-        elem_rms_norm(b.m, out_norm_[(size_t) c], b.cur, 1, N, geo_.eps, b.stream);
+        elem_hc_read_norm_f4(b.x, head_read_[(size_t) c], out_norm_[(size_t) c], b.cur, N, geo_.eps, b.stream);
         {
                 q8_1_block* xq = quant_act(b.cur, N, b.stream);
                 head_matvec(output_[(size_t) c].w, xq, b.logits, (int) vn_[(size_t) c], N, b.stream);

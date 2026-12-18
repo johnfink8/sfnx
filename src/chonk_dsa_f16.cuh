@@ -5,9 +5,10 @@
 // (512 B). A key is rounded to half once, when it is appended (__float2half_rn); the score kernel
 // converts each half back to f32 and accumulates the four head dots in f32, so the scores,
 // the descending ranking with the smaller-index tie-break, the 0/-inf mask, the compacted ids and
-// n_kept all keep the f32 path's meaning. Kernel for the key projection, the LayerNorm_128, the
-// query path (LayerNorm_3072, Wq_b, Wproj * 1/sqrt(512)) and the top-k selection are the shared
-// ones from chonk_dsa.cuh; only the score kernel and the key-store differ.
+// n_kept all keep the f32 path's meaning. Kernel for the key projection, the query path
+// (LayerNorm_3072, Wq_b, Wproj * 1/sqrt(512)) and the top-k selection are the shared ones from
+// chonk_dsa.cuh, including its production chonk_dsa_topk_fast; only the LayerNorm_128's store, the
+// score kernel and the key layout differ.
 //
 // What the rounding costs: at 32k and 262k cached positions the f16 top-2048 differs from the f32
 // one by 0-2 ids out of 2048 (mean 1.0 / 1.25 over 10 independent key draws in
@@ -37,13 +38,17 @@ namespace fnx {
 
 constexpr int CHONK_DSA_F16_SCORE_THREADS = CHONK_DSA_SCORE_THREADS;
 
-// Scratch for chonk_dsa_f16_step: [kraw 128][k_idx 128][qn 3072][q 512][w 4][score max_pos].
+// Scratch for chonk_dsa_f16_step: [kraw 128][qn 3072][q 512][w 4][score max_pos], then the fast
+// top-k's int words, as chonk_dsa_workspace_floats does it (score lands at float 3716 = 14864 B,
+// 16 B aligned). Same size as the f32 path: the key is stored as half straight out of the norm, so
+// there is no f32 key row to hold.
 inline size_t chonk_dsa_f16_workspace_floats(int max_pos) {
     if (max_pos <= 0) {
         return 0;
     }
-    return (size_t) 2 * CHONK_DSA_KEYDIM + CHONK_DSA_NEMBD + CHONK_DSA_QDIM + CHONK_DSA_QHEADS +
-           (size_t) max_pos;
+    const size_t base = (size_t) CHONK_DSA_KEYDIM + CHONK_DSA_NEMBD + CHONK_DSA_QDIM + CHONK_DSA_QHEADS +
+                        (size_t) max_pos;
+    return base + (chonk_dsa_workspace_ints(max_pos) * sizeof(int) + sizeof(float) - 1) / sizeof(float);
 }
 
 namespace dsa_f16_detail {
@@ -124,28 +129,47 @@ __global__ __launch_bounds__(CHONK_DSA_F16_SCORE_THREADS) void score_kernel(
     }
 }
 
-// dst[i] = __float2half_rn(src[i]); one thread per element.
-__global__ void cvt_half_kernel(const float * __restrict__ src, __half * __restrict__ dst, int n) {
-    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n) {
-        dst[i] = __float2half_rn(src[i]);
+// One block per row: y = ((x - mean) * 1/sqrt(var + eps)) * gamma + beta, stored as half.
+// dsa_detail::ln_kernel's body with the store rounded once to half: the same double sums, the same
+// single f32 rounding of mean and var, the same per-element f32 result, so the half row is exactly
+// __float2half_rn of what the f32 kernel would have written.
+__global__ __launch_bounds__(CHONK_DSA_LN_THREADS) void ln_half_kernel(
+        const float * __restrict__ x, const float * __restrict__ gamma,
+        const float * __restrict__ beta, __half * __restrict__ y, int n, float eps) {
+    __shared__ double red[dsa_detail::LN_NWARPS];
+    const int tid = threadIdx.x;
+
+    double s = 0.0;
+    for (int i = tid; i < n; i += CHONK_DSA_LN_THREADS) {
+        s += (double) x[i];
+    }
+    const float mean = (float) (dsa_detail::block_sum_d(s, red, dsa_detail::LN_NWARPS) / (double) n);
+
+    double v2 = 0.0;
+    for (int i = tid; i < n; i += CHONK_DSA_LN_THREADS) {
+        const double d = (double) x[i] - (double) mean;
+        v2 += d * d;
+    }
+    const float var = (float) (dsa_detail::block_sum_d(v2, red, dsa_detail::LN_NWARPS) / (double) n);
+
+    const float scale = 1.0f / sqrtf(var + eps);
+    for (int i = tid; i < n; i += CHONK_DSA_LN_THREADS) {
+        const float c = __fsub_rn(x[i], mean);
+        const float t = __fmul_rn(c, scale);
+        y[i] = __float2half_rn(__fadd_rn(__fmul_rn(t, gamma[i]), beta[i]));
     }
 }
 
 }  // namespace dsa_f16_detail
 
-// k_idx[128] = LayerNorm_128(Wk * x), stored as half at k_row. scratch is 2 * 128 floats
-// (projection output, then the f32 key before rounding).
+// k_row[128] = LayerNorm_128(Wk * x), stored as half. scratch is 128 floats (the projection output);
+// two launches, as chonk_dsa_key's.
 inline void chonk_dsa_f16_key(const float * x, const chonk_dsa_weights & wt, __half * k_row,
                               float * scratch, cudaStream_t stream = nullptr) {
-    float * kraw = scratch;
-    float * k_idx = kraw + CHONK_DSA_KEYDIM;
     dsa_detail::matvec_kernel<<<(CHONK_DSA_KEYDIM + 7) / 8, CHONK_DSA_MATVEC_THREADS, 0, stream>>>(
-            wt.wk, x, kraw, CHONK_DSA_KEYDIM, CHONK_DSA_NEMBD, 1.0f);
-    dsa_detail::ln_kernel<<<1, CHONK_DSA_LN_THREADS, 0, stream>>>(
-            kraw, wt.gk, wt.bk, k_idx, CHONK_DSA_KEYDIM, CHONK_DSA_EPS);
-    dsa_f16_detail::cvt_half_kernel<<<1, CHONK_DSA_KEYDIM, 0, stream>>>(k_idx, k_row,
-                                                                        CHONK_DSA_KEYDIM);
+            wt.wk, x, scratch, CHONK_DSA_KEYDIM, CHONK_DSA_NEMBD, 1.0f);
+    dsa_f16_detail::ln_half_kernel<<<1, CHONK_DSA_LN_THREADS, 0, stream>>>(
+            scratch, wt.gk, wt.bk, k_row, CHONK_DSA_KEYDIM, CHONK_DSA_EPS);
 }
 
 // score[j] = sum_h relu(q[h] . kc[j]) * w[h], j < n_pos, with kc rows of 128 halves.
@@ -169,7 +193,7 @@ inline void chonk_dsa_f16_step(const float * x, __half * kc, int max_pos, int po
     if (pos < 0 || pos >= max_pos) {
         return;
     }
-    float * qn = work + 2 * CHONK_DSA_KEYDIM;
+    float * qn = work + CHONK_DSA_KEYDIM;
     float * q = qn + CHONK_DSA_NEMBD;
     float * w4 = q + CHONK_DSA_QDIM;
     float * score = w4 + CHONK_DSA_QHEADS;
@@ -177,8 +201,9 @@ inline void chonk_dsa_f16_step(const float * x, __half * kc, int max_pos, int po
     chonk_dsa_f16_key(x, wt, kc + (size_t) pos * CHONK_DSA_KEYDIM, work, stream);
     chonk_dsa_query(x, wt, q, w4, qn, stream);
     chonk_dsa_f16_scores(q, w4, kc, pos + 1, score, stream);
-    chonk_dsa_topk(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, mask, ids,
-                   n_kept, stream);
+    int * tws = (int *) (score + (size_t) max_pos);   // the fast topk's scratch, after the scores
+    chonk_dsa_topk_fast(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, tws, mask, ids,
+                        n_kept, stream);
 }
 
 }  // namespace fnx

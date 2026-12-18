@@ -20,6 +20,8 @@
 //                j = value dim, column j contiguous. This is the layout ggml's op writes per (seq, head):
 //                state_out + (seq*H + head)*128*128. The model zero-pads v from 64 to 128 before the op, so state
 //                columns 64..127 are updated every step but no output ever reads them.
+//                GdpStepArgs / gdp_group_step (the bit-exactness oracle) keep all 128 columns. Every batched
+//                GdpGroupsArgs kernel stores only the 64 live columns, packed: state[j*kGdpS + i], j < kGdpV.
 //   beta[r]      the ssm_beta logit (pre-sigmoid) of step r of this token. The graph's W_beta row is [H*R] per token,
 //                reshaped [1][H][R], so group g's step r sits at channel g + H*step of that row
 //   alpha, dt, a ssm_alpha, the ssm_dt bias and ssm_a of the group; x = alpha + dt, g_log = softplus(x) * a
@@ -59,6 +61,12 @@ constexpr int kGdpV = 64;    // value dim per group
 constexpr int kGdpR = 3;     // delta updates per token (ssm householder count)
 constexpr int kGdpConv = 4;  // conv kernel width
 constexpr int kGdpCh = kGdpS + kGdpR * (kGdpS + kGdpV);  // 704 channels of conv input per group
+
+// One group's state, surviving columns only: state[j*kGdpS + i] = S[i][j], j in [0, kGdpV), i in [0, kGdpS).
+// The model zero-pads v from 64 to 128 (see the layout note above), so the reference's columns kGdpV..kGdpS-1 are
+// written every step and read by nothing: every GdpGroupsArgs kernel stores kGdpV columns, gdp_group_step keeps 128.
+// 8192 floats, 32768 B per group (the full [128][128] is 65536 B).
+constexpr int kGdpState = kGdpS * kGdpV;
 
 // the graph's q/k L2 norm epsilon, divided by 128 inside its rms_norm (build_gdn_l2_norm passes eps/n)
 constexpr float kGdpL2Eps = 1e-6f;

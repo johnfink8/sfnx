@@ -2,6 +2,7 @@
 //
 //   elem_hc_read_norm  vs  elem_hc_read + elem_rms_norm          (bitwise; several n, weight and input ranges)
 //   qkv_matvec         vs  q8_0_matvec_dp4a on q, k, v           (bitwise; the dense-attention rows 2048/256/256)
+//   elem_hc_read_f4 / elem_hc_write_f4 / elem_hc_read_norm_f4 vs the scalar kernels above, in place too
 //
 // then the same pair interleaved on GPU0 for launch+work time, 3072-wide.
 //
@@ -136,25 +137,60 @@ void test_read_norm(const char * name, const std::vector<float> & x, const float
     elem_hc_read(dx, dr, dm, n);
     elem_rms_norm(dm, dw, dy1, 1, n);
     elem_hc_read_norm(dx, dr, dw, dy2, n);
+    float * dy4 = nullptr;
+    ck(cudaMalloc(&dy4, (size_t) n * 4), "malloc");
+    elem_hc_read_norm_f4(dx, dr, dw, dy4, n);
     ck(cudaGetLastError(), "launch");
     ck(cudaDeviceSynchronize(), "sync");
     ck(cudaMemcpy(y_pair.data(), dy1, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(y_fused.data(), dy2, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
-
     std::vector<float> ref((size_t) n);
     hc_read_ref(x.data(), r, m.data(), n);
     rms_norm_ref(m.data(), w.data(), ref.data(), n);
     report_bits(name, count_bits_differ(y_pair, y_fused), (size_t) n, max_abs_err(y_fused, ref));
+    std::vector<float> y_f4((size_t) n);
+    ck(cudaMemcpy(y_f4.data(), dy4, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
+    char fname[128];
+    std::snprintf(fname, sizeof fname, "%s, float4 read", name);
+    report_bits(fname, count_bits_differ(y_pair, y_f4), (size_t) n, max_abs_err(y_f4, ref));
     if (max_abs_err(y_fused, ref) > 1e-6) {
         std::printf("  (vs double reference: %.3e)\n", max_abs_err(y_fused, ref));
         ++g_fail;
     }
+
+    // y == x: m never leaves the kernel (it lives in shared memory), so the read can overwrite the stream it read
+    float * dy3 = nullptr;
+    ck(cudaMalloc(&dy3, x.size() * 4), "malloc");
+    ck(cudaMemcpy(dy3, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy");
+    elem_hc_read_norm(dy3, dr, dw, dy3, n);
+    ck(cudaGetLastError(), "launch");
+    ck(cudaDeviceSynchronize(), "sync");
+    std::vector<float> y_ip((size_t) n);
+    ck(cudaMemcpy(y_ip.data(), dy3, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
+    char iname[128];
+    std::snprintf(iname, sizeof iname, "%s, in place (y == x)", name);
+    report_bits(iname, count_bits_differ(y_ip, y_fused), (size_t) n, max_abs_err(y_ip, ref));
+
+    float * dy5 = nullptr;
+    ck(cudaMalloc(&dy5, x.size() * 4), "malloc");
+    ck(cudaMemcpy(dy5, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy");
+    elem_hc_read_norm_f4(dy5, dr, dw, dy5, n);
+    ck(cudaGetLastError(), "launch");
+    ck(cudaDeviceSynchronize(), "sync");
+    std::vector<float> y_ip4((size_t) n);
+    ck(cudaMemcpy(y_ip4.data(), dy5, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
+    std::snprintf(iname, sizeof iname, "%s, float4, in place (y == x)", name);
+    report_bits(iname, count_bits_differ(y_ip4, y_fused), (size_t) n, max_abs_err(y_ip4, ref));
+
     cudaFree(dx);
     cudaFree(dr);
     cudaFree(dw);
     cudaFree(dm);
     cudaFree(dy1);
     cudaFree(dy2);
+    cudaFree(dy3);
+    cudaFree(dy4);
+    cudaFree(dy5);
 }
 
 template <int T>
@@ -265,6 +301,105 @@ double time_us(F && f, int iters, int rounds) {
     ck(cudaEventDestroy(a), "destroy");
     ck(cudaEventDestroy(b), "destroy");
     return best;
+}
+
+// ---- the float4 read/write variants against the scalar kernels, bit for bit -----------------------
+
+void test_hc_f4(int n, std::mt19937 & rng) {
+    const float r[3] = {0.4f, -0.7f, 1.1f};
+    std::vector<float> hx = make_random((size_t) 3 * n, rng, 1.0f);
+    std::vector<float> hu = make_random((size_t) n, rng, 1.0f);
+    std::vector<float> hmix = make_random(9, rng, 0.5f);
+    std::vector<float> hwr = make_random(3, rng, 0.5f);
+
+    gpu_alloc dx((size_t) 3 * n * 4), du((size_t) n * 4), dmix(9 * 4), dwr(3 * 4), dr(3 * 4);
+    gpu_alloc dm((size_t) n * 4), dm2((size_t) n * 4), dy((size_t) 3 * n * 4), dy2((size_t) 3 * n * 4);
+    gpu_alloc dxs((size_t) 3 * n * 4), dxf((size_t) 3 * n * 4);
+    ck(cudaMemcpy(dx.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(du.p, hu.data(), hu.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dmix.p, hmix.data(), hmix.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dwr.p, hwr.data(), hwr.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dr.p, r, 3 * 4, cudaMemcpyHostToDevice), "copy");
+
+    char name[96];
+    std::vector<float> m1((size_t) n), m2((size_t) n);
+    elem_hc_read((const float *) dx.p, (const float *) dr.p, (float *) dm.p, n);
+    elem_hc_read_f4((const float *) dx.p, (const float *) dr.p, (float *) dm2.p, n);
+    ck(cudaGetLastError(), "launch");
+    ck(cudaDeviceSynchronize(), "sync");
+    ck(cudaMemcpy(m1.data(), dm.p, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(m2.data(), dm2.p, (size_t) n * 4, cudaMemcpyDeviceToHost), "copy");
+    std::snprintf(name, sizeof name, "hc_read n=%d", n);
+    report_bits(name, count_bits_differ(m1, m2), (size_t) n, max_abs_err(m1, m2));
+
+    std::vector<float> y1((size_t) 3 * n), y2((size_t) 3 * n);
+    elem_hc_write((const float *) dx.p, (const float *) dmix.p, (const float *) dwr.p, (const float *) du.p,
+                  (float *) dy.p, n);
+    elem_hc_write_f4((const float *) dx.p, (const float *) dmix.p, (const float *) dwr.p,
+                     (const float *) du.p, (float *) dy2.p, n);
+    ck(cudaGetLastError(), "launch");
+    ck(cudaDeviceSynchronize(), "sync");
+    ck(cudaMemcpy(y1.data(), dy.p, (size_t) 3 * n * 4, cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(y2.data(), dy2.p, (size_t) 3 * n * 4, cudaMemcpyDeviceToHost), "copy");
+    std::snprintf(name, sizeof name, "hc_write n=%d", n);
+    report_bits(name, count_bits_differ(y1, y2), (size_t) 3 * n, max_abs_err(y1, y2));
+
+    // the in-place form the call sites use: y == x, both kernels
+    std::vector<float> ip1((size_t) 3 * n), ip2((size_t) 3 * n);
+    ck(cudaMemcpy(dxs.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dxf.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "copy");
+    elem_hc_write((const float *) dxs.p, (const float *) dmix.p, (const float *) dwr.p, (const float *) du.p,
+                  (float *) dxs.p, n);
+    elem_hc_write_f4((const float *) dxf.p, (const float *) dmix.p, (const float *) dwr.p,
+                     (const float *) du.p, (float *) dxf.p, n);
+    ck(cudaGetLastError(), "launch");
+    ck(cudaDeviceSynchronize(), "sync");
+    ck(cudaMemcpy(ip1.data(), dxs.p, (size_t) 3 * n * 4, cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(ip2.data(), dxf.p, (size_t) 3 * n * 4, cudaMemcpyDeviceToHost), "copy");
+    std::snprintf(name, sizeof name, "hc_write n=%d, in place (y == x)", n);
+    report_bits(name, count_bits_differ(ip1, ip2), (size_t) 3 * n, max_abs_err(ip1, ip2));
+    std::snprintf(name, sizeof name, "hc_write n=%d, float4 in place vs out of place", n);
+    report_bits(name, count_bits_differ(ip2, y2), (size_t) 3 * n, max_abs_err(ip2, y2));
+}
+
+// ---- launch+work time of the two variants, interleaved ---------------------------------------------
+
+void bench_hc(int n, std::mt19937 & rng) {
+    const float r[3] = {0.4f, -0.7f, 1.1f};
+    std::vector<float> hx = make_random((size_t) 3 * n, rng, 1.0f);
+    std::vector<float> hu = make_random((size_t) n, rng, 1.0f);
+    std::vector<float> hmix = make_random(9, rng, 0.5f), hwr = make_random(3, rng, 0.5f);
+    std::vector<float> hw = make_random((size_t) n, rng, 0.5f);
+    gpu_alloc dx((size_t) 3 * n * 4), du((size_t) n * 4), dmix(9 * 4), dwr(3 * 4), dr(3 * 4);
+    gpu_alloc dw((size_t) n * 4), dm((size_t) n * 4), dy((size_t) n * 4);
+    ck(cudaMemcpy(dx.p, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(du.p, hu.data(), hu.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dmix.p, hmix.data(), hmix.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dwr.p, hwr.data(), hwr.size() * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dr.p, r, 3 * 4, cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(dw.p, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "copy");
+
+    const float * X = (const float *) dx.p, *U = (const float *) du.p, *MIX = (const float *) dmix.p,
+                *WR = (const float *) dwr.p, *R = (const float *) dr.p, *W = (const float *) dw.p;
+    float * MM = (float *) dm.p, *Y = (float *) dy.p;
+    const int iters = 300, rounds = 10, alts = 20;
+    double tr = 1e30, tr4 = 1e30, tw = 1e30, tw4 = 1e30, tn = 1e30, tn4 = 1e30;
+    for (int k = 0; k < alts; ++k) {
+        tr = std::min(tr, time_us([&] { elem_hc_read(X, R, MM, n); }, iters, rounds));
+        tr4 = std::min(tr4, time_us([&] { elem_hc_read_f4(X, R, MM, n); }, iters, rounds));
+        tw = std::min(tw, time_us([&] { elem_hc_write(X, MIX, WR, U, Y, n); }, iters, rounds));
+        tw4 = std::min(tw4, time_us([&] { elem_hc_write_f4(X, MIX, WR, U, Y, n); }, iters, rounds));
+        tn = std::min(tn, time_us([&] { elem_hc_read_norm(X, R, W, Y, n); }, iters, rounds));
+        tn4 = std::min(tn4, time_us([&] { elem_hc_read_norm_f4(X, R, W, Y, n); }, iters, rounds));
+    }
+
+    std::printf("\nhyper-connection kernels, %d-wide (GPU%d, min of %d interleaved rounds of %d iters x %d rounds)\n",
+                n, 0, alts, iters, rounds);
+    std::printf("  hc_read   1 block/256 thr %6.3f us  |  float4 %6.3f us   (%+.3f)\n", tr, tr4, tr4 - tr);
+    std::printf("  hc_write  1 block/256 thr %6.3f us  |  float4 %6.3f us   (%+.3f)\n", tw, tw4, tw4 - tw);
+    std::printf("  hc_read_norm (fused)      %6.3f us  |  float4 %6.3f us   (%+.3f)\n", tn, tn4, tn4 - tn);
+    const double tok = 101.0 * tr + 100.0 * tw, tok4 = 101.0 * tr4 + 100.0 * tw4;
+    std::printf("  a token a card, 101 reads + 100 writes: %.1f us -> %.1f us  (%.1f us)\n", tok, tok4, tok4 - tok);
 }
 
 void bench(int n, std::mt19937 & rng, const int rows[3]) {
@@ -398,8 +533,8 @@ int main() {
         std::vector<float> xz((size_t) 3 * N, 0.0f);
         test_read_norm("read+norm zero x, random weight", xz, r, w_rand, N);
 
-        // n not a multiple of the 256-thread block
-        for (int nn : {320, 1000, 1024, 4096}) {
+        // n not a multiple of the 256-thread block, and n below one warp
+        for (int nn : {1, 33, 255, 257, 320, 768, 1000, 1024, 4096}) {
             std::vector<float> xl = make_random((size_t) 3 * nn, rng, 1.0f);
             std::vector<float> wl = make_random((size_t) nn, rng, 0.5f);
             char name[96];
@@ -425,11 +560,17 @@ int main() {
         test_qkv("qkv seven tensors (GDP q, k x3, v x3)", gdp, n_in, x, rng);
     }
 
+    // ---- the float4 read/write variants: the two widths the model uses, plus tail and fallback cases
+    for (int nn : {3072, 768, 1024, 1000, 3073, 1}) {
+        test_hc_f4(nn, rng);
+    }
+
     // ---- bench -----------------------------------------------------------------------------------
     {
         const int rows[3] = {2048, 256, 256};
         bench(N, rng, rows);
     }
+    bench_hc(N, rng);
 
     if (g_fail != 0) {
         std::printf("\n%d FAILURES\n", g_fail);

@@ -1,0 +1,359 @@
+// NemoChonk's DSA attention with the kept K/V rows read straight out of the paged f16 cache: the
+// tensor-core attention of chonk_attn_mma.cuh with no gathered compact copy in front of it.
+//
+// The DSA path otherwise runs two kernels per attention layer.  chonk_attn_gather copies the n kept
+// columns of K and V into a compact [dim][n] cache -- one block per kept id, 256 threads on 256 dim rows
+// -- so every 2-byte element it needs costs a 32-byte sector of its own (the ids are spread over up to
+// 8192 positions, so a sector serves at most 16 of them and usually a handful); chonk_attn_mma_compact
+// then reads that copy back and attends over it.  The compact cache exists only to give the dense
+// attention contiguous columns, so this variant drops it: the same tile staging fills shared memory with
+// the cache columns the ids name, and every step downstream -- the fragment layout, the hi + lo split of
+// q and of the softmax probabilities, the per-split softmax, the split fold and the one normalisation --
+// is chonk_attn_mma.cuh's own code on the same shared-memory tile, so the answer is bit-identical to
+// gather + chonk_attn_mma_compact, not merely close.
+//
+// What the kernel does not remove is the sector granularity of the first touch: a kept column still
+// arrives as a 32-byte sector while this kernel uses 2 bytes of it.  It reads each selected element
+// exactly once, though, and the staging order makes the sector serve every kept id that falls in it
+// (lanes walk ascending ids of one dim row, so a sector's 16 halves are picked up by neighbouring lanes
+// and L1 hits).  Against the two-kernel path that drops the compact cache's write and its read: at 2050
+// positions the ids are nearly all of the cache, so the sector traffic is the cache itself and the fused
+// kernel touches it once instead of three times.
+
+#pragma once
+
+#include <cstddef>
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "chonk_attn_mma.cuh"
+
+namespace fnx {
+
+// Kept positions per block.  The dense path's split, so chonk_attn_mma_fold_kernel folds the same slices
+// of the softmax in the same order.
+constexpr int ATTN_GATHER_CH = ATTN_MMA_CH;
+
+// The block's shared memory: the dense path's tile plus the kept positions it is about to stage.
+struct AttnGatherSmem {
+    AttnMmaSmem mma;
+    int ids[ATTN_MMA_CH];
+};
+constexpr size_t ATTN_GATHER_SMEM = sizeof(AttnGatherSmem);
+
+static_assert(ATTN_MMA_THREADS % ATTN_MMA_OCT == 0, "a thread keeps one 8-column group for all its rows");
+
+// The eight kept columns one thread's tile rows cover.  Every thread stages ATTN_MMA_NPT rows of 8 halves
+// and, because ATTN_MMA_THREADS is a multiple of ATTN_MMA_OCT, the column group (tid & (ATTN_MMA_OCT - 1))
+// is the same for all of them -- so the ids are loaded once per block and kept in registers, while the
+// 16-byte rows they build are stored exactly like the dense path's.
+constexpr int ATTN_GATHER_GRP = ATTN_MMA_OCT;
+
+// Stage a tile's rows from the cache by id: dims [dchunk, dchunk + ATTN_MMA_DK) x the block's np kept
+// columns, s.kv[d][col], where tile column po + k is the cache column cols[k].
+// zero_pad clears the columns past np (the V tile: their probability is 0 and 0 * garbage is not 0).
+__device__ __forceinline__ void attn_gather_tile_load(AttnTile & t, const __half * __restrict__ src, int dchunk,
+                                                      int max_pos, const int (&cols)[8], int np, bool zero_pad,
+                                                      int tid) {
+#pragma unroll
+    for (int i = 0; i < ATTN_MMA_NPT; ++i) {
+        const int e = tid + i * ATTN_MMA_THREADS;
+        const int d = e / ATTN_MMA_OCT;
+        const __half * row = src + (size_t) (dchunk + d) * max_pos;
+        unsigned pair[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = (tid & (ATTN_GATHER_GRP - 1)) * 8 + 2 * k;   // column inside the tile
+            const __half lo = zero_pad && p >= np ? __ushort_as_half(0) : row[cols[2 * k]];
+            const __half hi = zero_pad && p + 1 >= np ? __ushort_as_half(0) : row[cols[2 * k + 1]];
+            pair[k] = attn_pack2(lo, hi);
+        }
+        t.v[i] = make_uint4(pair[0], pair[1], pair[2], pair[3]);
+    }
+}
+
+// Commit a loaded tile: one 16-byte shared-memory row per element, exactly where the dense path puts it.
+__device__ __forceinline__ void attn_gather_tile_store(AttnMmaSmem & s, const AttnTile & t, int tid) {
+#pragma unroll
+    for (int i = 0; i < ATTN_MMA_NPT; ++i) {
+        const int e = tid + i * ATTN_MMA_THREADS;
+        const int d = e / ATTN_MMA_OCT, po = (e % ATTN_MMA_OCT) * 8;
+        *reinterpret_cast<uint4 *>(s.kv + d * ATTN_MMA_SV_LD + po) = t.v[i];
+    }
+}
+
+// The body chonk_attn_mma_body runs, for a block that stages its K/V by id instead of reading a contiguous
+// column range of a compact cache.  Kept in lock-step with it: the only edits are the two staging helpers
+// (and the kept-column list they read), so the scores, the softmax halves, the PV accumulators, the split
+// buffers and the fold are the dense path's arithmetic on the same values.  A token attends every kept
+// position -- there is no causal mask left to apply, because the indexer already applied it.
+__device__ __forceinline__ void chonk_attn_gather_body(
+        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc, int max_pos,
+        const int * __restrict__ ids, int n_pos, int nsplit, float * __restrict__ part, float * __restrict__ pm,
+        float * __restrict__ pl, float * __restrict__ out, AttnGatherSmem & gs) {
+    AttnMmaSmem & s = gs.mma;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int spl = blockIdx.x, tok = blockIdx.y;
+    const int p0 = spl * ATTN_MMA_CH;
+    const int np = min(ATTN_MMA_CH, n_pos - p0);
+    const size_t slot = (size_t) tok * nsplit + spl;
+
+    if (np <= 0) {
+        // An empty split contributes nothing: l = 0 keeps the fold from reading its (unwritten) output.
+        if (nsplit > 1 && tid < CHONK_ATTN_HEADS) {
+            pm[slot * CHONK_ATTN_HEADS + tid] = -INFINITY;
+            pl[slot * CHONK_ATTN_HEADS + tid] = 0.0f;
+        }
+        return;
+    }
+
+    // The quadrant and lane roles of the measured fragment layout.
+    const int quad = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
+    const int hd_a = (quad >> 1) * 8 + rl;   // this lane's A row: a query head
+    const int bc = (quad & 1) * 8 + rl;      // this lane's B column: a kept position (score) or a dim (PV)
+    const int wpos = warp * 16;              // the warp's 16-position tile inside the split
+
+    // q as f16 hi + lo for this token, a float4 of dims per thread.
+    {
+        const float * qg = q + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+        for (int e = tid * 4; e < CHONK_ATTN_HEADS * CHONK_ATTN_HDIM; e += ATTN_MMA_THREADS * 4) {
+            const float4 x = *reinterpret_cast<const float4 *>(qg + e);
+            const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
+            const float xv[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __half hi = __float2half_rn(xv[j]);
+                s.qh[h * ATTN_MMA_SQ_LD + d + j] = hi;
+                s.ql[h * ATTN_MMA_SQ_LD + d + j] = __float2half_rn(xv[j] - __half2float(hi));
+            }
+        }
+    }
+
+    // This split's kept positions, staged once (512 B) and then held as each thread's eight columns.  The
+    // columns past np are never used arithmetically; they are clamped so the loader cannot read past the
+    // list, which is what the dense path's `fast` bound did for it.
+    for (int i = tid; i < ATTN_MMA_CH; i += ATTN_MMA_THREADS) {
+        const int p = p0 + i;
+        gs.ids[i] = ids[p < n_pos ? p : n_pos - 1];
+    }
+    __syncthreads();
+    int cols[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        cols[k] = gs.ids[(tid & (ATTN_GATHER_GRP - 1)) * 8 + k];
+    }
+
+    // Score pass: this warp's 16 positions x all 16 heads, over two dim stages.  A is q (head x 4 dims),
+    // B is the cache (4 dims x 16 positions) -- native [dim][pos], so a lane's 4 k halves are 4 separate
+    // halves of the tile, one per dim.
+    float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool active = wpos < np;
+    constexpr int NST = CHONK_ATTN_HDIM / ATTN_MMA_DK;
+    AttnTile tl;
+    // The first tile is staged before the loop; inside it, the next tile's loads are issued ahead of the
+    // multiplies and only committed to shared memory once every warp is done with the current one, so the
+    // cache latency of a tile hides behind the HMMAs of its predecessor.
+    attn_gather_tile_load(tl, kc, 0, max_pos, cols, np, false, tid);
+    attn_gather_tile_store(s, tl, tid);
+    __syncthreads();
+    for (int i = 0; i < NST; ++i) {
+        const int dchunk = i * ATTN_MMA_DK;
+        if (i + 1 < NST) attn_gather_tile_load(tl, kc, dchunk + ATTN_MMA_DK, max_pos, cols, np, false, tid);
+        if (active) {
+            const __half * bp = s.kv + (wpos + bc);
+            for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
+                const int kl = 4 * k4;
+                unsigned a0, a1, a0l, a1l;
+                attn_ld4(s.qh + hd_a * ATTN_MMA_SQ_LD + dchunk + kl, a0, a1);
+                attn_ld4(s.ql + hd_a * ATTN_MMA_SQ_LD + dchunk + kl, a0l, a1l);
+                const unsigned b0 = attn_pack2(bp[kl * ATTN_MMA_SV_LD], bp[(kl + 1) * ATTN_MMA_SV_LD]);
+                const unsigned b1 = attn_pack2(bp[(kl + 2) * ATTN_MMA_SV_LD], bp[(kl + 3) * ATTN_MMA_SV_LD]);
+                attn_mma884(sc, a0, a1, b0, b1);
+                attn_mma884(sc, a0l, a1l, b0, b1);
+            }
+        }
+        __syncthreads();
+        if (i + 1 < NST) {
+            attn_gather_tile_store(s, tl, tid);
+            __syncthreads();
+        }
+    }
+
+    // Scatter the scores (1/16 scale); positions past np are -inf so the softmax below drops them.
+    __syncthreads();
+    if (active) {
+        const int hd0 = (quad >> 1) * 8 + r0;
+        const int po0 = wpos + (quad & 1) * 8 + cb;
+        float * s0 = s.score + hd0 * ATTN_MMA_SS_LD;
+        float * s1 = s.score + (hd0 + 2) * ATTN_MMA_SS_LD;
+        const int off[4] = {0, 1, 4, 5};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int po = po0 + off[j];
+            const float v0 = po < np ? sc[off[j]] * CHONK_ATTN_SCALE : -INFINITY;
+            const float v1 = po < np ? sc[off[j] + 2] * CHONK_ATTN_SCALE : -INFINITY;
+            s0[po] = v0;
+            s1[po] = v1;
+        }
+    }
+
+    // Softmax per head over the split's positions: 16 threads (a half warp) per head, 8 positions each.
+    // The probabilities are kept unnormalised (exp of score - max) and split into hi + lo halves there;
+    // the sum travels with them so the fold divides once at the end.
+    __syncthreads();
+    {
+        const int h = tid >> 4, slot16 = tid & 15;
+        float mx = -INFINITY;
+        for (int i = slot16; i < np; i += 16) mx = fmaxf(mx, s.score[h * ATTN_MMA_SS_LD + i]);
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+        float sum = 0.0f;
+        for (int i = slot16; i < np; i += 16) {
+            const float e = expf(s.score[h * ATTN_MMA_SS_LD + i] - mx);
+            s.score[h * ATTN_MMA_SS_LD + i] = e;
+            sum += e;
+        }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+        for (int i = slot16; i < np; i += 16) {
+            const float e = s.score[h * ATTN_MMA_SS_LD + i];
+            const __half hi = __float2half_rn(e);
+            s.ph[h * ATTN_MMA_SP_LD + i] = hi;
+            s.pl[h * ATTN_MMA_SP_LD + i] = __float2half_rn(e - __half2float(hi));
+        }
+        // Positions past np get p = 0 so the PV pass can run whole 4-position groups (their v is 0 too).
+        for (int i = np + slot16; i < ATTN_MMA_CH; i += 16) {
+            s.ph[h * ATTN_MMA_SP_LD + i] = __ushort_as_half(0);
+            s.pl[h * ATTN_MMA_SP_LD + i] = __ushort_as_half(0);
+        }
+        if (slot16 == 0) {
+            s.m[h] = mx;
+            s.l[h] = sum;
+        }
+    }
+
+    // PV pass: warp w owns dim groups w (stage 0) and 8 + w (stage 1) of all 16 heads.  A is p
+    // (head x 4 positions), B is v (4 positions x 16 dims), so both fragments are 4 adjacent halves.
+    float acc[2][8];
+    attn_gather_tile_load(tl, vc, 0, max_pos, cols, np, true, tid);
+    attn_gather_tile_store(s, tl, tid);
+    __syncthreads();
+#pragma unroll
+    for (int st = 0; st < 2; ++st) {
+        if (st + 1 < 2) attn_gather_tile_load(tl, vc, (st + 1) * ATTN_MMA_DK, max_pos, cols, np, true, tid);
+        float (&a)[8] = acc[st];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) a[j] = 0.0f;
+        const __half * aph = s.ph + hd_a * ATTN_MMA_SP_LD;
+        const __half * apl = s.pl + hd_a * ATTN_MMA_SP_LD;
+        const __half * bv = s.kv + (warp * 16 + bc) * ATTN_MMA_SV_LD;
+        for (int k4 = 0; k4 < (np + 3) / 4; ++k4) {
+            unsigned a0, a1, a0l, a1l, b0, b1;
+            attn_ld4(aph + 4 * k4, a0, a1);
+            attn_ld4(apl + 4 * k4, a0l, a1l);
+            attn_ld4(bv + 4 * k4, b0, b1);
+            attn_mma884(a, a0, a1, b0, b1);
+            attn_mma884(a, a0l, a1l, b0, b1);
+        }
+        __syncthreads();
+        if (st + 1 < 2) {
+            attn_gather_tile_store(s, tl, tid);
+            __syncthreads();
+        }
+    }
+
+    // The 16 x 256 output through the [head][dim] staging over the (now free) tile, so the global write is
+    // contiguous; one split divides by its own sum right here.
+    __syncthreads();
+    {
+        // The staging rows are padded by 8 floats: with a 256-float stride every head lands on the same
+        // banks, and the lane's eight scattered writes would serialise.
+        constexpr int SLD = CHONK_ATTN_HDIM + 8;
+        float * so = reinterpret_cast<float *>(s.kv);
+        const int hd0 = (quad >> 1) * 8 + r0;
+        const int dm0 = (quad & 1) * 8 + cb;
+        const int off[4] = {0, 1, 4, 5};
+        const float inv0 = nsplit == 1 ? 1.0f / s.l[hd0] : 1.0f;
+        const float inv1 = nsplit == 1 ? 1.0f / s.l[hd0 + 2] : 1.0f;
+#pragma unroll
+        for (int st = 0; st < 2; ++st) {
+            float * o0 = so + hd0 * SLD + st * ATTN_MMA_DK + warp * 16 + dm0;
+            float * o1 = so + (hd0 + 2) * SLD + st * ATTN_MMA_DK + warp * 16 + dm0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o0[off[j]] = acc[st][off[j]] * inv0;
+                o1[off[j]] = acc[st][off[j] + 2] * inv1;
+            }
+        }
+        __syncthreads();
+        float * dst = nsplit == 1 ? out + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM
+                                 : part + slot * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+        for (int e = tid; e < CHONK_ATTN_HEADS * CHONK_ATTN_HDIM / 4; e += ATTN_MMA_THREADS) {
+            const int h = e >> 6, d = (e & 63) * 4;
+            *reinterpret_cast<float4 *>(dst + h * CHONK_ATTN_HDIM + d) =
+                    *reinterpret_cast<const float4 *>(so + h * SLD + d);
+        }
+        if (nsplit > 1 && tid < CHONK_ATTN_HEADS) {
+            pm[slot * CHONK_ATTN_HEADS + tid] = s.m[tid];
+            pl[slot * CHONK_ATTN_HEADS + tid] = s.l[tid];
+        }
+    }
+}
+
+// blockIdx.x = split, blockIdx.y = token.  Every token attends all n_pos kept positions; the ids and their
+// count are device-resident, so the launch is the same at every decode step.
+__global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_gather_mma_kernel(
+        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc, int max_pos,
+        const int * __restrict__ ids, int n_pos, int nsplit, float * __restrict__ part, float * __restrict__ pm,
+        float * __restrict__ pl, float * __restrict__ out) {
+    extern __shared__ __align__(16) char smem_raw[];
+    chonk_attn_gather_body(q, kc, vc, max_pos, ids, n_pos, nsplit, part, pm, pl, out,
+                           *reinterpret_cast<AttnGatherSmem *>(smem_raw));
+}
+
+// Splits the kept list needs: one per ATTN_MMA_CH positions, i.e. the dense path's own count for a compact
+// cache of n_pos rows (chonk_attn_mma_splits(n_pos - 1, n_pos, 1)).
+inline int chonk_attn_gather_mma_splits(int n_pos) {
+    return max(1, (n_pos + ATTN_MMA_CH - 1) / ATTN_MMA_CH);
+}
+
+// Floats the split buffers need, the same layout chonk_attn_mma_workspace gives.
+inline size_t chonk_attn_gather_mma_workspace(int n_tok, int nsplit) {
+    return chonk_attn_mma_workspace(n_tok, nsplit);
+}
+
+// One-time opt-in to the shared memory the kernel wants (the 48 KiB default is not enough).
+inline cudaError_t chonk_attn_gather_mma_init() {
+    return cudaFuncSetAttribute((const void *) chonk_attn_gather_mma_kernel,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) ATTN_GATHER_SMEM);
+}
+
+// The DSA path's attention in one call: n_pos kept positions of the [dim][max_pos] cache, named by ids in
+// ascending order, attended from one query token -- chonk_attn_gather followed by chonk_attn_mma_compact,
+// with the compact cache never materialised.  ws must hold chonk_attn_gather_mma_workspace(1,
+// chonk_attn_gather_mma_splits(n_pos)) bytes.
+inline void chonk_attn_gather_mma(const float * q, const __half * kc, const __half * vc, int max_pos,
+                                  const int * ids, int n_pos, float * out, float * ws,
+                                  cudaStream_t stream = nullptr) {
+    if (n_pos <= 0 || n_pos > CHONK_ATTN_MAXPOS || max_pos <= 0 || n_pos > max_pos || ids == nullptr) {
+        return;
+    }
+    static const cudaError_t init = chonk_attn_gather_mma_init();
+    if (init != cudaSuccess) {
+        return;
+    }
+    const int nsplit = chonk_attn_gather_mma_splits(n_pos);
+    float * part = ws;
+    float * pm = ws + (size_t) nsplit * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+    float * pl = pm + (size_t) nsplit * CHONK_ATTN_HEADS;
+    chonk_attn_gather_mma_kernel<<<dim3(nsplit, 1), ATTN_MMA_THREADS, ATTN_GATHER_SMEM, stream>>>(
+            q, kc, vc, max_pos, ids, n_pos, nsplit, part, pm, pl, out);
+    if (nsplit > 1) {
+        chonk_attn_mma_fold_kernel<<<dim3(CHONK_ATTN_HEADS, 1), 64, 0, stream>>>(part, pm, pl, nsplit, out);
+    }
+}
+
+}  // namespace fnx

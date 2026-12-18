@@ -78,10 +78,41 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <vector>
 
 #include <cuda_runtime.h>
 
+#include "chonk_q8.cuh"
+
 namespace fnx::chonk {
+
+// The token's embedding row, dequantized on the device from the id in device memory: a captured graph cannot see a
+// host argument change, so the row index arrives the way the position does.  One thread per 32-value block runs the
+// same q8_0_dequant_block the host row reader does (chonk_q8.cuh's q8_0_dequant_row), so the values are exactly the
+// bytes that reader produces; the row lands in all three residual streams (x is stream-major, 3 * n floats).
+__global__ void chonk_embed_row_kernel(const uint8_t * __restrict__ emb, const int * __restrict__ ctl,
+                                       float * __restrict__ x, int n, int64_t row_bytes) {
+    const uint8_t * row = emb + (int64_t) ctl[2] * row_bytes;
+    const int nb = n / Q8_0_QK;
+    for (int kb = (int) (blockIdx.x * blockDim.x + threadIdx.x); kb < nb; kb += (int) (gridDim.x * blockDim.x)) {
+        q8_0_block b;
+        memcpy(&b, row + (size_t) kb * sizeof(q8_0_block), sizeof b);
+        float v[Q8_0_QK];
+        q8_0_dequant_block(b, v);
+        for (int j = 0; j < Q8_0_QK; ++j) {
+            const float f = v[j];
+            x[(size_t) kb * Q8_0_QK + j] = f;
+            x[(size_t) n + kb * Q8_0_QK + j] = f;
+            x[(size_t) 2 * n + kb * Q8_0_QK + j] = f;
+        }
+    }
+}
+
+inline void chonk_embed_row(const void * emb, const int * ctl, float * x, int n, int64_t row_bytes,
+                            cudaStream_t stream = nullptr) {
+    if (emb == nullptr || ctl == nullptr || x == nullptr || n <= 0 || row_bytes <= 0) return;
+    chonk_embed_row_kernel<<<1, 96, 0, stream>>>((const uint8_t *) emb, ctl, x, n, row_bytes);
+}
 
 // One stream's whole-token graph: capture a body that issues only kernels/memcpys on `stream`, instantiate it, replay
 // it. The graph owns nothing it was launched with, so every buffer the captured body touched must outlive it.
@@ -140,6 +171,24 @@ struct TokenGraph {
         return exec != nullptr ? cudaGraphLaunch(exec, stream) : cudaErrorInvalidValue;
     }
 
+    // Takes ownership of an already-ended capture: counts it, instantiates it.  For a caller that had to open
+    // several devices' captures at once and could only end them one stream at a time (see capture_cards).
+    cudaError_t adopt(cudaGraph_t gr) {
+        destroy();
+        if (gr == nullptr) return cudaErrorInvalidValue;
+        graph = gr;
+        if (cudaGraphGetNodes(graph, nullptr, &nodes) != cudaSuccess) nodes = 0;
+        if (cudaGraphGetEdges(graph, nullptr, nullptr, &edges) != cudaSuccess) edges = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const cudaError_t e = cudaGraphInstantiate(&exec, graph, 0ull);
+        instantiate_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (e != cudaSuccess) {
+            exec = nullptr;
+            return e;
+        }
+        return cudaSuccess;
+    }
+
     void destroy() {
         if (exec != nullptr) cudaGraphExecDestroy(exec);
         if (graph != nullptr) cudaGraphDestroy(graph);
@@ -151,5 +200,83 @@ struct TokenGraph {
 
     ~TokenGraph() { destroy(); }
 };
+
+// Captures one whole-token body across every card at once: every stream is put into ThreadLocal capture first, the
+// caller's body issues the token (both cards' halves, interleaved, exactly as the eager loop does), then each stream's
+// capture is closed into its own graph.  `devs[c]` is the device that owns `streams[c]`; a stream must be captured
+// while its own device is current, which is why the devices are passed rather than queried.  A failure anywhere ends
+// and drops every capture it opened, so the caller's streams are left usable and nothing was executed.
+inline cudaError_t capture_cards(std::vector<TokenGraph>& g, const std::vector<int>& devs,
+                                 const std::vector<cudaStream_t>& streams, const std::function<void()>& body) {
+    if (g.size() != streams.size() || devs.size() != streams.size() || streams.empty()) return cudaErrorInvalidValue;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t opened = 0;
+    for (size_t c = 0; c < streams.size(); ++c) {
+        if (cudaSetDevice(devs[c]) != cudaSuccess) break;
+        const cudaError_t e = cudaStreamBeginCapture(streams[c], cudaStreamCaptureModeThreadLocal);
+        if (e != cudaSuccess) break;
+        ++opened;
+    }
+    cudaError_t err = cudaSuccess;
+    if (opened != streams.size()) {
+        err = cudaGetLastError();
+        if (err == cudaSuccess) err = cudaErrorInvalidValue;
+    } else {
+        body();
+        err = cudaGetLastError();  // a call the capture refused left its own error here
+    }
+    std::vector<cudaGraph_t> raw(streams.size(), nullptr);
+    for (size_t c = 0; c < opened; ++c) {
+        cudaSetDevice(devs[c]);
+        cudaGraph_t gr = nullptr;
+        const cudaError_t e = cudaStreamEndCapture(streams[c], &gr);
+        if (e == cudaSuccess) {
+            raw[c] = gr;
+        } else if (err == cudaSuccess) {
+            err = e;
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (err != cudaSuccess) {
+        for (cudaGraph_t gr : raw)
+            if (gr != nullptr) cudaGraphDestroy(gr);
+        cudaGetLastError();
+        return err;
+    }
+    for (size_t c = 0; c < streams.size(); ++c) {
+        cudaSetDevice(devs[c]);
+        g[c].capture_ms = ms;
+        const cudaError_t e = g[c].adopt(raw[c]);
+        if (e != cudaSuccess) {
+            // the graphs already adopted stay with their owners; a failed one keeps its graph, drops its exec
+            return e;
+        }
+    }
+    return cudaSuccess;
+}
+
+// One graph launch per card, in order.  Both cards' graphs must be launched for every token: each one's ring kernel
+// spins until its peer's publishes, so a card left out would hang the other.
+inline cudaError_t launch_cards(const std::vector<TokenGraph>& g, const std::vector<int>& devs,
+                                const std::vector<cudaStream_t>& streams) {
+    if (g.size() != streams.size() || devs.size() != streams.size()) return cudaErrorInvalidValue;
+    for (size_t c = 0; c < streams.size(); ++c) {
+        cudaSetDevice(devs[c]);
+        const cudaError_t e = g[c].launch(streams[c]);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+inline cudaError_t upload_cards(const std::vector<TokenGraph>& g, const std::vector<int>& devs,
+                                const std::vector<cudaStream_t>& streams) {
+    if (g.size() != streams.size() || devs.size() != streams.size()) return cudaErrorInvalidValue;
+    for (size_t c = 0; c < streams.size(); ++c) {
+        cudaSetDevice(devs[c]);
+        const cudaError_t e = g[c].upload(streams[c]);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
 
 }  // namespace fnx::chonk

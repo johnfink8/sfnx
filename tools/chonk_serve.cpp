@@ -1,12 +1,15 @@
 // bin/chonk_serve: a NemoChonk process that speaks the front end's engine protocol on stdin/stdout, so
-// front/server.py (--engine sfnx) can serve it. The forward is the standalone two-card pass (chonk_forward.hpp),
-// reset between requests.
+// front/server.py (--engine sfnx) can serve it. The forward is the standalone two-card pass (chonk_forward.hpp), one
+// sequence kept between requests: a prompt that starts with the tokens the last one left in the state is served from
+// it (plan_reuse below), and the rest of it is read -- the caches need no copy, they are read only below the position
+// in flight, so the recurrent state's checkpoints are what a shared prefix costs.
 //
 //   bin/chonk_serve MODEL.gguf --gpus 1,2 [--max-context 262144] [--batch 2]
 //
 // The protocol (front/server.py): INFO key=value ...; READY <max_context> stop; per request
-// `GEN <max_new>[ key=value ...] <ids>` (tokens, comma separated), `T <id>` per generated token, and
-// `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> 0 0 0`. `STOP` cancels; `QUIT` exits.
+// `GEN <max_new>[ key=value ...] <ids>` (tokens, comma separated), `RESUME <n>` (the prompt tokens the state already
+// serves: the read starts at n), `T <id>` per generated token, and
+// `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`. `STOP` cancels; `QUIT` exits.
 //
 // --batch 2 adds a second slot: `BGEN <slot> <max_new>[ key=value ...] <ids>` admits a request the way tools/sfnx.cpp
 // does (the first token as `T`, its `DONE`, then `BADM <slot> 1|0` on the control lines; the rest as
@@ -169,6 +172,7 @@ struct Request {
     int max_new = 0;
     float temp = 0.0f, top_p = 1.0f;
     int top_k = 0;
+    int keep = -1;      // the prompt's closing-notes boundary: a checkpoint the next conversation can start from
     std::vector<int> ids;
 };
 
@@ -196,6 +200,7 @@ bool parse_request(const std::string& line, bool batched, Request& r) {
             if (k == "temperature") r.temp = std::stof(v);
             else if (k == "top_p") r.top_p = std::stof(v);
             else if (k == "top_k") r.top_k = std::stoi(v);
+            else if (k == "keep") r.keep = std::stoi(v);
         }
         r.ids = parse_ids(f.back());
     } catch (const std::exception&) {
@@ -208,24 +213,134 @@ double ms_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// `DONE`'s eight fields (front/server.py's EngineDone)
-void done_line(int generated, size_t prompt_tokens, double prompt_ms, double decode_ms, const char* finish) {
-    std::printf("DONE %d %zu %.3f %.3f %s 0 0 0\n", generated, prompt_tokens, prompt_ms, decode_ms, finish);
+// `DONE`'s eight fields (front/server.py's EngineDone); the last is the RESUME count
+void done_line(int generated, size_t prompt_tokens, double prompt_ms, double decode_ms, const char* finish,
+               size_t reused) {
+    std::printf("DONE %d %zu %.3f %.3f %s 0 0 %zu\n", generated, prompt_tokens, prompt_ms, decode_ms, finish, reused);
     std::fflush(stdout);
 }
 
-// the prompt, at positions 0..; PP every chunk (the front's read meter), and the halt that ends the read.  `slot` is
-// -1 on the solo path.  False when a STOP ended it: prompt_tokens as far as the read got.
-bool read_prompt(fnx::chonk::Forward& fwd, const Request& r, int slot, Lines& in, double& prompt_ms,
-                 size_t& prompt_tokens, Halt& halt) {
+// Prefix reuse: the tokens the one sequence holds, and the checkpoints inside them.  A checkpoint is the recurrent
+// state at a position (Forward::ckpt_save); the K/V and indexer key caches need none, they are read only below the
+// position in flight.
+constexpr int CKPT_EVERY = 256;   // a checkpoint every 256 tokens of a prompt read and of a reply
+constexpr int CKPT_RING = 8;      // the newest 8 of those; slot CKPT_RING holds the prompt's keep= anchor
+
+struct Seq {
+    std::vector<int> ids;          // the tokens at positions 0..ids.size()-1: the buffers' state is after them
+    std::vector<int> ckpt_pos;     // per device slot: the tokens it holds, -1 when it holds none
+    std::deque<int> ring;          // the slots of CKPT_RING, oldest first
+    std::vector<int> keep_ids;     // the prefix the keep= slot holds (it outlives the tokens it was taken from)
+
+    Seq() : ckpt_pos((size_t) CKPT_RING + 1, -1) {}
+};
+
+// save the state after `pos` tokens (256 boundary: the ring; keep=: its own slot, never evicted)
+void ckpt_here(fnx::chonk::Forward& fwd, Seq& s, int pos, bool keep) {
+    for (const int p : s.ckpt_pos)
+        if (p == pos) return;
+    int slot = CKPT_RING;
+    if (!keep) {
+        if (s.ring.size() < (size_t) CKPT_RING) {
+            slot = (int) s.ring.size();
+            s.ring.push_back(slot);
+        } else {
+            slot = s.ring.front();
+            s.ring.pop_front();
+            s.ring.push_back(slot);
+        }
+    }
+    fwd.ckpt_save(slot);
+    s.ckpt_pos[(size_t) slot] = pos;
+}
+
+// the newest ring checkpoint at or below `c` (-1: none)
+int ckpt_below(const Seq& s, size_t c) {
+    int slot = -1;
+    size_t at = 0;
+    for (int i = 0; i < CKPT_RING; ++i)
+        if (s.ckpt_pos[(size_t) i] >= 0 && (size_t) s.ckpt_pos[(size_t) i] <= c &&
+            (size_t) s.ckpt_pos[(size_t) i] >= at)
+            at = (size_t) s.ckpt_pos[(size_t) i], slot = i;
+    return slot;
+}
+
+// RESUME's number: how many of the prompt's tokens the engine already holds, and the checkpoint to restore first
+// (-1: the live state already is the prompt's prefix).  The caches are kept, not copied: a prefix under the position
+// in flight is exactly what its tokens produced.
+size_t plan_reuse(fnx::chonk::Forward& fwd, Seq& s, const Request& r, int& slot) {
+    slot = -1;
+    if (r.ids.empty()) {                        // a refusal path with no prompt: nothing to build on
+        if (!s.ids.empty() || fwd.cur_pos() >= 0) fwd.reset();
+        s.ids.clear();
+        for (int& p : s.ckpt_pos) p = -1;
+        s.keep_ids.clear();
+        return 0;
+    }
+    const size_t body = r.ids.size() - 1;       // the last prompt token is always read: its logits are the first T
+    size_t c = 0;
+    while (c < s.ids.size() && c < body && s.ids[c] == r.ids[c]) ++c;
+    size_t n = 0;
+    if (c == s.ids.size()) {
+        n = c;                                  // the prompt extends what the engine holds: the live state, no copy
+    } else {
+        const int ring = ckpt_below(s, c);
+        if (ring >= 0) {
+            n = (size_t) s.ckpt_pos[(size_t) ring];
+            slot = ring;
+        }
+        // the keep= anchor is never evicted; it is usable while its prefix is still in the prompt and in the caches
+        // (k <= c: the K/V below it is the held sequence's, which the prompt's first c tokens have just been shown
+        // to match)
+        const size_t k = s.keep_ids.size();
+        if (k > n && k <= c && s.ckpt_pos[(size_t) CKPT_RING] >= 0 &&
+            std::equal(s.keep_ids.begin(), s.keep_ids.end(), r.ids.begin())) {
+            n = k;
+            slot = CKPT_RING;
+        }
+    }
+    for (int i = 0; i <= CKPT_RING; ++i)        // a checkpoint past where the prompt now starts belongs to text it left
+        if (i != slot && (size_t) s.ckpt_pos[(size_t) i] > n) s.ckpt_pos[(size_t) i] = -1;
+    if (n == 0) {
+        fwd.reset();
+        s.ids.clear();
+    } else {
+        if (slot >= 0) fwd.ckpt_load(slot, (int) n);
+        if (s.ids.size() < n) s.ids.assign(r.ids.begin(), r.ids.begin() + (long) n);
+        else s.ids.resize(n);
+    }
+    if (std::getenv("CHONK_DEBUG_REUSE"))
+        std::fprintf(stderr, "reuse: %zu of %zu (common %zu, slot %d, held %zu)\n", n, r.ids.size(), c, slot,
+                     s.ids.size());
+    return n;
+}
+
+// the prompt from `from..`, 16 rows a chunk, split so a checkpoint lands exactly on every CKPT_EVERY tokens and on
+// keep=; PP every 256 (the front's read meter), and the halt that ends the read.  `slot` is -1 on the solo path.
+// False when a STOP ended it: prompt_tokens as far as the read got.
+bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from, int slot, Lines& in,
+                 double& prompt_ms, size_t& prompt_tokens, Halt& halt) {
     const auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < r.ids.size(); i += 16) {
-        const size_t n = std::min<size_t>(16, r.ids.size() - i);
+    const size_t keep_at = r.keep > 0 && (size_t) r.keep < r.ids.size() ? (size_t) r.keep : SIZE_MAX;
+    auto save_keep = [&] {
+        fwd.ckpt_save(CKPT_RING);
+        s.ckpt_pos[(size_t) CKPT_RING] = (int) keep_at;
+        s.keep_ids.assign(r.ids.begin(), r.ids.begin() + (long) keep_at);
+    };
+    if (keep_at == from) save_keep();
+    for (size_t i = from; i < r.ids.size();) {
+        size_t n = std::min<size_t>(16, r.ids.size() - i);
+        n = std::min<size_t>(n, (size_t) CKPT_EVERY - i % CKPT_EVERY);
+        if (keep_at > i) n = std::min<size_t>(n, keep_at - i);
         fwd.rows(r.ids.data() + i, (int) n);
-        if (((i + n) & 255) == 0) {
-            std::printf("PP %zu %zu\n", i + n, r.ids.size());
+        s.ids.insert(s.ids.end(), r.ids.begin() + (long) i, r.ids.begin() + (long) (i + n));
+        i += n;
+        if ((i % CKPT_EVERY) == 0) ckpt_here(fwd, s, (int) i, false);
+        if (i == keep_at) save_keep();
+        if ((i & 255) == 0) {
+            std::printf("PP %zu %zu\n", i, r.ids.size());
             std::fflush(stdout);
-            prompt_tokens = i + n;
+            prompt_tokens = i;
             prompt_ms = ms_since(t0);
             halt = halt_of(in, slot);
             if (halt != Halt::none) return false;
@@ -237,13 +352,16 @@ bool read_prompt(fnx::chonk::Forward& fwd, const Request& r, int slot, Lines& in
 }
 
 // GEN: the prompt and every token on the control lines, then DONE.
-void generate_solo(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
+void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
                    Halt& halt) {
-    fwd.reset();
+    int slot = -1;
+    const size_t reused = plan_reuse(fwd, seq, r, slot);
+    std::printf("RESUME %zu\n", reused);
+    std::fflush(stdout);
     size_t prompt_tokens = 0;
     double prompt_ms = 0;
-    if (!read_prompt(fwd, r, -1, in, prompt_ms, prompt_tokens, halt)) {
-        done_line(0, prompt_tokens, prompt_ms, 0, "cancel");
+    if (!read_prompt(fwd, seq, r, reused, -1, in, prompt_ms, prompt_tokens, halt)) {
+        done_line(0, prompt_tokens, prompt_ms, 0, "cancel", reused);
         return;
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -267,25 +385,30 @@ void generate_solo(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
         }
         if (pos >= max_ctx) break;
         fwd.token(id, pos++);
+        seq.ids.push_back(id);
+        if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
     }
-    done_line(produced, r.ids.size(), prompt_ms, ms_since(t1), finish.c_str());
+    done_line(produced, r.ids.size(), prompt_ms, ms_since(t1), finish.c_str(), reused);
 }
 
 // BGEN: the admission (prompt, first token as T, its DONE, BADM), then the rest as BT and BDONE -- tools/sfnx.cpp's
 // shape, which front/server.py's generate_batched reads.
-void generate_slot(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
+void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
                    Halt& halt) {
-    fwd.reset();
+    int slot = -1;
+    const size_t reused = plan_reuse(fwd, seq, r, slot);
+    std::printf("RESUME %zu\n", reused);   // the batched control reader ignores it and takes DONE's field
+    std::fflush(stdout);
     size_t prompt_tokens = 0;
     double prompt_ms = 0;
-    if (!read_prompt(fwd, r, r.slot, in, prompt_ms, prompt_tokens, halt)) {
-        done_line(0, prompt_tokens, prompt_ms, 0, "cancel");
+    if (!read_prompt(fwd, seq, r, reused, r.slot, in, prompt_ms, prompt_tokens, halt)) {
+        done_line(0, prompt_tokens, prompt_ms, 0, "cancel", reused);
         std::printf("BADM %d 0\n", r.slot);
         std::fflush(stdout);
         return;
     }
     if (r.ids.empty()) {
-        done_line(0, 0, 0, 0, "cancel");
+        done_line(0, 0, 0, 0, "cancel", reused);
         std::printf("BADM %d 0\n", r.slot);
         std::fflush(stdout);
         return;
@@ -296,7 +419,7 @@ void generate_slot(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
     std::printf("T %d\n", id);
     const double first_ms = ms_since(t1);
     const bool more = id != EOS && r.max_new > 1;
-    done_line(1, r.ids.size(), prompt_ms, first_ms, id == EOS ? "stop" : "length");
+    done_line(1, r.ids.size(), prompt_ms, first_ms, id == EOS ? "stop" : "length", reused);
     std::printf("BADM %d %d\n", r.slot, more ? 1 : 0);
     std::fflush(stdout);
     if (!more) return;
@@ -306,6 +429,8 @@ void generate_slot(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
     for (int s = 1; s < r.max_new; ++s) {
         if (pos >= max_ctx) break;
         fwd.token(id, pos++);
+        seq.ids.push_back(id);
+        if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
         halt = halt_of(in, r.slot);
         if (halt != Halt::none) {
             finish = "cancel";
@@ -363,6 +488,11 @@ int main(int argc, char** argv) {
         fnx::chonk::check_tensors(g, geo);
         const fnx::chonk::CardPlan plan = fnx::chonk::plan_cards(g, geo, (int) gpus.size());
         fnx::chonk::Forward fwd(g, geo, plan, gpus, max_ctx);
+        fwd.ckpt_reserve(CKPT_RING + 1);   // 8 boundaries + the keep= anchor, on the cards, ~18.4 MB each
+        Seq seq;
+        if (std::getenv("CHONK_DEBUG_REUSE"))
+            std::fprintf(stderr, "checkpoints: %d slots x %lld B = %.1f MB a card\n", fwd.ckpt_slots(),
+                         (long long) fwd.ckpt_bytes(), 1e-6 * (double) fwd.ckpt_bytes() * fwd.ckpt_slots());
         if (slots > 0) {
             std::printf("INFO engine=chonk cards=%zu model=nemochonk-95b batch_slots=%d mode=fifo\n", gpus.size(),
                         slots);
@@ -402,9 +532,9 @@ int main(int argc, char** argv) {
             }
             halt = Halt::none;   // this request's own halt (QUIT stays with the loop's condition below)
             if (batched) {
-                generate_slot(fwd, r, in, rng, max_ctx, halt);
+                generate_slot(fwd, seq, r, in, rng, max_ctx, halt);
             } else {
-                generate_solo(fwd, r, in, rng, max_ctx, halt);
+                generate_solo(fwd, seq, r, in, rng, max_ctx, halt);
             }
             if (halt == Halt::quit) break;
         }

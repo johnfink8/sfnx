@@ -9,11 +9,11 @@
 //     and feeds that rounded float to the same double square sum with the same 256-thread tree;
 //   - a qkv row runs the dp4a kernel's lane-strided block loop and warp shuffle tree unchanged.
 //
-// GPU0, 3072-wide, tools/chonk_elem_fused_test.cu (min of interleaved rounds; the model does two preamble
+// V100-PCIE-32GB, 3072-wide, tools/chonk_elem_fused_test.cu (min of interleaved rounds; the model does two preamble
 // pairs a layer -- attn and ffn, plus a third on MoE layers -- and 2048/256/256 q/k/v rows a card on its
 // eight attention layers):
-//   preamble pair   2 launches 9.6 us  ->  fused 8.2 us
-//   q/k/v          3 launches 24.2 us  ->  fused 18.5 us   (4 warps a row block: +4% at 1, +1% at 8)
+//   preamble pair   2 launches 9.5 us  ->  fused 7.9 us  ->  the float4 form 5.7 us
+//   q/k/v          3 launches 24.3 us  ->  fused 18.5 us   (4 warps a row block: +4% at 1, +1% at 8)
 #pragma once
 
 #include <cstdint>
@@ -30,10 +30,13 @@ namespace fnx {
 //
 // The read's m never leaves the kernel: b.m is dead after the norm at every call site. The square sum is a
 // double warp/block tree over one block of 256, exactly as elem_rms_norm_kernel builds it, and m is cached in
-// dynamic shared memory so the second pass reads the same rounded floats the first pass squared.
-__global__ void elem_hc_read_norm_kernel(const float * __restrict__ x, const float * __restrict__ r,
-                                         const float * __restrict__ w, float * __restrict__ y, int n,
-                                         float eps) {
+// dynamic shared memory so the second pass reads the same rounded floats the first pass squared.  Caching m in
+// shared memory is also what makes y == x safe: the read's only stores are the final normalized ones.
+// x and y are not __restrict__-qualified: y may be x (the read is in place at some call sites), and with restrict
+// on pointers that alias ptxas may sink an x load below the y store.  Every x load here is in the first loop, which
+// is entirely before the only store loop, so nothing is lost.
+__global__ void elem_hc_read_norm_kernel(const float * x, const float * __restrict__ r, const float * __restrict__ w,
+                                         float * y, int n, float eps) {
     extern __shared__ float sm[];  // [n] the rounded weighted stream sums
 
     double s = 0.0;
@@ -84,6 +87,100 @@ inline void elem_hc_read_norm(const float * x, const float * r, const float * w,
         return;
     }
     elem_hc_read_norm_kernel<<<1, 256, (size_t) n * sizeof(float), stream>>>(x, r, w, y, n, eps);
+}
+
+// ---- (a') the same fused preamble with the read as float4 -----------------------------------------
+//
+// The norm's double sum order is part of the bit-identity: thread t adds sm[t], sm[t + 256], ... in that
+// order and then an 8-warp block tree reduces it.  A float4 read hands a thread four neighbouring elements,
+// i.e. four other threads' partial sums, so vectorizing that loop in place would reorder the sum.  Instead
+// the read is vectorized into the sm[] the norm already stages m in (one float4 a lane, one warp to a
+// 128-element tile) and the sum then walks sm[] in the original order: same rounded m, same tree, one
+// LDG.128 a 16 bytes where the scalar loop issues four LDG.32.  The elementwise output pass is float4 as
+// well -- (sm * scale) * w, four at a time -- which is where most of the 8.0 -> 5.7 us comes from.
+__global__ void elem_hc_read_norm_f4_kernel(const float * x, const float * __restrict__ r,
+                                            const float * __restrict__ w, float * y, int n, float eps) {
+    extern __shared__ float sm[];  // [n] the rounded weighted stream sums
+
+    const int nv = n >> 2;
+    const double r0 = r[0], r1 = r[1], r2 = r[2];
+    const float4 * x4 = (const float4 *) x;
+    float4 * sm4 = (float4 *) sm;
+    const int lane  = threadIdx.x & 31;
+    const int warp  = threadIdx.x >> 5;
+    const int nwarp = blockDim.x >> 5;
+    const int tiles = (nv + 31) >> 5;
+    for (int t = warp; t < tiles; t += nwarp) {
+        const int p = (t << 5) + lane;
+        if (p >= nv) {
+            continue;
+        }
+        const float4 x0 = x4[p], x1 = x4[nv + p], x2 = x4[2 * nv + p];
+        float4 o;
+        o.x = (float) (r0 * x0.x + r1 * x1.x + r2 * x2.x);
+        o.y = (float) (r0 * x0.y + r1 * x1.y + r2 * x2.y);
+        o.z = (float) (r0 * x0.z + r1 * x1.z + r2 * x2.z);
+        o.w = (float) (r0 * x0.w + r1 * x1.w + r2 * x2.w);
+        sm4[p] = o;
+    }
+    __syncthreads();
+
+    double s = 0.0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        // same rounded float, same order as elem_hc_read_norm_kernel
+        const double v = (double) sm[i];
+        s += v * v;
+    }
+
+    __shared__ double red[32];
+    const int wid = threadIdx.x >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_down_sync(0xffffffffu, s, off);
+    }
+    if (lane == 0) {
+        red[wid] = s;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int nwarp2 = (blockDim.x + 31) >> 5;
+        double v = threadIdx.x < (unsigned) nwarp2 ? red[threadIdx.x] : 0.0;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xffffffffu, v, off);
+        }
+        if (threadIdx.x == 0) {
+            red[0] = v;
+        }
+    }
+    __syncthreads();
+
+    const float mean  = (float) (red[0] / (double) n);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    // elementwise, so the float4 form is the scalar one: (x * scale) * w, four at a time
+    const float4 * w4 = (const float4 *) w;
+    float4 * y4 = (float4 *) y;
+    for (int p = threadIdx.x; p < nv; p += blockDim.x) {
+        const float4 a = sm4[p], b4 = w4[p];
+        float4 o;
+        o.x = (a.x * scale) * b4.x;
+        o.y = (a.y * scale) * b4.y;
+        o.z = (a.z * scale) * b4.z;
+        o.w = (a.w * scale) * b4.w;
+        y4[p] = o;
+    }
+}
+
+inline void elem_hc_read_norm_f4(const float * x, const float * r, const float * w, float * y,
+                                 int n = ELEM_N, float eps = ELEM_EPS, cudaStream_t stream = nullptr) {
+    if (n <= 0) {
+        return;
+    }
+    if ((n & 3) != 0 || (((uintptr_t) x | (uintptr_t) y | (uintptr_t) w) & 15u) != 0) {
+        elem_hc_read_norm(x, r, w, y, n, eps, stream);
+        return;
+    }
+    elem_hc_read_norm_f4_kernel<<<1, 256, (size_t) n * sizeof(float), stream>>>(x, r, w, y, n, eps);
 }
 
 // ---- (b) q, k, v matvecs in one launch ------------------------------------------------------------

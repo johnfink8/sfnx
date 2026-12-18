@@ -256,36 +256,35 @@ front renders `bos_token` as empty) and `[THINK]`/`[/THINK]` are hidden ids, as 
 drops its control tokens. The model reasons before answering at the template's default low effort; that
 is the model, not the port (llama.cpp gives the same text).
 
+The sequence is kept between requests: a prompt that starts with the tokens the last request left in the
+state is served from it. `RESUME <n>` before the first `PP`/`T` says how many prompt tokens the engine
+already holds (0: a full read; the front sets its read meter to n), `DONE`'s 8th field repeats it, and the
+last prompt token is always read (its logits are the first `T`). The K/V and indexer key caches need no
+copy -- every reader is bounded by the position in flight -- so a checkpoint is only the recurrent state
+(40 layers of GDN state + conv windows: 36.86 MB a card with the 16384-float group, 21.1 MB with the 8192
+the dead state columns leave). 8 of those, one every 256 tokens of a read and of a reply, plus one at the
+prompt's `keep=` anchor, cost 331.8 MB a card (190.2 MB at the smaller group) -- 324 MiB more than the
+same server without them, measured at 262k context; a prompt that leaves the held tokens restores the
+newest checkpoint at or below its common prefix and reads the rest, which is the normal read. Two
+requests through the pipe: a 600-token prompt reads in 2.39 s cold and extends in 23 ms (603 reused, 3
+read); a prompt sharing 300 tokens restores the 256 checkpoint and reads 54 in 0.22 s; one sharing exactly
+the `keep=` anchor reuses 500 in 0.09 s. Every folded-and-replayed run generated the same token ids as the
+cold read of the same prompt.
+
 ## Speed
 
-The 17-position run is now **58.6 ms/token (17.1 tok/s)**, 8/8 top-1 unchanged, from 124.3 ms:
+The decode path moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** to **15.4 ms (65 tok/s)**;
+the 8/8 gate is on the current code. A quiet box measured 13.7 ms (73 tok/s) on the kernel set after that
+milestone; the current shared-box token is 14.5–14.6 ms (69 tok/s). The per-step table, the kernel table with each
+test program's before/after microseconds, the roofline and where the 14.5 ms goes, the build and 8/8-gate and
+262k-serve commands, the TTFT rows and what is not measured are in [nemochonk-speed.md](nemochonk-speed.md).
 
-| change | ms/token |
-| --- | --- |
-| baseline (scalar f32) | 124.3 |
-| Q8_0 and MXFP4 `__dp4a` int8 dots | 90.5 |
-| one activation quantize per stage (was 1 per tensor: 588 redundant launches) | 67.4 |
-| MXFP4 expert half2 kernel with the activation staged in shared memory (6.2x the f32 kernel) | 59.5 |
-| async cross-card sum transfers | 58.6 |
-| device-side GDP gates (no blocking alpha/beta copies) | 51.4 |
-| fused two-launch MoE with device ids (no 28 D2H, no 1120 launches) | 43.7 |
-| one-launch batch GDP, 12 groups in 12 CTAs (12.3x the serial calls) | 18.6 |
-| 16-bit Q8 weight loads (`__ldg` + `__byte_perm`; 1.9x the dp4a kernel, bit-identical) | 15.7 |
-| register-state GDP step (3.2x/layer), head kernel, persistent GDN mixer (10 matvecs -> 1 launch) | **15.6 (64 tok/s)** |
-
-Served through the front end: **74.7 tok/s** on a short prompt, 262k context, 8/8 top-1.
-Load time: the pinned per-card loader cuts it from ~12 s to **6.7 s**.
-
-The cross-card sums are 100 per token (40 mixer + 28 latent + 32 FF) and now cost ~11 ms; the rest is
-~4,000 kernel launches and the kernels themselves. The measured roofline on 2x V100 is 162 tok/s
-(5.53 GB/token at 900 GB/s); llama.cpp's 58.6 tok/s is 36% of it. A width split at 70% efficiency is
-114 tok/s, so the remaining work is the Engine's ring sums and graph replay, not more scalar kernel
-tweaks. A peer-access cross-card sum was tried and removed: it raced with the source overwriting `upd`
-and did not beat the host path.
+The roofline on 2x V100 is 162 tok/s (5.53 GB/token at 900 GB/s); llama.cpp's 58.6 tok/s is 36% of it, and a width
+split at 70% efficiency is 114 tok/s, so the remaining work is the host-issued launch stream and the ring, not more
+scalar kernel tweaks. Flash-Next's 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so
+the single-stream target is its per-request rate (~40-60 tok/s), not 250.
 
 Next: the Engine integration (lanes/windows/batch, ring sums, lookup/MTP speculation, graph replay).
-Flash-Next's own 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the
-single-stream target is its per-request rate (~40-60 tok/s), not 250.
 
 ## Open questions
 

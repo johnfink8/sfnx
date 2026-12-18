@@ -363,6 +363,16 @@ __global__ void chonk_attn_append_dev_kernel(__half * __restrict__ kc, __half * 
     vc[(size_t) d * max_pos + p] = __float2half_rn(v[d]);
 }
 
+// Graph-friendly append: the position comes from device memory (the forward's ctl), so a captured launch replays at
+// whatever position the device holds.  Same kernel, same store, as chonk_attn_append.
+inline void chonk_attn_append_dev(__half * kc, __half * vc, const float * k, const float * v, const int * pos,
+                                  int max_pos, cudaStream_t stream = nullptr) {
+    if (pos == nullptr || max_pos <= 0) {
+        return;
+    }
+    chonk_attn_append_dev_kernel<<<1, CHONK_ATTN_HDIM, 0, stream>>>(kc, vc, k, v, pos, max_pos);
+}
+
 __global__ __launch_bounds__(CHONK_ATTN_THREADS) void chonk_attn_dev_kernel(
         const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
         const int * __restrict__ pos, int max_pos, float * __restrict__ out) {

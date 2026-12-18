@@ -511,7 +511,8 @@ int main() {
     std::printf("device memory in use by this program: %.1f MB (of %.0f MB free at start)\n",
                 (double) (g_free0 - free_now) / 1e6, (double) g_free0 / 1e6);
 
-    // chonk_router sizes its per-device scratch on the first call only, so the widest call has to come first
+    // chonk_router grows its per-device scratch on demand (chonk_router_reserve), so call order is free; this
+    // first call is just the warm-up
     fnx::chonk_router((const float*) w_router, x, bias, ROWS, 512, N, NEXP, fnx::CHONK_ROUTER_SCALE, rids, rwts);
     ck(cudaDeviceSynchronize(), "router warm");
 

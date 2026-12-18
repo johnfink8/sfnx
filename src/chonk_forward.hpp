@@ -147,6 +147,18 @@ public:
     // clear every cache and recurrent state: a new sequence can start at position 0
     void reset();
 
+    // Prefix checkpoints: the recurrent state a position's continuation needs beyond the caches -- the GDN states and
+    // the conv windows.  The K/V and indexer key caches need no copy: every reader of them is bounded by the position
+    // in flight, so a prefix under it stays valid as it is.  A slot is one checkpoint's space per card; reserve is
+    // lazy (a run that never resumes allocates nothing) and every copy stays on the cards' own streams.
+    void ckpt_reserve(int slots);
+    int ckpt_slots() const { return (int) ckpt_.size(); }
+    int64_t ckpt_bytes() const;          // one checkpoint on one card
+    void ckpt_save(int slot);            // the state at cur_pos_ (the streams are at rest when this is called)
+    void ckpt_load(int slot, int pos);   // restore it and set cur_pos_ = pos - 1, so rows() starts at pos
+    int cur_pos() const { return cur_pos_; }
+    void set_cur_pos(int pos) { cur_pos_ = pos; }
+
     // per-layer max|streams| and max|update| to stderr (the divergence trail); off by default
     void trace(bool on) { trace_ = on; }
     // write one token's per-layer tensors (f32, raw) to dir: the streams after each layer's write, the mixer's and
@@ -183,6 +195,7 @@ private:
     std::string dump_dir_;
     int dump_pos_ = -1;   // the position to dump; -2 dumps every position
     int cur_pos_ = -1;    // the token in flight
+    std::vector<std::vector<char*>> ckpt_;   // [slot][card]: that card's state array, then its win array
     bool dump_now_ = false;
 
     std::vector<float> host_emb_;
