@@ -155,6 +155,12 @@ bin/chonk_attn_pre_test: tools/chonk_attn_pre_test.cu src/chonk_attn_pre.cuh
 # Pipe): the link floor at the ring's message sizes, bit-identity vs push(), the in-situ shapes, the overlap
 bin/chonk_ring_overlap_test: tools/chonk_ring_overlap_test.cu src/chonk_ring_chunk.cuh
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the GDN layer's ten projections on the tensor cores (chonk_gdp_proj_mma.cuh) against the dp4a tile and a host fp64 dot
+# on real Q8_0 weights, at T = 64 / 1024 / 4096: max |diff| per projection, microseconds and TFLOPS for both
+bin/chonk_gdp_proj_test: tools/chonk_gdp_proj_test.cu src/chonk_gdp_proj_mma.cuh src/chonk_rows_mm.cuh src/gguf.cpp \
+		src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -I src \
+	    -o $@ tools/chonk_gdp_proj_test.cu src/gguf.cpp
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against

@@ -61,6 +61,7 @@
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_chunk.cuh"
 #include "chonk_gdp_fast.cuh"
+#include "chonk_gdp_proj_mma.cuh"
 #include "chonk_head.cuh"
 #include "chonk_moe_chunk.cuh"
 #include "chonk_moe_fused.cuh"
@@ -621,14 +622,26 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
     rck(cudaMemcpyAsync(rb.gwin, b.win + win, (size_t) 3 * ldo * sizeof(float), cudaMemcpyDeviceToDevice, st),
         "rows gdp history");
     float* row3 = rb.gwin + 3 * ldo;
-    rows_mm(w.wq, rb.xq_n, row3, T, ld, st);
-    for (int r = 0; r < 3; ++r)
-        rows_mm(w.wk_seg[r], rb.xq_n, row3 + b.kbase + (int64_t) r * ng * S, T, ld, st);
-    for (int r = 0; r < 3; ++r)
-        rows_mm(w.wv_seg[r], rb.xq_n, row3 + b.vbase + (int64_t) r * ng * kGdpV, T, ld, st);
-    rows_mm(w.wg, rb.xq_n, rb.zg, T, LAT, st);
-    rows_mm(w.alpha_w, rb.xq_n, rb.alph, T, 24, st);
-    rows_mm(w.beta_w, rb.xq_n, rb.bet, T, 72, st);
+    // The ten projections as one descriptor set: at chunk width the tensor-core tile (chonk_gdp_proj_mma.cuh, the
+    // dp4a chain's own block sums through HMMA.884) runs all ten in one launch; below the width, or for a slice that
+    // is not Q8_0, the dp4a tile (rows_mm) does each. The y pointers carry the column each writes inside a chunk row.
+    const Lin* gl[10] = {&w.wq, &w.wk_seg[0], &w.wk_seg[1], &w.wk_seg[2], &w.wv_seg[0], &w.wv_seg[1], &w.wv_seg[2],
+                         &w.wg, &w.alpha_w, &w.beta_w};
+    float* gy[10] = {row3, row3 + b.kbase, row3 + b.kbase + ng * S, row3 + b.kbase + 2 * ng * S,
+                     row3 + b.vbase, row3 + b.vbase + ng * kGdpV, row3 + b.vbase + 2 * ng * kGdpV,
+                     rb.zg, rb.alph, rb.bet};
+    const int gs[10] = {ld, ld, ld, ld, ld, ld, ld, LAT, 24, 72};
+    gdpproj::GdpProjDesc gd[10];
+    bool q8 = true;
+    for (int i = 0; i < 10; ++i) {
+        q8 = q8 && gl[i]->type == T_Q8_0;
+        gd[i] = {(const q8_0_block*) gl[i]->w, gy[i], (int) gl[i]->n_out, gs[i]};
+    }
+    if (q8) {
+        gdpproj::gdp_proj_mm(gd, 10, rb.xq_n, (int) w.wq.n_in, T, st);
+    } else {
+        for (int i = 0; i < 10; ++i) rows_mm(*gl[i], rb.xq_n, gy[i], T, gs[i], st);
+    }
     float* state = b.state + (int64_t) l * ng * GS;
     gdpchunk::GdpRowsArgs ra;
     rows_gdp_args(b, w, l, n_groups, eps, T, rb.gwin, rb.alph, rb.bet, rb.zg, state, state, rb.gdp_y,
