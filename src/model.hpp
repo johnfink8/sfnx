@@ -35,9 +35,10 @@ constexpr int NCARD = FNX_NCARD;
 namespace fnx {
 // Mistral 5 Nano (src/nano_model.hpp holds its shapes and its loader's contract): the names the shared code reads, in
 // Nano's terms. The recurrent mixer's 24 GDP heads are both NKH and NVH (one value head a key head), split as the
-// Qwen layers' are; FF is the experts' and the shared expert's width, FFD the dense FFN's. HC streams, no hyper-
-// connection mixes (LR names none: the shared hc kernels are never launched for Nano); its attention has no rotary
-constexpr int N = nano::N, HC = nano::NSTREAM, D = N * HC, LR = 256;
+// Qwen layers' are; FF is the experts' and the shared expert's width, FFD the dense FFN's. HC, D and LR are the shared
+// hyper-connection kernels' (written for four streams, never launched for Nano, whose three streams are
+// nano::NSTREAM with static mixes); its attention has no rotary
+constexpr int N = nano::N, HC = 4, D = N * HC, LR = 256;
 constexpr int NL = 40, NEXP = nano::NEXP, TOPK = nano::TOPK, FF = nano::FFE, FF_SH = nano::FFE;
 constexpr int NKH = nano::GH, NVH = nano::GH, HS = nano::GK;
 constexpr int NQH = nano::NQH, NKVH = 1, HD = nano::HD, NROT = 64;
