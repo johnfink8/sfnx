@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -89,19 +90,31 @@ int main(int argc, char** argv) {
             std::printf("  card %d: gpu %d planned %s\n", c, devs[(size_t) c], gb(plan.bytes[(size_t) c]).c_str());
 
         fnx::chonk::Loaded l = fnx::chonk::load_cards(plan, devs);
-        size_t total = 0;
+        size_t total = 0, planned = 0;
         bool ok = true;
         for (const fnx::chonk::CardLoad& cl : l.cards) {
             total += cl.copied;
+            planned += cl.planned;
             ok = ok && cl.copied == cl.planned && cl.allocated == cl.planned && cl.base != nullptr;
             std::printf("  card %d: gpu %d planned %s allocated %s copied %s | free %.2f GB -> %.2f GB\n", cl.card,
                         cl.dev, gb(cl.planned).c_str(), gb(cl.allocated).c_str(), gb(cl.copied).c_str(),
                         (double) cl.free_before / 1e9, (double) cl.free_after / 1e9);
+            // every tensor is on every card at least once (COPY ones whole): a slice missing from the index is a
+            // placement the engine could not find.
+            std::set<std::string> names;
+            for (const fnx::chonk::TensorRef& r : cl.refs) names.insert(r.name);
+            std::printf("  card %d: indexed %d slices, %d tensors\n", cl.card, (int) cl.refs.size(),
+                        (int) names.size());
+            ok = ok && (int) names.size() == (int) g.tensors().size();
         }
-        std::printf("  copied %.2f GB total\n", (double) total / 1e9);
+        // COPY tensors (small weights, the 1-KV-head K/V) sit whole on every card, so the cards' total exceeds the
+        // model's unique bytes by those tensors.
+        std::printf("  copied %.2f GB across %d cards (planned %.2f GB; model %.2f GB, COPY tensors duplicated)\n",
+                    (double) total / 1e9, (int) l.cards.size(), (double) planned / 1e9, (double) tensors_bytes / 1e9);
+        ok = ok && total == planned;
         fnx::chonk::release(l);
         if (!ok) {
-            std::fprintf(stderr, "chonk_load: per-card bytes differ from the plan\n");
+            std::fprintf(stderr, "chonk_load: per-card bytes or slice index differ from the plan\n");
             return 1;
         }
         return 0;

@@ -4,12 +4,24 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
 #include <vector>
 
 #include "chonk_model.hpp"
 #include "chonk_plan.hpp"
 
 namespace fnx::chonk {
+
+// one slice's placement on the card: what a kernel is handed, rather than the arena totals. ROWS/COPY: rows
+// [row0, row0 + nrows) of every expert; COLS: columns [col0, col0 + ncols) of every row. ptr is the arena address the
+// slice was copied to.
+struct TensorRef {
+    std::string name;
+    Split split = Split::COPY;
+    int card = 0;
+    void* ptr = nullptr;
+    int64_t row0 = 0, nrows = 0, col0 = 0, ncols = 0;
+};
 
 struct CardLoad {
     int card = 0;
@@ -20,15 +32,22 @@ struct CardLoad {
     size_t free_before = 0; // cudaMemGetInfo, before the arena
     size_t free_after = 0;  // cudaMemGetInfo, after the copies (arena still live)
     void* base = nullptr;
+    std::vector<TensorRef> refs;   // one per slice of this card, in plan order
 };
 
 struct Loaded {
     std::vector<CardLoad> cards;
 };
 
+// the card's slice of a tensor; nullptr when the card holds no slice of that name. A tensor split into segments (the
+// GDN k/v, three update matrices in one tensor) has several refs: find_all returns them in plan order.
+const TensorRef* find(const Loaded& l, int card, const std::string& name);
+std::vector<const TensorRef*> find_all(const Loaded& l, int card, const std::string& name);
+
 // One arena of plan.bytes[c] on devs[c], every slice copied into it at the plan's cursor. Throws (freeing what it
 // allocated) when a slice falls outside its tensor, its type cannot be split by column, or the copies do not fill the
-// card's planned bytes. devs.size() must be plan.ncard; the caller calls release() when done with the arenas.
+// card's planned bytes. devs.size() must be plan.ncard; refs name every slice on the card; the caller calls release()
+// when done with the arenas.
 Loaded load_cards(const CardPlan& plan, const std::vector<int>& devs);
 void release(Loaded& l);
 
