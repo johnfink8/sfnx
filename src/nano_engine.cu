@@ -67,14 +67,19 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
 
 // the routed experts' partial of the latent into b.bo + N from the routed read (b.sx, b.sq): the router, the latent's
 // down projection, this card's FF slice of each row's ten experts
-void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T) {
+void stage_mark(int c, CardBuf& b, const char* name);
+// (c: the card, for stage_mark; -1 marks nothing)
+void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T, int c = -1) {
     const int ffs = w.ff1 - w.ff0;
     gemv_f32(L.router, b.sx, b.lg, NEXP, N, T, b.st);
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
+    stage_mark(c, b, "router");
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
     quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
+    stage_mark(c, b, "latent down");
     nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
     quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
+    stage_mark(c, b, "experts up");
     nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
 }
 
@@ -98,8 +103,9 @@ StageMarks& stage_marks() {
     return s;
 }
 void stage_mark(int c, CardBuf& b, const char* name) {
+    if (c != 0) return;
     StageMarks& s = stage_marks();
-    if (!s.on || c != 0) return;
+    if (!s.on) return;
     if (s.k == s.ev.size()) {
         cudaEvent_t e;
         ck(cudaEventCreate(&e), "stage event");
@@ -513,8 +519,8 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 stage_mark(c, b, "gdp out");
             }
             if (moe) {
-                routed_partial(b, w, L, m_.expert_scale, T);
-                stage_mark(c, b, "routed experts");
+                routed_partial(b, w, L, m_.expert_scale, T, c);
+                stage_mark(c, b, "experts down");
             }
             sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
             stage_mark(c, b, "ring");
