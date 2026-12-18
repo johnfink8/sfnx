@@ -418,6 +418,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         std::vector<float> sh((size_t) small_n, 0.0f);   // the arena, before it goes to the card
         ck(cudaSetDevice(b.dev), "cudaSetDevice");
         ck(cudaStreamCreate(&b.stream), "cudaStreamCreate");
+        // the router's score scratch, allocated here and never inside the token: that call runs under graph
+        // capture, which refuses a cudaMalloc (chonk_graph.cuh:20-32)
+        chonk_router_reserve(1, geo_.n_exp);   // token() always passes n_tok 1; rows() owns its own prob/sel
         // the GDN step's 66 KB of shared memory needs the opt-in on every device it runs on (the header's own
         // one-shot setup only covers the device current at its first call)
         for (const void* fn : {(const void*) gdp_groups_step_kernel}) {

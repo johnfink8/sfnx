@@ -21,9 +21,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "../src/chonk_router.cuh"
@@ -186,12 +188,272 @@ bool run_case(const Case & c, float scale) {
     return ok;
 }
 
+// The O(n_exp^2) rank select that chonk_router_select_kernel replaced, verbatim: the identity oracle. Not a
+// CPU reference -- it is the exact kernel that defined the shipped ids and weights, so agreement is the
+// claim, not a tolerance.
+__global__ __launch_bounds__(CHONK_ROUTER_MAX) void select_rank_oracle_kernel(
+        const float * __restrict__ prob, const float * __restrict__ sel, int n_exp, int topk, float scale,
+        int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ int s_id[CHONK_ROUTER_MAX];
+    const int e = threadIdx.x;
+    const int tok = blockIdx.x;
+    const float * pr = prob + (size_t) tok * n_exp;
+    const float * se = sel + (size_t) tok * n_exp;
+    for (int i = e; i < n_exp; i += blockDim.x) {
+        const float v = se[i];
+        int rank = 0;
+        for (int j = 0; j < n_exp; ++j) {
+            const float u = se[j];
+            if (u > v || (u == v && j < i)) {
+                ++rank;
+            }
+        }
+        if (rank < topk) {
+            s_id[rank] = i;
+        }
+    }
+    __syncthreads();
+    if (e == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            sum += pr[s_id[k]];
+        }
+        const float den = fmaxf(sum, CHONK_ROUTER_SUM_MIN);
+        int * out_id = ids + (size_t) tok * topk;
+        float * out_w = wts + (size_t) tok * topk;
+        for (int k = 0; k < topk; ++k) {
+            out_id[k] = s_id[k];
+            out_w[k] = pr[s_id[k]] / den * scale;
+        }
+    }
+}
+
+// Both selects on the same arrays, then a bitwise comparison of ids and weights (memcmp, so a -0.0/+0.0 or a
+// last-ulp weight difference is a failure, not a tolerance miss).
+bool select_identical(int n_tok, int n_exp, int topk, const std::vector<float> & prob,
+                      const std::vector<float> & sel, const char * name, bool quiet = false) {
+    float * dp = nullptr, * ds = nullptr;
+    int *   ia = nullptr, * ib = nullptr;
+    float * wa = nullptr, * wb = nullptr;
+    const size_t nw = (size_t) n_tok * (size_t) topk;
+    ck(cudaMalloc(&dp, prob.size() * sizeof(float)), "malloc");
+    ck(cudaMalloc(&ds, sel.size() * sizeof(float)), "malloc");
+    ck(cudaMalloc(&ia, nw * sizeof(int)), "malloc");
+    ck(cudaMalloc(&ib, nw * sizeof(int)), "malloc");
+    ck(cudaMalloc(&wa, nw * sizeof(float)), "malloc");
+    ck(cudaMalloc(&wb, nw * sizeof(float)), "malloc");
+    ck(cudaMemcpy(dp, prob.data(), prob.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(ds, sel.data(), sel.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemset(ia, 0xff, nw * sizeof(int)), "memset");
+    ck(cudaMemset(ib, 0xff, nw * sizeof(int)), "memset");
+    ck(cudaMemset(wa, 0xff, nw * sizeof(float)), "memset");
+    ck(cudaMemset(wb, 0xff, nw * sizeof(float)), "memset");
+    select_rank_oracle_kernel<<<n_tok, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ia, wa);
+    chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ib, wb);
+    ck(cudaDeviceSynchronize(), "select");
+    std::vector<int>   ha(nw), hb(nw);
+    std::vector<float> fa(nw), fb(nw);
+    ck(cudaMemcpy(ha.data(), ia, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(hb.data(), ib, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(fa.data(), wa, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(fb.data(), wb, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    const bool ok = std::memcmp(ha.data(), hb.data(), nw * sizeof(int)) == 0 &&
+                    std::memcmp(fa.data(), fb.data(), nw * sizeof(float)) == 0;
+    if (!ok) {
+        for (size_t i = 0; i < nw; ++i) {
+            if (ha[i] != hb[i] || std::memcmp(&fa[i], &fb[i], sizeof(float)) != 0) {
+                std::printf("%s: row %zu slot %zu: rank id %d w %.9g (0x%08x) | masked id %d w %.9g "
+                            "(0x%08x)\n", name, i / (size_t) topk, i % (size_t) topk, ha[i], fa[i],
+                            *(const unsigned *) &fa[i], hb[i], fb[i], *(const unsigned *) &fb[i]);
+                break;
+            }
+        }
+    }
+    if (!quiet) {
+        std::printf("select %-20s n_exp %3d topk %2d tok %d  %s\n", name, n_exp, topk, n_tok,
+                    ok ? "identical" : "DIFF");
+    }
+    cudaFree(dp);
+    cudaFree(ds);
+    cudaFree(ia);
+    cudaFree(ib);
+    cudaFree(wa);
+    cudaFree(wb);
+    return ok;
+}
+
+// A field of `n_exp` scores for `n_tok` rows: random probabilities (so a reordered sum changes the weight
+// bits) plus biased scores taken from a caller-chosen set of values (so ties are exact, not approximate).
+bool select_case(int n_tok, int n_exp, int topk, const std::vector<float> & sel_row,
+                 const std::vector<float> & prob_row, const char * name) {
+    std::vector<float> sel((size_t) n_tok * n_exp), prob((size_t) n_tok * n_exp);
+    for (int t = 0; t < n_tok; ++t) {
+        for (int e = 0; e < n_exp; ++e) {
+            const size_t at = (size_t) t * n_exp + (size_t) e;
+            sel[at]  = sel_row[(size_t) e % sel_row.size()];
+            prob[at] = prob_row[(size_t) e % prob_row.size()];
+        }
+    }
+    return select_identical(n_tok, n_exp, topk, prob, sel, name);
+}
+
+// The masked-max passes must reproduce the rank select on every order, in every tie, at every n_exp/topk.
+bool select_identity(std::mt19937 & rng) {
+    bool ok = true;
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    std::vector<float> prob512((size_t) CHONK_ROUTER_EXPERTS);
+    for (float & v : prob512) v = ud(rng);
+
+    // all 512 equal: ranks 0..9 are ids 0..9, and a reordered sum shows up in the weight bits
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 10, std::vector<float>(CHONK_ROUTER_EXPERTS, 40.0f), prob512,
+                     "ties_all") && ok;
+
+    // 11 experts tied exactly at rank 9: the top-10 needs ids 9 and 10, in that order
+    std::vector<float> boundary(CHONK_ROUTER_EXPERTS, -1.0f);
+    for (int e = 0; e < 9; ++e) boundary[(size_t) e] = 2.0f - 0.1f * (float) e;
+    for (int e = 9; e < 20; ++e) boundary[(size_t) e] = 0.5f;
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 10, boundary, prob512, "ties_at_10") && ok;
+
+    // the rank-9 slot is a tie between +0.0 (id 100) and -0.0 (id 200): equal under ==, different bits
+    std::vector<float> zeros(CHONK_ROUTER_EXPERTS, -1.0f);
+    for (int e = 0; e < 9; ++e) zeros[(size_t) e] = 2.0f - 0.1f * (float) e;
+    zeros[100] = 0.0f;
+    zeros[200] = -0.0f;
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 10, zeros, prob512, "tie_signed_zero") && ok;
+
+    // ties away from the start: ranks 8..10 are ids 37, 219, 400
+    std::vector<float> sparse(CHONK_ROUTER_EXPERTS, -1.0f);
+    for (int e = 0; e < 8; ++e) sparse[(size_t) e] = 2.0f - 0.1f * (float) e;
+    for (int e : {400, 37, 219}) sparse[(size_t) e] = 0.5f;
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 10, sparse, prob512, "tie_ids") && ok;
+
+    // a dense alphabet: many scores above topk share one value, 4 tokens in one launch
+    std::vector<float> alphabet(CHONK_ROUTER_EXPERTS);
+    for (float & v : alphabet) v = (float) ((int) (rng() % 5) - 2);
+    ok = select_case(4, CHONK_ROUTER_EXPERTS, 10, alphabet, prob512, "alphabet_t4") && ok;
+
+    // n_exp below the block size (dead threads must never win) and topk at both contracts
+    ok = select_case(1, 128, 10, alphabet, prob512, "n_exp_128") && ok;
+    ok = select_case(1, 100, 10, alphabet, prob512, "n_exp_100") && ok;
+    ok = select_case(1, 32, 3, alphabet, prob512, "n_exp_32_topk3") && ok;
+    ok = select_case(1, 32, 32, alphabet, prob512, "topk_eq_n_exp") && ok;
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 1, boundary, prob512, "topk_1") && ok;
+
+    // every score in the 2^-14 clamp region: the denominator is the clamped constant, weights stay tiny
+    ok = select_case(1, CHONK_ROUTER_EXPERTS, 10, std::vector<float>(CHONK_ROUTER_EXPERTS, -20.0f), prob512,
+                     "clamp_low") && ok;
+
+    // many random fields, values drawn from a small pool so ties land everywhere including the boundary
+    int n_sweep = 0;
+    bool sweep_ok = true;
+    for (int it = 0; it < 300 && sweep_ok; ++it) {
+        static const int exps[] = {512, 512, 512, 256, 128, 100, 64, 32, 17};
+        static const int ks[]   = {1, 3, 10};
+        const int n_exp = exps[rng() % (sizeof(exps) / sizeof(exps[0]))];
+        int topk = ks[rng() % 3];
+        if (topk > n_exp) topk = n_exp;
+        const int n_tok = 1 + (int) (rng() % 3);
+        const int nval = 1 + (int) (rng() % 12);
+        std::vector<float> pool((size_t) nval);
+        for (float & v : pool) v = ud(rng) - 0.5f;
+        std::vector<float> sel((size_t) n_tok * n_exp), prob((size_t) n_tok * n_exp);
+        for (size_t i = 0; i < sel.size(); ++i) {
+            sel[i]  = pool[(size_t) (rng() % (unsigned) nval)];
+            prob[i] = ud(rng);
+        }
+        char name[48];
+        std::snprintf(name, sizeof name, "rnd%03d_e%d_k%d", it, n_exp, topk);
+        sweep_ok = select_identical(n_tok, n_exp, topk, prob, sel, name, true) && sweep_ok;
+        ++n_sweep;
+    }
+    std::printf("select %-20s %4d random fields           %s\n", "random_sweep", n_sweep,
+                sweep_ok ? "identical" : "DIFF");
+    ok = ok && sweep_ok;
+    std::printf("chonk_router_select identity: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// Back-to-back per-launch cost of the two selects, one block, same data, same stream: the fair comparison of
+// the two bodies. Ends with a correctness re-check of what the timed launches actually wrote.
+void select_timing(int n_exp, int topk, int reps) {
+    std::vector<float> prob((size_t) n_exp), sel((size_t) n_exp);
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    for (int e = 0; e < n_exp; ++e) {
+        prob[(size_t) e] = ud(rng);
+        sel[(size_t) e]  = prob[(size_t) e] + 0.25f * ud(rng);
+    }
+    float * dp = nullptr, * ds = nullptr, * wa = nullptr, * wb = nullptr;
+    int *   ia = nullptr, * ib = nullptr;
+    const size_t nw = (size_t) topk;
+    ck(cudaMalloc(&dp, prob.size() * sizeof(float)), "malloc");
+    ck(cudaMalloc(&ds, sel.size() * sizeof(float)), "malloc");
+    ck(cudaMalloc(&ia, nw * sizeof(int)), "malloc");
+    ck(cudaMalloc(&ib, nw * sizeof(int)), "malloc");
+    ck(cudaMalloc(&wa, nw * sizeof(float)), "malloc");
+    ck(cudaMalloc(&wb, nw * sizeof(float)), "malloc");
+    ck(cudaMemcpy(dp, prob.data(), prob.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    ck(cudaMemcpy(ds, sel.data(), sel.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event");
+    ck(cudaEventCreate(&t1), "event");
+    float us[2] = {0.0f, 0.0f};
+    for (int which = 0; which < 2; ++which) {
+        for (int i = 0; i < 200; ++i) {  // warm up: the first launches pay the module load
+            if (which == 0) {
+                chonk_router_select_kernel<<<1, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ia, wa);
+            } else {
+                select_rank_oracle_kernel<<<1, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ib, wb);
+            }
+        }
+        ck(cudaStreamSynchronize(nullptr), "warm");
+        ck(cudaEventRecord(t0), "event");
+        for (int i = 0; i < reps; ++i) {
+            if (which == 0) {
+                chonk_router_select_kernel<<<1, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ia, wa);
+            } else {
+                select_rank_oracle_kernel<<<1, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ib, wb);
+            }
+        }
+        ck(cudaEventRecord(t1), "event");
+        ck(cudaEventSynchronize(t1), "event");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, t0, t1), "event");
+        us[which] = ms * 1000.0f / (float) reps;
+    }
+    ck(cudaEventDestroy(t0), "event");
+    ck(cudaEventDestroy(t1), "event");
+    std::vector<int>   ha(nw), hb(nw);
+    std::vector<float> fa(nw), fb(nw);
+    ck(cudaMemcpy(ha.data(), ia, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(hb.data(), ib, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(fa.data(), wa, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(fb.data(), wb, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    const bool ok = std::memcmp(ha.data(), hb.data(), nw * sizeof(int)) == 0 &&
+                    std::memcmp(fa.data(), fb.data(), nw * sizeof(float)) == 0;
+    std::printf("select time/launch  masked %.3f us   rank %.3f us   (%d launches each, 1 block, "
+                "%d experts, topk %d)  %s\n", us[0], us[1], reps, n_exp, topk, ok ? "identical" : "DIFF");
+    cudaFree(dp);
+    cudaFree(ds);
+    cudaFree(ia);
+    cudaFree(ib);
+    cudaFree(wa);
+    cudaFree(wb);
+}
+
 }  // namespace
 
 int main() {
     using namespace fnx;
     bool ok = true;
     const float scale = CHONK_ROUTER_SCALE;
+
+    // the selection rewrite first: the masked-max passes against the rank rule that shipped, bit for bit
+    {
+        std::mt19937 rng(23);
+        ok = select_identity(rng) && ok;
+        select_timing(CHONK_ROUTER_EXPERTS, CHONK_ROUTER_TOPK, 20000);
+    }
 
     // random f32 router: 4 tokens, then 1, so per-token independence and a single-block launch
     {
