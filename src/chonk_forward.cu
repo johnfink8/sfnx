@@ -63,21 +63,34 @@ void k_axpy(float* a, const float* y, const float* s, int n, cudaStream_t st) {
 }
 
 // y = W x for the slice the card holds; refuses a type no kernel here reads
+// one quantized copy of the activation per card (8-bit dots for both weight formats)
+q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st) {
+    static q8_1_block* xq[MAX_DEVS];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= MAX_DEVS || n_in > N) return nullptr;
+    if (xq[dev] == nullptr && cudaMalloc((void**) &xq[dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    q8_1_quantize(x, xq[dev], n_in, st);
+    return xq[dev];
+}
+
 void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec on an empty slice");
-    if (L.type == T_Q8_0) {
-        // one quantized copy of the activation per card, then int8 dots (llama.cpp's CUDA path)
-        static q8_1_block* xq[MAX_DEVS];
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < MAX_DEVS) {
-            if (xq[dev] == nullptr) cudaMalloc((void**) &xq[dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block));
-            if (xq[dev] != nullptr && L.n_in <= N) {
-                q8_1_quantize(x, xq[dev], (int) L.n_in, st);
-                q8_0_matvec_dp4a((const q8_0_block*) L.w, xq[dev], y, (int) L.n_out, (int) L.n_in, st);
-                return;
-            }
+    q8_1_block* xq = quant_act(x, (int) L.n_in, st);
+    if (xq != nullptr) {
+        if (L.type == T_Q8_0) {
+            q8_0_matvec_dp4a((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
+            return;
         }
+        if (L.type == T_MXFP4) {
+            mxfp4_matvec_dp4a(L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
+            return;
+        }
+    }
+    if (L.type == T_Q8_0) {
         q8_0_matvec((const q8_0_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_MXFP4) {
         mxfp4_matvec((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
@@ -89,7 +102,10 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
 // one expert's block of a stacked-expert tensor: `stride` bytes between experts
 void expert_matvec(const Lin& L, int64_t stride, int expert, const float* x, float* y, cudaStream_t st) {
     const uint8_t* base = (const uint8_t*) L.w + (size_t) expert * (size_t) stride;
-    if (L.type == T_MXFP4) {
+    q8_1_block* xq = quant_act(x, (int) L.n_in, st);
+    if (L.type == T_MXFP4 && xq != nullptr) {
+        mxfp4_matvec_dp4a(base, xq, y, (int) L.n_out, (int) L.n_in, st);
+    } else if (L.type == T_MXFP4) {
         mxfp4_matvec((const mxfp4_block*) base, x, y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_Q8_0) {
         q8_0_matvec((const q8_0_block*) base, x, y, (int) L.n_out, (int) L.n_in, st);
