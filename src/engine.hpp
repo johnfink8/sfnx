@@ -30,6 +30,9 @@ struct CardPool;
 // reading every batched row (1 or unset). Read once; a value it does not know throws
 enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
+#if FNX_NANO
+void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+#endif
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();

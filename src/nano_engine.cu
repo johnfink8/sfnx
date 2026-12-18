@@ -78,6 +78,39 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_sc
     nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
 }
 
+// FNX_NANO_STAGES=1: card 0 records an event after each stage of a window (in its graph too), and nano_stage_report()
+// sums the time between them by stage over the last window run (the ring's time includes waiting for the other cards)
+struct StageMarks {
+    bool on = false;
+    std::vector<cudaEvent_t> ev;
+    std::vector<const char*> name;
+    size_t k = 0;
+    int dev = -1;
+};
+StageMarks& stage_marks() {
+    static StageMarks s = [] {
+        StageMarks m;
+        const long long v = env_int("FNX_NANO_STAGES", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_NANO_STAGES: 0 or 1, got " + std::to_string(v));
+        m.on = v == 1;
+        return m;
+    }();
+    return s;
+}
+void stage_mark(int c, CardBuf& b, const char* name) {
+    StageMarks& s = stage_marks();
+    if (!s.on || c != 0) return;
+    if (s.k == s.ev.size()) {
+        cudaEvent_t e;
+        ck(cudaEventCreate(&e), "stage event");
+        s.ev.push_back(e);
+        s.name.push_back(name);
+    }
+    s.name[s.k] = name;
+    s.dev = b.dev;
+    ck(cudaEventRecord(s.ev[s.k++], b.st), "stage mark");
+}
+
 // the summed latent (b.bo + N) normed and through latent_up into b.lato (every card the whole width)
 void latent_up(CardBuf& b, const LayerW& L, int T, float eps) {
     nano_rms(b.bo + N, NANO_BO, L.routed_norm, b.lat, LAT, LAT, T, eps, b.st);
@@ -454,52 +487,71 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
         p.u2 = pffn && nano_moe(pl) ? b.lato : nullptr;
         return p;
     };
-    each([&](int, CardBuf& b, const CardW&) { nano_streams_init(b.R, b.Rs, T, b.st); });
+    stage_marks().k = 0;
+    each([&](int c, CardBuf& b, const CardW&) {
+        stage_mark(c, b, "start");
+        nano_streams_init(b.R, b.Rs, T, b.st);
+    });
     for (int l = 0; l < NL; ++l) {
         const bool moe = nano_moe(l), ffn = !nano_noffn(l);
-        each([&](int, CardBuf& b, const CardW& w) {
+        each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[(size_t) l];
             const Write p = pending(b, w);
             const NanoRead r0{L.hc + HCW_ATTN_READ, L.attn_norm, b.x, b.xq, b.xtq, b.xtd};
             const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
+            stage_mark(c, b, "streams");
             if (nano_mqa(l)) {
                 mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
+                stage_mark(c, b, "mqa");
             } else {
                 mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
+                stage_mark(c, b, "gdp in");
                 gdn(b, w, L, l);
+                stage_mark(c, b, "gdp core");
                 mv(b, L.g_out, b.xq, b.bo, NANO_BO, T);
+                stage_mark(c, b, "gdp out");
             }
-            if (moe) routed_partial(b, w, L, m_.expert_scale, T);
+            if (moe) {
+                routed_partial(b, w, L, m_.expert_scale, T);
+                stage_mark(c, b, "routed experts");
+            }
             sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
+            stage_mark(c, b, "ring");
         });
         ++call;
         dd("attn_out", l, cb_[0]->bo, NANO_BO);
         pl = l, pffn = false;
         if (!ffn) continue;
-        each([&](int, CardBuf& b, const CardW& w) {
+        each([&](int c, CardBuf& b, const CardW& w) {
             const LayerW& L = w.L[(size_t) l];
             const Write p = pending(b, w);
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
+            stage_mark(c, b, "streams");
             if (moe) {
                 latent_up(b, L, T, eps);
+                stage_mark(c, b, "latent up");
                 ffn_slice(b, L.sh_up, L.sh_dn, T);
+                stage_mark(c, b, "shared expert");
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
+                stage_mark(c, b, "dense ffn");
             }
             sum_cards(b, N, T, b.ctl, call);
+            stage_mark(c, b, "ring");
         });
         ++call;
         dd("ffn_out", l, cb_[0]->bo, NANO_BO);
         pl = l, pffn = true;
     }
-    each([&](int, CardBuf& b, const CardW& w) {
+    each([&](int c, CardBuf& b, const CardW& w) {
         const Write p = pending(b, w);
         const NanoRead r0{w.hc_head, w.out_norm, b.hfin, b.xq, b.xtq, b.xtd};
         nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
         mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
+        stage_mark(c, b, "head");
     });
     dd("result_norm", -1, cb_[0]->hfin, N);
 }
@@ -638,6 +690,32 @@ void Engine::mtp_enqueue(int T) {
         penalize_row(b.mtp_logits, nv, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, nv, 1, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.err, b.st);
     });
+}
+
+}  // namespace fnx
+
+namespace fnx {
+
+// FNX_NANO_STAGES=1: the last window's time by stage on card 0 (stage_mark), to stderr
+void nano_stage_report() {
+    StageMarks& s = stage_marks();
+    if (!s.on) throw std::runtime_error("nano_stage_report: FNX_NANO_STAGES=1 is not set");
+    if (s.k < 2) throw std::runtime_error("nano_stage_report: no window has run");
+    ck(cudaSetDevice(s.dev), "set");
+    ck(cudaDeviceSynchronize(), "stage sync");
+    std::vector<std::pair<std::string, double>> by;
+    double total = 0;
+    for (size_t i = 1; i < s.k; ++i) {
+        float ms = 0;
+        ck(cudaEventElapsedTime(&ms, s.ev[i - 1], s.ev[i]), "stage time");
+        total += ms;
+        auto it = std::find_if(by.begin(), by.end(), [&](const auto& p) { return p.first == s.name[i]; });
+        if (it == by.end()) by.emplace_back(s.name[i], ms);
+        else it->second += ms;
+    }
+    std::fprintf(stderr, "stages of the last window (card 0, %.3f ms):", total);
+    for (const auto& [n, ms] : by) std::fprintf(stderr, " %s %.3f;", n.c_str(), ms);
+    std::fprintf(stderr, "\n");
 }
 
 }  // namespace fnx

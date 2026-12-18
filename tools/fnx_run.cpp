@@ -1430,6 +1430,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::printf("%d windows of %d rows: median wall %.2f ms, gpu %.2f ms (p90 wall %.2f), graph launches %.3f ms; "
                     "each card's gpu %.2f / %.2f / %.2f ms\n",
                     n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), median(card[0]), median(card[1]), median(card[2]));
+#if FNX_NANO
+        if (fnx::env_int("FNX_NANO_STAGES", 0) == 1) fnx::nano_stage_report();
+#endif
     } else {   // gen
         const int n = std::atoi(argv[4]);
         if (n < 2) { std::fprintf(stderr, "gen: N 2 or more\n"); return 2; }
