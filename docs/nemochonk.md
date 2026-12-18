@@ -117,6 +117,10 @@ MoE's routing/normalization.
 - `src/gguf.hpp` now parses MXFP4 (39, 32 values / 17 bytes). Checked against the shards: 1048
   tensors, 53.363 GB of tensor bytes against 53.383 GB of files; 56 MXFP4 tensors, 28 MoE layers ×
   up/down, 47.92 GB of the total.
+- The MTP file is 41 blocks; `blk.40` is a full block with attention, its own indexer and MXFP4
+  experts, plus `nextn.eh_proj` (6144→3072) and the four nextn norms. Its name says f16; the experts
+  are MXFP4.
+- The mmproj is `clip`/`pixtral`: 30 blocks, 1540 px, 2048 hidden, 6144 FF, 16 heads, `use_silu`.
 
 ## Open questions
 
