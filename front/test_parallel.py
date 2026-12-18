@@ -244,6 +244,37 @@ class PickSlot(unittest.TestCase):
         e.slot_held = [held_a, held_b + [T, 1, 2]]
         self.assertEqual(e.pick_slot(held_b + [T, 1, 2, 3, 4]), 1)
 
+    def test_give_way_by_tokens_to_read(self):
+        # giveway_new_tokens (#656 by new tokens): a returning conversation whose slot holds all but its new turn
+        # registers the turn, not the conversation; off, its whole length, as before
+        T = StrataEngine.TURN_ID
+        conv = list(range(10_000, 160_000))                    # a 150k-token conversation held in slot 1
+        e = self.engine(3)
+        e.slot_cv = threading.Condition()                      # (a batch engine's, made at its start)
+        e.slot_held = [[], conv + [T, 7, 8], list(range(500))]
+        returning = conv + [T, 7, 8] + list(range(1, 101))     # its next turn: 100 new tokens
+        cold = list(range(200_000, 375_000))                   # a 175k-token prompt no slot holds
+        self.assertEqual(e._wait_len(returning), len(returning))   # off: lengths
+        self.assertEqual(e._read_left(cold, (100_000, len(cold))), len(cold))
+        e.giveway_new = True
+        self.assertEqual(e._wait_len(returning), 100)
+        self.assertEqual(e._wait_len(cold), len(cold))         # nothing held: all of it
+        self.assertEqual(e._wait_len([5]), 1)                  # never 0
+        e.slot_busy[1] = True                                  # its slot busy now: still what it would find there
+        self.assertEqual(e._wait_len(returning), 100)
+        # the reader: what is left of its read by its own last PP line; another read's line, or none: its length
+        self.assertEqual(e._read_left(cold, (100_000, len(cold))), 75_000)
+        self.assertEqual(e._read_left(cold, (100_000, 99_999)), len(cold))
+        self.assertEqual(e._read_left(cold, None), len(cold))
+        # the decision: the returning turn (100) is under half of the cold read's rest (75k); by lengths it was not
+        e.wait_lens = [[e._wait_len(returning)]]
+        self.assertTrue(e._shorter_waiting(e._read_left(cold, (100_000, len(cold)))))
+        e.wait_lens = [[len(returning)]]
+        self.assertFalse(e._shorter_waiting(len(cold)))
+        # nor does a read nearly done give way to a turn that would cost more than the rest
+        e.wait_lens = [[100]]
+        self.assertFalse(e._shorter_waiting(e._read_left(cold, (len(cold) - 150, len(cold)))))
+
     def test_slots_view(self):
         e = self.engine(2)
         e.slot_held[1] = [1, 2]
