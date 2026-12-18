@@ -37,11 +37,12 @@ namespace fnx {
 // Nano's terms. The recurrent mixer's 24 GDP heads are both NKH and NVH (one value head a key head), split as the
 // Qwen layers' are; FF is the experts' and the shared expert's width, FFD the dense FFN's. HC, D and LR are the shared
 // hyper-connection kernels' (written for four streams, never launched for Nano, whose three streams are
-// nano::NSTREAM with static mixes); its attention has no rotary
+// nano::NSTREAM with static mixes). NKVH and NROT are the shared attention kernels' likewise: Nano's MQA (one K/V head,
+// no rotary) is its own (src/nano_attn.cuh)
 constexpr int N = nano::N, HC = 4, D = N * HC, LR = 256;
 constexpr int NL = 40, NEXP = nano::NEXP, TOPK = nano::TOPK, FF = nano::FFE, FF_SH = nano::FFE;
 constexpr int NKH = nano::GH, NVH = nano::GH, HS = nano::GK;
-constexpr int NQH = nano::NQH, NKVH = 1, HD = nano::HD, NROT = 64;
+constexpr int NQH = nano::NQH, NKVH = 2, HD = nano::HD, NROT = 64;
 constexpr int FFD = nano::FFD, LAT = nano::LAT, GV = nano::GV, GR = nano::GR, GK_ = nano::GK;
 constexpr int ffd_lo(int n, int c) { return 32 * (c * (FFD / 32 / n) + (c < FFD / 32 % n ? c : FFD / 32 % n)); }
 constexpr int FFD_CARD_MAX = (FFD + 32 * NCARD - 1) / (32 * NCARD) * 32;
