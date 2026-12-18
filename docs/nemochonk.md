@@ -271,6 +271,33 @@ read); a prompt sharing 300 tokens restores the 256 checkpoint and reads 54 in 0
 the `keep=` anchor reuses 500 in 0.09 s. Every folded-and-replayed run generated the same token ids as the
 cold read of the same prompt.
 
+Greedy requests can speculate, and the shipped config turns it off. `--lookup-k N` (default 15, 0 = off) drafts
+with the Flash-Next n-gram lookup (`src/chonk_lookup.hpp`: the latest earlier occurrence of the last 3 tokens,
+extended while the two places agree, 3..N drafts) and `Forward::verify` runs the pending token plus those drafts as
+one 1..16-row window; the longest prefix whose rows produce their own successor stands, and the row that fails gives
+the correction, so the emitted stream is sequential decode's token for token. A request's own `lookup_k=` overrides
+the flag, so widths are A/B'd against one resident engine with no reload; `CHONK_SPEC_STATS=1` reports rounds,
+tokens/round, drafts/round and verify milliseconds, `CHONK_SPEC_TRACE=1` every round. Sampled requests decode one
+token at a time (accepting a draft there needs each row's distribution, which the forward does not put on the host).
+
+Identity: with `--lookup-k` at 0, 2, 4, 6, 8 and 15 the same 400-token prose prompt emits **the same 160 tokens**,
+as does a 12 835-token prompt at 0 vs 15, and a `RESUME 256` warm start equals the cold read at 64/64 with a k=15
+arm after it. It is off in `serve/nemochonk-2card.json` because it costs time, not because it changes tokens: a
+window costs 17.6-18.4 ms however many rows are offered (average 1.0-1.1 rows stood) against 9.73 ms for the one
+token it replaces, while the lookup offers 0.1-0.5 drafts a round on fresh prose and 17-24% of them stand.
+
+| k | ms/token | tok/s | tokens/round | drafts/round |
+|---|---|---|---|---|
+| 0 | 9.73 | 102.8 | 1.00 | — |
+| 2 | 17.31 | 57.8 | 1.09 | 0.3 |
+| 4 | 16.29 | 61.4 | 1.11 | 0.5 |
+| 8 | 16.33 | 61.3 | 1.11 | 0.5 |
+| 15 | 16.26 | 61.5 | 1.02 | 0.1 |
+
+160 greedy tokens after a 400-token prompt, two cards, one process a width, each arm a cold read. Break-even at
+this window cost is ~2.5-3 tokens a round, so the draft source has to be one that stands far more often on new text
+(the MTP chain) or the window's fixed cost has to fall to a token's; the flags and the identity proof stay for then.
+
 ## Speed
 
 The decode path moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** to **15.4 ms (65 tok/s)**;
