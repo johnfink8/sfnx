@@ -133,6 +133,12 @@ bin/chonk_elem_test: tools/chonk_elem_test.cu src/chonk_elem.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_router_test: tools/chonk_router_test.cu src/chonk_router.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the router at decode's shape: today's scores kernel + the shipped select against the shipped path, bitwise over
+# every MoE layer's real router matrix and real model vectors, then us a call, the weights' GB/s and the launches
+bin/chonk_router_rate_test: tools/chonk_router_rate_test.cu src/chonk_router.cuh src/chonk_mxfp4.cuh src/gguf.cpp \
+		src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 $(MODEL_DEFS) -o $@ \
+	    tools/chonk_router_rate_test.cu src/gguf.cpp
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
