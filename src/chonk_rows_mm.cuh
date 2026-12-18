@@ -80,8 +80,9 @@ __device__ __forceinline__ void rows_stage_q8(q8_1_block * __restrict__ sm, cons
         const uint8_t * s = (const uint8_t *) (xq + (size_t) (t0 + t) * nb + kb0);
         uint8_t * d = (uint8_t *) &sm[t * kTileBlocks];
         for (int i = lane; i < words; i += 32) {
-            uint32_t v;
-            memcpy(&v, s + (size_t) i * 4, 4);
+            // the staged tile is read once (by every warp of this CTA), so its loads are streaming ones: the L2
+            // stays free for the weight tile, which the other t groups of this output tile read again
+            const uint32_t v = __ldcs((const uint32_t *) (s + (size_t) i * 4));
             memcpy(d + (size_t) i * 4, &v, 4);
         }
         if (nblk < kTileBlocks) {

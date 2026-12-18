@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
         // checkpoint 256 ids in, the second restores it and reads the rest (the caches keep the first read's data, as
         // they do in a reused request), then both decode greedily and the streams must be identical.
         if (n_reuse > 0) {
-            const int at = std::min(256, (int) prompt.size() / 2);
+            const int at = (int) prompt.size() >= 320 ? 256 : ((int) prompt.size() / 2 / 64) * 64;
             const int total = (int) prompt.size();
             auto decode = [&](fnx::chonk::Forward& f, int pos) {
                 std::vector<int> ids;

@@ -702,7 +702,13 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
     gdpfast::stair_store_f4<kV, kS>(state_out, 0, lane, s_state);
 }
 
-// The WY solve's switch: opt-in until its rows wiring clears the gate.
+// The WY solve's switch: opt-in. Its mixer output is NOT bit-identical to the per-row step (a sub-chunk's triangular
+// solve reassociates that sub-chunk's deltas), and the trunk amplifies any such difference: y agrees to 7.2e-6 on the
+// test's fill and to 3.8e-5 on the model's real data (32 layers x 2 cards, state 2.1e-6), yet chonk_rows64 --check
+// reads max|dlogit| 0.764 at chunk 16 and 2.583 at chunk 64 with every token identical -- the difference rides the
+// activation quantization and the router's discrete top-10, so it is chaotic, not proportional: a 1e-6 change of the
+// decay's rounding moved it from 1.616 to 2.583. Bit-identity (gdp_groups_rows) is the only way to a 0.0 --check, and
+// the 5e-4 logit bar is therefore out of this kernel's reach; its case is throughput (+21% prefill at chunk 64).
 inline bool gdp_wy_on() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDN_WY");
@@ -711,8 +717,16 @@ inline bool gdp_wy_on() {
     return on;
 }
 
-// A/B knob for tools/chonk_rows64 --check and the profiler. The per-group CTA is opt-in (CHONK_GDP_ROWS=1) until its
-// rows wiring clears the gate: as wired it faults with an illegal memory access at T=64, which the loop does not.
+// A/B knob for tools/chonk_rows64 --check and the profiler; the per-group CTA is opt-in (CHONK_GDP_ROWS=1) and off by
+// default because on the merged tree it is the slower of the two: gdn 1768.5 ms against the loop's 1646.3 ms over
+// 2418 tokens at T=64 (2 x V100-PCIE, 497.8 against 510.3 tok/s), the loop's per-row work having itself got cheaper
+// (13.2 -> 8.9 us a launch), so one launch a layer saves less than the shared-memory state round trip a row costs.
+// It is bit-identical and memcheck-clean (16/16 and 64/64 rows, 0.000e+00, skips 96/1500/2000; compute-sanitizer
+// memcheck 0 errors), so it stays as the measured alternative, not as dead code. Note that holding the 128-float
+// column in registers across the chunk instead of in shared does *not* work: that variant (255 registers, 488 bytes of
+// spills) faulted at T=16 and disagreed with token() on 31 of 64 rows at the 2048 boundary, while the shared form of
+// the same kernel was clean in every run; the cause of the fault was not established. The register copy is therefore
+// per row, as st2/st3 have it.
 inline bool gdp_rows_on() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDP_ROWS");
@@ -741,8 +755,11 @@ inline cudaError_t gdp_groups_rows(const GdpRowsArgs& a, int ngroups, cudaStream
 }
 
 // The self-check (CHONK_GDN_WY_CHECK=1): run the per-row step on a copy of the same state from the same inputs and
-// report where the chunk and it disagree -- per row on y, and on the final state. It is the only way to see the call
-// site's real data, which tools/chonk_gdp_chunk_test.cu's synthetic fill cannot reach.
+// report where the chunk and it disagree -- the worst y over every row, and the final state. It is the only way to see
+// the call site's real data, which tools/chonk_gdp_chunk_test.cu's synthetic fill cannot reach; it is also what proved
+// the rows wiring feeds the same data as the test (3.8e-5 / 2.1e-6 over all 64 layer-and-card sites), leaving the
+// trunk's amplification as the whole of the --check difference. Delete this block, gdp_wy_check and its body in
+// gdp_groups_rows_wy when it has served its purpose.
 inline bool gdp_wy_check() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDN_WY_CHECK");

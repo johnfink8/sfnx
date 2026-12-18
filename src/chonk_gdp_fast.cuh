@@ -1154,7 +1154,12 @@ inline cudaError_t gdp_groups_step_fast_split(const GdpGroupsArgs& args, int ngr
 // and is the faster of the two: tools/chonk_gdp_fast_test.cu measures st3 at 15.95 us/layer and this
 // dispatch at 12.83 (1.24x) in one interleaved run; its own harness (tools/chonk_gdp_subwarp_test.cu, 32
 // layers x 4 positions) measures 17.97 -> 14.38 (1.25x) with 19100 -> 15203 cycles of phase stamps. Both
-// kernels are bit-identical there; the --ref gate is 8/8 with this dispatch wired.
+// kernels are bit-identical there; the --ref gate is 8/8 with this dispatch wired. Served decode on the current
+// tree: 9.73 ms/token = 102.8 tok/s (400-token prompt, 160 greedy tokens, k=0, tools/chonk_serve); the served
+// path with st3 measured 97.9 tok/s in the snapshot before the port landed, and the layer harness puts the step
+// at 15.95 -> 12.83 us/layer (1.24x). The served pair is a between-tree comparison, not an A/B of this
+// dispatch: 32 launches a token put 15.95 -> 12.83 us a layer at ~100 us of the ~410 us the step costs inside
+// a 9.73 ms token (~1%), and the rest of the tok/s is other work that landed in the same window.
 //
 // gdp_fast_use_subwarp = false keeps the previous dispatch: gdp_fast_use_staged (default true) runs st3, the
 // staged store of the original kernel with the state loaded straight into the column's registers, the

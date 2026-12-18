@@ -84,9 +84,11 @@
 //   dependent volatile loads; it is now one thread per (row, token), which is the hist + mix ~100 us in the union
 //   total above.
 //
-// For a 2048-token prompt (28 layers, the cards in parallel) the expert term is 2.22 s today (the T = 16 loop) and
-// 1.57 s at T = 64 for this change against 1.67 s before it, 1.29 s at T = 128 against 1.61 s; against the measured
-// 12.10 s serve baseline (2418 tokens at 199 tok/s) the T = 64 chunk projects 211 tok/s against 209 before.
+// In situ, a 2418-token prompt at the shipped chunk width of 64 (bin/chonk_rows64 --prompt 2418 --chunk 64, the two
+// headers swapped into the same tree, two interleaved rounds): 5.341 and 5.346 s with the previous shape of this
+// header, 4.660 and 4.644 s with this one -- 452.5 against 519.8 tok/s, 0.70 s of the prompt, 15 %. The expert term
+// alone is 2.22 s of it (the T = 16 loop) against 1.57 s at T = 64 here and 1.67 s before, and 1.29 against 1.61 s at
+// T = 128, so ~0.62 s of the 0.70 is this pass and the rest is the chunk's shorter tail.
 //
 // Env: CHONK_MOE_CHUNK=1 turns the union on at the call site (the patch on src/chonk_rows.cu in /tmp/patches); the
 // tuning knobs CHONK_MOE_CHUNK_MT / _RPW / _RT / _WARPS select the template instance, all defaulted to the shape the
