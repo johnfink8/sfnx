@@ -111,16 +111,23 @@ void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* top
                        int T, cudaStream_t st);
 
 // a prompt chunk's experts grouped by expert (rows past MAXT): nano_group lists each expert's picks (off [NEXP + 1],
-// list [NANO_PFR * TOPK]); the up and down passes then read each expert's weights once for all its picks, down's rows
-// through part [NANO_PFR * TOPK][LAT]. The sums are the window kernels', in their order
+// list [NANO_PFR * TOPK]), down's rows go through part [NANO_PFR * TOPK][LAT]
 struct NanoGroup {
     int *off = nullptr, *list = nullptr;
     float* part = nullptr;
+    // the tensor-core pass (nano_moe_mma): each expert's picks as jobs of up to PF_JOB rows, up's reading the latent
+    // rows (x16, f16) and down's the activated rows (h16, [NANO_PFR * TOPK][ffs] f16); njobs [2]: their counts (equal)
+    BigJob *jup = nullptr, *jdn = nullptr;
+    int* njobs = nullptr;
+    __half *x16 = nullptr, *h16 = nullptr;
 };
+constexpr int NANO_JOBS = NANO_PFR * TOPK / PF_JOB + NEXP;   // jobs a chunk at most: an expert's last one partial
 void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st);
-void nano_experts_up_g(const void* up, size_t up_stride, int ffs, NanoGroup g, const void* latq, float* h, cudaStream_t st);
-void nano_experts_down_g(const void* dn, size_t dn_stride, int ffs, NanoGroup g, const float* topw, const void* hq, float* out, int os, int T,
-                         cudaStream_t st);
+// a chunk's routed experts on the tensor cores (moe_mma.cu's kernel, MXFP4 tiles): the picks grouped and made jobs,
+// h = act(up_e · latent) into h [T][TOPK][ffs] (lat: f32 rows of LAT), down's rows into g.part, out[t][o] = Σ_k topw ·
+// part in k order (rows at stride os)
+void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
+                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st);
 // q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 

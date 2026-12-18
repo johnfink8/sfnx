@@ -682,69 +682,6 @@ __global__ void __launch_bounds__(NEXP) k_nano_group(const int* topi, int n, int
         if (topi[i] == e) list[o++] = i;
 }
 
-// grid (NEXP, rows / (MX_WARPS * UP_ROWS)): a warp UP_ROWS rows of expert e's slice, its weights held while it walks the
-// expert's picks; each pick's rows summed as k_nano_up sums them
-__global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up_g(const uint8_t* up, size_t stride, int ffs, const int* off, const int* list,
-                                                             const block_q8_1* latq, float* h) {
-    constexpr int NB = LAT / 32, NW = UP_ROWS * NB;
-    __shared__ float part[MX_WARPS][NW];
-    const int e = blockIdx.x, o0 = off[e], o1 = off[e + 1];
-    if (o0 == o1) return;
-    const int wi = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
-    const int nrow = min(UP_ROWS, ffs - r0);
-    if (nrow <= 0) return;
-    const block_mxfp4* w = (const block_mxfp4*) (up + (size_t) e * stride) + (size_t) r0 * NB;
-    block_mxfp4 wr[NW / 32];
-#pragma unroll
-    for (int m = 0; m < NW / 32; ++m) {
-        const int j = lane + 32 * m;
-        if (j < nrow * NB) wr[m] = w[j];
-    }
-    for (int i = o0; i < o1; ++i) {
-        const int tk = list[i], t = tk / TOPK;
-        const block_q8_1* y = latq + (size_t) t * NB;
-#pragma unroll
-        for (int m = 0; m < NW / 32; ++m) {
-            const int j = lane + 32 * m;
-            part[wi][j] = j < nrow * NB ? mx_dot(&wr[m], y + j % NB) : 0.f;
-        }
-        __syncwarp();
-        if (lane < nrow) {
-            float x = 0.f;
-            for (int b = 0; b < NB; ++b) x += part[wi][lane * NB + b];
-            h[(size_t) tk * ffs + r0 + lane] = act_(x);
-        }
-        __syncwarp();
-    }
-}
-
-// grid (NEXP, LAT / DN_G_ROWS): a warp an output row o of expert e, its blocks held while it walks the expert's picks:
-// each pick's dot (lanes over the blocks, then the warp sum, as k_nano_down) into part[tk][o]
-constexpr int DN_G_WARPS = 8;
-__global__ void __launch_bounds__(DN_G_WARPS * 32) k_nano_down_g(const uint8_t* dn, size_t stride, int ffs, const int* off, const int* list,
-                                                                 const block_q8_1* hq, float* part) {
-    constexpr int MB = 2;   // blocks a lane: a slice of at most 64 blocks
-    const int e = blockIdx.x, o0 = off[e], o1 = off[e + 1];
-    if (o0 == o1) return;
-    const int o = blockIdx.y * DN_G_WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31, nb = ffs / 32;
-    const block_mxfp4* w = (const block_mxfp4*) (dn + (size_t) e * stride) + (size_t) o * nb;
-    block_mxfp4 wr[MB];
-#pragma unroll
-    for (int m = 0; m < MB; ++m)
-        if (lane + 32 * m < nb) wr[m] = w[lane + 32 * m];
-    for (int i = o0; i < o1; ++i) {
-        const int tk = list[i];
-        const block_q8_1* y = hq + (size_t) tk * nb;
-        float a = 0.f;
-#pragma unroll
-        for (int m = 0; m < MB; ++m)
-            if (lane + 32 * m < nb) a += mx_dot(&wr[m], y + lane + 32 * m);
-        a = wsum(a);
-        if (lane == 0) part[(size_t) tk * LAT + o] = a;
-    }
-}
-
 // out[t][o] = Σ_k topw[t][k] part[t][k][o], k in order (as k_nano_down sums them)
 __global__ void k_nano_down_sum(const float* part, const float* topw, float* out, int os) {
     const int t = blockIdx.y;
@@ -754,6 +691,42 @@ __global__ void k_nano_down_sum(const float* part, const float* topw, float* out
         for (int k = 0; k < TOPK; ++k) acc += topw[t * TOPK + k] * part[((size_t) t * TOPK + k) * LAT + o];
         out[(size_t) t * os + o] = acc;
     }
+}
+
+// one block: the experts' picks (k_nano_group's lists) as jobs of up to PF_JOB rows, in expert order; up's rows read
+// latent row t, down's the pick's own row; both write the pick's row
+__global__ void __launch_bounds__(NEXP) k_nano_jobs(const int* off, const int* list, BigJob* jup, BigJob* jdn, int* njobs) {
+    __shared__ int base[NEXP + 1];
+    const int e = threadIdx.x, n = off[e + 1] - off[e], nj = (n + PF_JOB - 1) / PF_JOB;
+    base[e + 1] = nj;
+    __syncthreads();
+    if (e == 0) {
+        base[0] = 0;
+        for (int k = 1; k <= NEXP; ++k) base[k] += base[k - 1];
+        njobs[0] = njobs[1] = base[NEXP];
+    }
+    __syncthreads();
+    for (int j = 0; j < nj; ++j) {
+        BigJob& u = jup[base[e] + j];
+        BigJob& d = jdn[base[e] + j];
+        const int i0 = off[e] + j * PF_JOB, m = min(PF_JOB, off[e + 1] - i0);
+        u.w = d.w = e;
+        u.n = d.n = m;
+        for (int i = 0; i < m; ++i) {
+            const int tk = list[i0 + i];
+            u.y[i] = tk / TOPK;
+            d.y[i] = tk;
+            u.out[i] = d.out[i] = tk;
+        }
+    }
+}
+
+// h16 = act(x) as f16, x kept
+__global__ void k_nano_act_h16(const float* x, size_t n, __half* h) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) h[i] = __float2half(act_(x[i]));
+}
+__global__ void k_nano_f32_f16(const float* x, size_t n, __half* y) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = __float2half(x[i]);
 }
 
 // q8_1 rows of n to f16 (d * q)
@@ -921,23 +894,24 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st) {
     ck("nano_group");
 }
 
-void nano_experts_up_g(const void* up, size_t up_stride, int ffs, NanoGroup g, const void* latq, float* h, cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0, "nano_experts_up_g: a slice of whole blocks");
-    k_nano_up_g<<<dim3(NEXP, (ffs + MX_WARPS * UP_ROWS - 1) / (MX_WARPS * UP_ROWS)), MX_WARPS * 32, 0, st>>>(
-        (const uint8_t*) up, up_stride, ffs, g.off, g.list, (const block_q8_1*) latq, h);
-    ck("nano_experts_up_g");
-}
-
-void nano_experts_down_g(const void* dn, size_t dn_stride, int ffs, NanoGroup g, const float* topw, const void* hq, float* out, int os, int T,
-                         cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && ffs <= 64 * 32 && T >= 1 && T <= NANO_PFR && os >= LAT,
-         "nano_experts_down_g: a slice of whole blocks (at most 64), 1.." + std::to_string(NANO_PFR) + " rows, output rows of the latent");
-    static_assert(LAT % DN_G_WARPS == 0, "the latent's rows split over the blocks");
-    k_nano_down_g<<<dim3(NEXP, LAT / DN_G_WARPS), DN_G_WARPS * 32, 0, st>>>((const uint8_t*) dn, dn_stride, ffs, g.off, g.list,
-                                                                            (const block_q8_1*) hq, g.part);
-    ck("nano_experts_down_g");
+void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
+                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st) {
+    need(T >= 1 && T <= NANO_PFR && os >= LAT && g.jup && g.jdn && g.njobs && g.x16 && g.h16, "nano_moe_mma: rows out of range, or no scratch");
+    need(up.type == T_MXFP4 && dn.type == T_MXFP4 && up.n_in == LAT && up.n_out == ffs && dn.n_in == ffs && dn.n_out == LAT &&
+             up.row_bytes == (size_t) LAT / 32 * 17 && dn.row_bytes == (size_t) ffs / 32 * 17,
+         "nano_moe_mma: the experts as MXFP4 rows of the card's slice");
+    nano_group(topi, T, g, st);
+    k_nano_jobs<<<1, NEXP, 0, st>>>(g.off, g.list, g.jup, g.jdn, g.njobs);
+    ck("nano_jobs");
+    const size_t nl = (size_t) T * LAT, nh = (size_t) T * TOPK * ffs;
+    k_nano_f32_f16<<<(unsigned) std::min<size_t>((nl + 255) / 256, 1024), 256, 0, st>>>(lat, nl, g.x16);
+    ck("nano_f32_f16");
+    moe_gate_up_mma(up, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16), h, st);
+    k_nano_act_h16<<<(unsigned) std::min<size_t>((nh + 255) / 256, 4096), 256, 0, st>>>(h, nh, g.h16);
+    ck("nano_act_h16");
+    moe_down_mma(dn, dn_stride, g.jdn, g.njobs + 1, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.h16), g.part, st);
     k_nano_down_sum<<<dim3(LAT / 256, T), 256, 0, st>>>(g.part, topw, out, os);
-    ck("nano_experts_down_sum");
+    ck("nano_moe_mma");
 }
 
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st) {

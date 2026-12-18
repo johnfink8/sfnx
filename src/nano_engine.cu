@@ -119,18 +119,18 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_sc
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
+    if (T > MAXT) {   // a prompt chunk: the experts on the tensor cores
+        stage_mark(c, b, "latent down");
+        nano_moe_mma(L.e_up, L.e_up_stride, L.e_dn, L.e_dn_stride, ffs, b.topi, b.topw, b.lat, b.eh, b.grp, b.bo + N, NANO_BO, T, b.st);
+        stage_mark(c, b, "experts");
+        return;
+    }
     quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
     stage_mark(c, b, "latent down");
-    if (T > MAXT) {
-        nano_group(b.topi, T, b.grp, b.st);
-        nano_experts_up_g(L.e_up.p, L.e_up_stride, ffs, b.grp, b.latq, b.eh, b.st);
-    } else {
-        nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
-    }
+    nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
     quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
     stage_mark(c, b, "experts up");
-    if (T > MAXT) nano_experts_down_g(L.e_dn.p, L.e_dn_stride, ffs, b.grp, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
-    else nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
+    nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
 }
 
 // FNX_NANO_STAGES=1: card 0 records an event after each stage of a window (in its graph too), and nano_stage_report()
@@ -303,6 +303,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->grp.off = dalloc<int>(NEXP + 1);
         b->grp.list = dalloc<int>((size_t) NANO_PFR * TOPK);
         b->grp.part = dalloc<float>((size_t) NANO_PFR * TOPK * LAT);
+        b->grp.jup = dalloc<BigJob>(NANO_JOBS);
+        b->grp.jdn = dalloc<BigJob>(NANO_JOBS);
+        b->grp.njobs = dalloc<int>(2);
+        b->grp.x16 = dalloc<__half>((size_t) NANO_PFR * LAT);
+        b->grp.h16 = dalloc<__half>((size_t) NANO_PFR * TOPK * ffs);
         b->xh_n = (size_t) NANO_PFR * std::max(N, hw);
         b->xh = dalloc<__half>(b->xh_n);
         b->wh_n = (size_t) 8 << 20;   // 16 MiB of f16: a slice of a matrix at a time
