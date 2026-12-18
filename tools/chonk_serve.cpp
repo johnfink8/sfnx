@@ -219,12 +219,13 @@ void done_line(int generated, size_t prompt_tokens, double prompt_ms, double dec
 bool read_prompt(fnx::chonk::Forward& fwd, const Request& r, int slot, Lines& in, double& prompt_ms,
                  size_t& prompt_tokens, Halt& halt) {
     const auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < r.ids.size(); ++i) {
-        fwd.token(r.ids[(size_t) i], (int) i);
-        if ((i & 255) == 255) {
-            std::printf("PP %zu %zu\n", i + 1, r.ids.size());
+    for (size_t i = 0; i < r.ids.size(); i += 16) {
+        const size_t n = std::min<size_t>(16, r.ids.size() - i);
+        fwd.rows(r.ids.data() + i, (int) n);
+        if (((i + n) & 255) == 0) {
+            std::printf("PP %zu %zu\n", i + n, r.ids.size());
             std::fflush(stdout);
-            prompt_tokens = i + 1;
+            prompt_tokens = i + n;
             prompt_ms = ms_since(t0);
             halt = halt_of(in, slot);
             if (halt != Halt::none) return false;
@@ -256,8 +257,7 @@ void generate_solo(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
             finish = "cancel";
             break;
         }
-        fwd.logits(lg);
-        const int id = sample(lg, r.temp, r.top_p, r.top_k, rng);
+        const int id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
         std::printf("T %d\n", id);
         std::fflush(stdout);
         ++produced;
@@ -292,8 +292,7 @@ void generate_slot(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
     }
     const auto t1 = std::chrono::steady_clock::now();
     std::vector<float> lg;
-    fwd.logits(lg);
-    int id = sample(lg, r.temp, r.top_p, r.top_k, rng);
+    int id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
     std::printf("T %d\n", id);
     const double first_ms = ms_since(t1);
     const bool more = id != EOS && r.max_new > 1;
@@ -312,8 +311,7 @@ void generate_slot(fnx::chonk::Forward& fwd, const Request& r, Lines& in, std::m
             finish = "cancel";
             break;
         }
-        fwd.logits(lg);
-        id = sample(lg, r.temp, r.top_p, r.top_k, rng);
+        id = r.temp <= 0.0f ? fwd.argmax() : (fwd.logits(lg), sample(lg, r.temp, r.top_p, r.top_k, rng));
         std::printf("BT %d %d\n", r.slot, id);
         std::fflush(stdout);
         ++produced;

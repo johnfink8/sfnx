@@ -22,9 +22,15 @@
 
 #include "chonk_elem.cuh"
 #include "chonk_q8.cuh"
+#include "chonk_q8_pack.cuh"
 
 namespace fnx {
 namespace chonk {
+
+// A warp per output row, four rows per CTA: a card runs at most 32 CTAs on an SM, so a one-warp CTA tops out at half
+// its warps (the same lever chonk_q8_pack.cuh's Q8P_MATVEC_WARPS is). A warp's row work is unchanged, so the result
+// is still one row's own arithmetic.
+constexpr int kRowsWarps = 4;
 
 // T rows of q8_1 blocks: the arithmetic and the layout of q8_1_quantize_kernel (block b of row t at
 // xq[t * (n / 32) + b]), with the rows `xstride` floats apart in x.
@@ -60,11 +66,15 @@ inline void rows_q8_quant(const float * x, int xstride, q8_1_block * xq, int n, 
 // all T rows' dp4a chains, so the matrix is read once instead of T times. q8_0_matmul_dp4a_kernel's row loop,
 // unchanged, with the output stride made explicit.
 template <int T>
-__global__ __launch_bounds__(32) void rows_q8_mm_kernel(const q8_0_block * __restrict__ w,
-                                                        const q8_1_block * __restrict__ xq, float * __restrict__ y,
-                                                        int n_out, int n_in, int ystride) {
+__global__ __launch_bounds__(32 * kRowsWarps) void rows_q8_mm_kernel(const q8_0_block * __restrict__ w,
+                                                                     const q8_1_block * __restrict__ xq,
+                                                                     float * __restrict__ y, int n_out, int n_in,
+                                                                     int ystride) {
     const int lane = threadIdx.x & 31;
-    const int row = blockIdx.x;
+    const int row = blockIdx.x * kRowsWarps + (int) (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
     const int nb = n_in / Q8_0_QK;
     const uint8_t * row_w = (const uint8_t *) w + (size_t) row * nb * sizeof(q8_0_block);
     float acc[T];
@@ -111,17 +121,190 @@ inline void rows_q8_mm(const q8_0_block * w, const q8_1_block * xq, float * y, i
                        int ystride, cudaStream_t stream = nullptr) {
     if (n_out <= 0 || n_in <= 0 || n_rows <= 0 || (n_in % Q8_0_QK) != 0) return;
     const size_t nb = (size_t) (n_in / Q8_0_QK);
+    const int grid = (n_out + kRowsWarps - 1) / kRowsWarps;
     for (int t0 = 0; t0 < n_rows;) {
         const int left = n_rows - t0;
         const int rows = left >= 16 ? 16 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
         const q8_1_block * xr = xq + (size_t) t0 * nb;
         float * yr = y + (size_t) t0 * ystride;
         switch (rows) {
-            case 16: rows_q8_mm_kernel<16><<<n_out, 32, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
-            case 8: rows_q8_mm_kernel<8><<<n_out, 32, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
-            case 4: rows_q8_mm_kernel<4><<<n_out, 32, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
-            case 2: rows_q8_mm_kernel<2><<<n_out, 32, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
-            default: rows_q8_mm_kernel<1><<<n_out, 32, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+            case 16: rows_q8_mm_kernel<16><<<grid, 32 * kRowsWarps, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+            case 8: rows_q8_mm_kernel<8><<<grid, 32 * kRowsWarps, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+            case 4: rows_q8_mm_kernel<4><<<grid, 32 * kRowsWarps, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+            case 2: rows_q8_mm_kernel<2><<<grid, 32 * kRowsWarps, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+            default: rows_q8_mm_kernel<1><<<grid, 32 * kRowsWarps, 0, stream>>>(w, xr, yr, n_out, n_in, ystride); break;
+        }
+        t0 += rows;
+    }
+}
+
+// The same T-row matmul over a packed Q8_0 slice (chonk_q8_pack.cuh's 32+4 planes): per row the 128-bit weight loads,
+// q8p_dp4a8's ascending dp4a chain, the block scale product and the warp reduction of q8_pack_matvec_dp4a_kernel, with
+// each weight block read once for all T rows.
+template <int T>
+__global__ __launch_bounds__(32 * kRowsWarps) void rows_q8p_mm_kernel(const int8_t * __restrict__ wq,
+                                                                      const float * __restrict__ wd,
+                                                                      const q8_1_block * __restrict__ xq,
+                                                                      float * __restrict__ y, int n_out, int n_in,
+                                                                      int ystride) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kRowsWarps + (int) (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8P_QK;
+    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
+    const float * rd = wd + (size_t) row * nb;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
+        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
+        const float dw = rd[kb];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const q8_1_block * xb = xq + (size_t) t * nb + kb;
+            const uint32_t * xw = reinterpret_cast<const uint32_t *>(xb->qs);
+            const uint4 xa = make_uint4(xw[0], xw[1], xw[2], xw[3]);
+            const uint4 xc = make_uint4(xw[4], xw[5], xw[6], xw[7]);
+            const int isum = q8p_dp4a8(wa, wb, xa, xc);
+            acc[t] = fmaf((float) isum, dw * xb->d, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float a = acc[t];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) {
+            y[(size_t) t * ystride + row] = a;
+        }
+    }
+}
+
+inline void rows_q8p_mm(const q8_pack_view & w, const q8_1_block * xq, float * y, int n_out, int n_in, int n_rows,
+                        int ystride, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || n_rows <= 0 || (n_in % Q8P_QK) != 0) return;
+    const size_t nb = (size_t) (n_in / Q8P_QK);
+    const int grid = (n_out + kRowsWarps - 1) / kRowsWarps;
+    for (int t0 = 0; t0 < n_rows;) {
+        const int left = n_rows - t0;
+        const int rows = left >= 16 ? 16 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+        const q8_1_block * xr = xq + (size_t) t0 * nb;
+        float * yr = y + (size_t) t0 * ystride;
+        switch (rows) {
+            case 16: rows_q8p_mm_kernel<16><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, yr, n_out, n_in, ystride); break;
+            case 8: rows_q8p_mm_kernel<8><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, yr, n_out, n_in, ystride); break;
+            case 4: rows_q8p_mm_kernel<4><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, yr, n_out, n_in, ystride); break;
+            case 2: rows_q8p_mm_kernel<2><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, yr, n_out, n_in, ystride); break;
+            default: rows_q8p_mm_kernel<1><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, yr, n_out, n_in, ystride); break;
+        }
+        t0 += rows;
+    }
+}
+
+// The same over an f32 activation (the slices too wide for a q8_1 scratch, e.g. the dense FFN's down projection):
+// per row q8_pack_matvec_f32_kernel's 32-value ascending fmaf chain and its fmaf(s, scale) -- one weight block read
+// once for all T rows. Input rows are `xstride` floats apart.
+template <int T>
+__global__ __launch_bounds__(32 * kRowsWarps) void rows_q8p_f32_mm_kernel(const int8_t * __restrict__ wq,
+                                                                          const float * __restrict__ wd,
+                                                                          const float * __restrict__ x, int xstride,
+                                                                          float * __restrict__ y, int n_out,
+                                                                          int n_in, int ystride) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * kRowsWarps + (int) (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8P_QK;
+    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
+    const float * rd = wd + (size_t) row * nb;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[t] = 0.0f;
+    }
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
+        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
+        const int8_t * qa = reinterpret_cast<const int8_t *>(&wa);
+        const int8_t * qb = reinterpret_cast<const int8_t *>(&wb);
+        // the block's 32 values as f32 once, in the f32 kernel's order: the int8->f32 conversions do not depend on
+        // the row, so hoisting them out of the row loop halves the f32 path's instructions (this projection is
+        // instruction bound, not weight bound: 16 rows of it cost what one did, so this is the only lever there is)
+        float wf[32];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            wf[j] = (float) qa[j];
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            wf[16 + j] = (float) qb[j];
+        }
+        const float dw = rd[kb];
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float * xb = x + (size_t) t * xstride + (size_t) kb * Q8P_QK;
+            // the block's 32 activations as eight 16-byte reads (a row is whole blocks from a 16-byte-aligned
+            // base), fmaf'd in the same ascending order, so the sum is the byte-load version's
+            const float4 * v4 = reinterpret_cast<const float4 *>(xb);
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float4 q = __ldg(v4 + c);
+                const float * qf = reinterpret_cast<const float *>(&q);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    s = fmaf(wf[4 * c + j], qf[j], s);
+                }
+            }
+            acc[t] = fmaf(s, dw, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        float a = acc[t];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        }
+        if (lane == 0) {
+            y[(size_t) t * ystride + row] = a;
+        }
+    }
+}
+
+inline void rows_q8p_f32_mm(const q8_pack_view & w, const float * x, int xstride, float * y, int n_out, int n_in,
+                            int n_rows, int ystride, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || n_rows <= 0 || (n_in % Q8P_QK) != 0) return;
+    const int grid = (n_out + kRowsWarps - 1) / kRowsWarps;
+    for (int t0 = 0; t0 < n_rows;) {
+        const int left = n_rows - t0;
+        const int rows = left >= 16 ? 16 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+        const float * xr = x + (size_t) t0 * xstride;
+        float * yr = y + (size_t) t0 * ystride;
+        switch (rows) {
+            case 16:
+                rows_q8p_f32_mm_kernel<16><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, xstride, yr, n_out, n_in, ystride);
+                break;
+            case 8:
+                rows_q8p_f32_mm_kernel<8><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, xstride, yr, n_out, n_in, ystride);
+                break;
+            case 4:
+                rows_q8p_f32_mm_kernel<4><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, xstride, yr, n_out, n_in, ystride);
+                break;
+            case 2:
+                rows_q8p_f32_mm_kernel<2><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, xstride, yr, n_out, n_in, ystride);
+                break;
+            default:
+                rows_q8p_f32_mm_kernel<1><<<grid, 32 * kRowsWarps, 0, stream>>>(w.qs, w.d, xr, xstride, yr, n_out, n_in, ystride);
+                break;
         }
         t0 += rows;
     }
@@ -261,9 +444,15 @@ __global__ __launch_bounds__(1024) void rows_ring_sum_kernel(float * __restrict_
                                                              const float * __restrict__ recv, unsigned * my_flag,
                                                              const volatile unsigned * peer_flag, int n_rows, int n,
                                                              int stride, unsigned tag) {
-    const int64_t total = (int64_t) n_rows * n;
-    for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
-        send[i] = upd[(i / n) * stride + i % n];
+    // Every pointer here is a cudaMalloc'd buffer and n, stride are whole float4s (N = 3072, the latent 768), so the
+    // exchange runs in 16-byte transactions: the peer side of it is PCIe, where the width pays.
+    const int n4 = n / 4;
+    for (int t = 0; t < n_rows; ++t) {
+        const float4 * src = reinterpret_cast<const float4 *>(upd + (size_t) t * stride);
+        float4 * dst = reinterpret_cast<float4 *>(send + (size_t) t * n);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            dst[i] = src[i];
+        }
     }
     __threadfence_system();
     __syncthreads();
@@ -275,8 +464,13 @@ __global__ __launch_bounds__(1024) void rows_ring_sum_kernel(float * __restrict_
         __threadfence_system();
     }
     __syncthreads();
-    for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
-        upd[(i / n) * stride + i % n] += recv[i];
+    for (int t = 0; t < n_rows; ++t) {
+        float4 * dst = reinterpret_cast<float4 *>(upd + (size_t) t * stride);
+        const float4 * src = reinterpret_cast<const float4 *>(recv + (size_t) t * n);
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 a = dst[i], b = src[i];
+            dst[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        }
     }
 }
 

@@ -426,4 +426,13 @@ inline void chonk_attn_mma(const float * q, const __half * kc, const __half * vc
     }
 }
 
+// The DSA path's compact cache: n_pos selected positions, laid out [dim][n_pos], byte-identical to a paged cache
+// whose max_pos is n_pos.  One query token sees all of them, i.e. the causal call at the last position, so this is
+// the dense path with pos0 = n_pos - 1: same kernel, same splits, same fold.  (pos0 = 0 would make
+// valid = min(0 + 1, n_pos) = 1 and attend a single position.)
+inline void chonk_attn_mma_compact(const float * q, const __half * gk, const __half * gv, int n_pos, float * out,
+                                   float * ws, cudaStream_t stream = nullptr) {
+    chonk_attn_mma(q, gk, gv, n_pos - 1, n_pos, n_pos, 1, out, ws, stream);
+}
+
 }  // namespace fnx

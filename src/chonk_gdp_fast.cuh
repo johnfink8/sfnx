@@ -476,12 +476,15 @@ inline cudaError_t gdp_groups_step_fast_st(const GdpGroupsArgs& args, int ngroup
     if (ngroups <= 0) {
         return cudaSuccess;
     }
-    static bool configured = [] {
+    // the opt-in is per device: a once-only static leaves the second card's launch unauthorised for 66 KB of smem
+    static int configured[16] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev >= 0 && dev < 16 && configured[dev] == 0) {
         cudaFuncSetAttribute(gdp_groups_fast_st_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int) kStagedSmem);
-        return true;
-    }();
-    (void) configured;
+        configured[dev] = 1;
+    }
     gdp_groups_fast_st_kernel<<<ngroups, kGdpS, kStagedSmem, stream>>>(args);
     return cudaGetLastError();
 }

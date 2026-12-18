@@ -71,6 +71,8 @@ struct CardState {
     int *ids = nullptr;        // [10] the router's selection
     float *wts = nullptr;      // [10] the router's weights
     float *logits = nullptr;   // this card's vocabulary rows
+    float *best_v = nullptr;   // the greedy sampler's answer: this card's best logit and its row
+    int *best_i = nullptr;
     float *small = nullptr;    // the gathered conv weights, ssm_norm rows and hc mixes (see Forward's ctor)
     void *q8p = nullptr;       // the packed 32+4 Q8 arena: every T_Q8_PACK Lin's w points into it
     float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
@@ -138,6 +140,8 @@ public:
     void rows(const std::vector<int>& toks) { rows(toks.data(), (int) toks.size()); }
     // the vocabulary's logits on the host, in id order [n_vocab]
     void logits(std::vector<float>& out) const;
+    // greedy: the vocabulary's argmax, merged across cards; 8 bytes of D2H instead of the whole vocabulary
+    int argmax() const;
     // clear every cache and recurrent state: a new sequence can start at position 0
     void reset();
 
@@ -180,6 +184,8 @@ private:
     bool dump_now_ = false;
 
     std::vector<float> host_emb_;
+    float *h_bv_ = nullptr;                    // [ncard] the greedy sampler's per-card best logit (pinned)
+    int *h_bi_ = nullptr;                      // [ncard] its row
     float *hpart_ = nullptr;                   // [ncard][3072]
     float *hsum_ = nullptr;                    // [3072]
     int64_t hbytes_ = 0;

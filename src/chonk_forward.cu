@@ -81,6 +81,38 @@ __global__ __launch_bounds__(1024) void k_ring_sum(float* __restrict__ upd, floa
     }
 }
 
+// One block: the vocabulary half's best logit, in a single pass.  The caller merges the cards' two answers, so the
+// whole sampler tail is 8 bytes of D2H instead of the vocabulary.
+__global__ __launch_bounds__(1024) void k_argmax(const float* __restrict__ x, int n, float* __restrict__ bv,
+                                                 int* __restrict__ bi) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    float v = -INFINITY;
+    int id = 0;
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+        const float t = x[i];
+        if (t > v) { v = t; id = i; }
+    }
+    for (int w = 16; w > 0; w >>= 1) {
+        const float o = __shfl_down_sync(0xffffffffu, v, w);
+        const int oi = __shfl_down_sync(0xffffffffu, id, w);
+        if (o > v) { v = o; id = oi; }
+    }
+    const int lane = (int) (threadIdx.x & 31), warp = (int) (threadIdx.x >> 5);
+    if (lane == 0) { sv[warp] = v; si[warp] = id; }
+    __syncthreads();
+    if (warp == 0) {
+        v = lane < (int) (blockDim.x >> 5) ? sv[lane] : -INFINITY;
+        id = si[lane];
+        for (int w = 16; w > 0; w >>= 1) {
+            const float o = __shfl_down_sync(0xffffffffu, v, w);
+            const int oi = __shfl_down_sync(0xffffffffu, id, w);
+            if (o > v) { v = o; id = oi; }
+        }
+        if (lane == 0) { *bv = v; *bi = id; }
+    }
+}
+
 void k_add(float* a, const float* b, int n, cudaStream_t st) {
     if (n <= 0) return;
     const int threads = 256, blocks = (n + threads - 1) / threads;
@@ -110,45 +142,15 @@ q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st, int slot = 0) {
     return xq[slot][dev];
 }
 
-// CHONK_QTIME=1: the q8 matvecs' device time, per device, accumulated across tokens (a probe, off by default)
-struct QClock { cudaEvent_t a = nullptr, b = nullptr; double q8 = 0.0; long nq8 = 0; };
-QClock g_clock[MAX_DEVS];
-bool qtime() { static const bool on = std::getenv("CHONK_QTIME") != nullptr; return on; }
-void qt_begin(int dev) {
-    if (!qtime() || dev < 0 || dev >= MAX_DEVS) return;
-    QClock& c = g_clock[dev];
-    if (c.a == nullptr) { cudaEventCreate(&c.a); cudaEventCreate(&c.b); }
-    cudaEventRecord(c.a);
-}
-void qt_end(int dev) {
-    if (!qtime() || dev < 0 || dev >= MAX_DEVS) return;
-    QClock& c = g_clock[dev];
-    cudaEventRecord(c.b);
-    cudaEventSynchronize(c.b);
-    float ms = 0.0f;
-    cudaEventElapsedTime(&ms, c.a, c.b);
-    c.q8 += ms;
-    ++c.nq8;
-}
-
 // a T_Q8_PACK slice as chonk_q8_pack.cuh's view: the int8 plane then the block-scale plane (q8_pack_carve splits
 // one allocation at nblocks * 32 bytes, which is how Forward's ctor lays the per-card arena out)
 q8_pack_view pack_view(const Lin& L) {
     return q8_pack_carve(const_cast<void*>(L.w), L.n_out * (L.n_in / Q8P_QK));
 }
 
-int cur_dev() { int d = -1; cudaGetDevice(&d); return d; }
-
-struct QScope {
-    int dev;
-    QScope() : dev(cur_dev()) { qt_begin(dev); }
-    ~QScope() { qt_end(dev); }
-};
-
 // matvec with the activation already quantized (one q8_1_quantize per activation instead of one per tensor)
 void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec_q on an empty slice");
-    QScope qs;
     if (L.type == T_Q8_0) {
         q8_0_matvec_dp4a((const q8_0_block*) L.w, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
     } else if (L.type == T_Q8_PACK) {
@@ -160,7 +162,6 @@ void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
 
 void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec on an empty slice");
-    QScope qs;
     if (L.type == T_MXFP4) {
         // the half2 kernel stages the activation in shared memory: 6x the f32/dp4a paths on this shape
         mxfp4_matvec_half2((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
@@ -172,12 +173,6 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
         return;
     }
     if (L.type == T_Q8_PACK) {
-        static int dbg[4] = {0,0,0,0};
-        if (getenv("CHONK_QDBG")) {
-            const int k = (xq != nullptr) ? 0 : 1;
-            if (dbg[k]++ < 2) std::fprintf(stderr, "matvec packed%s: %lld x %lld\n", k ? " f32" : " dp4a",
-                                           (long long) L.n_out, (long long) L.n_in);
-        }
         if (xq != nullptr) {
             q8_pack_matvec_dp4a(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, st);
         } else {
@@ -456,7 +451,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
         ck(cudaMalloc(&b.gdp_desc, (size_t) geo_.n_layer * 10 * sizeof(gdpmix::GdpMixDesc)), "gdp_desc");
-        ck(cudaMalloc((void**) &b.att_ws, chonk_attn_mma_workspace(1, 16)), "att_ws");
+        ck(cudaMalloc((void**) &b.att_ws, chonk_attn_mma_workspace(1, CHONK_DSA_TOPK / ATTN_MMA_CH)), "att_ws");
         ck((cudaError_t) chonk_attn_mma_init(), "attn mma smem");   // per device: the header's static init covers only one
         ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
         ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
@@ -509,6 +504,8 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
             v0_[(size_t) c] = lo;
             vn_[(size_t) c] = hi - lo;
             b.logits = dev_alloc(b.dev, hi - lo);
+            b.best_v = dev_alloc(b.dev, 1);
+            b.best_i = (int*) dev_alloc(b.dev, 1);
         }
 
         // every layer's tensors, and the gathered small weights
@@ -762,7 +759,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         // the packed Q8 arena, after the GDN descriptors are built (they keep the 34-byte arena's pointers)
         std::vector<Lin*> q8l;
         card_q8_lins(lw_[(size_t) c], q8l);
-        const int64_t q8bytes = std::getenv("CHONK_Q8P_OFF") ? 0 : pack_card_q8(q8l, b.q8p, b.stream);
+        const int64_t q8bytes = pack_card_q8(q8l, b.q8p, b.stream);
         std::fprintf(stderr, "card %d: %zu q8 slices packed, %.1f MB\n", c, q8l.size(), (double) q8bytes / 1e6);
     }
 
@@ -771,11 +768,15 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     hbytes_ = (int64_t) nc * 3072;
     ck(cudaHostAlloc((void**) &hpart_, (size_t) hbytes_ * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &hsum_, (size_t) 3072 * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_bv_, (size_t) nc * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_bi_, (size_t) nc * sizeof(int), cudaHostAllocDefault), "cudaHostAlloc");
 }
 
 Forward::~Forward() {
     if (hpart_ != nullptr) cudaFreeHost(hpart_);
     if (hsum_ != nullptr) cudaFreeHost(hsum_);
+    if (h_bv_ != nullptr) cudaFreeHost(h_bv_);
+    if (h_bi_ != nullptr) cudaFreeHost(h_bi_);
     for (CardState& b : cards_) {
         if (b.dev < 0) continue;
         cudaSetDevice(b.dev);
@@ -884,12 +885,12 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
         chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
         chonk_dsa_step(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n, b.dsa_work,
                        b.stream);
-        int n = 0;
-        ck(cudaMemcpyAsync(&n, b.dsa_n, sizeof(int), cudaMemcpyDeviceToHost, b.stream), "dsa n");
-        ck(cudaStreamSynchronize(b.stream), "dsa sync");
-        if (n <= 0 || n > CHONK_ATTN_MAXPOS) bad("DSA kept " + std::to_string(n) + " positions");
+        // n is a host-side constant: this branch runs only at pos >= CHONK_ATTN_MAXPOS, and the top-k keeps
+        // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
+        static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
+        const int n = CHONK_DSA_TOPK;
         chonk_attn_gather(kc, vc, max_pos_, b.dsa_ids, n, b.gk, b.gv, b.stream);
-        chonk_attn_selected(b.q, b.gk, b.gv, n, b.att, b.stream);
+        chonk_attn_mma_compact(b.q, b.gk, b.gv, n, b.att, b.att_ws, b.stream);
     }
     matvec(w.wo, b.att + hd, b.upd, b.stream);
 }
@@ -951,7 +952,7 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     a.y = b.gdp_y;
     a.hist_out = hist;
     a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
-    ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast");
+    ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast_st");
     ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
        "gdp history");
     matvec(w.wo, b.gdp_y, b.upd, b.stream);
@@ -1148,12 +1149,26 @@ void Forward::token(int id, int pos) {
     }
     sync();
     if (dump_now_) put(0, "result_norm", -1, cards_[0].cur, N);
-    if (qtime() && (cur_pos_ & 7) == 7) {
-        for (int d = 0; d < MAX_DEVS; ++d)
-            if (g_clock[d].nq8 > 0)
-                std::fprintf(stderr, "q8 matvecs dev %d: %.1f ms/token over %ld calls\n", d,
-                             g_clock[d].q8 / (double) (cur_pos_ + 1), g_clock[d].nq8);
+}
+
+int Forward::argmax() const {
+    // greedy: each card's best over its vocabulary rows, merged here; no logits buffer crosses the bus
+    for (const CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        const size_t c = (size_t) b.card;
+        k_argmax<<<1, 1024, 0, b.stream>>>(b.logits, (int) vn_[c], b.best_v, b.best_i);
+        ck(cudaMemcpyAsync(h_bv_ + c, b.best_v, sizeof(float), cudaMemcpyDeviceToHost, b.stream), "argmax v");
+        ck(cudaMemcpyAsync(h_bi_ + c, b.best_i, sizeof(int), cudaMemcpyDeviceToHost, b.stream), "argmax i");
     }
+    for (const CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        ck(cudaStreamSynchronize(b.stream), "argmax sync");
+    }
+    int best = 0;
+    for (size_t c = 1; c < cards_.size(); ++c) {
+        if (h_bv_[c] > h_bv_[best]) best = (int) c;
+    }
+    return (int) v0_[best] + h_bi_[best];
 }
 
 void Forward::logits(std::vector<float>& out) const {

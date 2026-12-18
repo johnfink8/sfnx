@@ -224,16 +224,19 @@ int main(int argc, char** argv) {
         for (int step = 0; step < steps; ++step) {
             // feed whatever comes before this step's logits: the prompt, then each previous continuation token
             const size_t upto = (size_t) prompt.size() + (size_t) step;
-            for (; fed < upto; ++fed) {
-                int tok;
-                if (fed < prompt.size()) {
-                    tok = prompt[fed];
-                } else if (!ref.empty()) {
-                    tok = ref_lgr.steps[fed - prompt.size()].tok;
-                } else {
-                    tok = ours.back().id.empty() ? 0 : ours.back().id[0];
+            while (fed < upto) {
+                int chunk[16];
+                int n = 0;
+                for (; fed < upto && n < 16; ++fed, ++n) {
+                    if (fed < prompt.size()) {
+                        chunk[n] = prompt[fed];
+                    } else if (!ref.empty()) {
+                        chunk[n] = ref_lgr.steps[fed - prompt.size()].tok;
+                    } else {
+                        chunk[n] = ours.back().id.empty() ? 0 : ours.back().id[0];
+                    }
                 }
-                fwd.token(tok, (int) fed);
+                fwd.rows(chunk, n);
             }
             fwd.logits(lg);
             Top t = top_of(lg, 64);

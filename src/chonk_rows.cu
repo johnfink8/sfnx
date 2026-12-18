@@ -31,6 +31,7 @@
 
 #include "chonk_attn.cuh"
 #include "chonk_attn_mma.cuh"
+#include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
@@ -140,12 +141,34 @@ RowsBuf* rows_buf(int dev, int ld) {
     return &b;
 }
 
-// One Q8_0 slice times n_rows quantized activation rows, written at the pointer's offset inside each output row
-// (`ystride` apart): the decode path's matvec_q/matvec, for a whole chunk.
+// A packed slice's two planes (chonk_q8_pack.cuh), the same carve the forward's pack_view does.
+q8_pack_view pack_view(const Lin& L) {
+    return q8_pack_carve(const_cast<void*>(L.w), L.n_out * (L.n_in / Q8P_QK));
+}
+
+// One Q8 slice times n_rows quantized activation rows, written at the pointer's offset inside each output row
+// (`ystride` apart): the decode path's matvec_q/matvec, for a whole chunk. Both weight layouts are dispatched as
+// matvec_q does -- 34-byte blocks (the GDN projections, which gdp_mix's descriptor launch reads) and the packed arena
+// everything else moved to.
 void rows_mm(const Lin& L, const q8_1_block* xq, float* y, int n_rows, int ystride, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) rbad("rows matmul on an empty slice");
-    if (L.type != T_Q8_0) rbad("rows matmul of a " + type_name(L.type) + " tensor: the batched path reads Q8_0");
-    rows_q8_mm((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+    if (L.type == T_Q8_0) {
+        rows_q8_mm((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+    } else if (L.type == T_Q8_PACK) {
+        if (L.n_in > N) rbad("rows matmul of a packed slice " + std::to_string((long long) L.n_in) + " wide");
+        rows_q8p_mm(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+    } else {
+        rbad("rows matmul of a " + type_name(L.type) + " tensor: the batched path reads Q8");
+    }
+}
+
+// The same with the activation still f32, for the slices wider than a q8_1 scratch: matvec's T_Q8_PACK fallback
+// (the dense FFN's down projection), q8_pack_matvec_f32's arithmetic per row.
+void rows_mm_f32(const Lin& L, const float* x, int xstride, float* y, int n_rows, int ystride, cudaStream_t st) {
+    if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) rbad("rows f32 matmul on an empty slice");
+    if (L.type != T_Q8_PACK)
+        rbad("rows f32 matmul of a " + type_name(L.type) + " tensor: only the packed arena takes f32 activations");
+    rows_q8p_f32_mm(pack_view(L), x, xstride, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
 }
 
 // One GDN layer's ten projections over T rows and then its state stepped once per row, in row order: gdp_mix's
@@ -208,18 +231,35 @@ void rows_gdp(CardState& b, const LayerW& w, RowsBuf& rb, int l, int T, float ep
 
 // One attention layer's q/k/v projections over T rows, one append and one attend per row, then attn_output. The
 // attend is a one-token call per row (n_tok = 1), so a row's split count -- and therefore its rounding -- is the
-// decode path's; the Q/K/V projection matmuls are the ones a chunk shares.
-void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, cudaStream_t st) {
+// decode path's; the Q/K/V projection matmuls are the ones a chunk shares. Below CHONK_ATTN_MAXPOS a long-context
+// model also writes each row's indexer key (attn_mix's chonk_dsa_key on the normed activation, per row); from
+// CHONK_ATTN_MAXPOS up rows() hands the rest of the prompt to token(), whose selected attention this pass does not
+// reproduce.
+void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, bool dsa,
+               cudaStream_t st) {
     rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
     rows_mm(w.wk, rb.xq_n, rb.k, T, kHd, st);
     rows_mm(w.wv, rb.xq_n, rb.v, T, kHd, st);
     const size_t ce = chonk_attn_cache_elems(max_pos);
     __half* kc = b.kc + (size_t) slot * ce;
     __half* vc = b.vc + (size_t) slot * ce;
+    chonk_dsa_weights iw{};
+    if (dsa) {
+        iw.wk = w.idx.wk;
+        iw.gk = w.idx.gk;
+        iw.bk = w.idx.bk;
+        iw.wq_b = w.idx.wq_b;
+        iw.gq = w.idx.gq;
+        iw.bq = w.idx.bq;
+        iw.wproj = w.idx.wproj;
+    }
     for (int t = 0; t < T; ++t) {
         chonk_attn_append(kc, vc, rb.k + (int64_t) t * kHd, rb.v + (int64_t) t * kHd, pos0 + t, max_pos, st);
         chonk_attn_mma(rb.q + (int64_t) t * kAttRow, kc, vc, pos0 + t, pos0 + t + 1, max_pos, 1,
                        rb.att + (int64_t) t * kAttRow, b.att_ws, st);
+        if (dsa)
+            chonk_dsa_key(rb.cur + (int64_t) t * N, iw, w.idx_kc + (size_t) (pos0 + t) * CHONK_DSA_KEYDIM, b.dsa_work,
+                          st);
     }
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
@@ -229,13 +269,14 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
 
 void Forward::rows(const int* toks, int n) {
     if (n <= 0) return;
-    // A diagnostic trace/dump and the DSA region above 2048 positions are one-token stages: run them as token()
-    // does, so this pass never silently changes what those show or how the indexer's keys are written.
-    const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
-    if (dsa || trace_ || dump_pos_ != -1) {
+    // A diagnostic trace/dump is a one-token stage: run it as token() does, so this pass never changes what it shows.
+    if (trace_ || dump_pos_ != -1) {
         for (int i = 0; i < n; ++i) token(toks[i], cur_pos_ + 1);
         return;
     }
+    // A long-context model's indexer: the batched pass writes the keys of positions below CHONK_ATTN_MAXPOS and hands
+    // the selected attention above them to token() (see rows_attn).
+    const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
 
     const Tensor& te = g_.t("token_embd.weight");
     const int nc = (int) cards_.size();
@@ -249,6 +290,7 @@ void Forward::rows(const int* toks, int n) {
     static unsigned tag_seed = 0;
     auto sum_rows = [&](int width, int T) {
         if (nc <= 1 || std::getenv("CHONK_NOSUM")) return;
+        if ((width % 4) != 0) rbad("cross-card sum of " + std::to_string(width) + " values is not a float4 width");
         const int stride = N;
         const int64_t total = (int64_t) T * width;
         if (peer_ && nc == 2) {
@@ -311,6 +353,12 @@ void Forward::rows(const int* toks, int n) {
     while (off < n) {
         int T = std::min(kRowsMax, n - off);
         const int pos0 = cur_pos_ + 1;
+        if (dsa && pos0 >= CHONK_ATTN_MAXPOS) {
+            // past the dense attention this pass covers: the indexer's selected attention is a one-token stage
+            for (; off < n; ++off) token(toks[off], cur_pos_ + 1);
+            return;
+        }
+        if (dsa && pos0 + T > CHONK_ATTN_MAXPOS) T = CHONK_ATTN_MAXPOS - pos0;
         if (pos0 + T > max_pos_) {
             T = max_pos_ - pos0;
             if (T <= 0)
@@ -351,7 +399,7 @@ void Forward::rows(const int* toks, int n) {
                 rows_rms_norm(rb.m, N, w.attn_norm, rb.cur, N, T, N, geo_.eps, b.stream);
                 rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
                 if (attn) {
-                    rows_attn(b, w, rb, attn_slot, pos0, T, max_pos_, b.stream);
+                    rows_attn(b, w, rb, attn_slot, pos0, T, max_pos_, dsa, b.stream);
                 } else {
                     rows_gdp(b, w, rb, l, T, geo_.eps, b.stream);
                 }
@@ -376,8 +424,13 @@ void Forward::rows(const int* toks, int n) {
                 if ((kind & DENSE) != 0) {
                     rows_mm(w.ffn_up, rb.xq_n, rb.gu, T, kGuMax, b.stream);
                     rows_sqrelu(rb.gu, kGuMax, (int) w.ffn_up.n_out, T, b.stream);
-                    rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.ffn_down.n_in, T, b.stream);
-                    rows_mm(w.ffn_down, rb.xq_gu, rb.upd, T, N, b.stream);
+                    // a down projection wider than the q8_1 scratch takes matvec's f32 fallback, as token() does
+                    if (w.ffn_down.n_in > N) {
+                        rows_mm_f32(w.ffn_down, rb.gu, kGuMax, rb.upd, T, N, b.stream);
+                    } else {
+                        rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.ffn_down.n_in, T, b.stream);
+                        rows_mm(w.ffn_down, rb.xq_gu, rb.upd, T, N, b.stream);
+                    }
                 } else {
                     // the router over the chunk, then the latent down projection and the ten experts per row
                     const int warps = 8;
@@ -410,8 +463,12 @@ void Forward::rows(const int* toks, int n) {
                     rows_mm(w.latent_up, rb.xq_lat, rb.upd + w.latent_up_row0, T, N, b.stream);
                     rows_mm(w.up_sh, rb.xq_n, rb.gu, T, kGuMax, b.stream);
                     rows_sqrelu(rb.gu, kGuMax, (int) w.up_sh.n_out, T, b.stream);
-                    rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
-                    rows_mm(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream);
+                    if (w.down_sh.n_in > N) {
+                        rows_mm_f32(w.down_sh, rb.gu, kGuMax, rb.sh, T, N, b.stream);
+                    } else {
+                        rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
+                        rows_mm(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream);
+                    }
                     rows_add(rb.upd, rb.sh, (int64_t) T * N, b.stream);
                 }
             }
