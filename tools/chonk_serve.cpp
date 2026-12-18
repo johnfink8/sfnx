@@ -287,9 +287,15 @@ size_t plan_reuse(fnx::chonk::Forward& fwd, Seq& s, const Request& r, int& slot)
     return n;
 }
 
-// the prompt from `from..`, 16 rows a chunk, split so a checkpoint lands exactly on every CKPT_EVERY tokens and on
-// keep=; PP every 256 (the front's read meter), and the halt that ends the read.  `slot` is -1 on the solo path.
-// False when a STOP ended it: prompt_tokens as far as the read got.
+constexpr int kPromptChunk = 64;    // rows a prompt chunk: Forward::rows' widest batched set (kRowsMax)
+// CHONK_ATTN_MAXPOS (src/chonk_attn.cuh): the dense attention's last position. No chunk crosses it, so every chunk
+// takes one path -- the batched dense attention below it, the indexer's selected one above -- as one-token reads do.
+constexpr int kAttnDenseMax = 2048;
+
+// the prompt from `from..`, kPromptChunk rows a chunk, split so a checkpoint lands exactly on every CKPT_EVERY
+// tokens and on keep=, and so no chunk straddles kAttnDenseMax; PP every 256 (the front's read meter), and the halt
+// that ends the read.  `slot` is -1 on the solo path.  False when a STOP ended it: prompt_tokens as far as the read
+// got.
 bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from, int slot, Lines& in,
                  double& prompt_ms, size_t& prompt_tokens, Halt& halt) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -301,9 +307,10 @@ bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from
     };
     if (keep_at == from) save_keep();
     for (size_t i = from; i < r.ids.size();) {
-        size_t n = std::min<size_t>(16, r.ids.size() - i);
+        size_t n = std::min<size_t>(kPromptChunk, r.ids.size() - i);
         n = std::min<size_t>(n, (size_t) CKPT_EVERY - i % CKPT_EVERY);
         if (keep_at > i) n = std::min<size_t>(n, keep_at - i);
+        if (i < (size_t) kAttnDenseMax) n = std::min<size_t>(n, (size_t) kAttnDenseMax - i);
         fwd.rows(r.ids.data() + i, (int) n);
         s.ids.insert(s.ids.end(), r.ids.begin() + (long) i, r.ids.begin() + (long) (i + n));
         i += n;

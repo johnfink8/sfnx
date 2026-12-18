@@ -3,14 +3,16 @@
 //
 // The reference is that loop, verbatim: for each of the chunk's T rows, moe_fused (chonk_moe_fused.cuh) with that
 // row's ten device ids and weights, its latent row and its accum row. The candidate is moe_rows_union: one histogram
-// CTA over the chunk's 160 pairs, one up launch and one down launch over the union's experts.
+// CTA over the chunk's T * topk pairs, one up launch and one down launch over the union's experts.
 //
 // Weights are blk.10's real MXFP4 routed experts in the plan's card slice (2048 up rows x 768, 768 down rows x 2048
-// of the 4096 columns), all 512 of them, so the routing is the model's own: 10 distinct of 512 per row, which is what
-// makes ~137.6 experts of 160 pairs and the -14 % byte count.
+// of the 4096 columns), all 512 of them, so the routing is the model's own: 10 distinct of 512 per row -- 137.6
+// experts of 160 pairs at T = 16, 362 of 640 at T = 64, 471 of 1280 at T = 128.
 //
-// Checks, for T = 1, 2, 4, 8, 16: every output float bit-identical to the loop's. Then the loop's time against the
-// union's at T = 16 (min of five blocks), the bytes each reads, and a small shape sweep (RPW, RMAX, WARPS).
+// Checks, for T = 1, 2, 4, 8, 16, 32, 64 and 128: every output float bit-identical to the loop's. Then the loop's
+// time against the union's at T = 16, 64 and 128 (min of five blocks), the bytes and weight reads each costs (the
+// reads are ceil(np / RMAX) per expert, so a wide chunk pays for a small RMAX), the up/down rate against the chunk
+// width, and a shape sweep (RMAX, RPW, WARPS) at T = 64 and 128.
 //
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_CHONK=1
 //            tools/chonk_rows_moe_test.cu src/gguf.cpp -o bin/chonk_rows_moe_test
@@ -261,6 +263,8 @@ void launch_hist(const fixture & f) {
 }
 
 void print_cost(const fixture & f, int reps) {
+    launch_hist(f);
+    ck(cudaDeviceSynchronize(), "hist sync");
     check_hist(f);
     std::vector<int> h(hist_ints(f.npair));
     ck(cudaMemcpy(h.data(), f.uni_hist.p, h.size() * sizeof(int), cudaMemcpyDeviceToHost), "hist D2H");
@@ -269,6 +273,16 @@ void print_cost(const fixture & f, int reps) {
     const double loop_bytes = per_expert * (double) f.npair;
     const double uni_bytes = per_expert * (double) n_jobs;
 
+    // A CTA takes RMAX of the expert's pairs at a time, so an expert whose tile is wider than RMAX has its weights
+    // read ceil(np / RMAX) times: the whole point of a wide chunk is lost if RMAX is small.
+    const int * tile = h.data() + kHistHead + f.npair;   // job_n: each expert's pair count
+    auto reads = [&](int rmax) {
+        int n = 0;
+        for (int z = 0; z < n_jobs; ++z) n += (tile[z] + rmax - 1) / rmax;
+        return n;
+    };
+    std::printf("  expert weight reads: %d experts, RMAX 2 -> %d, 4 -> %d, 8 -> %d\n", n_jobs, reads(2), reads(4),
+                reads(8));
     const double t_loop = min_us([&] { f.loop(); }, reps, 5);
     const double t_hist = min_us([&] { launch_hist(f); }, reps, 5);
     const double t_up = min_us([&] { launch_up<MOE_ROWS_UP_RMAX, MOE_ROWS_UP_RPW, MOE_ROWS_UP_WARPS>(f); }, reps, 5);
@@ -293,7 +307,7 @@ void print_rates(fixture & f, int reps) {
     std::printf("rate against chunk width (default shapes, per kernel):\n");
     std::printf("   T  pairs  experts   bytes    up us   up GB/s   down us  down GB/s\n");
     const int saved_tok = f.n_tok, saved_pair = f.npair;
-    for (const int T : {1, 2, 4, 8, 16}) {
+    for (const int T : {1, 2, 4, 8, 16, 32, 64, 128}) {
         f.n_tok = T;
         f.npair = T * f.topk;
         launch_hist(f);
@@ -326,6 +340,8 @@ void sweep_down(const fixture & f, int reps) {
 }
 
 void sweep(const fixture & f, int reps) {
+    launch_hist(f);
+    ck(cudaDeviceSynchronize(), "hist sync");
     std::printf("shape sweep at T=%d (per kernel, min of five blocks):\n", f.n_tok);
     sweep_up<1, 1, 8>(f, reps);
     sweep_up<2, 2, 8>(f, reps);
@@ -333,12 +349,17 @@ void sweep(const fixture & f, int reps) {
     sweep_up<2, 4, 8>(f, reps);
     sweep_up<4, 2, 4>(f, reps);
     sweep_up<4, 4, 4>(f, reps);
+    sweep_up<4, 2, 8>(f, reps);
+    sweep_up<8, 2, 8>(f, reps);
+    sweep_up<8, 4, 4>(f, reps);
     sweep_down<1, 2, 8>(f, reps);
     sweep_down<2, 1, 8>(f, reps);
     sweep_down<2, 2, 8>(f, reps);
     sweep_down<2, 4, 8>(f, reps);
     sweep_down<4, 2, 8>(f, reps);
     sweep_down<4, 1, 16>(f, reps);
+    sweep_down<8, 2, 8>(f, reps);
+    sweep_down<8, 1, 16>(f, reps);
 }
 
 }  // namespace
@@ -380,21 +401,21 @@ int main(int argc, char ** argv) {
         const int n_exp = (int) up_t.ne[2];
         const int n_ff = n_ff_full / 2;  // the plan's card slice: 2048 up rows, 2048 of the down matrix's columns
         const int topk = 10;
-        const int T16 = 16;
+        const int TMAX = 128;   // the widest chunk the rows path runs; ids/wts/x are generated for it
         std::printf("blk.10 experts: up %d x %d, down %d x %d, %d experts; card slice %d up rows / %d down columns\n",
                     lat, n_ff_full, (int) dn_t.ne[0], (int) dn_t.ne[1], n_exp, n_ff, n_ff);
 
-        // The chunk's routing: 16 rows, each 10 distinct of the model's 512 experts, as the router's are.
+        // The chunk's routing: TMAX rows, each 10 distinct of the model's 512 experts, as the router's are.
         std::mt19937 rng(20261218u);
-        std::vector<int> ids((size_t) T16 * topk);
-        for (int t = 0; t < T16; ++t) {
+        std::vector<int> ids((size_t) TMAX * topk);
+        for (int t = 0; t < TMAX; ++t) {
             std::vector<int> all((size_t) n_exp);
             for (int i = 0; i < n_exp; ++i) all[(size_t) i] = i;
             std::shuffle(all.begin(), all.end(), rng);
             for (int k = 0; k < topk; ++k) ids[(size_t) t * topk + k] = all[(size_t) k];
         }
-        std::vector<float> wts((size_t) T16 * topk);
-        for (int t = 0; t < T16; ++t) {
+        std::vector<float> wts((size_t) TMAX * topk);
+        for (int t = 0; t < TMAX; ++t) {
             float sum = 0.0f;
             for (int k = 0; k < topk; ++k) {
                 wts[(size_t) t * topk + k] = 0.1f + (float) (rng() % 1000u) / 1000.0f;
@@ -402,22 +423,34 @@ int main(int argc, char ** argv) {
             }
             for (int k = 0; k < topk; ++k) wts[(size_t) t * topk + k] /= sum;
         }
-        std::vector<float> x((size_t) T16 * lat);
+        std::vector<float> x((size_t) TMAX * lat);
         for (float & v : x) v = (float) (int) (rng() % 2001u) / 1000.0f - 1.0f;
 
-        fixture f(n_ff, lat, n_exp, topk, T16, up_t, dn_t, ids, wts, x);
+        fixture f(n_ff, lat, n_exp, topk, TMAX, up_t, dn_t, ids, wts, x);
 
         std::printf("exactness against the T x moe_fused loop:\n");
-        for (const int T : {1, 2, 4, 8, 16}) {
+        for (const int T : {1, 2, 4, 8, 16, 32, 64, 128}) {
             f.n_tok = T;
             f.npair = T * topk;
             check_exact(f, T);
         }
-        f.n_tok = T16;
-        f.npair = T16 * topk;
+        f.n_tok = TMAX;
+        f.npair = TMAX * topk;
         print_rates(f, reps);
-        print_cost(f, reps);
-        if (do_sweep) sweep(f, reps);
+        for (const int T : {16, 64, 128}) {
+            f.n_tok = T;
+            f.npair = T * topk;
+            print_cost(f, reps);
+        }
+        if (do_sweep) {
+            for (const int T : {64, 128}) {
+                f.n_tok = T;
+                f.npair = T * topk;
+                sweep(f, reps);
+            }
+        }
+        f.n_tok = TMAX;
+        f.npair = TMAX * topk;
     } catch (const std::exception & e) {
         std::printf("FAIL: %s\n", e.what());
         ++g_failures;

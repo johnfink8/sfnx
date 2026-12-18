@@ -16,9 +16,20 @@
 // finds the row where the reference kernel would have put it.
 //
 // One block, not many: the reference's own 4.06 us of work is that block's *latency* (36 KB of reads, the tree,
-// then 12 KB of norm weight and 12 KB of writes), and splitting it across blocks pays back in handshakes more
-// than it saves -- measured at 2-3 us of gate latency for 5 us of split work, i.e. 4 us worse for a ten-descriptor
-// launch (this header's history has the numbers).
+// then 12 KB of norm weight and 12 KB of writes), and splitting it across the first blocks of the grid pays back
+// in handshakes more than it saves -- measured at 2-3 us of gate latency for 5 us of split work, 4 us worse for a
+// ten-descriptor launch, with 4, 8 and 16 slicers alike.
+//
+// Measured (tools/chonk_norm_gemm_test.cu, one V100, min of five interleaved windows, the model's own blk.10):
+//
+//   3072x3072 packed, 3072 rows   norm + quantize + matvec 26.4 us, 3 launches  ->  24.8 us, 1 launch   (-1.6)
+//   blk.10's ten GDN projections, 18528 rows            87.9 us, 3 launches  ->  91.3 us, 1 launch   (+3.4)
+//   the same row in this shape (16 warps, no prologue at all)   80.6 us against gdp_mix's 78.2
+//
+// which is why chonk_forward.cu's patch folds only the packed projections: gdp_mix_kernel's four-warp CTA runs the
+// 34-byte row loop 2.4 us quicker on 18528 rows than this header's sixteen-warp one, more than the fold's two
+// launches are worth there. The prologue itself is now within ~1 us of the pair it replaces; what is left is that
+// the reference norm kernel's 4.06 us is one block's serial latency, and a fusion cannot remove latency it inherits.
 //
 // Bit-identity is by construction, not by tolerance:
 //   - the read keeps elem_hc_read_norm_f4_kernel's double expression and its (float) rounding, and the row is
@@ -109,8 +120,8 @@ __device__ __forceinline__ bool await_tag(const unsigned * flag, unsigned tag) {
 
 // ---- the publication --------------------------------------------------------------------------------
 
-// The whole row from one block, no handshake: the reference's preamble, and the fallback for a block whose
-// publisher is lost. Writes the same y and xq the split publication would have.
+// The whole row from one block, no handshake, out of a global stage: the fallback for a block whose publisher is
+// lost (it cannot be, unless the card is wedged). Writes the same y and xq the publication above would have.
 template <int WARPS>
 __device__ void publish_serial(const pub & p, const float * x, const float * r, const float * wn, float * y,
                                int n, float eps, unsigned tag, double * red) {

@@ -42,6 +42,24 @@
 // up/down in us: up 1/1/8 327.6, 2/2/8 321.1, 2/4/4 319.9 (chosen), 2/4/8 332.9, 4/2/4 357.0; down 1/2/8 280.3,
 // 2/1/8 273.6, 2/2/8 285.2, 2/4/8 260.1, 4/2/8 258.8 (chosen), 4/1/16 313.2. The achieved rate moves little with
 // RPW on this box -- the T x moe_fused loop itself reads at 390 GB/s here -- so the union's gain is its bytes.)
+//
+// Wide chunks (rows() at its 64-row kRowsMax) are where the union pays: the per-row loop already amortizes the
+// expert bytes by 1/T, and the union amortizes them by the routing's sharing on top. Same fixture, per layer and
+// card, min of five blocks, with the T x moe_fused loop as the reference:
+//
+//   T    pairs  experts  weight reads (RMAX 2)   loop us   union us   delta
+//   16     160      137              141           620.5      582.9    1.06x
+//   64     640      362              432          2476.6     1923.9    1.29x
+//   128   1280      471              765          4956.6     3504.3    1.41x
+//
+// Bit-identical to the loop at every one of those widths (tools/chonk_rows_moe_test.cu checks T = 1..128, every
+// output float). The reads column is the other half of the cost model: a CTA takes RMAX of its expert's pairs at a
+// time, so a tile wider than RMAX reads that expert's weights again -- 1.03x the ideal bytes at T = 16, 1.19x at
+// T = 64, 1.62x at T = 128 -- and the union's rate per ideal byte falls accordingly (405, 375 and 365 GB/s of
+// actual reads at T = 16, 64 and 128). RMAX 4 takes most of T = 128 back (up 1968.9 us, down 1329.8) but costs
+// 8-10 % at T = 16, which is the width a short prompt runs at, so the defaults below stay the T = 16 optimum; a
+// caller that knows its chunk is always wide can raise MOE_ROWS_UP_RMAX instead. The down shape's chosen
+// RMAX 4 / RPW 2 / WARPS 8 is the best measured point at all three widths (258.9 / 790.1 / 1329.8 us).
 
 #pragma once
 
