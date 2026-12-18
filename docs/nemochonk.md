@@ -315,11 +315,11 @@ and the identity proof stay in the tree for that.
 ## Speed
 
 **Current (2026-12-18):** decode **117.9 tok/s** (8.48 ms/token, 80% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2064 tok/s** on a 2418-token prompt at chunk 1024 (**2306 tok/s** at chunk 4096),
+measured 815 GB/s) and prefill **2085 tok/s** on a 2418-token prompt at chunk 1024 (**2348 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2064 tok/s at chunk 1024 (2306 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2085 tok/s at chunk 1024 (2348 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -337,9 +337,11 @@ tile** (`chonk_dense_down_mma.cuh`, hi+lo f16 MMA, the activation no longer re-r
 (33.6 → 12.1 ms at 4096, launches 272 → 72, 20.6 → 8.3 GB) → 1811 / 1975; the **GDN WY sub-chunk solve default
 from 128 rows** (`chonk_gdp_chunk.cuh`, the recurrence reassociated per sub-chunk; gdn 441 → 320 ms at 1024) → 2017
 / 2211; and the **router scores on hi+lo f16 tensor cores** (`chonk_router.cuh`, chunk >= 512; the f32 scores kernel
-1.99 → 0.46 ms a layer at T=2418, moe 205 → 155 ms at chunk 4096) → 2064 / 2306. At 4096 the 2418-token prompt is
-one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's prefetch/stream form
-(20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
+1.99 → 0.46 ms a layer at T=2418, moe 205 → 155 ms at chunk 4096) → 2064 / 2306; and the **shared expert's aligned
+34-byte tile loader plus fused norm+quant, sqrelu+quant and owner-add epilogue** (`chonk_q8_proj_mma.cuh`,
+69.7 → 56.5 ms at chunk 4096; `CHONK_Q8_PROJ_FUSE=0` restores the separate kernels) → 2085 / 2348. At 4096 the
+2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
+prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
 Six non-bit-identical paths (five tensor-core kernels and the GDN WY solve) are admitted by
 *token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
@@ -377,7 +379,7 @@ gdp_proj at 91% of stream and the exchange latency. The prefill pass's stage pro
 three commits): gdn 454.5 ms (gdn.mm at 98% of the projection tile's ceiling; gdn.step chain 253 ms at its
 4533-cycle dependency floor), ring 359.2 ms (24%: SM pull 6.5 GB/s, copy engine 9.2 GB/s isolated; overlap and CE
 lockstep both measured slower in situ), moe 216 ms (router scores 62.8 ms at 3.4 TFLOPS FP32; expert tile 121 ms at
-35 TFLOPS / 388 GB/s), attn core 45.5 + fold 5.6 ms, shared ~100, dense ~15, prep ~12 (with the WY solve the gdn
+35 TFLOPS / 388 GB/s), attn core 45.5 + fold 5.6 ms, shared ~57, dense ~15, prep ~12 (with the WY solve the gdn
 stage reads ~320 ms, step ~164). Flash-Next's 250 tok/s is
 batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the single-stream target is its per-request
 rate, not 250.
