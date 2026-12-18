@@ -64,31 +64,43 @@ void k_axpy(float* a, const float* y, const float* s, int n, cudaStream_t st) {
 
 // y = W x for the slice the card holds; refuses a type no kernel here reads
 // one quantized copy of the activation per card (8-bit dots for both weight formats)
-q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st) {
-    static q8_1_block* xq[MAX_DEVS];
+q8_1_block* quant_act(const float* x, int n_in, cudaStream_t st, int slot = 0) {
+    static q8_1_block* xq[2][MAX_DEVS];
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= MAX_DEVS || n_in > N) return nullptr;
-    if (xq[dev] == nullptr && cudaMalloc((void**) &xq[dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)) != cudaSuccess) {
+    if (dev < 0 || dev >= MAX_DEVS || n_in > N || slot < 0 || slot > 1) return nullptr;
+    if (xq[slot][dev] == nullptr &&
+            cudaMalloc((void**) &xq[slot][dev], (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
-    q8_1_quantize(x, xq[dev], n_in, st);
-    return xq[dev];
+    q8_1_quantize(x, xq[slot][dev], n_in, st);
+    return xq[slot][dev];
+}
+
+// matvec with the activation already quantized (one q8_1_quantize per activation instead of one per tensor)
+void matvec_q(const Lin& L, const q8_1_block* xq, float* y, cudaStream_t st) {
+    if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec_q on an empty slice");
+    if (L.type == T_Q8_0) {
+        q8_0_matvec_dp4a((const q8_0_block*) L.w, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
+    } else if (L.type == T_MXFP4) {
+        mxfp4_matvec_dp4a(L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
+    } else {
+        bad("matvec_q of a " + type_name(L.type) + " tensor");
+    }
 }
 
 void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) bad("matvec on an empty slice");
+    if (L.type == T_MXFP4) {
+        // the half2 kernel stages the activation in shared memory: 6x the f32/dp4a paths on this shape
+        mxfp4_matvec_half2((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
+        return;
+    }
     q8_1_block* xq = quant_act(x, (int) L.n_in, st);
-    if (xq != nullptr) {
-        if (L.type == T_Q8_0) {
-            q8_0_matvec_dp4a((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
-            return;
-        }
-        if (L.type == T_MXFP4) {
-            mxfp4_matvec_dp4a(L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
-            return;
-        }
+    if (xq != nullptr && L.type == T_Q8_0) {
+        q8_0_matvec_dp4a((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
+        return;
     }
     if (L.type == T_Q8_0) {
         q8_0_matvec((const q8_0_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
@@ -99,9 +111,25 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
     }
 }
 
+// expert matvec with the activation already quantized (the 10 experts share one latent)
+void expert_matvec_q(const Lin& L, int64_t stride, int expert, const q8_1_block* xq, float* y, cudaStream_t st) {
+    const uint8_t* base = (const uint8_t*) L.w + (size_t) expert * (size_t) stride;
+    if (L.type == T_MXFP4) {
+        mxfp4_matvec_dp4a(base, xq, y, (int) L.n_out, (int) L.n_in, st);
+    } else if (L.type == T_Q8_0) {
+        q8_0_matvec_dp4a((const q8_0_block*) base, const_cast<q8_1_block*>(xq), y, (int) L.n_out, (int) L.n_in, st);
+    } else {
+        bad("expert_matvec_q of a " + type_name(L.type) + " tensor");
+    }
+}
+
 // one expert's block of a stacked-expert tensor: `stride` bytes between experts
 void expert_matvec(const Lin& L, int64_t stride, int expert, const float* x, float* y, cudaStream_t st) {
     const uint8_t* base = (const uint8_t*) L.w + (size_t) expert * (size_t) stride;
+    if (L.type == T_MXFP4) {
+        mxfp4_matvec_half2((const mxfp4_block*) base, x, y, (int) L.n_out, (int) L.n_in, st);
+        return;
+    }
     q8_1_block* xq = quant_act(x, (int) L.n_in, st);
     if (L.type == T_MXFP4 && xq != nullptr) {
         mxfp4_matvec_dp4a(base, xq, y, (int) L.n_out, (int) L.n_in, st);
@@ -585,6 +613,7 @@ void Forward::sync() {
 void Forward::sum_across(int n) {
     const int nc = (int) cards_.size();
     if (n <= 0 || n > 3072) bad("sum_across: " + std::to_string(n));
+    if (std::getenv("CHONK_NOSUM")) return;   // timing probe only
     for (int c = 0; c < nc; ++c) {
         CardState& b = cards_[(size_t) c];
         cudaSetDevice(b.dev);
@@ -611,9 +640,10 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
     for (int ll = 0; ll < l; ++ll) slot += (geo_.kinds[(size_t) ll] & ATTN) != 0;
     __half* kc = b.kc + (size_t) slot * ce;
     __half* vc = b.vc + (size_t) slot * ce;
-    matvec(w.wq, b.cur, b.q + hd, b.stream);
-    matvec(w.wk, b.cur, b.k, b.stream);
-    matvec(w.wv, b.cur, b.v, b.stream);
+    q8_1_block* xq = quant_act(b.cur, N, b.stream);
+    matvec_q(w.wq, xq, b.q + hd, b.stream);
+    matvec_q(w.wk, xq, b.k, b.stream);
+    matvec_q(w.wv, xq, b.v, b.stream);
     const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
     chonk_dsa_weights iw{};
     iw.wk = w.idx.wk;
@@ -662,14 +692,15 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     float* state = b.state + L * (int64_t) b.ngroup * GS;
     float* row = win + 3 * b.ld;
     const int ng = b.ngroup;
-    matvec(w.wq, b.cur, row, b.stream);
+    q8_1_block* xq = quant_act(b.cur, N, b.stream);
+    matvec_q(w.wq, xq, row, b.stream);
     for (int r = 0; r < kGdpR; ++r)
-        matvec(w.wk_seg[r], b.cur, row + b.kbase + (int64_t) r * ng * S, b.stream);
+        matvec_q(w.wk_seg[r], xq, row + b.kbase + (int64_t) r * ng * S, b.stream);
     for (int r = 0; r < kGdpR; ++r)
-        matvec(w.wv_seg[r], b.cur, row + b.vbase + (int64_t) r * ng * kGdpV, b.stream);
-    matvec(w.wg, b.cur, b.zg, b.stream);
-    matvec(w.alpha_w, b.cur, b.alph, b.stream);
-    matvec(w.beta_w, b.cur, b.bet, b.stream);
+        matvec_q(w.wv_seg[r], xq, row + b.vbase + (int64_t) r * ng * kGdpV, b.stream);
+    matvec_q(w.wg, xq, b.zg, b.stream);
+    matvec_q(w.alpha_w, xq, b.alph, b.stream);
+    matvec_q(w.beta_w, xq, b.bet, b.stream);
 
     // the GDN step takes this token's gate scalars by value: alpha and the three beta logits per group
     float ha[24] = {}, hb[72] = {};

@@ -29,6 +29,8 @@
 
 namespace fnx {
 
+constexpr int MAX_DEVS_R = 16;
+
 constexpr int   CHONK_ROUTER_EXPERTS  = 512;
 constexpr int   CHONK_ROUTER_EMBD     = 3072;
 constexpr int   CHONK_ROUTER_TOPK     = 10;
@@ -70,32 +72,56 @@ __host__ __device__ __forceinline__ float chonk_router_dot(const float * w, cons
     return s;
 }
 
-// One block per token; expert e is thread e's row. A rank count over the block's selection scores
-// turns the total order (sel descending, id ascending on a tie) into the output position.
-__global__ __launch_bounds__(CHONK_ROUTER_MAX) void chonk_router_kernel(
+// Scores: one warp per expert (coalesced over the 3072-wide row; the old thread-per-expert read was strided by
+// n_embd, 8x the sectors). Selection: one block over all experts, as before.
+__global__ __launch_bounds__(256) void chonk_router_scores_kernel(
         const float * __restrict__ w, const float * __restrict__ x, const float * __restrict__ bias,
-        int n_exp, int n_embd, int topk, float scale,
-        int * __restrict__ ids, float * __restrict__ wts) {
-    __shared__ float s_prob[CHONK_ROUTER_MAX];
-    __shared__ float s_sel[CHONK_ROUTER_MAX];
-    __shared__ int   s_id[CHONK_ROUTER_MAX];
-
-    const int e   = threadIdx.x;
-    const int tok = blockIdx.x;
-    const float * xt = x + (size_t) tok * n_embd;
-
-    for (int i = e; i < n_exp; i += blockDim.x) {
-        const float p = chonk_router_sigmoid(chonk_router_dot(w + (size_t) i * n_embd, xt, n_embd));
-        s_prob[i] = p;
-        s_sel[i]  = p + bias[i];
+        int n_exp, int n_embd, float * __restrict__ prob, float * __restrict__ sel) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tok = blockIdx.y;
+    const int e = warp;
+    if (e >= n_exp) {
+        return;
     }
-    __syncthreads();
+    const float * xt = x + (size_t) tok * n_embd;
+    const float * wr = w + (size_t) e * n_embd;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    int k = lane * 4;
+    for (; k + 3 < n_embd; k += 128) {
+        s0 = fmaf(wr[k + 0], xt[k + 0], s0);
+        s1 = fmaf(wr[k + 1], xt[k + 1], s1);
+        s2 = fmaf(wr[k + 2], xt[k + 2], s2);
+        s3 = fmaf(wr[k + 3], xt[k + 3], s3);
+    }
+    float s = (s0 + s1) + (s2 + s3);
+    for (k = lane + (n_embd / 128) * 128; k < n_embd; k += 32) {
+        s = fmaf(wr[k], xt[k], s);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s += __shfl_down_sync(0xffffffffu, s, off);
+    }
+    if (lane == 0) {
+        const float p = chonk_router_sigmoid(s);
+        prob[(size_t) tok * n_exp + e] = p;
+        sel[(size_t) tok * n_exp + e] = p + bias[e];
+    }
+}
 
+__global__ __launch_bounds__(CHONK_ROUTER_MAX) void chonk_router_select_kernel(
+        const float * __restrict__ prob, const float * __restrict__ sel, int n_exp, int topk, float scale,
+        int * __restrict__ ids, float * __restrict__ wts) {
+    __shared__ int s_id[CHONK_ROUTER_MAX];
+    const int e = threadIdx.x;
+    const int tok = blockIdx.x;
+    const float * pr = prob + (size_t) tok * n_exp;
+    const float * se = sel + (size_t) tok * n_exp;
     for (int i = e; i < n_exp; i += blockDim.x) {
-        const float v = s_sel[i];
+        const float v = se[i];
         int rank = 0;
         for (int j = 0; j < n_exp; ++j) {
-            const float u = s_sel[j];
+            const float u = se[j];
             if (u > v || (u == v && j < i)) {
                 ++rank;
             }
@@ -105,18 +131,17 @@ __global__ __launch_bounds__(CHONK_ROUTER_MAX) void chonk_router_kernel(
         }
     }
     __syncthreads();
-
     if (e == 0) {
         float sum = 0.0f;
         for (int k = 0; k < topk; ++k) {
-            sum += s_prob[s_id[k]];
+            sum += pr[s_id[k]];
         }
         const float den = fmaxf(sum, CHONK_ROUTER_SUM_MIN);
-        int *   out_id = ids + (size_t) tok * topk;
-        float * out_w  = wts + (size_t) tok * topk;
+        int * out_id = ids + (size_t) tok * topk;
+        float * out_w = wts + (size_t) tok * topk;
         for (int k = 0; k < topk; ++k) {
             out_id[k] = s_id[k];
-            out_w[k]  = s_prob[s_id[k]] / den * scale;
+            out_w[k] = pr[s_id[k]] / den * scale;
         }
     }
 }
@@ -129,7 +154,20 @@ inline void chonk_router(const float * w, const float * x, const float * bias, i
             topk > n_exp) {
         return;
     }
-    chonk_router_kernel<<<n_tok, n_exp, 0, stream>>>(w, x, bias, n_exp, n_embd, topk, scale, ids, wts);
+    static float* scratch[MAX_DEVS_R] = {};
+    static float* scratch2[MAX_DEVS_R] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= MAX_DEVS_R) return;
+    if (scratch[dev] == nullptr) {
+        cudaMalloc((void**) &scratch[dev], (size_t) n_tok * n_exp * sizeof(float));
+        cudaMalloc((void**) &scratch2[dev], (size_t) n_tok * n_exp * sizeof(float));
+    }
+    const int warps = 8;
+    const dim3 grid((n_exp + warps - 1) / warps, n_tok);
+    chonk_router_scores_kernel<<<grid, 256, 0, stream>>>(w, x, bias, n_exp, n_embd, scratch2[dev], scratch[dev]);
+    chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX, 0, stream>>>(scratch2[dev], scratch[dev], n_exp, topk,
+                                                                      scale, ids, wts);
 }
 
 }  // namespace fnx

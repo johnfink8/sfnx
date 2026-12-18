@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 namespace fnx {
@@ -174,6 +175,135 @@ inline void mxfp4_matvec(const mxfp4_block * w, const float * x, float * y, int 
     const int threads = 32 * MXFP4_MATVEC_WARPS;
     const int blocks = (n_out + MXFP4_MATVEC_WARPS - 1) / MXFP4_MATVEC_WARPS;
     mxfp4_matvec_kernel<<<blocks, threads, 0, stream>>>(w, x, y, n_out, n_in);
+}
+
+// -- half2 path --------------------------------------------------------------
+//
+// Same shape of work as mxfp4_matvec (one warp per output row, a lane takes every 32nd block), but
+// each 17-byte block is applied with half2 math: the doubled-E2M1 values are exactly representable
+// in FP16 (0, +-1, +-2, +-3, +-4, +-6, +-8, +-12), so a block's 16 nibble bytes become 16 half2
+// weights, its 32 activations become 16 half2, and the products accumulate in four half2 registers.
+// The nibble table is rebuilt arithmetically (no table lookups: divergent constant reads are slow).
+// Per block the four accumulators are summed in f32 and scaled by mxfp4_scale(e); the sum over a
+// row's blocks stays in f32, so only a block's 32 products see FP16 rounding (four accumulators
+// rather than two keep that rounding down: L2 relative error 3.8e-4 instead of 4.8e-4 here).
+//
+// Activations are staged once per thread block as transposed half2 in shared memory, so a lane reads
+// its block's 16 half2 with no bank conflict and every warp of the block shares the conversion (a
+// warp reading x from global instead pays 32-way divergent loads: ~2x slower). The staged layout is
+// xs[p * (nb + 1) + kb] for half2 p of block kb; the odd stride keeps lanes on distinct banks.
+//
+// Cost per block of 32 values: 16 __hfma2, 16 half2 reads from shared, 17 block bytes. The staged
+// path's 32 cvt per block are paid once per thread block, not once per block. Requires x to be
+// 16-byte aligned (every device allocation is) and a block's partial sums to fit FP16
+// (|sum of 32 products| < 65504).
+__host__ __device__ __forceinline__ unsigned short mxfp4_e2m1_half_bits(unsigned nibble) {
+    const unsigned v = nibble & 7u;  // doubled E2M1 magnitude code
+    // v >= 2: 0x3C00 + v * 0x200 is exactly 2, 3, 4, 6, 8, 12 in FP16; v < 2: 0 or 1.
+    const unsigned bits = v >= 2u ? 0x3C00u + (v << 9) : v * 0x3C00u;
+    return (unsigned short) (bits | ((nibble & 8u) << 12));  // sign into bit 15
+}
+
+constexpr int MXFP4_HALF2_WARPS = 8;
+
+// Bytes of shared memory the staged kernel needs for n_in values.
+constexpr size_t mxfp4_half2_smem(int n_in) {
+    return (size_t) (MXFP4_QK / 2) * ((size_t) n_in / MXFP4_QK + 1) * sizeof(__half2);
+}
+
+// STAGE: read the activations from the transposed shared copy (needs mxfp4_half2_smem(n_in) bytes);
+// otherwise convert them straight from global, which is ~2x slower but needs no shared memory.
+template <bool STAGE>
+__global__ __launch_bounds__(32 * MXFP4_HALF2_WARPS) void mxfp4_matvec_half2_kernel(
+        const mxfp4_block * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int nb = n_in / MXFP4_QK;
+    const int stride = nb + 1;
+    extern __shared__ __half2 xs[];  // [MXFP4_QK/2][stride]
+    const int tid = threadIdx.x;
+    if (STAGE) {
+        const int n4 = n_in / 4;
+        const float4 * x4 = (const float4 *) x;
+        for (int i = tid; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            const int kb = i >> 3;      // 8 float4 per 32-value block
+            const int p = 2 * (i & 7);  // half2 p holds elements 2p, 2p+1
+            xs[p * stride + kb] = __floats2half2_rn(v.x, v.y);
+            xs[(p + 1) * stride + kb] = __floats2half2_rn(v.z, v.w);
+        }
+        __syncthreads();
+    }
+
+    const int lane = tid & 31;
+    const int row = blockIdx.x * MXFP4_HALF2_WARPS + (tid >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const mxfp4_block * row_w = w + (size_t) row * nb;
+
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const mxfp4_block b = row_w[kb];
+        __half2 h0 = __floats2half2_rn(0.0f, 0.0f), h1 = h0, h2 = h0, h3 = h0;
+#pragma unroll
+        for (int i = 0; i < MXFP4_QK / 4; ++i) {
+            // 4 nibble bytes per step: bytes 4q..4q+3 hold values 4q..4q+3 in their low nibbles
+            // for i < 4 and values 16+4q..16+4q+3 in their high nibbles for i >= 4, which lines up
+            // with the float4's x[4i..4i+3] and with the staged half2 pair (2i, 2i + 1).
+            const int q = i & 3;
+            const int sh = (i & 4) ? 4 : 0;
+            const unsigned n0 = b.qs[4 * q + 0] >> sh, n1 = b.qs[4 * q + 1] >> sh;
+            const unsigned n2 = b.qs[4 * q + 2] >> sh, n3 = b.qs[4 * q + 3] >> sh;
+            const __half2 w0 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n0)),
+                                              __ushort_as_half(mxfp4_e2m1_half_bits(n1)));
+            const __half2 w1 = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits(n2)),
+                                              __ushort_as_half(mxfp4_e2m1_half_bits(n3)));
+            __half2 xa, xv;
+            if (STAGE) {
+                xa = xs[(2 * i) * stride + kb];
+                xv = xs[(2 * i + 1) * stride + kb];
+            } else {
+                const float4 v = ((const float4 *) (x + (size_t) kb * MXFP4_QK))[i];
+                xa = __floats2half2_rn(v.x, v.y);
+                xv = __floats2half2_rn(v.z, v.w);
+            }
+            if ((i & 1) == 0) {  // two accumulator pairs, so the four f16 chains stay independent
+                h0 = __hfma2(w0, xa, h0);
+                h1 = __hfma2(w1, xv, h1);
+            } else {
+                h2 = __hfma2(w0, xa, h2);
+                h3 = __hfma2(w1, xv, h3);
+            }
+        }
+        const float s = ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
+                        ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
+        acc = fmaf(s, mxfp4_scale(b.e), acc);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// y[n_out] = w[n_out][n_in] * x[n_in] with half2 products; see above for the error and the 16-byte
+// alignment x needs. n_in a multiple of 32.
+inline void mxfp4_matvec_half2(const mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
+                               cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % MXFP4_QK) != 0) {
+        return;
+    }
+    const int threads = 32 * MXFP4_HALF2_WARPS;
+    const int blocks = (n_out + MXFP4_HALF2_WARPS - 1) / MXFP4_HALF2_WARPS;
+    const size_t smem = mxfp4_half2_smem(n_in);
+    if (smem <= 48 * 1024) {  // the default dynamic-shared limit per block
+        mxfp4_matvec_half2_kernel<true><<<blocks, threads, smem, stream>>>(w, x, y, n_out, n_in);
+    } else {
+        mxfp4_matvec_half2_kernel<false><<<blocks, threads, 0, stream>>>(w, x, y, n_out, n_in);
+    }
 }
 
 // Dequantize nblocks contiguous blocks into y[nblocks * 32] (exact, one thread per block).
