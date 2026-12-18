@@ -20,9 +20,23 @@
 // speedup is the same work done once instead of 16 times.
 //
 // Every time is the minimum of 25 interleaved repeats (each variant's launch pair is timed once per round, so all
-// variants see the same contention on GPU0, which other work shares on this box), after 5 warm-up rounds.
+// variants see the same contention on GPU0, which other work shares on this box), after 5 warm-up rounds. A pure
+// read of the same weight bytes is timed alongside as the roofline control.
 //
-// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -I src \
+// What it found (GPU0 = V100-SXM2-16GB, GPU1 = idle V100-PCIE-32GB; both agree within 5%, and GPU0 was at 98%
+// utilisation from other tenants while measuring, which the interleaved min hides):
+//
+//   GDN layer, 11 Q8_0 matrices   16 single-row calls  2369 us   one 16-row launch 452 us (5.2x)   tiled 386 us
+//   40 layers, projections        one row at a time   11.6 ms/token      16-row chunks   34.2 ms / 16 rows
+//   2050-token prompt                                 86 tok/s                             464 tok/s
+//
+// The 16-row Q8_0 launch is not at the roofline: 145 GB/s against the 592 GB/s pure read of the same bytes, and
+// the T sweep (T=1 143 us, T=16 453 us, ~21 us a row) shows each extra row costs a full re-read of the 16 rows'
+// activation from L2 -- n_out * 16 * n_in * 1.125 B, i.e. 17x the weight bytes. q8_tile_kernel below stages the
+// activation chunk in shared memory to cut that re-read 16x and buys 14%; the remaining gap is the weight load
+// path (a 34-byte q8_0 block is 8 __ldg.16 spanning 34 sectors, where a 32-byte-aligned repack would be 2 uint4).
+//
+// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -I src -Wno-deprecated-gpu-targets \
 //          -o /tmp/chonk_prefill_proto tools/chonk_prefill_proto.cu
 // Run:   CUDA_VISIBLE_DEVICES=0 /tmp/chonk_prefill_proto
 #include <cuda_runtime.h>
@@ -257,8 +271,6 @@ __global__ __launch_bounds__(32 * W) void q8_tile_kernel(const q8_0_block* __res
         __syncthreads();
         const int kb = kb0 + lane;
         if (kb < nb) {
-            const int dw_base = 0;
-            (void) dw_base;
 #pragma unroll
             for (int r = 0; r < RPB / W; ++r) {
                 const int row = row0 + r * W + warp;
@@ -308,6 +320,28 @@ void q8_tile_launch(const q8_0_block* w, const q8_1_block* xq, float* y, int n_o
     q8_tile_kernel<T, RPB, W><<<blocks, 32 * W, smem, st>>>(w, xq, y, n_out, n_in);
 }
 
+// A pure read of the same weights, for the roofline this card actually delivers: the Q8_0 kernels' floor is the
+// 34-byte-block traffic, so the layer's time divided by its weight bytes is compared against this.
+__global__ void bw_read_kernel(const uint4* __restrict__ p, long long n4, const uint4* __restrict__ sink) {
+    const long long stride = (long long) gridDim.x * blockDim.x;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        const uint4 q = __ldg(p + i);
+        v.x ^= q.x;
+        v.y ^= q.y;
+        v.z ^= q.z;
+        v.w ^= q.w;
+    }
+    if (v.x == 0xDEADBEEFu && v.y == 0x12345678u) {
+        ((uint4*) sink)[0] = v;  // never taken; keeps the loads alive
+    }
+}
+
+void bw_read(const void* p, size_t bytes, cudaStream_t st = nullptr) {
+    const long long n4 = (long long) (bytes / 16);
+    bw_read_kernel<<<960, 256, 0, st>>>((const uint4*) p, n4, (const uint4*) p);
+}
+
 // ---------------------------------------------------------------- timing
 struct variant {
     const char* name;
@@ -351,6 +385,9 @@ int main() {
     ck(cudaGetDevice(&dev), "get device");
     ck(cudaGetDeviceProperties(&prop, dev), "props");
     std::printf("GPU %d: %s, %d SMs, sm_%d%d\n", dev, prop.name, prop.multiProcessorCount, prop.major, prop.minor);
+    size_t g_free0 = 0, g_total0 = 0;
+    ck(cudaMemGetInfo(&g_free0, &g_total0), "meminfo");
+    std::printf("free at start: %.0f MB of %.0f MB\n", (double) g_free0 / 1e6, (double) g_total0 / 1e6);
 
     // ---- the model's layer kinds (GGUF tensor table, 2026-12-17)
     // 32 GDN layers (0,1,2,4,5,6,8..11,13..16,18..21,23..26,28..31,33..35,37..39): 11 Q8_0 matvecs
@@ -469,6 +506,11 @@ int main() {
     int* rids = (int*) dev_alloc((size_t) ROWS * NEXP * sizeof(int));
     float* rwts = (float*) dev_alloc((size_t) ROWS * NEXP * sizeof(float));
     fill_pseudo(bias, 512, 5u);
+    size_t free_now = 0, total_now = 0;
+    ck(cudaMemGetInfo(&free_now, &total_now), "meminfo");
+    std::printf("device memory in use by this program: %.1f MB (of %.0f MB free at start)\n",
+                (double) (g_free0 - free_now) / 1e6, (double) g_free0 / 1e6);
+
     // chonk_router sizes its per-device scratch on the first call only, so the widest call has to come first
     fnx::chonk_router((const float*) w_router, x, bias, ROWS, 512, N, NEXP, fnx::CHONK_ROUTER_SCALE, rids, rwts);
     ck(cudaDeviceSynchronize(), "router warm");
@@ -584,6 +626,14 @@ int main() {
     const int idn16 = (int) vs.size();
     vs.push_back(dn16);
 
+    size_t gdn_bytes = 0;
+    for (const lin& L : gdn.ls) gdn_bytes += L.bytes;
+    const int ibw = (int) vs.size();
+    vs.push_back(variant{"bw", [&] {
+                             for (const lin& L : gdn.ls) bw_read(L.w, L.bytes);
+                         },
+                         1e30f});
+
     // quantization of a chunk's activations: 16 single-row calls against the one 16-row launch
     std::vector<int> widths{N, 1536, LAT, NF};
     std::vector<int> iq1, iq16;
@@ -606,8 +656,8 @@ int main() {
 
     // ---- report
     std::printf("\nchunk = %d rows; times are min of 25 interleaved repeats, us\n", ROWS);
-    std::printf("%-14s %5s %9s %9s %9s %9s\n", "Q8_0 set", "mats", "rows=1", "mt16", "tile16", "tile32");
-    std::printf("%-14s %5s %8s %8s %8s %8s\n", "", "", "(x rows=1)", "(x rows=1)", "(x rows=1)", "(x rows=1)");
+    std::printf("%-14s %5s %9s %9s %9s %9s\n", "Q8_0 set", "mats", "16x1row", "mt16", "tile16", "tile32");
+    std::printf("%-14s %5s %8s %8s %8s %8s\n", "", "", "(x 1 row)", "(x 1 row)", "(x 1 row)", "(x 1 row)");
     struct agg {
         const q8set* s;
         float t1, t16, tt16, tt32;
@@ -627,6 +677,11 @@ int main() {
     std::printf("%-14s %5s %9.1f %9.1f %8.1fx\n", "expert up", "10", up1us, up16us, up1us / up16us);
     std::printf("%-14s %5s %9.1f %9.1f %8.1fx\n", "expert down", "10", dn1us, dn16us, dn1us / dn16us);
 
+    const float bwus = us(vs[ibw]);
+    std::printf("\nweight read control: %.1f MB in %.1f us = %.0f GB/s (what this card gives a pure read)\n",
+                (double) gdn_bytes / 1e6, bwus, (double) gdn_bytes / (bwus * 1e-6) / 1e9);
+    std::printf("  GDN layer, 16 rows: mt16 %.1f GB/s, tile16 %.1f GB/s\n", (double) gdn_bytes / (us(vs[q8res[0].i16]) * 1e-6) / 1e9,
+                (double) gdn_bytes / (us(vs[q8res[0].it16]) * 1e-6) / 1e9);
     const char* qname[4] = {"3072", "1536", "768", "4096"};
     std::printf("\nquantize per chunk, 16 single-row calls vs one 16-row launch, us\n");
     for (int i = 0; i < 4; ++i) {
@@ -648,7 +703,7 @@ int main() {
     const int cnt[4] = {32, 8, 4, 28};
     const char* kinds[4] = {"gdn", "attn", "dense ffn", "moe dense"};
     std::printf("\nper-layer projections + this chunk's quantize, us\n");
-    std::printf("%-14s %5s %9s %9s %9s %9s\n", "layer kind", "count", "rows=1", "mt16", "tile16", "tile32");
+    std::printf("%-14s %5s %9s %9s %9s %9s\n", "layer kind", "count", "16x1row", "mt16", "tile16", "tile32");
     double avg1 = 0.0, avg16 = 0.0, avgT16 = 0.0, avgT32 = 0.0;
     for (int i = 0; i < 4; ++i) {
         const agg& a = find(kinds[i]);
@@ -698,13 +753,15 @@ int main() {
     line("rows=16 tiled", tT16_all);
     line("rows=16 tiled(32)", tT32_all);
     {
-        const double s = t1_all * prompt / 1e6;  // one row at a time, as today's decode path runs it
-        std::printf("  %-22s %.3f ms/token -> %.3f s -> %6.1f tok/s\n", "rows=1 (decode-style)", t1_all / 1000.0, s,
+        // the chunk of 16 done as 16 single-row calls is ROWS tokens' worth of work, so a token is t1_all / ROWS
+        const double per_token = t1_all / ROWS;
+        const double s = per_token * prompt / 1e6;
+        std::printf("  %-22s %.3f ms/token -> %.3f s -> %6.1f tok/s\n", "one row at a time", per_token / 1000.0, s,
                     prompt / s);
     }
 
     // ---- per-expert cost against the rows an expert serves, for the grouped (expert-sorted) chunk
-    std::printf("\nper-expert MXFP4 cost, one expert, T rows against one weight read, us\n");
+    std::printf("\nper-expert MXFP4 cost: one expert's share of a 10-expert launch, T rows a launch, us\n");
     const int Ts[5] = {1, 2, 4, 8, 16};
     float tup[5], tdn[5];
     for (int i = 0; i < 5; ++i) {
@@ -715,44 +772,44 @@ int main() {
         s.push_back(variant{"up", [=] {
                                 switch (T) {
                                     case 1: proto_mxfp4_rows<1, WARPS>(w_up, up_stride, ids, xq_768, 1, 0, yup, NF,
-                                                                       LAT, 1);
+                                                                       LAT, NEXP);
                                         break;
                                     case 2: proto_mxfp4_rows<2, WARPS>(w_up, up_stride, ids, xq_768, 1, 0, yup, NF,
-                                                                       LAT, 1);
+                                                                       LAT, NEXP);
                                         break;
                                     case 4: proto_mxfp4_rows<4, WARPS>(w_up, up_stride, ids, xq_768, 1, 0, yup, NF,
-                                                                       LAT, 1);
+                                                                       LAT, NEXP);
                                         break;
                                     case 8: proto_mxfp4_rows<8, WARPS>(w_up, up_stride, ids, xq_768, 1, 0, yup, NF,
-                                                                       LAT, 1);
+                                                                       LAT, NEXP);
                                         break;
                                     default: proto_mxfp4_rows<16, WARPS>(w_up, up_stride, ids, xq_768, 1, 0, yup,
-                                                                        NF, LAT, 1);
+                                                                        NF, LAT, NEXP);
                                 }
                             },
                             1e30f});
         s.push_back(variant{"down", [=] {
                                 switch (T) {
                                     case 1: proto_mxfp4_rows<1, DWARPS>(w_dn, dn_stride, ids, xq_dn, NEXP, 1, ydn,
-                                                                        LAT, NF, 1);
+                                                                        LAT, NF, NEXP);
                                         break;
                                     case 2: proto_mxfp4_rows<2, DWARPS>(w_dn, dn_stride, ids, xq_dn, NEXP, 1, ydn,
-                                                                        LAT, NF, 1);
+                                                                        LAT, NF, NEXP);
                                         break;
                                     case 4: proto_mxfp4_rows<4, DWARPS>(w_dn, dn_stride, ids, xq_dn, NEXP, 1, ydn,
-                                                                        LAT, NF, 1);
+                                                                        LAT, NF, NEXP);
                                         break;
                                     case 8: proto_mxfp4_rows<8, DWARPS>(w_dn, dn_stride, ids, xq_dn, NEXP, 1, ydn,
-                                                                        LAT, NF, 1);
+                                                                        LAT, NF, NEXP);
                                         break;
                                     default: proto_mxfp4_rows<16, DWARPS>(w_dn, dn_stride, ids, xq_dn, NEXP, 1, ydn,
-                                                                         LAT, NF, 1);
+                                                                         LAT, NF, NEXP);
                                 }
                             },
                             1e30f});
         bench(s, 5, 25);
-        tup[i] = us(s[0]);
-        tdn[i] = us(s[1]);
+        tup[i] = us(s[0]) / NEXP;  // ten experts in the launch: one expert's share
+        tdn[i] = us(s[1]) / NEXP;
         cudaFree(yup);
         cudaFree(ydn);
     }
@@ -787,6 +844,19 @@ int main() {
         const double perrow = (double) C / ROWS * (up1us + dn1us);
         std::printf("  %-6d %8.0f %8.0f %10.2f %10.1f %10.1f %8.2fx\n", C, pairs, distinct, r, perrow, sorted,
                     perrow / sorted);
+    }
+
+    // ---- where the Q8_0 16-row kernel's time goes: T rows a launch, same grid, only the T loop changes
+    std::printf("\nQ8_0 GDN set, rows per launch (chonk_q8_batch.cuh's T template), us\n");
+    std::printf("  %-6s %9s %9s\n", "T", "layer", "per row");
+    for (int T : {1, 2, 4, 8, 16}) {
+        variant v{"Tsweep", [&] {
+                      for (const lin& L : gdn.ls) fnx::q8_0_matmul_dp4a(L.w, xqb(L.n_in), y, L.n_out, L.n_in, T);
+                  },
+                  1e30f};
+        std::vector<variant> one{v};
+        bench(one, 5, 25);
+        std::printf("  %-6d %9.1f %9.1f\n", T, us(one[0]), us(one[0]) / T);
     }
 
     // ---- what a 16-row chunk would still need
