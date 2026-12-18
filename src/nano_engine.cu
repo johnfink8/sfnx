@@ -108,9 +108,10 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
             stage_mark(c, b, "mqa idx top");
         }
     }
-    for (int g = 0; g < ng; ++g)
-        nano_attn(b.aq + (size_t) g * MAXT * w.nq * HD, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, gpos(g), b.pt, lr,
-                  b.isel ? b.isel + (size_t) g * MAXT * nano::IDX_TOP : nullptr, b.apart, b.att + (size_t) g * MAXT * w.nq * HD, grows(g), b.st);
+    if (T > MAXT)
+        nano_attn_pf(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, b.pf_ctl, b.pt, b.isel, b.att, T, b.st);
+    else
+        nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.isel, b.apart, b.att, T, b.st);
     stage_mark(c, b, "mqa attn");
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);

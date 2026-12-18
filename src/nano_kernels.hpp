@@ -95,6 +95,10 @@ void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int
 inline size_t nano_attn_part_floats() { return (size_t) MAXT * NANO_NQ_MAX * NANO_ASPLIT * (HD + 2); }
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
                float* part, float* att, int T, cudaStream_t st);
+// the same for a prompt chunk of one sequence (rows at *pos0 + t, on page table pt; at most 8 heads) on the tensor cores:
+// Q, K, V and the softmax's weights as f16, the sums f32
+void nano_attn_pf(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt, const int* sel, float* att,
+                  int T, cudaStream_t st);
 
 // LayerNorm as llama.cpp's (the mean and variance, then * w + b) over n values a row, rows contiguous
 void nano_ln(const float* x, const float* w, const float* b, float* y, int n, int T, float eps, cudaStream_t st);
