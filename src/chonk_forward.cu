@@ -14,6 +14,7 @@
 #include "chonk_attn.cuh"
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
+#include "chonk_moe_fused.cuh"
 #include "chonk_gdp.cuh"
 #include "chonk_gdp_dev.cuh"
 #include "chonk_mxfp4.cuh"
@@ -342,6 +343,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc((void**) &b.ring_flag, 2 * sizeof(unsigned)), "ring_flag");
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
+        ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
+        ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
+        ck(cudaMalloc((void**) &b.moe_tickets, moe_down_blocks(LAT) * sizeof(int)), "moe_tickets");
         ck(cudaMemset(b.ring_flag, 0, 2 * sizeof(unsigned)), "ring_flag init");
         ck(cudaMemset(b.ring_send, 0, 2 * (size_t) N * sizeof(float)), "ring_send init");
         for (int d = 0; d < nc; ++d) {
@@ -815,19 +819,15 @@ void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
     chonk_router((const float*) w.router.w, b.sc, w.router_bias, 1, geo_.n_exp, N, geo_.n_topk, CHONK_ROUTER_SCALE,
                  b.ids, b.wts, b.stream);
     matvec(w.latent_down, b.sc, b.latent, b.stream);
-    int ids[CHONK_ROUTER_TOPK] = {};
-    ck(cudaMemcpy(ids, b.ids, sizeof ids, cudaMemcpyDeviceToHost), "router ids");
-    cudaMemsetAsync(b.accum, 0, (size_t) LAT * sizeof(float), b.stream);
-    for (int k = 0; k < geo_.n_topk; ++k) {
-        expert_matvec(w.up_exps, w.up_exps_stride, ids[k], b.latent, b.gu, b.stream);
-        elem_sqrelu_clamp(b.gu, b.gu, (int) w.up_exps.n_out, b.stream);
-        expert_matvec(w.down_exps, w.down_exps_stride, ids[k], b.gu, b.eout, b.stream);
-        k_axpy(b.accum, b.eout, b.wts + k, LAT, b.stream);
-    }
-    ck(cudaMemcpyAsync(b.upd, b.accum, (size_t) LAT * sizeof(float), cudaMemcpyDeviceToDevice, b.stream), "moe accum");
+    MoeFusedScratch sc;
+    sc.gu = b.moe_gu;
+    sc.y = b.moe_y;
+    sc.tickets = b.moe_tickets;
+    moe_fused(w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, (int) w.up_exps.n_out, LAT,
+              b.ids, b.wts, geo_.n_topk, b.latent, b.upd, sc, b.stream);
     if (dump_now_) {
         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
-        putf(b.card, "moe_accum" + tag, b.accum, LAT);
+        putf(b.card, "moe_accum" + tag, b.upd, LAT);
         putf(b.card, "moe_latent" + tag, b.latent, LAT);
         putf(b.card, "moe_wts" + tag, b.wts, geo_.n_topk);
     }

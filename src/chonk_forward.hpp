@@ -75,7 +75,9 @@ struct CardState {
     float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
     // the ring: this card's partial (two slots by tag parity) and the tag flags, both reachable by the peer
     float *ring_send = nullptr;
-    float *gdp_gates = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
+    float *gdp_gates = nullptr;
+    float *moe_gu = nullptr, *moe_y = nullptr;   // fused MoE scratch: 10 activations + 10 outputs
+    int *moe_tickets = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
     unsigned *ring_flag = nullptr;
     // DSA: every attention layer's indexer key cache (f32 [max_pos][128]), its weights, one scratch set
     float *idx_kc = nullptr;

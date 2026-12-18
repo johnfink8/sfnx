@@ -425,7 +425,7 @@ int main() {
                 ps.min, ps.med, ps.mean, ps.max, plain_host, plain_host / sched.size());
     std::printf("  graph : min %7.3f  median %7.3f  mean %7.3f  max %7.3f ms   host submit  %8.1f us/seq\n",
                 gs.min, gs.med, gs.mean, gs.max, graph_host);
-    std::printf("  best-case saving %.3f ms/sequence (%.2f%%), %.2fx; host enqueue saved %.1f us/sequence\n", save,
+    std::printf("  best-case saving %.3f ms/sequence (%.2f%%), %.3fx; host enqueue saved %.1f us/sequence\n", save,
                 100.0 * save / ps.min, ps.min / gs.min, plain_host - graph_host);
 
     // -- launch-bound variant: the same 1000 kernels without the 80 us matvecs ---
@@ -462,7 +462,7 @@ int main() {
                 psb.med, psb.mean, psb.med * 1000.0 / sched_b.size());
     std::printf("  graph : min %7.3f  median %7.3f  mean %7.3f ms  (%6.3f us/kernel at median)\n", gsb.min,
                 gsb.med, gsb.mean, gsb.med * 1000.0 / sched_b.size());
-    std::printf("  best-case saving %.3f ms/sequence (%.2f%%), %.2fx\n", psb.min - gsb.min,
+    std::printf("  best-case saving %.3f ms/sequence (%.2f%%), %.3fx\n", psb.min - gsb.min,
                 100.0 * (psb.min - gsb.min) / psb.min, psb.min / gsb.min);
 
     // -- longer shots: 10 sequences per shot, alternating, to expose clock drift --
@@ -716,6 +716,13 @@ int main() {
     });
     inside("cudaGetLastError (harmless)", [&] { (void) cudaGetLastError(); return cudaSuccess; });
     inside("cudaStreamSynchronize(other stream s2)", [&] { return cudaStreamSynchronize(s2); });
+    inside("cudaLaunchHostFunc", [&] { return cudaLaunchHostFunc(s, [](void *) {}, nullptr); });
+    inside("cudaMallocAsync(512) from the default pool", [&] {
+        static void * p = nullptr;
+        const cudaError_t r = cudaMallocAsync(&p, 512, s);
+        if (r == cudaSuccess) CK(cudaFreeAsync(p, s));
+        return r;
+    });
 
     // same sync memcpy, but in Global mode: any synchronizing call anywhere is refused
     {
@@ -794,6 +801,25 @@ int main() {
             CK(cudaGraphDestroy(gm));
         }
         std::printf("  capture mode %-44s end=%s (%zu nodes)\n", nm, cudaGetErrorString(e), n);
+    }
+
+    // -- summary ---------------------------------------------------------------
+    {
+        const double dispatch = (empty_plain_ms - empty_graph_ms) * 1000.0 / NEMPTY;
+        const double mix_per = save * 1000.0 / sched.size();
+        const double cheap_per = (psb.min - gsb.min) * 1000.0 / sched_b.size();
+        std::printf("\nsummary (best-case samples, quiet card):\n");
+        std::printf("  plain: %.2f us/launch dispatch, %.2f us host enqueue; graph: %.2f us/node dispatch, "
+                    "%.2f us/node submit\n",
+                    empty_plain_ms * 1000.0 / NEMPTY, empty_plain_host, empty_graph_ms * 1000.0 / NEMPTY,
+                    empty_graph_host / empty_nodes);
+        std::printf("  1000-kernel mix: %.3f ms saved (%.2f us/launch visible)\n", save, mix_per);
+        std::printf("  1000 cheap kernels: %.3f ms saved (%.2f us/launch visible)\n", psb.min - gsb.min,
+                    cheap_per);
+        std::printf("  projected on the engine's ~4000 launches: %.2f-%.2f ms of GPU time saved, %.1f ms less "
+                    "host enqueue work\n",
+                    4000.0 * mix_per / 1000.0, 4000.0 * dispatch / 1000.0,
+                    4000.0 * (plain_host - graph_host) / sched.size() / 1000.0);
     }
 
     // -- done -------------------------------------------------------------------

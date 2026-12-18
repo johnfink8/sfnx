@@ -11,7 +11,7 @@
 // sets. Then the time of both, CUDA events, interleaved and min of several blocks (this box's GPU0 is shared), with a
 // phase breakdown of the loop so what the fusion removes is visible.
 //
-// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 \
+// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0
 //            tools/chonk_moe_fused_test.cu src/gguf.cpp -o bin/chonk_moe_fused_test
 // Run:   CUDA_VISIBLE_DEVICES=0 bin/chonk_moe_fused_test [first GGUF shard] [-sweep]
 #include <cuda_runtime.h>
