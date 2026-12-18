@@ -72,6 +72,7 @@ void stage_mark(int c, CardBuf& b, const char* name);
 void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T, int c = -1) {
     const int ffs = w.ff1 - w.ff0;
     gemv_f32(L.router, b.sx, b.lg, NEXP, N, T, b.st);
+    stage_mark(c, b, "router gemv");
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
@@ -517,7 +518,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 ck(cudaEventRecord(b.fork, b.st), "fork");
                 ck(cudaStreamWaitEvent(b.st2, b.fork, 0), "fork");
                 std::swap(b.st, b.st2);
-                routed_partial(b, w, L, m_.expert_scale, T);
+                routed_partial(b, w, L, m_.expert_scale, T, c);
                 ck(cudaEventRecord(b.join, b.st), "join");
                 std::swap(b.st, b.st2);
             }
