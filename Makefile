@@ -135,6 +135,14 @@ bin/chonk_router_test: tools/chonk_router_test.cu src/chonk_router.cuh build/mod
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# 1CatRT's SM70 GGUF dp4a GEMV (src/third_party/1cat, Apache-2.0) behind src/chonk_1cat_gemv.hpp:
+# our q8/mxfp4 kernels against it on real blk.10 tensors and random ones, then the probe's four shapes
+bin/chonk_1cat_gemm_test: tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu src/chonk_1cat_gemv.hpp \
+		src/chonk_q8.cuh src/chonk_mxfp4.cuh src/gguf.cpp src/gguf.hpp build/model \
+		src/third_party/1cat/kernels/gemm/gguf_dp4a_decode.cu src/third_party/1cat/kernels/gemm/gguf_mxfp4.cuh
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
+	    $(MODEL_DEFS) -I src/third_party/1cat/include -o $@ tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu \
+	    src/third_party/1cat/kernels/gemm/gguf_dp4a_decode.cu src/gguf.cpp -lcublas -lcublasLt
 bin/chonk_gdp_test: tools/chonk_gdp_test.cu src/chonk_gdp.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -I src -o $@ $<
 bin/chonk_attn_test: tools/chonk_attn_test.cu src/chonk_attn.cuh src/chonk_elem.cuh build/model

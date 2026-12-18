@@ -1,21 +1,24 @@
 // Does CUDA graph capture work on the kernels chonk's forward pass uses, and what does replay buy?
 //
 // One stream, one card (GPU0), a synthetic 1000-kernel token sequence shaped like the real one: dp4a
-// mxfp4 matvecs of 3072x3072 (4.8 MiB of weights, so they sit in V100's 6 MiB L2 and the sequence is
-// launch-bound like the engine), the two elementwise ops (RMSNorm, sqrelu-clamp), and a ring-style
-// producer/consumer pair whose words carry a 16-bit tag -- the flag exchange pf_ring/moe use. Every
-// sequence starts with a kernel that bumps a device counter and one whose behaviour is read from that
-// counter through a pointer, so a replay picks up new argument *values* without any graph update.
+// mxfp4 matvecs of 3072x3072 (4.8 MiB of weights, inside V100's 6 MiB L2), the two elementwise ops
+// (RMSNorm, sqrelu-clamp), and a ring-style producer/consumer pair whose words carry a 16-bit tag --
+// the flag exchange pf_ring/moe use. Every sequence starts with a kernel that bumps a device counter
+// and one whose behaviour is read from that counter through a pointer, so a replay picks up new
+// argument *values* without any graph update.
 //
-// It then times the sequence plain (1000 cudaLaunchKernel) and as a graph (one cudaGraphLaunch of 1000
-// nodes), N sequences each, plus empty-kernel microbenchmarks that isolate pure launch cost, and lists
-// which runtime calls fail under capture (synchronize, cudaMalloc, pageable copies, graph launch, ...).
+// A second 1000-kernel sequence of only elementwise/ring work is timed too: the mixed one is dominated
+// by the matvecs' GPU time (each dp4a 3072x3072 launch measures ~80 us here), so its replay win is
+// small, while the cheap sequence is launch-bound and shows the win a graph actually buys. Both are
+// timed plain (1000 cudaLaunchKernel) and as a graph (one cudaGraphLaunch), alternating, plus
+// empty-kernel microbenchmarks that isolate pure launch cost, and a table of which runtime calls fail
+// inside a capture (synchronize, cudaMalloc, graph launch, uncaptured events, ...).
 //
-// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 \
-//            tools/chonk_graph_probe.cu -o /tmp/chonk_graph_probe
+// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 tools/chonk_graph_probe.cu
+//            -o /tmp/chonk_graph_probe
 // Run:   CUDA_VISIBLE_DEVICES=0 /tmp/chonk_graph_probe
 //
-// Memory: ~7 MiB of device buffers, well under 1 GiB.
+// Memory: ~5 MiB of device buffers, well under 1 GiB.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -26,7 +29,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <string>
 #include <vector>
 
 #include "../src/chonk_elem.cuh"

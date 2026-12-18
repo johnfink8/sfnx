@@ -267,6 +267,9 @@ The 17-position run is now **58.6 ms/token (17.1 tok/s)**, 8/8 top-1 unchanged, 
 | one activation quantize per stage (was 1 per tensor: 588 redundant launches) | 67.4 |
 | MXFP4 expert half2 kernel with the activation staged in shared memory (6.2x the f32 kernel) | 59.5 |
 | async cross-card sum transfers | 58.6 |
+| device-side GDP gates (no blocking alpha/beta copies) | 51.4 |
+| fused two-launch MoE with device ids (no 28 D2H, no 1120 launches) | 43.7 |
+| one-launch batch GDP, 12 groups in 12 CTAs (12.3x the serial calls) | **18.6** |
 
 The cross-card sums are 100 per token (40 mixer + 28 latent + 32 FF) and now cost ~11 ms; the rest is
 ~4,000 kernel launches and the kernels themselves. The measured roofline on 2x V100 is 162 tok/s
