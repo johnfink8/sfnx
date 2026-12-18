@@ -666,6 +666,7 @@ void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u
     need(T >= 1 && T <= MAXT && nreads >= 0 && nreads <= 2, "nano_hc: 1.." + std::to_string(MAXT) + " rows, 0..2 reads");
     need(mix || nreads > 0, "nano_hc: neither a write nor a read");
     need(!mix || (wr && u1), "nano_hc: a write without its weights or update");
+    need(!mix || u1s >= N, "nano_hc: update rows under the model width");
     NanoReads rd{{r0, r1}};
     for (int r = 0; r < nreads; ++r) need(rd.r[r].w && rd.r[r].norm && (rd.r[r].y || rd.r[r].q), "nano_hc: a read without weights, norm or output");
     k_nano_hc<<<T, HC_THREADS, 0, st>>>(R, mix, wr, u1, u1s, u2, rd, nreads, eps);
@@ -682,14 +683,14 @@ void gdp_core(const float* gin, float* hist, const float* convw, const float* dt
 
 void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const float* kn_w,
                    const float* kn_b, float eps_ln, int T, cudaStream_t st) {
-    need(T >= 1 && T <= MAXT && slot >= 0 && slot < NANO_SLOTS, "nano_kv_store: rows or slot out of range");
+    need(T >= 1 && T <= MAXT && slot >= 0 && slot < NANO_SLOTS && kvs >= NANO_KV_ROWS, "nano_kv_store: rows, slot or row stride out of range");
     k_nano_kv<<<dim3(T, 3), HD, 0, st>>>(kv, kvs, (__half*) pool, slot, pos0, pt0, lr, kn_w, kn_b, eps_ln);
     ck("nano_kv_store");
 }
 
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
                float* part, float* att, int T, cudaStream_t st) {
-    need(T >= 1 && T <= MAXT && nq >= 1 && nq <= NANO_NQ_MAX && slot >= 0 && slot < NANO_SLOTS, "nano_attn: rows, heads or slot out of range");
+    need(T >= 1 && T <= MAXT && nq >= 1 && nq <= NANO_NQ_MAX && slot >= 0 && slot < NANO_SLOTS && qs >= nq * HD, "nano_attn: rows, heads, slot or query stride out of range");
     k_nano_attn<<<dim3(NANO_ASPLIT, T, nq), 128, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
     ck("nano_attn");
     k_nano_merge<<<dim3(T, nq), HD, 0, st>>>(part, nq, att);
@@ -712,13 +713,13 @@ void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int
 }
 
 void nano_route(const float* lg, int ls, const float* bias, float scale, int* topi, float* topw, int T, cudaStream_t st) {
-    need(T >= 1, "nano_route: no rows");
+    need(T >= 1 && T <= MAXT && ls >= NEXP, "nano_route: rows out of range, or logit rows under 512");
     k_nano_route<<<T, NEXP, 0, st>>>(lg, ls, bias, scale, topi, topw);
     ck("nano_route");
 }
 
 void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && T >= 1, "nano_experts_up: a slice of whole blocks");
+    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT, "nano_experts_up: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows");
     k_nano_up<<<dim3(T * TOPK, (ffs + MX_WARPS - 1) / MX_WARPS), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ffs, topi,
                                                                                          (const block_q8_1*) latq, h);
     ck("nano_experts_up");
@@ -726,7 +727,7 @@ void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi,
 
 void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os, int T,
                        cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && T >= 1, "nano_experts_down: a slice of whole blocks");
+    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT && os >= LAT, "nano_experts_down: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows, output rows of the latent");
     static_assert(LAT % MX_WARPS == 0, "the latent's rows split over the blocks");
     k_nano_down<<<dim3(LAT / MX_WARPS, T), MX_WARPS * 32, 0, st>>>((const uint8_t*) dn, dn_stride, ffs, topi, topw, (const block_q8_1*) hq,
                                                                     out, os);
@@ -734,17 +735,20 @@ void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* top
 }
 
 void nano_act(float* x, int n, int rows, cudaStream_t st) {
+    need(n > 0 && rows >= 1, "nano_act: no values");
     const size_t all = (size_t) n * rows;
     k_nano_act<<<(unsigned) std::min<size_t>((all + 255) / 256, 1024), 256, 0, st>>>(x, all);
     ck("nano_act");
 }
 
 void nano_rms(const float* x, int xs, const float* w, float* y, int n, int T, float eps, cudaStream_t st) {
+    need(T >= 1 && T <= MAXT && n > 0 && xs >= n, "nano_rms: rows out of range, or a stride under the width");
     k_nano_rms<<<T, 256, 0, st>>>(x, xs, w, y, n, eps);
     ck("nano_rms");
 }
 
 void nano_add(float* out, int os, const float* a, int as, int n, int T, cudaStream_t st) {
+    need(T >= 1 && T <= MAXT && n > 0 && os >= n && as >= n, "nano_add: rows out of range, or a stride under the width");
     k_nano_add<<<dim3((n + 255) / 256, T), 256, 0, st>>>(out, os, a, as, n);
     ck("nano_add");
 }

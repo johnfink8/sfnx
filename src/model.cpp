@@ -951,6 +951,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (const char* v : {"FNX_EXPERT_RAM_GIB", "FNX_ARENA", "FNX_EXPERT_PROFILE", "FNX_NGRAM", "FNX_NGRAM_CACHE_MIB", "FNX_NGRAM_THREADS"})
         if (std::getenv(v)) throw std::runtime_error(std::string("nano: ") + v + " is set, and Nano keeps every routed expert in VRAM with no n-gram table");
     plan = nano::plan(nano::layout_of(g), nullptr, NCARD);
+    {   // the engine's blocks are compiled (model.hpp's nano_mqa, nano_dense, nano_noffn): a file of another pattern is refused
+        nano::Plan compiled;
+        for (int l = 0; l < NL; ++l)
+            compiled.blocks.push_back({nano_mqa(l) ? nano::Mixer::MQA : nano::Mixer::GDP,
+                                       nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE});
+        if (plan.pattern() != compiled.pattern())
+            throw std::runtime_error("nano: the file's blocks are " + plan.pattern() + ", and this engine is built for " + compiled.pattern());
+    }
     eps = plan.eps_rms;
     eps_ln = plan.eps_ln;
     expert_scale = plan.expert_scale;

@@ -30,6 +30,8 @@ void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int 
 
 // T rows of width values of b.bo summed across the cards (every card ends with the sum)
 void sum_cards(CardBuf& b, int width, int T, const int* ctl, int call) {
+    if (width < 1 || width > NANO_RW || width > NANO_BO || T < 1 || T > MAXT)
+        throw std::runtime_error("sum_cards: width " + std::to_string(width) + " or rows " + std::to_string(T) + " out of range");
     ring_call_check(call, "sum_cards");
     k_nano_ring<<<NR_BLOCKS, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
     ck(cudaGetLastError(), "nano ring");
@@ -55,7 +57,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                           "FNX_NO_TWIN", "FNX_RING_TAG_START", "FNX_PF_OVERLAP", "FNX_PF_PASS", "FNX_PF_STAGE_ROWS", "FNX_PF_STAGE_MIB",
                           "FNX_PF_RING_SM", "FNX_PF_ATT_PIECES", "FNX_PF_QSA_ROWS", "FNX_PF_ATTN_DEC", "FNX_PF_F16ACC", "FNX_PF_MOE_Q8",
                           "FNX_PF_DRAFT8", "FNX_ROUTE_COUNT", "FNX_ROUTE_TRACE", "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE",
-                          "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG", "FNX_PF_HC_CHECK", "FNX_PF_ROWS"})
+                          "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG", "FNX_PF_HC_CHECK", "FNX_PF_ROWS", "FNX_PF_GDN_CHECK",
+                          "FNX_PF_GDN_CHUNK", "FNX_PF_SCORES", "FNX_PF_SCORE_MIB", "FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_TIMING",
+                          "FNX_PF_WINDOWS"})
         if (std::getenv(k)) throw std::runtime_error(std::string(k) + " is set, and Nano's engine has nothing it sets");
     const int extra_pages = (std::max(lanes, 1) - 1) * lane_block_pages();
     for (int c = 0; c < NCARD; ++c) {

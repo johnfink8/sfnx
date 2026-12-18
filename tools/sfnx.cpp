@@ -1071,6 +1071,11 @@ int main(int argc, char** argv) {
     Args a;
     try {
         a = parse_args(argc, argv);
+#if FNX_NANO
+        // the stop and turn ids below are Qwen's (valid ids of another token in Nano's vocabulary), pictures have no
+        // image-pad token, and a slot's window is the batched one
+        throw std::runtime_error("a Nano build serves nothing yet: its stop and turn tokens, pictures and batched windows are not wired");
+#endif
         check_route_env();
         check_test_prompt();
     } catch (const std::exception& e) {
