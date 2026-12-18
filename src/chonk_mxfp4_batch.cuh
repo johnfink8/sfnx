@@ -15,6 +15,10 @@
 // blockIdx.z is the expert's position in `experts` (a device list: the router's ids stay on the device), and the
 // launch is the one place the ten experts' rows meet: one grid instead of ten, and one reading of the activation
 // instead of ten.
+//
+// mxfp4_matvec_batch_f32 is the same grid without the quantization, for callers that need the product exact: it
+// reproduces mxfp4_matvec_kernel's rows bit for bit, but moves 16.7 MB of weights in 309 us where the Q8_1 kernel
+// above takes 52 us (both against 361 us for ten single-expert launches).
 
 #pragma once
 
@@ -99,6 +103,11 @@ __global__ __launch_bounds__(32 * WARPS) void mxfp4_matvec_batch_kernel(
 }
 
 // y[n_exp][n_out] = W[experts[0..n_exp)] x, the activation once quantized by q8_1_quantize. n_in a multiple of 32.
+// The mean relative error of a Q8_1 activation on real MoE weights is ~5.4e-3 (measured; the single-expert integer
+// path has exactly the same outputs), so where an exact product is required the f32 variant below is the one to run:
+// it is mxfp4_matvec_kernel's row arithmetic on the same grid, bit-identical to n_exp of those launches, and reads
+// the f32 activation once per expert instead of once per launch pair (measured: 309 us against 361 us for the ten
+// launches, against 52 us for the Q8_1 kernel here, on ten experts of blk.10.ffn_up_exps).
 template <int WARPS = MXFP4_BATCH_WARPS>
 inline void mxfp4_matvec_batch(const void * w, int64_t stride, const int * experts, const void * xq, float * y,
                                int n_out, int n_in, int n_exp, cudaStream_t stream = nullptr) {
@@ -108,6 +117,54 @@ inline void mxfp4_matvec_batch(const void * w, int64_t stride, const int * exper
     const int blocks = (n_out + WARPS - 1) / WARPS;
     mxfp4_matvec_batch_kernel<WARPS><<<dim3(blocks, 1, n_exp), 32 * WARPS, 0, stream>>>(
             (const uint8_t *) w, stride, experts, (const q8_1_block *) xq, y, n_out, n_in);
+}
+
+// The same grid on the f32 activation: one warp per output row, a lane takes every 32nd block, the block's 32
+// products as 32 fmaf and the block scale applied once, exactly as mxfp4_matvec_kernel does it.
+template <int WARPS = MXFP4_BATCH_WARPS>
+__global__ __launch_bounds__(32 * WARPS) void mxfp4_matvec_batch_f32_kernel(
+        const uint8_t * __restrict__ w, int64_t stride, const int * __restrict__ experts,
+        const float * __restrict__ x, float * __restrict__ y, int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int k = blockIdx.z;
+    const int row = blockIdx.x * WARPS + (threadIdx.x >> 5);
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / MXFP4_QK;
+    const mxfp4_block * row_w = (const mxfp4_block *) (w + (size_t) experts[k] * (size_t) stride) + (size_t) row * nb;
+
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const mxfp4_block b = row_w[kb];
+        const float * xb = x + (size_t) kb * MXFP4_QK;
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < MXFP4_QK / 2; ++j) {
+            s = fmaf((float) mxfp4_e2m1_doubled(b.qs[j] & 0xF), xb[j], s);
+            s = fmaf((float) mxfp4_e2m1_doubled(b.qs[j] >> 4), xb[j + MXFP4_QK / 2], s);
+        }
+        acc = fmaf(s, mxfp4_scale(b.e), acc);
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[(size_t) k * n_out + row] = acc;
+    }
+}
+
+template <int WARPS = MXFP4_BATCH_WARPS>
+inline void mxfp4_matvec_batch_f32(const void * w, int64_t stride, const int * experts, const float * x, float * y,
+                                   int n_out, int n_in, int n_exp, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % MXFP4_QK) != 0 || n_exp <= 0 || w == nullptr || experts == nullptr) {
+        return;
+    }
+    const int blocks = (n_out + WARPS - 1) / WARPS;
+    mxfp4_matvec_batch_f32_kernel<WARPS><<<dim3(blocks, 1, n_exp), 32 * WARPS, 0, stream>>>(
+            (const uint8_t *) w, stride, experts, x, y, n_out, n_in);
 }
 
 }  // namespace fnx

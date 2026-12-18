@@ -2,9 +2,10 @@
 // routed experts in one launch, the activation quantized to Q8_1 once.
 //
 // Checks: the batch kernel is bit-identical to n_exp separate mxfp4_matvec_dp4a launches (the row's block/lane
-// assignment and summation order are the single-expert kernel's), it is within the Q8_1 activation's error of the
-// f32-activation mxfp4_matvec kernel, and against a double-precision CPU reference for the Q8_1 path. Measures the
-// three on the real blk.10.ffn_up_exps weights, whose MXFP4 slices the MoE's up projection reads.
+// assignment and summation order are the single-expert kernel's), the f32-activation variant is bit-identical to n_exp
+// mxfp4_matvec launches, the Q8_1 kernel is within the activation's own rounding of that reference and of a
+// double-precision CPU reference for the Q8_1 path. Measures all of them on the real blk.10.ffn_up_exps weights,
+// whose MXFP4 slices the MoE's up projection reads.
 //
 // Build (synthetic checks only): /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14
 //   -o /tmp/chonk_mxfp4_batch_test tools/chonk_mxfp4_batch_test.cu
@@ -148,11 +149,12 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
     device_buffer dx(x.size() * sizeof(float)), dxq((size_t) (n_in / 32) * sizeof(fnx::q8_1_block)),
             dexp(experts.size() * sizeof(int)), dy_f32(out_vals * sizeof(float)),
             dy_dp4a(out_vals * sizeof(float)), dy_b8(out_vals * sizeof(float)), dy_b4(out_vals * sizeof(float)),
-            dy_b2(out_vals * sizeof(float));
+            dy_b2(out_vals * sizeof(float)), dy_bf32(out_vals * sizeof(float));
     check_cuda(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
     check_cuda(cudaMemcpy(dexp.p, experts.data(), experts.size() * sizeof(int), cudaMemcpyHostToDevice), "H2D experts");
 
-    std::vector<float> y_f32(out_vals), y_dp4a(out_vals), y_b8(out_vals), y_b4(out_vals), y_b2(out_vals);
+    std::vector<float> y_f32(out_vals), y_dp4a(out_vals), y_b8(out_vals), y_b4(out_vals), y_b2(out_vals),
+            y_bf32(out_vals);
 
     // 1. The current f32-activation kernel, one launch per expert.
     for (int k = 0; k < n_exp; ++k) {
@@ -169,6 +171,8 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
     fnx::mxfp4_matvec_batch<8>(dw, stride, dexp.as<int>(), dxq.p, dy_b8.as<float>(), n_out, n_in, n_exp);
     fnx::mxfp4_matvec_batch<4>(dw, stride, dexp.as<int>(), dxq.p, dy_b4.as<float>(), n_out, n_in, n_exp);
     fnx::mxfp4_matvec_batch<2>(dw, stride, dexp.as<int>(), dxq.p, dy_b2.as<float>(), n_out, n_in, n_exp);
+    // 4. The same grid on the f32 activation: one launch, the current kernel's rows.
+    fnx::mxfp4_matvec_batch_f32(dw, stride, dexp.as<int>(), dx.as<float>(), dy_bf32.as<float>(), n_out, n_in, n_exp);
     check_cuda(cudaGetLastError(), "launch");
     check_cuda(cudaDeviceSynchronize(), "sync");
     check_cuda(cudaMemcpy(y_f32.data(), dy_f32.p, out_vals * sizeof(float), cudaMemcpyDeviceToHost), "D2H f32");
@@ -176,6 +180,22 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
     check_cuda(cudaMemcpy(y_b8.data(), dy_b8.p, out_vals * sizeof(float), cudaMemcpyDeviceToHost), "D2H batch8");
     check_cuda(cudaMemcpy(y_b4.data(), dy_b4.p, out_vals * sizeof(float), cudaMemcpyDeviceToHost), "D2H batch4");
     check_cuda(cudaMemcpy(y_b2.data(), dy_b2.p, out_vals * sizeof(float), cudaMemcpyDeviceToHost), "D2H batch2");
+    check_cuda(cudaMemcpy(y_bf32.data(), dy_bf32.p, out_vals * sizeof(float), cudaMemcpyDeviceToHost), "D2H batch f32");
+
+    // The f32 variant must reproduce the ten single-expert launches exactly, not merely closely.
+    {
+        int bad = 0;
+        for (size_t i = 0; i < out_vals; ++i) bad += fbits(y_bf32[i]) != fbits(y_f32[i]);
+        if (bad != 0) {
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "%s: batch_f32 differs from the %d f32-activation launches in %d values",
+                          name, n_exp, bad);
+            fail(msg);
+        } else {
+            std::printf("PASS: %s batch_f32 bit-identical to %d mxfp4_matvec launches (%zu values)\n", name, n_exp,
+                        out_vals);
+        }
+    }
 
     // The batch kernel must reproduce the per-expert integer path exactly: same block assignment, same summation order.
     int mism = 0;
@@ -217,6 +237,20 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
         rms_y = std::sqrt(rms_y / (double) out_vals);
         std::printf("  %s vs f32-activation matvec: max abs diff %.3e = %.2e of max|y| %.4f, rms ratio %.2e\n", what,
                     maxabs, maxabs / maxy, maxy, rms_d / rms_y);
+        // How the per-element relative error is spread (|diff| / |y|, floored at a millionth of max|y|): the Q8_1
+        // activation's rounding is independent of y, so the ratio's tail is the rows where the dot cancels.
+        if (std::strcmp(what, "batch") == 0) {
+            std::vector<double> rel(out_vals);
+            for (size_t i = 0; i < out_vals; ++i) {
+                const double den = std::max((double) std::fabs(yref[i]), 1e-6 * maxy);
+                rel[i] = std::fabs((double) yq[i] - yref[i]) / den;
+            }
+            std::sort(rel.begin(), rel.end());
+            size_t within = 0;
+            for (size_t i = 0; i < out_vals; ++i) within += rel[i] <= 2e-3;
+            std::printf("    per element: %zu/%zu within 2e-3 relative, median %.2e, p90 %.2e, worst %.2e\n", within,
+                        out_vals, rel[out_vals / 2], rel[out_vals * 9 / 10], rel.back());
+        }
         return maxabs / maxy;
     };
     const double d_batch = report_delta(y_b8, y_f32, "batch");
@@ -309,8 +343,13 @@ void run_case(const char * name, const uint8_t * dw, int64_t stride, const std::
                     (std::string("q8_1_quantize + 1 x ") + variants[v].label).c_str(), t_batch[v],
                     gb / (t_batch[v] * 1e-6), t_f32 / t_batch[v], t_dp4a / t_batch[v]);
     }
+    const double t_bf32 = us_per_iter([&] {
+        fnx::mxfp4_matvec_batch_f32(dw, stride, dexp.as<int>(), dx.as<float>(), dy_bf32.as<float>(), n_out, n_in, n_exp);
+    }, iters);
+    std::printf("    %-34s %8.2f us  (%6.1f GB/s)   1 launch   %.2fx the f32 path, bit-identical to it\n",
+                "1 x batch_f32 (exact)", t_bf32, gb / (t_bf32 * 1e-6), t_f32 / t_bf32);
     std::printf("    (q8_1_quantize alone: %.2f us; this case's buffers: %.1f MB, peak held %.1f MB)\n", t_q,
-                (double) (wbytes + 5 * out_vals * sizeof(float) + x.size() * sizeof(float) +
+                (double) (wbytes + 6 * out_vals * sizeof(float) + x.size() * sizeof(float) +
                           (size_t) (n_in / 32) * sizeof(fnx::q8_1_block) + experts.size() * sizeof(int)) /
                     (1024.0 * 1024.0),
                 (double) g_dev_peak / (1024.0 * 1024.0));
