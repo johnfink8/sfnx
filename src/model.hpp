@@ -173,12 +173,14 @@ struct LayerW {
     float* ssm_a = nullptr;              // [ngh]
     float* ssm_norm = nullptr;           // [ngh * 64]
     // MQA (this card's query heads [q0, q0 + nq); the K/V head and the indexer copied)
-    DW a_q, a_kv, a_out;                 // a_q: [nq * 256][N]; a_kv: k (256) | v (256) | indexer k (128) | indexer weights (4); a_out: [N][nq * 256]
+    DW a_q, a_kv, a_out;                 // a_q: [nq * 256][N]; a_kv: k (256) | v (256) | indexer k (128); a_out: [N][nq * 256]
+    float* idx_proj = nullptr;           // f32 [4][N]: the indexer's head weights
     DW idx_qb;                           // [4 * 128][N], on the indexer's own LayerNorm of the input
     float *idx_kn_w = nullptr, *idx_kn_b = nullptr;   // [128]
     float *idx_qn_w = nullptr, *idx_qn_b = nullptr;   // [N]
     // MoE (the experts' and the shared expert's FF slice [ff0, ff1); the router and the latent copied)
-    DW m_in;                             // router (512) | latent_down (768), on the routed path's read
+    float* router = nullptr;             // f32 [512][N], on the routed path's read
+    DW lat_dn;                           // [768][N], on the routed path's read
     float* probs_b = nullptr;            // [512]: the selection bias
     float* routed_norm = nullptr;        // [768]
     DW lat_up;                           // [N][768]
@@ -357,6 +359,10 @@ struct Model {
     std::unique_ptr<PleRows> ple_rows;   // the table's rows, from RAM or the disk (FNX_NGRAM); none for Load::HOLD
     int64_t ple_image = 0;   // what the PLE n-grams read for an image cell (the 27B: its image-pad token)
     float eps = 1e-6f, rope_base = 1e7f;
+#if FNX_NANO
+    float eps_ln = 0, expert_scale = 0;   // the indexer's LayerNorms; the routed experts' weights after normalizing
+    nano::Plan plan;
+#endif
     int ctx_train = 0;   // the GGUF's context_length: the longest context the engine takes unscaled, and YaRN's n_ctx_orig
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
