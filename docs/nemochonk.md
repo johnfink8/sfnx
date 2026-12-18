@@ -315,11 +315,11 @@ and the identity proof stay in the tree for that.
 ## Speed
 
 **Current (2026-12-18):** decode **117.9 tok/s** (8.48 ms/token, 80% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **1763 tok/s** on a 2418-token prompt at chunk 1024 (**1903 tok/s** at chunk 4096),
+measured 815 GB/s) and prefill **2017 tok/s** on a 2418-token prompt at chunk 1024 (**2211 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 1763 tok/s at chunk 1024 (1903 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2017 tok/s at chunk 1024 (2211 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -332,9 +332,13 @@ ceiling) → 1470 / 1658; the **general Q8 projection tile** for the shared expe
 prep.qt 26.4 → 3.9 ms, 104 → 697 GB/s) → 1573 / 1832; the **expert tile from 32 tokens** (`MOE_TILED_MIN_TOK = 32`;
 the 370-row tail at chunk 1024 had cost 144.3 ms on the scalar union) → 1704 / 1808; and the **dense FFN f32 down
 tile** (`chonk_dense_down_mma.cuh`, hi+lo f16 MMA, the activation no longer re-read 192×: 64.5 → 15.3 ms, 45.7 →
-1.15 GB/card) → 1763 / 1903. At 4096 the 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370.
+1.15 GB/card) → 1763 / 1903; the **GDN output and MoE latent down** on the same Q8 tile (37.0 → 11.8 ms, 19.1 →
+12.7 ms) → 1798 / 1950; the **fused prep**: hc read + RMSNorm + Q8_1 quantization in one launch per site
+(33.6 → 12.1 ms at 4096, launches 272 → 72, 20.6 → 8.3 GB) → 1811 / 1975; and the **GDN WY sub-chunk solve default
+from 128 rows** (`chonk_gdp_chunk.cuh`, the recurrence reassociated per sub-chunk; gdn 441 → 320 ms at 1024) → 2017
+/ 2211. At 4096 the 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370.
 
-Four tensor-core paths are non-bit-identical to the dp4a / scalar chain in their f32 rounding. Each is admitted by
+Five non-bit-identical paths (four tensor-core projections and the GDN WY solve) are admitted by
 *token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
 tokens 2..33; token 1 is a leading-whitespace near-tie, two newlines against three) and `--ref` 8/8, not by logits;
 against a host fp64 reference they are the same class or closer than the chain they replace:
@@ -345,11 +349,12 @@ against a host fp64 reference they are the same class or closer than the chain t
 | GDN projections (`chonk_gdp_proj_mma.cuh`) | `CHONK_GDP_PROJ_MMA=0` | max \|diff\| 2.86e-6 vs dp4a; 2e-8 of L1 |
 | Q8 projections: shared, dense, attention (`chonk_q8_proj_mma.cuh`) | `CHONK_Q8_PROJ_MMA=0` | ≤ 1.6e-8 of L1 (dp4a ≤ 8.6e-9) |
 | dense FFN f32 down hi+lo (`chonk_dense_down_mma.cuh`) | `CHONK_DENSE_DOWN_MMA=0` | 2.0–2.25e-8 of L1 (f32 chain 5–8e-9) |
+| GDN WY sub-chunk solve, default at chunk ≥ 128 (`chonk_gdp_chunk.cuh`) | `CHONK_GDN_WY=0` | mixer y within 3.8e-5 of the bit-identical chain (state 2.1e-6); logits max \|dlogit\| 8.5, token identity holds at 128..4096 |
 
 Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
-`CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0`.
-With the tiles on, `--check` at chunk 1024 is not bit-identical by design (with `CHONK_MOE_TILED=0`, the rest on:
-1016/1024 top-1, max |dlogit| 8.76).
+`CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0
+CHONK_GDN_WY=0`. With these paths on, `--check` at chunk 1024 is not bit-identical by design (with
+`CHONK_MOE_TILED=0`, the rest on: 1020/1024 top-1, max |dlogit| 8.14).
 
 Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.48 ms
 (117.9 tok/s)**: MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
@@ -368,7 +373,8 @@ gdp_proj at 91% of stream and the exchange latency. The prefill pass's stage pro
 three commits): gdn 454.5 ms (gdn.mm at 98% of the projection tile's ceiling; gdn.step chain 253 ms at its
 4533-cycle dependency floor), ring 359.2 ms (24%: SM pull 6.5 GB/s, copy engine 9.2 GB/s isolated; overlap and CE
 lockstep both measured slower in situ), moe 216 ms (router scores 62.8 ms at 3.4 TFLOPS FP32; expert tile 121 ms at
-35 TFLOPS / 388 GB/s), attn core 45.5 + fold 5.6 ms, shared ~100, dense ~15, prep ~30. Flash-Next's 250 tok/s is
+35 TFLOPS / 388 GB/s), attn core 45.5 + fold 5.6 ms, shared ~100, dense ~15, prep ~12 (with the WY solve the gdn
+stage reads ~320 ms, step ~164). Flash-Next's 250 tok/s is
 batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the single-stream target is its per-request
 rate, not 250.
 
