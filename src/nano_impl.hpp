@@ -12,6 +12,7 @@
 #include "model.hpp"
 #include "nano_kernels.hpp"
 #include "nano_ring.cuh"
+#include "pf_ring_plan.hpp"
 #include "owned.hpp"
 
 namespace fnx {
@@ -103,8 +104,19 @@ struct CardBuf {
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(MAXT + 1);
-    // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done, its ring call j done
-    std::vector<cudaEvent_t> pass_ev, ring_ev;
+    // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done
+    std::vector<cudaEvent_t> pass_ev;
+    // a prompt chunk's sums on the copy engines (pf_common.cuh's pf_ring_run): f16 rows of NANO_BO (a card's share of
+    // NANO_PFR rows), two sets by the sum's parity, a receive slot per reduce hop, flags [2][PF_RING_STEPS] set by the
+    // previous card; n*: the next card's (this set's ring: the twins sum among themselves); seq: the last sum's number
+    struct PfRing {
+        __half *send = nullptr, *in[NCARD - 1][2] = {}, *ag[2] = {};
+        __half *nin[NCARD - 1][2] = {}, *nag[2] = {};
+        unsigned *flags = nullptr, *nflags = nullptr;
+        int next_dev = 0;
+        std::vector<PfRingOp> plan;
+        unsigned seq = 0;
+    } pfr;
     int rows = 0;   // a prompt pass's chunk on this set: its rows
     std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
     std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);

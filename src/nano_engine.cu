@@ -255,12 +255,20 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
         b->hfin = dalloc<float>((size_t) NANO_PFR * N);
         b->err = dalloc<unsigned>(1);
         b->pass_ev.resize(NL);
-        b->ring_ev.resize(2 * NL);
-        for (auto* v : {&b->pass_ev, &b->ring_ev})
-            for (cudaEvent_t& e : *v) {
-                ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-                own_event(e);
+        for (cudaEvent_t& e : b->pass_ev) {
+            ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+            own_event(e);
+        }
+        {   // zeroed flags: a wait passes on any flag at or past its number
+            CardBuf::PfRing& r = b->pfr;
+            const size_t share = (size_t) (NANO_PFR + NCARD - 1) / NCARD * NANO_BO;
+            r.send = dalloc<__half>(share);
+            for (int k = 0; k < 2; ++k) {
+                for (int h = 0; h < NCARD - 1; ++h) r.in[h][k] = dalloc<__half>(share);
+                r.ag[k] = dalloc<__half>((size_t) NANO_PFR * NANO_BO);
             }
+            r.flags = dalloc<unsigned>(2 * PF_RING_STEPS);
+        }
         b->ctl = dalloc<int>(2);
         b->pf_ctl = dalloc<int>(2 * (NANO_PFR / MAXT));
         b->gdp_prep = dalloc<float>((size_t) NANO_PFR * w.ngh * GDP_PREP);
@@ -358,8 +366,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     }
     for (int c = 0; c < NCARD; ++c)
         for (auto* set : {&cb_, &cbh_}) {
-            (*set)[c]->r3.next_in = (*set)[(c + 1) % NCARD]->r3.in;
-            (*set)[c]->r3.next_ag = (*set)[(c + 1) % NCARD]->r3.ag;
+            CardBuf& b = *(*set)[c];
+            const CardBuf& n = *(*set)[(c + 1) % NCARD];
+            b.r3.next_in = n.r3.in;
+            b.r3.next_ag = n.r3.ag;
+            for (int k = 0; k < 2; ++k) {
+                for (int h = 0; h < NCARD - 1; ++h) b.pfr.nin[h][k] = n.pfr.in[h][k];
+                b.pfr.nag[k] = n.pfr.ag[k];
+            }
+            b.pfr.nflags = n.pfr.flags;
+            b.pfr.next_dev = n.dev;
+            b.pfr.plan = pf_ring_plan(NCARD, c);
         }
     prefill_alloc();
     // the K/V pool: as many pages as every card's free VRAM holds beside FNX_KV_RESERVE_MIB (default 1024), at least the
@@ -593,12 +610,10 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { n
 
 // the layers over T rows (up to NANO_PFR: a prompt chunk, one lane), and with head the head's argmax; without, only its
 // read (b.hfin, the draft block's source)
-// TB > 0: a prompt pass of two chunks, TA rows on cb_ and TB on the twins (cbh_), enqueued step by step in turn. On
-// each card the second chunk's mixer of a layer follows the first's (pass_ev: it reads the state, history and K/V that
-// one leaves), and the two chunks' ring sums run one at a time in one order on every card (ring_ev: the first chunk's
-// call j, the second's, the first's call j + 1, ...): a ring kernel needs all its blocks resident, so two in flight in
-// different orders on two cards could each hold the SMs the other needs. One chunk's sum crosses the cards while the
-// other computes.
+// Without the head: a prompt chunk, its sums on the copy engines. TB > 0: a prompt pass of two chunks, TA rows on cb_
+// and TB on the twins (cbh_), enqueued step by step in turn, each set summing over its own ring: one chunk's sum
+// crosses the cards while the other computes. On each card the second chunk's mixer of a layer follows the first's
+// (pass_ev: it reads the state, history and K/V that one leaves).
 void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head) {
     if (TA < 1 || TA > (lanes ? MAXT : NANO_PFR) || (head && TA > MAXT) || TB < 0 || TB > NANO_PFR || (TB && (lanes || head || dumps)))
         throw std::runtime_error("nano_layers: " + std::to_string(TA) + (TB ? " + " + std::to_string(TB) : std::string()) + " rows" +
@@ -621,11 +636,16 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         T = TA;
         half = -1;
     };
+    // a window's sums: the kernel ring (no host, within a graph); a prompt chunk's: the copy engines', which leaves the
+    // SMs to the other chunk's compute
     auto ring = [&](int c, CardBuf& b, int width) {
-        if (half == 1) ck(cudaStreamWaitEvent(b.st, cb_[c]->ring_ev[(size_t) call], 0), "ring order");
-        if (half == 0 && call > 0) ck(cudaStreamWaitEvent(b.st, cbh_[c]->ring_ev[(size_t) call - 1], 0), "ring order");
-        sum_cards(b, width, T, b.ctl, call);
-        if (half >= 0) ck(cudaEventRecord(b.ring_ev[(size_t) call], b.st), "ring mark");
+        if (head) {
+            sum_cards(b, width, T, b.ctl, call);
+            return;
+        }
+        if (b.pfr.seq == UINT32_MAX) throw std::runtime_error("nano_layers: the prompt ring's sequence numbers ran out");
+        pf_ring_run(b.pfr, b.dev, c, b.bo, T, ++b.pfr.seq, b.err, b.st, width, NANO_BO);
+        ck(cudaGetLastError(), "prompt ring");
     };
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
