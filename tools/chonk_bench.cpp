@@ -7,10 +7,10 @@
 // The prompt is the reference's own prompt (with --ref) or --tokens' (default data/chonk-ref/prompt-instr.bin),
 // truncated to --prompt ids. TTFT is the prompt's forwards plus the first logits fetch; each --gen decode step is one
 // forward and one fetch, so the decode rate is --gen tokens over that window. Video memory is each card's used total
-// and this run's own footprint: the forward allocates everything in its constructor, so a baseline taken once the
-// card's context exists and the maximum over the load and the end of the run bracket the peak. With --ref the
-// continuation tokens are the reference's (every step compares the same prefix) and the match counts the steps whose
-// top-1 agrees; the last line starts with "JSON " for scripts.
+// and this run's own footprint: every buffer the forward makes is in its constructor, so one sample once the card's
+// context exists (the baseline) and one when the load ends (the peak) separate ours from CUDA's own memory and other
+// processes'. With --ref the continuation tokens are the reference's (every step compares the same prefix) and the
+// match counts the steps whose top-1 agrees; the last line starts with "JSON " for scripts.
 #include "../src/chonk_forward.hpp"
 #include "../src/chonk_model.hpp"
 #include "../src/chonk_plan.hpp"
@@ -57,7 +57,8 @@ Lgr read_lgr(const char* path) {
         throw bad("truncated header");
     for (int32_t i = 0; i < ns; ++i) {
         int32_t tok = 0;
-        if (std::fread(&tok, 4, 1, f) != 1 || std::fseek(f, (long) k * 8, SEEK_CUR) != 0)
+        // past the log-sum-exp and the top-k (id, logit) pairs: the step is 8 + k*8 bytes
+        if (std::fread(&tok, 4, 1, f) != 1 || std::fseek(f, 4L + (long) k * 8, SEEK_CUR) != 0)
             throw bad("truncated step");
         g.tok.push_back(tok);
     }
@@ -172,18 +173,13 @@ int main(int argc, char** argv) {
         const clock::time_point t0 = clock::now();
         fnx::chonk::Forward fwd(g, geo, plan, devs, max_pos);
         const double load_s = since(t0);
-        std::vector<double> peak((size_t) cards);
-        for (int c = 0; c < cards; ++c) peak[(size_t) c] = used_mb(devs[(size_t) c]);
+        std::vector<double> used((size_t) cards);
+        for (int c = 0; c < cards; ++c) used[(size_t) c] = used_mb(devs[(size_t) c]);
         std::printf("  load %.2f s\n", load_s);
 
         std::vector<float> lg;
-        std::fprintf(stderr, "DBG prompt(%zu):", prompt.size());
-        for (auto p : prompt) std::fprintf(stderr, " %d", (int) p);
-        std::fprintf(stderr, "\nDBG ref tok(%zu):", ref_lgr.tok.size());
-        for (auto t : ref_lgr.tok) std::fprintf(stderr, " %d", (int) t);
-        std::fprintf(stderr, "\n");
         const clock::time_point tp0 = clock::now();
-        for (int i = 0; i < n_prompt; ++i) { std::fprintf(stderr, "DBG feed %d\n", (int) prompt[(size_t) i]); fwd.token(prompt[(size_t) i], i); }
+        for (int i = 0; i < n_prompt; ++i) fwd.token(prompt[(size_t) i], i);
         const double prefill_s = since(tp0);
         fwd.logits(lg);
         std::vector<int> out(1, argmax(lg));
@@ -198,11 +194,6 @@ int main(int argc, char** argv) {
         }
         const double decode_s = since(td0);
 
-        for (int c = 0; c < cards; ++c) {
-            const double now_mb = used_mb(devs[(size_t) c]);
-            peak[(size_t) c] = std::max(peak[(size_t) c], now_mb);
-        }
-
         const double prefill_rate = prefill_s > 0 ? n_prompt / prefill_s : 0.0;
         const double decode_rate = decode_s > 0 ? gen / decode_s : 0.0;
         const double ms_tok = gen > 0 ? decode_s * 1e3 / gen : 0.0;
@@ -210,9 +201,8 @@ int main(int argc, char** argv) {
         std::printf("  ttft %.3f s\n", ttft_s);
         std::printf("  decode %d tok in %.3f s (%.2f tok/s, %.2f ms/tok)\n", gen, decode_s, decode_rate, ms_tok);
         for (int c = 0; c < cards; ++c) {
-            const double ours = peak[(size_t) c] - base[(size_t) c];
             std::printf("  vram gpu %d: %.0f MiB used, %.0f MiB this run\n", devs[(size_t) c],
-                        peak[(size_t) c], ours);
+                        used[(size_t) c], used[(size_t) c] - base[(size_t) c]);
         }
         std::printf("  generated:");
         for (int t : out) std::printf(" %d", t);
@@ -232,10 +222,10 @@ int main(int argc, char** argv) {
         std::printf("],\"prompt_tokens\":%d,\"gen\":%d,\"load_s\":%.3f,\"prefill_tok_s\":%.2f,\"ttft_s\":%.4f,"
                     "\"decode_tok_s\":%.2f,\"decode_ms_per_tok\":%.2f,\"vram_used_mb\":[",
                     n_prompt, gen, load_s, prefill_rate, ttft_s, decode_rate, ms_tok);
-        for (int c = 0; c < cards; ++c) std::printf("%s%.0f", c ? "," : "", peak[(size_t) c]);
+        for (int c = 0; c < cards; ++c) std::printf("%s%.0f", c ? "," : "", used[(size_t) c]);
         std::printf("],\"vram_ours_mb\":[");
         for (int c = 0; c < cards; ++c)
-            std::printf("%s%.0f", c ? "," : "", peak[(size_t) c] - base[(size_t) c]);
+            std::printf("%s%.0f", c ? "," : "", used[(size_t) c] - base[(size_t) c]);
         std::printf("],\"top1_match\":%d,\"top1_compared\":%d,\"tokens\":[", matched, compared);
         for (size_t i = 0; i < out.size(); ++i) std::printf("%s%d", i ? "," : "", out[i]);
         std::printf("]}\n");
