@@ -17,7 +17,10 @@
 //
 // The three Q8 matrices run in both layouts the forward can hold them in, and both are checked and timed: ggml's
 // 34-byte blocks (moe2_q8_row) and chonk_q8_pack.cuh's 32+4 arena (moe2_q8p_row, a block's 32 codes one aligned
-// group). The packed fixtures are the 34-byte ones through q8_pack_host, i.e. the loader's own repack.
+// group). The packed fixtures are the 34-byte ones through q8_pack_host, i.e. the loader's own repack. The routed
+// pair runs in both layouts too (the fixture's 17-byte stacks through moe_pack_expert_host, the loader's own repack):
+// every shared/routed layout combination is checked on gu and accum through moe_fused2_up/down and moe_fused2's
+// MoeLayout, and the sweep times the up's row-a-warp map against the four-row moe_up_act4_kernel in both layouts.
 //
 // Checks: the routed accum, the shared up's sqrelu and the final upd, all bit-identical to the reference (the routed
 // accum to the per-expert loop as well), in each layout, plus the tail's two cross layouts on one card. Then the
@@ -208,7 +211,8 @@ struct card_fixture {
     int n_exp = 0;
 
     int64_t up_stride = 0, down_stride = 0;
-    dev_buf up, down;    // the routed experts' stack
+    dev_buf up, down;    // the routed experts' stack, ggml's 17-byte blocks
+    dev_buf up_p, down_p;  // the same stack in chonk_moe_pack.hpp's code/scale planes
     dev_buf sh_up, sh_down, lat_up, routed_norm;
     dev_buf sh_up_p, sh_down_p, lat_up_p;   // the same three rows in chonk_q8_pack.cuh's 32+4 arena
     dev_buf ids, wts, latent, cur;
@@ -229,6 +233,8 @@ struct card_fixture {
           down_stride(ds),
           up(up_bytes.size()),
           down(down_bytes.size()),
+          up_p(up_bytes.size()),
+          down_p(down_bytes.size()),
           sh_up((size_t) ff * (size_t) (N / Q8_0_QK) * sizeof(q8_0_block)),
           sh_down((size_t) N * (size_t) (ff / Q8_0_QK) * sizeof(q8_0_block)),
           lat_up((size_t) lat_rows * (size_t) (LAT / Q8_0_QK) * sizeof(q8_0_block)),
@@ -272,6 +278,26 @@ struct card_fixture {
 
         ck(cudaMemcpy(up.p, up_bytes.data(), up_bytes.size(), cudaMemcpyHostToDevice), "up H2D");
         ck(cudaMemcpy(down.p, down_bytes.data(), down_bytes.size(), cudaMemcpyHostToDevice), "down H2D");
+        // The same stack through the loader's own repack: an expert's rows * nb code groups ascending, then its
+        // scales, so up_p/down_p are exactly what chonk_load.cu stages for a plan marked CHONK_MOE_PACK.
+        {
+            std::vector<uint8_t> up_pb(up_bytes.size()), down_pb(down_bytes.size());
+            const int up_nb = LAT / MXFP4_QK, down_nb = ff / MXFP4_QK;
+            const int up_pool = (int) (up_bytes.size() / (size_t) up_stride);
+            const int down_pool = (int) (down_bytes.size() / (size_t) down_stride);
+            for (int e = 0; e < up_pool; ++e) {
+                moe_pack_expert_host(up_pb.data() + (size_t) e * (size_t) up_stride,
+                                     up_bytes.data() + (size_t) e * (size_t) up_stride, (size_t) up_nb * 17, up_nb,
+                                     ff);
+            }
+            for (int e = 0; e < down_pool; ++e) {
+                moe_pack_expert_host(down_pb.data() + (size_t) e * (size_t) down_stride,
+                                     down_bytes.data() + (size_t) e * (size_t) down_stride, (size_t) down_nb * 17,
+                                     down_nb, LAT);
+            }
+            ck(cudaMemcpy(up_p.p, up_pb.data(), up_pb.size(), cudaMemcpyHostToDevice), "up packed H2D");
+            ck(cudaMemcpy(down_p.p, down_pb.data(), down_pb.size(), cudaMemcpyHostToDevice), "down packed H2D");
+        }
         ck(cudaMemcpy(sh_up.p, sh_up_b.data(), sh_up_b.size(), cudaMemcpyHostToDevice), "sh up H2D");
         ck(cudaMemcpy(sh_down.p, sh_down_b.data(), sh_down_b.size(), cudaMemcpyHostToDevice), "sh down H2D");
         ck(cudaMemcpy(lat_up.p, lat_b.data(), lat_b.size(), cudaMemcpyHostToDevice), "lat up H2D");
@@ -360,13 +386,31 @@ struct card_fixture {
     }
 
     // The candidate's part 1: the fused pair, the shared up in its second launch.
-    void cand_part1(bool packed) {
-        MoeSharedSlice s = shared(packed);
-        moe_fused2_up(up.p, up_stride, ids.as<const int>(), latent.as<const float>(), gu_routed2.as<float>(), ff, LAT,
-                      n_exp, tickets2.as<int>());
-        moe_fused2_down(down.p, down_stride, ids.as<const int>(), gu_routed2.as<const float>(), ff,
-                        wts.as<const float>(), y2.as<float>(), accum_cand.as<float>(), LAT, n_exp,
-                        tickets2.as<int>(), s);
+    void cand_part1(bool shared_packed, bool routed_packed) {
+        MoeSharedSlice s = shared(shared_packed);
+        const void * uw = routed_packed ? up_p.p : up.p;
+        const void * dw = routed_packed ? down_p.p : down.p;
+        moe_fused2_up(uw, up_stride, ids.as<const int>(), latent.as<const float>(), gu_routed2.as<float>(), ff, LAT,
+                      n_exp, tickets2.as<int>(), nullptr, routed_packed);
+        moe_fused2_down(dw, down_stride, ids.as<const int>(), gu_routed2.as<const float>(), ff, wts.as<const float>(),
+                        y2.as<float>(), accum_cand.as<float>(), LAT, n_exp, tickets2.as<int>(), s, nullptr,
+                        routed_packed);
+    }
+
+    // The packed stacks through chonk_moe_fused.cuh's own pair, which the fused test pins to the 17-byte read for
+    // every expert: a mismatch here would mean the fixture's packed bytes, not the decode kernels.
+    void ref_part1_packed() const {
+        moe_fused_packed(up_p.p, up_stride, down_p.p, down_stride, ff, LAT, ids.as<const int>(), wts.as<const float>(),
+                         n_exp, latent.as<const float>(), accum_cand.as<float>(), scratch2());
+    }
+
+    // The whole pair through moe_fused2's layout argument, so the shipped entry point's dispatch is checked too.
+    void cand_pair_layout(MoeLayout lay) {
+        MoeSharedSlice s = shared(false);
+        const void * uw = lay.up ? up_p.p : up.p;
+        const void * dw = lay.down ? down_p.p : down.p;
+        moe_fused2(uw, up_stride, dw, down_stride, ff, LAT, ids.as<const int>(), wts.as<const float>(), n_exp,
+                   latent.as<const float>(), accum_cand.as<float>(), scratch2(), s, nullptr, lay);
     }
 
     // The tail's two activations quantized per block inside it: the shipped path (staging gu out of the tail measured a
@@ -384,31 +428,48 @@ struct shape {
     int w, r;  // warps a block, rows a warp
 };
 
-template <int W, int R>
+template <int W, int R, bool PACKED = false>
 void launch_up(const card_fixture & f, float * gu) {
-    moe_up_act_kernel<W, R><<<dim3((f.ff + W * R - 1) / (W * R), 1, f.n_exp), 32 * W, mxfp4_half2_smem(LAT)>>>(
-            (const uint8_t *) f.up.p, f.up_stride, f.ids.as<const int>(), f.latent.as<const float>(), gu, f.ff, LAT,
+    const void * w = PACKED ? f.up_p.p : f.up.p;
+    moe_up_act_kernel<W, R, PACKED><<<dim3((f.ff + W * R - 1) / (W * R), 1, f.n_exp), 32 * W,
+                                     mxfp4_half2_smem(LAT)>>>(
+            (const uint8_t *) w, f.up_stride, f.ids.as<const int>(), f.latent.as<const float>(), gu, f.ff, LAT,
             f.tickets2.as<int>(), moe_down_blocks(LAT));
 }
 
-template <int W, int R, bool UP_PACKED>
+// The decode path's four-row shape (moe_up_act4_kernel): eight warps, four rows a warp.
+template <int W, bool PACKED = false>
+void launch_up4(const card_fixture & f, float * gu) {
+    const void * w = PACKED ? f.up_p.p : f.up.p;
+    const unsigned blocks = (unsigned) ((f.ff + W * 4 - 1) / (W * 4));
+    moe_up_act4_kernel<W, PACKED><<<dim3(blocks, 1, f.n_exp), 32 * W, mxfp4_half2_smem(LAT)>>>(
+            (const uint8_t *) w, f.up_stride, f.ids.as<const int>(), f.latent.as<const float>(), gu, f.ff, LAT,
+            f.tickets2.as<int>(), moe_down_blocks(LAT));
+}
+
+template <int W, int R, bool UP_PACKED, bool DOWN_PACKED = false>
 void launch_down_p(const card_fixture & f, const MoeSharedSlice & s, float * y, float * accum, int * tickets,
                    float * sh_gu) {
     const int nb_routed = (LAT + W * R - 1) / (W * R);
     const unsigned blocks = (unsigned) (nb_routed * f.n_exp + (s.up_rows + W - 1) / W);
-    moe_down_shared_kernel<W, R, UP_PACKED><<<blocks, 32 * W, moe2_down_smem(f.ff, s.up_in, UP_PACKED)>>>(
-            (const uint8_t *) f.down.p, f.down_stride, f.ids.as<const int>(), f.gu_routed2.as<const float>(), f.ff,
-            f.wts.as<const float>(), y, accum, LAT, f.ff, f.n_exp, tickets, nb_routed, (const uint8_t *) s.up,
-            s.up_rows, s.up_in, s.up_x, sh_gu);
+    const void * dw = DOWN_PACKED ? f.down_p.p : f.down.p;
+    moe_down_shared_kernel<W, R, UP_PACKED, DOWN_PACKED>
+            <<<blocks, 32 * W, moe2_down_smem(f.ff, s.up_in, UP_PACKED)>>>(
+                    (const uint8_t *) dw, f.down_stride, f.ids.as<const int>(), f.gu_routed2.as<const float>(), f.ff,
+                    f.wts.as<const float>(), y, accum, LAT, f.ff, f.n_exp, tickets, nb_routed,
+                    (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, sh_gu);
 }
 
 template <int W, int R>
 void launch_down(const card_fixture & f, const MoeSharedSlice & s, float * y, float * accum, int * tickets,
-                 float * sh_gu, bool packed) {
+                 float * sh_gu, bool packed, bool routed_packed = false) {
     if (packed) {
-        launch_down_p<W, R, true>(f, s, y, accum, tickets, sh_gu);
+        if (routed_packed) launch_down_p<W, R, true, true>(f, s, y, accum, tickets, sh_gu);
+        else launch_down_p<W, R, true, false>(f, s, y, accum, tickets, sh_gu);
+    } else if (routed_packed) {
+        launch_down_p<W, R, false, true>(f, s, y, accum, tickets, sh_gu);
     } else {
-        launch_down_p<W, R, false>(f, s, y, accum, tickets, sh_gu);
+        launch_down_p<W, R, false, false>(f, s, y, accum, tickets, sh_gu);
     }
 }
 
@@ -522,7 +583,7 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
     // reference's shared up (its own buffers), then the loop and the production pair on theirs.
     for (int laid = 0; laid < 2; ++laid) {
         const bool packed = laid == 1;
-        for (int c = 0; c < n; ++c) cards[(size_t) c].cand_part1(packed);
+        for (int c = 0; c < n; ++c) cards[(size_t) c].cand_part1(packed, false);
         ck(cudaDeviceSynchronize(), "cand part1 sync");
         for (int c = 0; c < n; ++c) {
             if (laid == 0) std::printf(" card %d:\n", c);
@@ -542,6 +603,47 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
                    "routed: pair vs loop");
         must_match(read(cards[(size_t) c].accum_ref, LAT), read(cards[(size_t) c].accum_cand, LAT),
                    "routed: cand vs pair");
+    }
+    // The fixture's packed stacks through moe_fused_packed first: gu and accum must be the 17-byte pair's bits.
+    for (int c = 0; c < n; ++c) cards[(size_t) c].ref_part1_packed();
+    ck(cudaDeviceSynchronize(), "moe_fused_packed sync");
+    for (int c = 0; c < n; ++c) {
+        must_match(read(cards[(size_t) c].gu_routed, (size_t) cards[(size_t) c].n_exp * cards[(size_t) c].ff),
+                   read(cards[(size_t) c].gu_routed2, (size_t) cards[(size_t) c].n_exp * cards[(size_t) c].ff),
+                   "fixture packed gu vs 17-byte pair");
+        must_match(read(cards[(size_t) c].accum_ref, LAT), read(cards[(size_t) c].accum_cand, LAT),
+                   "fixture packed accum vs 17-byte pair");
+    }
+    // The routed pair's own layout: both matrices' packed planes against the 17-byte read, the up's gu and the
+    // down's mix. The four combinations are the launcher's route through moe_fused2_up/down and its dispatch.
+    for (int pc = 0; pc < 2; ++pc) {
+        for (int rc = 0; rc < 2; ++rc) {
+            for (int c = 0; c < n; ++c) cards[(size_t) c].cand_part1(pc != 0, rc != 0);
+            ck(cudaDeviceSynchronize(), "cand routed layout sync");
+            for (int c = 0; c < n; ++c) {
+                char tag[80];
+                std::snprintf(tag, sizeof tag, "routed: gu %s/%s", rc ? "packed" : "17-byte",
+                              pc ? "shared packed" : "shared 34");
+                must_match(read(cards[(size_t) c].gu_routed,
+                                (size_t) cards[(size_t) c].n_exp * cards[(size_t) c].ff),
+                           read(cards[(size_t) c].gu_routed2,
+                                (size_t) cards[(size_t) c].n_exp * cards[(size_t) c].ff),
+                           tag);
+                std::snprintf(tag, sizeof tag, "routed: accum %s/%s", rc ? "packed" : "17-byte",
+                              pc ? "shared packed" : "shared 34");
+                must_match(read(cards[(size_t) c].accum_ref, LAT), read(cards[(size_t) c].accum_cand, LAT), tag);
+            }
+        }
+    }
+    // ... and the same through moe_fused2's MoeLayout argument.
+    for (int laid = 0; laid < 4; ++laid) {
+        const MoeLayout lay{(laid & 1) != 0, ((laid >> 1) & 1) != 0};
+        for (int c = 0; c < n; ++c) cards[(size_t) c].cand_pair_layout(lay);
+        ck(cudaDeviceSynchronize(), "moe_fused2 layout sync");
+        for (int c = 0; c < n; ++c) {
+            must_match(read(cards[(size_t) c].accum_ref, LAT), read(cards[(size_t) c].accum_cand, LAT),
+                       "routed: moe_fused2 layout vs pair");
+        }
     }
 
     // the cards' 768-wide sum, then part 2 on both paths
@@ -604,18 +706,53 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
         }, reps, 5);
         const double t_up_pair = min_us([&] { f.ref_shared_up(); }, reps, 5);
         const double t_pair_ref = min_us([&] { f.ref_part1(); }, reps, 5);
-        const double t_pair_34 = min_us([&] { f.cand_part1(false); }, reps, 5);
-        const double t_pair_pk = min_us([&] { f.cand_part1(true); }, reps, 5);
+        const double t_pair_34 = min_us([&] { f.cand_part1(false, false); }, reps, 5);
+        const double t_pair_pk = min_us([&] { f.cand_part1(true, false); }, reps, 5);
+        const double t_pair_34_rpk = min_us([&] { f.cand_part1(false, true); }, reps, 5);
+        const double t_pair_pk_rpk = min_us([&] { f.cand_part1(true, true); }, reps, 5);
+        const double t_up17 = min_us([&] { launch_up<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS>(f, f.gu_routed2.as<float>()); },
+                                     reps, 5);
+        const double t_uppk = min_us(
+                [&] { launch_up<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS, true>(f, f.gu_routed2.as<float>()); }, reps, 5);
+        const double t_up4 = min_us([&] { launch_up4<MOE_FUSED_UP4_WARPS>(f, f.gu_routed2.as<float>()); }, reps, 5);
+        const double t_up4pk =
+                min_us([&] { launch_up4<MOE_FUSED_UP4_WARPS, true>(f, f.gu_routed2.as<float>()); }, reps, 5);
+        const double t_dn17 = min_us(
+                [&] {
+                    launch_down_p<MOE_FUSED_DOWN_WARPS, MOE_FUSED_DOWN_ROWS, false, false>(
+                            f, s34, f.y2.as<float>(), f.accum_cand.as<float>(), f.tickets2.as<int>(),
+                            f.gu_cand.as<float>());
+                },
+                reps, 5);
+        const double t_dnpk = min_us(
+                [&] {
+                    launch_down_p<MOE_FUSED_DOWN_WARPS, MOE_FUSED_DOWN_ROWS, false, true>(
+                            f, s34, f.y2.as<float>(), f.accum_cand.as<float>(), f.tickets2.as<int>(),
+                            f.gu_cand.as<float>());
+                },
+                reps, 5);
         // the weights these launches read: a 34-byte block a 32 values, or the arena's 36
         const double tail_vals = (double) N * f.ff + (double) f.lat_rows * LAT;
         const double all_vals = tail_vals + (double) f.ff * N;
         const double tail_mb34 = tail_vals / Q8_0_QK * 34.0 / 1e6, tail_mbpk = tail_vals / Q8_0_QK * 36.0 / 1e6;
         const double all_mb34 = all_vals / Q8_0_QK * 34.0 / 1e6, all_mbpk = all_vals / Q8_0_QK * 36.0 / 1e6;
+        // the routed pair's own bytes: ten experts of an up slice (ff rows x LAT values) and a down slice (LAT rows x
+        // ff columns), 17 bytes a 32-value block in either layout
+        const double up_mb = 10.0 * (double) f.ff * (double) (LAT / 32) * 17.0 / 1e6;
+        const double dn_mb = 10.0 * (double) LAT * (double) (f.ff / 32) * 17.0 / 1e6;
+        const double sh_up_mb = (double) f.ff * N / Q8_0_QK * 34.0 / 1e6;
         std::printf(" card %d: tail %.1f -> %.1f us (%.2f/%.2f MB: %.0f -> %.0f GB/s); part 2 %.1f -> %.1f (was "
                     "%.1f); part 1 %.1f -> %.1f (was %.1f); norm %.1f\n",
                     c, t_tail_34, t_tail_pk, tail_mb34, tail_mbpk, tail_mb34 / t_tail_34 * 1e3,
                     tail_mbpk / t_tail_pk * 1e3, t_cand2_34, t_cand2_pk, t_ref2, t_pair_34, t_pair_pk, t_pair_ref,
                     t_norm);
+        std::printf("         routed up %.2f MB: 17-byte %.1f [%.0f] packed %.1f [%.0f] four-row %.1f [%.0f] "
+                    "four-row packed %.1f [%.0f] us; down+shared-up %.2f MB: 17-byte %.1f [%.0f] packed %.1f "
+                    "[%.0f] us; pair 17 %.1f, up-packed %.1f, shared-packed %.1f, both %.1f us\n",
+                    up_mb, t_up17, up_mb / t_up17 * 1e3, t_uppk, up_mb / t_uppk * 1e3, t_up4, up_mb / t_up4 * 1e3,
+                    t_up4pk, up_mb / t_up4pk * 1e3, dn_mb + sh_up_mb, t_dn17,
+                    (dn_mb + sh_up_mb) / t_dn17 * 1e3, t_dnpk, (dn_mb + sh_up_mb) / t_dnpk * 1e3, t_pair_34,
+                    t_pair_34_rpk, t_pair_pk, t_pair_pk_rpk);
         std::printf("         MoE layer %.1f -> %.1f us (was %.1f), packed saves %.1f; the three kernels stream "
                     "%.2f/%.2f MB: %.0f -> %.0f GB/s at %.1f -> %.1f us; shared up's own 3 launches %.1f us\n",
                     t_pair_34 + t_cand2_34, t_pair_pk + t_cand2_pk, t_pair_ref + t_ref2,
@@ -719,6 +856,82 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
                     must_match(tail_ref, read(upd_var, tail_ref.size()),
                                (std::string("tail ") + c.name + " " + tags).c_str());
                 }
+            }
+        }
+
+        // The routed pair's own layout: the row-a-warp map against the four-row shape's reader for the up, and the
+        // packed reader on the shipped 16-warps/two-rows down launch.
+        {
+            std::printf("  ---- routed experts: 17-byte vs packed ----\n");
+            rr_timer t;
+            t.add("w8r1", [&f, &gu_var] { launch_up<8, 1>(f, gu_var.as<float>()); });
+            t.add("w8r2", [&f, &gu_var] { launch_up<8, 2>(f, gu_var.as<float>()); });
+            t.add("w8r2pk", [&f, &gu_var] { launch_up<8, 2, true>(f, gu_var.as<float>()); });
+            t.add("four", [&f, &gu_var] { launch_up4<MOE_FUSED_UP4_WARPS>(f, gu_var.as<float>()); });
+            t.add("fourpk", [&f, &gu_var] { launch_up4<MOE_FUSED_UP4_WARPS, true>(f, gu_var.as<float>()); });
+            t.run(rounds);
+            t.print("moe_up_act_kernel routed", up_mb);
+            for (int v = 0; v < 5; ++v) {
+                ck(cudaMemset(gu_var.p, 0, gu_var.bytes), "memset");
+                switch (v) {
+                    case 0: launch_up<8, 1>(f, gu_var.as<float>()); break;
+                    case 1: launch_up<8, 2>(f, gu_var.as<float>()); break;
+                    case 2: launch_up<8, 2, true>(f, gu_var.as<float>()); break;
+                    case 3: launch_up4<MOE_FUSED_UP4_WARPS>(f, gu_var.as<float>()); break;
+                    case 4: launch_up4<MOE_FUSED_UP4_WARPS, true>(f, gu_var.as<float>()); break;
+                }
+                ck(cudaDeviceSynchronize(), "sync");
+                must_match(up_ref, read(gu_var, up_ref.size()), "up routed layout");
+            }
+        }
+        {
+            const MoeSharedSlice s = f.shared(false);
+            dev_buf sh_gu_var((size_t) s.up_rows * sizeof(float));
+            rr_timer t;
+            t.add("w16r1", [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var] {
+                launch_down_p<16, 1, false, false>(f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                                                   sh_gu_var.as<float>());
+            });
+            t.add("w16r2", [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var] {
+                launch_down_p<16, 2, false, false>(f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                                                   sh_gu_var.as<float>());
+            });
+            t.add("w16r2pk", [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var] {
+                launch_down_p<16, 2, false, true>(f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                                                  sh_gu_var.as<float>());
+            });
+            t.add("w16r4pk", [&f, &s, &y_var, &accum_var, &tic_var, &sh_gu_var] {
+                launch_down_p<16, 4, false, true>(f, s, y_var.as<float>(), accum_var.as<float>(), tic_var.as<int>(),
+                                                  sh_gu_var.as<float>());
+            });
+            t.run(rounds);
+            t.print("moe_down_shared routed", down_mxfp4_mb + sh_up_mb34);
+            for (int v = 0; v < 4; ++v) {
+                ck(cudaMemset(accum_var.p, 0, accum_var.bytes), "memset");
+                ck(cudaMemset(sh_gu_var.p, 0, sh_gu_var.bytes), "memset");
+                ck(cudaMemset(tic_var.p, 0, tic_var.bytes), "memset");
+                launch_up<8, 2>(f, f.gu_routed2.as<float>());
+                switch (v) {
+                    case 0:
+                        launch_down_p<16, 1, false, false>(f, s, y_var.as<float>(), accum_var.as<float>(),
+                                                           tic_var.as<int>(), sh_gu_var.as<float>());
+                        break;
+                    case 1:
+                        launch_down_p<16, 2, false, false>(f, s, y_var.as<float>(), accum_var.as<float>(),
+                                                           tic_var.as<int>(), sh_gu_var.as<float>());
+                        break;
+                    case 2:
+                        launch_down_p<16, 2, false, true>(f, s, y_var.as<float>(), accum_var.as<float>(),
+                                                          tic_var.as<int>(), sh_gu_var.as<float>());
+                        break;
+                    case 3:
+                        launch_down_p<16, 4, false, true>(f, s, y_var.as<float>(), accum_var.as<float>(),
+                                                          tic_var.as<int>(), sh_gu_var.as<float>());
+                        break;
+                }
+                ck(cudaDeviceSynchronize(), "sync");
+                must_match(down_ref, read(accum_var, down_ref.size()), "down routed layout");
+                must_match(sh_ref, read(sh_gu_var, sh_ref.size()), "sh up routed layout");
             }
         }
     }

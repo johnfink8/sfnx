@@ -13,8 +13,9 @@
 //
 // The prepacked MXFP4 layout (chonk_moe_pack.hpp, CHONK_MOE_PACK's arena) is checked the same way: the card's ten
 // experts are packed by moe_pack_row_host -- the loader's own function -- and moe_fused_packed's output must be bit for
-// bit the unpacked call's, on gu, y and accum. All 512 of blk.10's experts are compared that way, and one layer's two
-// cards are timed together on two devices, both layouts, interleaved.
+// bit the unpacked call's, on gu, y and accum. All 512 of blk.10's experts are compared that way, through both
+// moe_fused and the decode path's moe_fused2_up/down in both layouts, and one layer's two cards are timed together on
+// two devices, both layouts, interleaved.
 //
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0
 //            tools/chonk_moe_fused_test.cu src/gguf.cpp -o bin/chonk_moe_fused_test
@@ -617,6 +618,23 @@ int main(int argc, char ** argv) {
                 std::printf("all %d experts, decode pair: gu %zu + y %zu + accum %d floats, byte for byte\n", n_all,
                             ngu, ny, lat);
                 if (ok) std::printf("  moe_fused2's launches == moe_fused's: bit-identical on every expert's rows\n");
+
+                // The same pair on the packed arena: every expert's up and down blocks through
+                // moe_up_act_kernel's and moe_down_shared_kernel's packed readers.
+                ck(cudaMemset(tic2.p, 0, tic2.bytes), "tickets zero");
+                fnx::moe_fused2_up(b.up.p, b.up_stride, b.ids.as<const int>(), b.x.as<const float>(),
+                                   gu2.as<float>(), n_ff_card, lat, n_all, tic2.as<int>(), nullptr, true);
+                fnx::moe_fused2_down(b.down.p, b.down_stride, b.ids.as<const int>(), gu2.as<const float>(),
+                                     n_ff_card, b.wts.as<const float>(), y2.as<float>(), acc2.as<float>(), lat,
+                                     n_all, tic2.as<int>(), s, nullptr, true);
+                ck(cudaDeviceSynchronize(), "decode pair packed sync");
+                ok = same_float_array(a.gu, gu2, ngu, "decode up (packed) differs from moe_fused's gu");
+                ok = same_float_array(a.y, y2, ny, "decode down (packed) differs from moe_fused's y") && ok;
+                ok = same_float_array(a.accum, acc2, (size_t) lat, "decode mix (packed) differs from moe_fused's accum") &&
+                     ok;
+                std::printf("all %d experts, decode pair packed: gu %zu + y %zu + accum %d floats, byte for byte\n",
+                            n_all, ngu, ny, lat);
+                if (ok) std::printf("  moe_fused2's packed launches == moe_fused's: bit-identical on every expert's rows\n");
             }
         }
 

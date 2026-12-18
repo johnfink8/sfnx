@@ -68,6 +68,8 @@ namespace fnx {
 // per-block cost falls with width, and 16 keeps the whole 4096-row expert shape near its own best (31.8 us at 16
 // against 37.9 at 4).
 constexpr int MOE_FUSED_UP_WARPS = 8;
+// The four-row shape (moe_up_act4_kernel): eight warps a block, four rows a warp, so a block covers 32 up rows.
+constexpr int MOE_FUSED_UP4_WARPS = 8;
 constexpr int MOE_FUSED_DOWN_WARPS = 16;
 
 // Rows a warp, and the width x rows sweep that picks them (tools/chonk_moe_fused2_test.cu -sweep, blk.10's real
@@ -90,6 +92,28 @@ constexpr int MOE_FUSED_DOWN_WARPS = 16;
 // 19.4 us).
 constexpr int MOE_FUSED_UP_ROWS = 2;
 constexpr int MOE_FUSED_DOWN_ROWS = 2;
+
+// At decode's width (tools/chonk_moe_fused2_test.cu -sweep, blk.10's two-card slice, ten experts, min of 5 blocks of
+// 100, GPU1, loadavg 2.9):
+//
+//   up, 8.36 MB              w8/r2 17-byte     packed       four-row 17-byte   four-row packed
+//   us / GB/s                21.1 [395]        21.9 [381]   16.4 [509]         15.1 [555]
+//   down + shared up, 15.04 MB   16 warps, two rows 17-byte 27.2 [553]    packed down 27.1 [555]
+//
+// The four-row shape (moe_up_act4_kernel) is the chunk union's: a 24-block row leaves 8 of 32 lanes idle on the
+// row-a-warp map, so a warp takes four rows, eight lanes a row and three blocks a lane, and the p-grouped activation
+// tile lets a block's sixteen half2 come as four 16-byte shared loads. It uses 60 registers, so an SM holds four
+// blocks of eight warps (32 warps) against the row-a-warp kernel's six (48): the served path still takes it. The
+// packed arena wins only on this shape -- on the row-a-warp map a lane has one block's two loads in flight against
+// five, so packed read 381 against 395 GB/s. On the four-row shape it reads 555 against 509.
+//
+// In the served path (nsys, 1904 calls = 28 layers x 2 cards x 34 tokens; base -> this header, loadavg 2.8-3.4) the
+// up goes 20.56 -> 17.42 us (406 -> 480 GB/s), the down/shared-up 27.93 -> 28.11 (538 -> 535), the tail 18.13 ->
+// 17.67 (438 -> 449), and two interleaved runs each at 256 tokens (loadavg 3.6-3.9) read 8.680 -> 8.530 ms a token
+// (115.0-115.5 -> 117.2 tok/s). Packing the routed pair as well through moe_fused2's MoeLayout (CHONK_MOE_PACK) took
+// the up to 16.90 us but the down to 28.90 and the token to 8.625 against 8.563 ms before the Q8 reader change, so the
+// default keeps ggml's 17-byte blocks; the packed readers are there for a caller that wants them. The ten experts are
+// already one launch (grid.z): a flat job-table grid measured 21.7 against 21.1 us, so the z dimension is not the cost.
 
 // A block's staged activation as half2: xs[p * (nb + 1) + kb] for half2 p of block kb, the odd stride putting lanes on
 // distinct banks. The same bytes mxfp4_matvec_half2_kernel stages, from a float4 read of x (16-byte aligned, n_in a
@@ -299,6 +323,133 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
         if (lane == 0) {
             gu[(size_t) blockIdx.z * n_out + row] = elem_sqrelu_clamp(acc);
         }
+    }
+}
+
+// The chunk union's four-row up geometry at decode's one pair an expert (chonk_moe_chunk.cuh's
+// moe_chunk_up_flat_kernel): a warp runs four output rows, eight lanes a row and three blocks a lane, so a 24-block
+// row's eight idle lanes become three other rows' blocks and the tree's shfl-by-16 and shfl-by-8 steps are those
+// lanes' own leaves. Only shapes whose rows are 16..24 blocks use it (as the chunk launcher does); wider rows keep
+// moe_up_act_kernel's full lane map.
+//
+// The activation is staged p-grouped -- xs[((pg * nb) + kb) * 4 + (p & 3)] -- so a lane's sixteen half2 for a block
+// are four 16-byte shared loads (chunk_xv4's layout). The block's 32 products and the four f16 chains are
+// moe_block_dot's, expression for expression, and the leaves enter in the reference's tree order (block t and t + 16
+// first, then t + 8), so a row is moe_row_packed's value bit for bit whatever the layout.
+__host__ __device__ constexpr int moe4_pgrp(int pg, int nb, int kb) { return (pg * nb + kb) * 4; }
+
+__device__ __forceinline__ void moe4_stage(__half2 * __restrict__ xs, const float * __restrict__ x, int n_in,
+                                           int nb) {
+    const int n4 = n_in >> 2;
+    const float4 * x4 = (const float4 *) x;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 v = x4[i];
+        const int kb = i >> 3, p = 2 * (i & 7);
+        __half2 * d = xs + moe4_pgrp(p >> 2, nb, kb) + (p & 3);
+        d[0] = __floats2half2_rn(v.x, v.y);
+        d[1] = __floats2half2_rn(v.z, v.w);
+    }
+}
+
+// A block's 16 half2 from the p-grouped tile: four 16-byte loads.
+__device__ __forceinline__ void moe4_xv(const __half2 * __restrict__ xs, int nb, int kb, __half2 * __restrict__ xv) {
+    const uint4 * q = reinterpret_cast<const uint4 *>(xs);
+#pragma unroll
+    for (int pg = 0; pg < 4; ++pg) {
+        const uint4 v = q[moe4_pgrp(pg, nb, kb) >> 2];
+        xv[4 * pg + 0] = *reinterpret_cast<const __half2 *>(&v.x);
+        xv[4 * pg + 1] = *reinterpret_cast<const __half2 *>(&v.y);
+        xv[4 * pg + 2] = *reinterpret_cast<const __half2 *>(&v.z);
+        xv[4 * pg + 3] = *reinterpret_cast<const __half2 *>(&v.w);
+    }
+}
+
+// moe_block_dot's chain sum with the activation already in registers.
+__device__ __forceinline__ float moe4_chain_sum(const __half2 * __restrict__ w, const __half2 * __restrict__ xv) {
+    const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
+    __half2 h0 = zero, h1 = zero, h2 = zero, h3 = zero;
+    h0 = __hfma2(w[0], xv[0], h0);
+    h1 = __hfma2(w[1], xv[1], h1);
+    h2 = __hfma2(w[4], xv[2], h2);
+    h3 = __hfma2(w[5], xv[3], h3);
+    h0 = __hfma2(w[8], xv[4], h0);
+    h1 = __hfma2(w[9], xv[5], h1);
+    h2 = __hfma2(w[12], xv[6], h2);
+    h3 = __hfma2(w[13], xv[7], h3);
+    h0 = __hfma2(w[2], xv[8], h0);
+    h1 = __hfma2(w[3], xv[9], h1);
+    h2 = __hfma2(w[6], xv[10], h2);
+    h3 = __hfma2(w[7], xv[11], h3);
+    h0 = __hfma2(w[10], xv[12], h0);
+    h1 = __hfma2(w[11], xv[13], h1);
+    h2 = __hfma2(w[14], xv[14], h2);
+    h3 = __hfma2(w[15], xv[15], h3);
+    return ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
+           ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
+}
+
+// One block's leaf of a row, added to v: moe_block_dot with a zero accumulator, so the caller can fold the leaves in
+// the reference shuffle tree's order.
+__device__ __forceinline__ void moe4_leaf_add(const moe_blk17 & b, const __half2 * __restrict__ xs, int nb, int kb,
+                                              float & v) {
+    __half2 w[16];
+    mxfp4p_decode8(b.c.x, w[0], w[1], w[2], w[3]);
+    mxfp4p_decode8(b.c.y, w[4], w[5], w[6], w[7]);
+    mxfp4p_decode8(b.c.z, w[8], w[9], w[10], w[11]);
+    mxfp4p_decode8(b.c.w, w[12], w[13], w[14], w[15]);
+    __half2 xv[16];
+    moe4_xv(xs, nb, kb, xv);
+    v += fmaf(moe4_chain_sum(w, xv), b.sc, 0.0f);
+}
+
+// One block from either layout, as moe_row_any's readers take it.
+template <bool PACKED>
+__device__ __forceinline__ moe_blk17 moe4_load(const uint8_t * __restrict__ ew, int nb, int rows, int r, int kb) {
+    if constexpr (PACKED) {
+        return moe_load_block_p(ew, nb, rows, r, kb);
+    } else {
+        return moe_load_block(ew + (size_t) r * nb * sizeof(mxfp4_block) + (size_t) kb * sizeof(mxfp4_block));
+    }
+}
+
+// gu[k * n_out + row] = sqrelu(clamp(W_up[ids[k]] x)) with WARPS warps a block, four rows a warp and eight lanes a
+// row. Only rows of 16..24 blocks a lane are this shape; n_out must be at least 1.
+template <int WARPS, bool PACKED = false>
+__global__ __launch_bounds__(32 * WARPS, 4) void moe_up_act4_kernel(
+        const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
+        const float * __restrict__ x, float * __restrict__ gu, int n_out, int n_in,
+        int * __restrict__ tickets, int n_tickets) {
+    extern __shared__ __half2 xs[];
+    if (blockIdx.x == 0 && blockIdx.z == 0) {
+        for (int i = threadIdx.x; i < n_tickets; i += blockDim.x) tickets[i] = 0;
+    }
+    const int nb = n_in >> 5;
+    moe4_stage(xs, x, n_in, nb);
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 3, t = lane & 7;
+    const int row0 = blockIdx.x * (WARPS * 4) + warp * 4;
+    const int row = row0 + g < n_out ? row0 + g : n_out - 1;
+    const int kb0 = t, kb1 = 8 + t, kb2 = 16 + t;
+    const bool has2 = kb2 < nb;
+    const uint8_t * ew = w + (size_t) ids[blockIdx.z] * (size_t) w_stride;
+    const moe_blk17 b0 = moe4_load<PACKED>(ew, nb, n_out, row, kb0);
+    const moe_blk17 b1 = moe4_load<PACKED>(ew, nb, n_out, row, kb1);
+    const moe_blk17 b2 = has2 ? moe4_load<PACKED>(ew, nb, n_out, row, kb2) : moe_blk17{};
+    float v = 0.0f;
+    moe4_leaf_add(b0, xs, nb, kb0, v);
+    if (has2) moe4_leaf_add(b2, xs, nb, kb2, v);
+    moe4_leaf_add(b1, xs, nb, kb1, v);
+
+    // The rest of the reference tree: shfl by 4, 2 and 1 within each eight-lane row. Lane 8g's value is the row's
+    // total; one lane a row collects it for the clamp.
+    v += __shfl_down_sync(0xffffffffu, v, 4);
+    v += __shfl_down_sync(0xffffffffu, v, 2);
+    v += __shfl_down_sync(0xffffffffu, v, 1);
+    const float lead = __shfl_sync(0xffffffffu, v, 8 * (lane & 3));
+    if (lane < 4 && row0 + lane < n_out) {
+        gu[(size_t) blockIdx.z * n_out + row0 + lane] = elem_sqrelu_clamp(lead);
     }
 }
 
