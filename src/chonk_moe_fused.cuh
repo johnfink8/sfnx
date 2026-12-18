@@ -92,7 +92,7 @@ __device__ __forceinline__ uint4 moe_codes16(const uint8_t * __restrict__ p) {
     const uint32_t * w = (const uint32_t *) ((uintptr_t) p & ~(uintptr_t) 3u);
     const uint32_t sel = 0x3210u + o * 0x1111u;  // bytes o..o+3, o+4.. of the two operands
     const uint32_t w0 = __ldcs(w + 0), w1 = __ldcs(w + 1), w2 = __ldcs(w + 2);
-    const uint32_t w3 = __ldcs(w + 3), w4 = w3;
+    const uint32_t w3 = __ldcs(w + 3), w4 = __ldcs(w + (o != 0 ? 4 : 3));
     uint4 c;
     c.x = __byte_perm(w0, w1, sel);
     c.y = __byte_perm(w1, w2, sel);
