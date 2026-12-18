@@ -614,21 +614,33 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
     if (lane == 0) h[(size_t) tk * ffs + r] = act_(x);
 }
 
-// grid (LAT / MX_WARPS, T): a warp an output row, its lanes over the row's blocks of each chosen expert
-__global__ void __launch_bounds__(MX_WARPS * 32) k_nano_down(const uint8_t* dn, size_t stride, int ffs, const int* topi, const float* topw,
-                                                             const block_q8_1* hq, float* out, int os) {
-    const int o = blockIdx.x * MX_WARPS + (threadIdx.x >> 5), t = blockIdx.y, lane = threadIdx.x & 31, nb = ffs / 32;
-    float acc = 0.f;
-    for (int k = 0; k < TOPK; ++k) {
-        const int tk = t * TOPK + k;
-        const block_mxfp4* w = (const block_mxfp4*) (dn + (size_t) topi[tk] * stride) + (size_t) o * nb;
-        const block_q8_1* y = hq + (size_t) tk * nb;
-        float a = 0.f;
-        for (int b = lane; b < nb; b += 32) a += mx_dot(w + b, y + b);
-        acc += topw[tk] * a;
+constexpr int DN_ROWS = 4;   // output rows a block of k_nano_down
+// grid (LAT / DN_ROWS, T), a warp an expert: its DN_ROWS rows of the card's down slice, lanes over each row's blocks;
+// the experts' weighted rows summed in expert order
+__global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size_t stride, int ffs, const int* topi, const float* topw,
+                                                         const block_q8_1* hq, float* out, int os) {
+    __shared__ float part[TOPK][DN_ROWS];
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, nb = ffs / 32, o0 = blockIdx.x * DN_ROWS;
+    const int tk = t * TOPK + k;
+    const block_mxfp4* w = (const block_mxfp4*) (dn + (size_t) topi[tk] * stride) + (size_t) o0 * nb;
+    const block_q8_1* y = hq + (size_t) tk * nb;
+    float a[DN_ROWS] = {};
+    for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+        for (int r = 0; r < DN_ROWS; ++r) a[r] += mx_dot(w + (size_t) r * nb + b, y + b);
     }
-    acc = wsum(acc);
-    if (lane == 0) out[(size_t) t * os + o] = acc;
+    const float wk = topw[tk];
+#pragma unroll
+    for (int r = 0; r < DN_ROWS; ++r) {
+        const float s = wsum(a[r]);
+        if (lane == 0) part[k][r] = wk * s;
+    }
+    __syncthreads();
+    if (threadIdx.x < DN_ROWS) {
+        float acc = 0.f;
+        for (int j = 0; j < TOPK; ++j) acc += part[j][threadIdx.x];
+        out[(size_t) t * os + o0 + threadIdx.x] = acc;
+    }
 }
 
 // ---------------------------------------------------------------- small row kernels
@@ -751,8 +763,8 @@ void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi,
 void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os, int T,
                        cudaStream_t st) {
     need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT && os >= LAT, "nano_experts_down: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows, output rows of the latent");
-    static_assert(LAT % MX_WARPS == 0, "the latent's rows split over the blocks");
-    k_nano_down<<<dim3(LAT / MX_WARPS, T), MX_WARPS * 32, 0, st>>>((const uint8_t*) dn, dn_stride, ffs, topi, topw, (const block_q8_1*) hq,
+    static_assert(LAT % DN_ROWS == 0, "the latent's rows split over the blocks");
+    k_nano_down<<<dim3(LAT / DN_ROWS, T), TOPK * 32, 0, st>>>((const uint8_t*) dn, dn_stride, ffs, topi, topw, (const block_q8_1*) hq,
                                                                     out, os);
     ck("nano_experts_down");
 }
