@@ -1,0 +1,133 @@
+// Mistral 5 Nano's per-card buffers (nano_engine.cu, nano_prefill.cu): the Engine of engine.hpp built for FNX_MODEL=nano.
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <functional>
+#include <vector>
+
+#include "kernels.hpp"
+#include "model.hpp"
+#include "nano_kernels.hpp"
+#include "nano_ring.cuh"
+#include "owned.hpp"
+
+namespace fnx {
+
+// a lane's state on one card: its page table, the GDP states and conv histories; the engine's current-lane pointers in
+// CardBuf are a copy of the lane's (Engine::use_lane)
+struct LaneDev {
+    int* pt = nullptr;
+    std::vector<float*> S, chist;
+    int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
+    int* mrope = nullptr;             // never set: Nano has no rotary (engine_common.cu reads it for images)
+    int* mrope_buf = nullptr;
+};
+
+// the widest q8_1 row the window quantizes besides the FFN's: a stream read (N), the attention's heads, the GDP output,
+// the latent
+constexpr int NANO_XQ_COLS = N;
+static_assert(NANO_XQ_COLS >= NANO_NQ_MAX * HD && NANO_XQ_COLS >= nano::GH * GV && NANO_XQ_COLS >= LAT, "xq holds every row it quantizes");
+
+struct CardBuf {
+    int dev = 0;
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    float* R = nullptr;       // [MAXT][N]: the window's token embeddings as uploaded (ROW_W)
+    float* Rs = nullptr;      // [MAXT][3][N]: the three streams
+    float* x = nullptr;       // [MAXT][N]: the mixer's or the FFN's read, f32
+    float* sx = nullptr;      // [MAXT][N]: the routed path's read (MoE blocks), f32
+    void* xq = nullptr;       // q8_1 rows of up to NANO_XQ_COLS, with its split twin (xtq, xtd)
+    int8_t* xtq = nullptr;
+    float* xtd = nullptr;
+    void* sq = nullptr;       // the routed path's read as q8_1 rows of N, with its twin
+    int8_t* stq = nullptr;
+    float* std_ = nullptr;
+    float* gin = nullptr;     // [MAXT][gdp_gin(ngh)]
+    float *aq = nullptr, *akv = nullptr, *att = nullptr, *apart = nullptr;   // MQA: q, K | V | indexer key, output, splits
+    float* lg = nullptr;      // [MAXT][NEXP] router logits
+    int* topi = nullptr;      // [MAXT][TOPK]
+    float* topw = nullptr;
+    float* lat = nullptr;     // [MAXT][LAT]
+    void* latq = nullptr;     // q8_1 rows of LAT
+    float* eh = nullptr;      // [MAXT][TOPK][ffs]: the experts' up, activated
+    void* ehq = nullptr;      // its q8_1 rows
+    float* h = nullptr;       // [MAXT][max(ffs, fds)]: the shared expert's or the dense FFN's up, activated
+    void* hq = nullptr;       // its q8_1 rows, with a twin
+    float* lato = nullptr;    // [MAXT][N]: the latent through latent_up (the same on every card)
+    float* bo = nullptr;      // [MAXT][NANO_BO]: the mixer's partial | the routed latent's, summed across the cards
+    float* hfin = nullptr;    // [MAXT][N]: the head's read (result_norm): the draft layer's source
+    float* head_logits = nullptr;
+    int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()
+    float* tk_v = nullptr;
+    unsigned* tk_err = nullptr;
+    float* tk_par = nullptr;
+    float* best_v = nullptr;
+    int* best_i = nullptr;
+    unsigned long long* am_keys = nullptr;
+    unsigned* err = nullptr;          // the window's error bits (ring timeouts and range, NaN logits)
+    std::vector<float*> S, chist;     // the current lane's
+    __half* pool = nullptr;           // the paged K/V pool: n_pages pages of NANO_PAGE halves
+    int n_pages = 0;
+    int* pt = nullptr;                // the current lane's page table
+    std::vector<float*> snap, hsnap;  // what commit() cuts a window back to
+    float* snap_block = nullptr;
+    size_t snap_block_bytes = 0;
+    R3 r3;
+    int* ctl = nullptr;               // [0] window position, [1] ring tag (as unsigned)
+    int* mrope = nullptr;             // never set (no rotary)
+    char* stage[2] = {nullptr, nullptr};
+    cudaEvent_t stage_ev[2] = {nullptr, nullptr};
+    std::vector<LaneDev> lanes;
+    struct GraphSlot {
+        cudaGraphExec_t exec = nullptr;
+        std::vector<int> key;
+    };
+    std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
+                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<float**> lane_gdn = std::vector<float**>(MAXT + 1, nullptr);
+    int* row_pos = nullptr;
+    std::vector<const int**> seg_ctl = std::vector<const int**>(MAXT + 1, nullptr);
+    std::vector<int*> seg_row0 = std::vector<int*>(MAXT + 1, nullptr);
+    CopyJob* rows_commit_jobs = nullptr;
+    CopyJob* commit_jobs = nullptr;
+    cudaEvent_t commit_ev = nullptr, rows_commit_ev = nullptr;
+    // the draft block's (engine_common.cu's draft window)
+    float *mtp_emb = nullptr, *mtp_src = nullptr, *mtp_logits = nullptr, *mtp_bv = nullptr;
+    int *mtp_bi = nullptr, *mtp_ctl = nullptr;
+    int* mtp_pen = nullptr;
+    float* mtp_pen_par = nullptr;
+    float* mtp_tk_v = nullptr;
+    int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
+    unsigned* mtp_tk_err = nullptr;
+};
+
+// what engine_common.cu reads of this model (engine_parts.hpp says what each is)
+constexpr int ROW_W = N;
+constexpr int LANE_ROW_COLS = 2;
+inline void lane_row_extra(const int**, int, const LaneDev&) {}
+inline void card_lane(CardBuf& b, const LaneDev& L) {
+    b.pt = L.pt;
+    b.S = L.S;
+    b.chist = L.chist;
+}
+inline cudaError_t reset_hists(CardBuf&) { return cudaSuccess; }   // the GDP layers' are all it has
+constexpr int HIST_JOBS = 0;
+inline int hist_jobs(CopyJob*, const CardBuf&, const LaneDev*, size_t) { return 0; }
+inline const float* draft_src(const CardBuf& b, bool) { return b.hfin; }
+constexpr bool MTP_HEAD_EVERY_ROW = false;
+inline unsigned* err_word(CardBuf& b) { return b.err; }
+inline size_t state_floats(const CardW& w) { return (size_t) w.ngh * GK_ * GV; }
+inline const char* window_error(unsigned err, bool draft) {
+    if (err & 1u) return "a ring sum timed out";
+    if (err & 2u) return "a ring sum met a NaN or inf (or a value past fp16's range)";
+    if (err & 16u) return draft ? "the draft layer's logits hold a NaN or inf" : "the head's logits hold a NaN or inf";
+    if (err) return "an error bit no message names";
+    return nullptr;
+}
+std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, bool mtp, int pos, bool kv, unsigned hist_half,
+                                                   const std::vector<int>& pages);
+
+}  // namespace fnx

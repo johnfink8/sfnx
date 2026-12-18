@@ -1,9 +1,9 @@
 // What every model's Engine (engine.hpp) is built from besides its own layers: engine_common.cu holds the parts that do
 // not depend on the model (lanes and their pages, windows over one lane or many, commits, saved states, the draft
 // layer's window, the sampler's candidates, the window graphs), written against the names this header gives. Each
-// model's engine (engine.cu: Flash-Next; s27_engine.cu: the 27B) supplies its CardBuf and LaneDev and the few helpers
-// below in its own header (engine_impl.hpp, s27_impl.hpp), and its layers, embeddings and prompt path in its own files.
-// A third model is a third header and engine file: nothing here changes for it.
+// model's engine (engine.cu: Flash-Next; s27_engine.cu: the 27B; nano_engine.cu: Mistral 5 Nano) supplies its CardBuf
+// and LaneDev and the few helpers below in its own header (engine_impl.hpp, s27_impl.hpp, nano_impl.hpp), and its layers,
+// embeddings and prompt path in its own files.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -17,6 +17,8 @@
 #include "engine.hpp"
 #if FNX_27B
 #include "s27_impl.hpp"
+#elif FNX_NANO
+#include "nano_impl.hpp"
 #else
 #include "engine_impl.hpp"
 #endif
@@ -37,6 +39,7 @@ namespace fnx {
 //   err_word(b)                 the window's error bits on card b
 //   window_error(err, draft)    their message (null when no bit is set)
 //   state_pieces(...)           a sequence's device state on one card as (pointer, bytes) pieces, in a fixed order
+//   state_floats(w)             a recurrent layer's state on card w, floats (reset, commits)
 
 void ck(cudaError_t e, const char* what);
 float h2f(uint16_t h);   // an fp16 bit pattern's value

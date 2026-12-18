@@ -494,6 +494,21 @@ __global__ void k_nano_add(float* out, int os, const float* a, int as, int n) {
 
 }  // namespace
 
+static __global__ void k_nano_streams_init(const float* emb, float* R) {
+    const int t = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += gridDim.x * blockDim.x) {
+        const float v = emb[(size_t) t * N + i];
+#pragma unroll
+        for (int s = 0; s < NANO_NS; ++s) R[(size_t) t * NANO_ROW + s * N + i] = v;
+    }
+}
+
+void nano_streams_init(const float* emb, float* R, int T, cudaStream_t st) {
+    need(T >= 1 && T <= MAXT, "nano_streams_init: 1.." + std::to_string(MAXT) + " rows");
+    k_nano_streams_init<<<dim3(N / 256, T), 256, 0, st>>>(emb, R);
+    ck("nano_streams_init");
+}
+
 void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u1s, const float* u2, const NanoRead& r0, const NanoRead& r1,
              int nreads, int T, float eps, cudaStream_t st) {
     need(T >= 1 && T <= MAXT && nreads >= 0 && nreads <= 2, "nano_hc: 1.." + std::to_string(MAXT) + " rows, 0..2 reads");

@@ -52,6 +52,8 @@ struct NanoRead {
     int8_t* tq = nullptr;
     float* td = nullptr;
 };
+// the window's start: each row's three streams the token's embedding (emb rows of N)
+void nano_streams_init(const float* emb, float* R, int T, cudaStream_t st);
 // R [T][3][N]: with mix, the pending write first (stream_m = Σ_k mix[3 m + k] stream_k + wr[m] u, u = u1 (row stride
 // u1s) + u2 when given); then up to two reads of the streams that leaves
 void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u1s, const float* u2, const NanoRead& r0,
