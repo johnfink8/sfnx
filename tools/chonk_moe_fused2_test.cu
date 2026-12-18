@@ -200,13 +200,6 @@ void pool_stack(const Tensor & t, int n_pool, bool rows_split, int keep, std::ve
     if (stride_out) *stride_out = stride;
 }
 
-// The staged activation's bytes for nb blocks: whichever layout's slot image is wider (the 34-byte reader's 44 bytes a
-// block, the packed one's 48 plus its scale plane rounded to a 16-byte boundary).
-constexpr size_t q8_act_bytes(int nb) {
-    const size_t a = (size_t) nb * MOE2_QSTRIDE, b = moe2p_q_smem(nb);
-    return a > b ? a : b;
-}
-
 // Everything one card holds for this layer.
 struct card_fixture {
     int ff = 0;          // this card's up rows and down columns
@@ -220,7 +213,6 @@ struct card_fixture {
     dev_buf sh_up_p, sh_down_p, lat_up_p;   // the same three rows in chonk_q8_pack.cuh's 32+4 arena
     dev_buf ids, wts, latent, cur;
     dev_buf gu_ref, gu_lat, gu_cand, sh_ref, ln, xq;
-    dev_buf qgu, qln;    // the tail's staged gu and ln, in whichever layout's slots the weights are in
     dev_buf upd_ref, upd_cand, accum_ref, accum_cand, accum_loop;
     dev_buf gu_routed, y, tickets;
     dev_buf gu_routed2, y2, tickets2;
@@ -251,8 +243,6 @@ struct card_fixture {
           gu_ref((size_t) ff * sizeof(float)),
           gu_lat((size_t) ff * sizeof(float)),
           gu_cand((size_t) ff * sizeof(float)),
-          qgu(q8_act_bytes(ff / Q8_0_QK)),
-          qln(q8_act_bytes(LAT / Q8_0_QK)),
           sh_ref((size_t) N * sizeof(float)),
           ln((size_t) LAT * sizeof(float)),
           xq((size_t) (N / Q8_0_QK) * sizeof(q8_1_block)),
@@ -296,6 +286,8 @@ struct card_fixture {
         ck(cudaMemcpy(latent.p, latent_in.data(), latent_in.size() * sizeof(float), cudaMemcpyHostToDevice),
            "latent H2D");
         ck(cudaMemcpy(cur.p, cur_in.data(), cur_in.size() * sizeof(float), cudaMemcpyHostToDevice), "cur H2D");
+        ck(cudaMemset(tickets.p, 0, tickets.bytes), "tickets zero");
+        ck(cudaMemset(tickets2.p, 0, tickets2.bytes), "tickets2 zero");
     }
 
     MoeFusedScratch scratch() const { return {gu_routed.as<float>(), y.as<float>(), tickets.as<int>()}; }
@@ -319,8 +311,6 @@ struct card_fixture {
         s.lat_in = LAT;
         s.lat_row0 = lat_row0;
         s.gu = gu_cand.as<float>();
-        s.qgu = qgu.as<uint8_t>();
-        s.qln = qln.as<uint8_t>();
         return s;
     }
 
@@ -379,12 +369,12 @@ struct card_fixture {
                         tickets2.as<int>(), s);
     }
 
-    // The tail's two activations staged once (one launch), the launch before the tail's.
+    // The tail's two activations quantized per block inside it: the shipped path (staging gu out of the tail measured a
+    // loss on the shipped 34-byte weights -- chonk_moe_fused2.cuh's paragraph on the tail's spend has the numbers).
     void cand_part2(const float * upd_sum, bool packed) {
         MoeSharedSlice s = shared(packed);
         elem_rms_norm(upd_sum, routed_norm.as<const float>(), ln.as<float>(), 1, LAT);
-        moe_shared_quantize(s, ln.as<const float>());
-        moe_shared_tail(s, upd_cand.as<float>(), N);
+        moe_shared_tail(s, ln.as<const float>(), upd_cand.as<float>(), N);
     }
 };
 
@@ -427,7 +417,7 @@ void launch_tail_p(const card_fixture & f, const MoeSharedSlice & s, float * upd
     moe_shared_tail_kernel<W, R, DOWN_PACKED, LAT_PACKED>
             <<<(N + W * R - 1) / (W * R), 32 * W, moe2_tail_smem(s.down_in, s.lat_in, DOWN_PACKED, LAT_PACKED)>>>(
                     (const uint8_t *) s.down, s.down_in / Q8_0_QK, (const uint8_t *) s.lat_up,
-                    s.lat_in / Q8_0_QK, s.qgu, s.qln, N, s.lat_row0, s.lat_rows, upd);
+                    s.lat_in / Q8_0_QK, s.gu, f.ln.as<const float>(), N, s.lat_row0, s.lat_rows, upd);
 }
 
 template <int W, int R>
@@ -585,15 +575,13 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
         mix.lat_packed = false;
         mix.lat_up = s34.lat_up;
         mix.lat_in = s34.lat_in;
-        moe_shared_quantize(mix, f.ln.as<const float>());
-        moe_shared_tail(mix, f.upd_cand.as<float>(), N);
+        moe_shared_tail(mix, f.ln.as<const float>(), f.upd_cand.as<float>(), N);
         mix = s34;
         mix.down_packed = true;
         mix.down = spk.down;
         mix.down_in = spk.down_in;
         mix.down_out = spk.down_out;
-        moe_shared_quantize(mix, f.ln.as<const float>());
-        moe_shared_tail(mix, f.upd_cand.as<float>(), N);
+        moe_shared_tail(mix, f.ln.as<const float>(), f.upd_cand.as<float>(), N);
         ck(cudaDeviceSynchronize(), "mixed tail sync");
         must_match(upd_refs[0], read(f.upd_cand, N), "upd: mixed layouts vs ref");
     }
@@ -608,19 +596,11 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
         const double t_norm = min_us([&] {
             elem_rms_norm(upd_sum.as<const float>(), f.routed_norm.as<const float>(), f.ln.as<float>(), 1, LAT);
         }, reps, 5);
-        // the staging launch and the tail it feeds, separately and together: together is what the layer pays after
-        // the norm, the two terms say whether the staging moved into the launch's shadow
-        const double t_q_34 = min_us([&] { moe_shared_quantize(s34, f.ln.as<const float>()); }, reps, 5);
-        const double t_q_pk = min_us([&] { moe_shared_quantize(spk, f.ln.as<const float>()); }, reps, 5);
-        const double t_tail_34 = min_us([&] { moe_shared_tail(s34, f.upd_cand.as<float>(), N); }, reps, 5);
-        const double t_tail_pk = min_us([&] { moe_shared_tail(spk, f.upd_cand.as<float>(), N); }, reps, 5);
-        const double t_st2_34 = min_us([&] {
-            moe_shared_quantize(s34, f.ln.as<const float>());
-            moe_shared_tail(s34, f.upd_cand.as<float>(), N);
+        const double t_tail_34 = min_us([&] {
+            moe_shared_tail(s34, f.ln.as<const float>(), f.upd_cand.as<float>(), N);
         }, reps, 5);
-        const double t_st2_pk = min_us([&] {
-            moe_shared_quantize(spk, f.ln.as<const float>());
-            moe_shared_tail(spk, f.upd_cand.as<float>(), N);
+        const double t_tail_pk = min_us([&] {
+            moe_shared_tail(spk, f.ln.as<const float>(), f.upd_cand.as<float>(), N);
         }, reps, 5);
         const double t_up_pair = min_us([&] { f.ref_shared_up(); }, reps, 5);
         const double t_pair_ref = min_us([&] { f.ref_part1(); }, reps, 5);
@@ -636,9 +616,6 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
                     c, t_tail_34, t_tail_pk, tail_mb34, tail_mbpk, tail_mb34 / t_tail_34 * 1e3,
                     tail_mbpk / t_tail_pk * 1e3, t_cand2_34, t_cand2_pk, t_ref2, t_pair_34, t_pair_pk, t_pair_ref,
                     t_norm);
-        std::printf("         staging: quantize %.1f -> %.1f us, then tail %.1f -> %.1f; together %.1f -> %.1f, so "
-                    "the layer's post-norm launches %.1f -> %.1f us\n",
-                    t_q_34, t_q_pk, t_tail_34, t_tail_pk, t_st2_34, t_st2_pk, t_norm + t_st2_34, t_norm + t_st2_pk);
         std::printf("         MoE layer %.1f -> %.1f us (was %.1f), packed saves %.1f; the three kernels stream "
                     "%.2f/%.2f MB: %.0f -> %.0f GB/s at %.1f -> %.1f us; shared up's own 3 launches %.1f us\n",
                     t_pair_34 + t_cand2_34, t_pair_pk + t_cand2_pk, t_pair_ref + t_ref2,
@@ -730,9 +707,6 @@ void check_and_time(std::vector<card_fixture> & cards, const char * label, int r
                 const std::vector<shape> cases = {{"w16/r1", 16, 1}, {"w8/r1", 8, 1}, {"w32/r1", 32, 1},
                                                   {"w16/r2", 16, 2}, {"w8/r2", 8, 2}, {"w32/r2", 32, 2},
                                                   {"w16/r3", 16, 3}, {"w16/r4", 16, 4}};
-                // the activations staged once (the launch the layer runs before the tail); the table times the tail
-                // alone, so its rows are the read + dp4a + epilogue with nothing to quantize
-                moe_shared_quantize(s, f.ln.as<const float>());
                 rr_timer t;
                 for (const shape & c : cases)
                     t.add(c.name, [&f, &s, &upd_var, c, packed] { run_tail(c, f, s, upd_var.as<float>(), packed); });

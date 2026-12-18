@@ -94,9 +94,6 @@ struct CardState {
     void *gdp_desc = nullptr;
     float *att_ws = nullptr;       // chonk_attn_mma scratch (264 KB for a 2048-position decode)      // [n_layer][10] GdpMixDesc: the GDN layer's projection matvecs in one launch
     float *moe_gu = nullptr, *moe_y = nullptr;   // fused MoE scratch: 10 activations + 10 outputs
-    // the MoE tail's two activations, quantized once a layer into the slot image its blocks stage
-    // (chonk_moe_fused2.cuh's moe_shared_quantize); gu's is this card's widest shared up row count, ln's the latent's
-    uint8_t *moe_qgu = nullptr, *moe_qln = nullptr;
     int *moe_tickets = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
     unsigned *ring_flag = nullptr;
     // DSA: every attention layer's indexer key cache (f32 [max_pos][128]), its weights, one scratch set

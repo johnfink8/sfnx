@@ -89,9 +89,15 @@
 // down/shared-up launch 27.91 -> 28.65: that launch is bandwidth-bound at 539 GB/s either way, so the packed copy's
 // +5.9% bytes cost it 0.74 us and the MoE layer is a wash (66.5 -> 66.7 us, the token 8.60 -> 8.58 ms within noise).
 // What the tail spends is worth stating: a bare read of the same rows is 10.1 us (694 GB/s; a plain uint4 stream of
-// them is 11.0), the dp4a and the epilogue add 1.1, and quantizing the two activations is 7.8 -- so the read path is no
-// longer the tail's item, the staging is. (Each of the tail's 192 blocks re-quantizes the same 2048-value gu and
-// 768-value ln; quantizing each once into global and staging a copy of the codes would cut most of that 7.8 us.)
+// them is 11.0), the dp4a and the epilogue add 1.1, and quantizing the two activations is 3.2 of its 18.3. (Each of the
+// tail's 192 blocks re-quantizes the same 2048-value gu and 768-value ln.) Quantizing them once and staging the codes was
+// built and measured, in every placement: it does not pay on the shipped (34-byte) weights. The tail drops 18.28 ->
+// 15.85 us (nsys, 2352 calls a binary), but gu's producer has to own 32 consecutive rows a block to write a 32-value q8
+// block, which halves launch 2's shared-up blocks and costs it 27.54 -> 30.59 us -- the layer is +0.6 us. An extra
+// launch after the norm costs 3.5 us whatever it holds (a one-block norm is 3.5 us) and +2.9 in the chain; electing the
+// producer's last block with a ticket over 128 blocks costs +3.3 us in launch 2. With the packed arena the two-row
+// geometry is free (28.7 -> 28.7) and the tail still drops 2 us, so packed plus staging would gain about 2 us a layer --
+// but the packed shared slice is off (a wash on its own, 24 MB VRAM) and nothing here turns it back on.
 //
 // Launch 2's routed half is chonk_moe_fused.cuh's, unchanged: one block per row group and expert, the ticket that
 // makes the last block of a row group add the ten experts' rows in id order. The shared up's blocks are appended to
@@ -127,11 +133,6 @@ struct MoeSharedSlice {
     const void * lat_up = nullptr;  // ffn_latent_up: lat_rows rows of lat_in values
     int lat_rows = 0, lat_in = 0, lat_row0 = 0;
     float * gu = nullptr;           // [up_rows] the up's rows after sqrelu; launch 2 writes, the tail reads
-    // The two activations the tail reads, quantized once into global scratch instead of once a block: the slot image
-    // moe2_act_smem(down_in / 32, down_packed) bytes for gu and moe2_act_smem(lat_in / 32, lat_packed) for ln, which
-    // a tail block copies into its shared memory verbatim (moe_shared_quantize fills them, moe_shared_tail stages them)
-    uint8_t * qgu = nullptr;        // [down_in values] gu, as the down matvec's q8_1 blocks
-    uint8_t * qln = nullptr;        // [lat_in values] ln, as the latent up matvec's q8_1 blocks
     bool up_packed = false;         // each matrix's layout: true for chonk_q8_pack.cuh's 32+4 planes
     bool down_packed = false;
     bool lat_packed = false;
@@ -253,29 +254,6 @@ __device__ __forceinline__ void moe2p_quantize(uint8_t * __restrict__ dst, const
         int q = (int) rintf(v * inv);
         q = q > 127 ? 127 : (q < -127 ? -127 : q);
         dst[(size_t) b * MOE2P_QSTRIDE + lane] = (int8_t) q;
-    }
-}
-
-// The staged activation's slot image, global to shared: the bytes moe2_quantize/moe2p_quantize wrote (and the slots'
-// unread pad, which nobody looks at), so a tail block's staging is one pass over 44- or 52-byte slots a block instead of
-// five shuffle steps a block. `tid` of `nthreads` takes word i, so a block's whole block set is two or three rounds.
-template <bool PACKED>
-__device__ __forceinline__ void moe2_act_copy(uint8_t * __restrict__ dst, const uint8_t * __restrict__ src, int nb,
-                                              int tid, int nthreads) {
-    if constexpr (PACKED) {
-        const int n4 = (int) (moe2p_q_smem(nb) >> 4);
-        const uint4 * s4 = reinterpret_cast<const uint4 *>(src);
-        uint4 * d4 = reinterpret_cast<uint4 *>(dst);
-        for (int i = tid; i < n4; i += nthreads) {
-            d4[i] = s4[i];
-        }
-    } else {
-        const int nw = nb * (MOE2_QSTRIDE / 4);
-        const uint32_t * s = reinterpret_cast<const uint32_t *>(src);
-        uint32_t * d = reinterpret_cast<uint32_t *>(dst);
-        for (int i = tid; i < nw; i += nthreads) {
-            d[i] = s[i];
-        }
     }
 }
 
@@ -427,61 +405,6 @@ __device__ __forceinline__ float moe2_q8_row_any(bool packed, const uint8_t * __
                        reinterpret_cast<const uint32_t *>(aq), nb, lane);
 }
 
-// The tail's two activations, quantized once each into global scratch: one small launch after the norm, the block set
-// split between gu (this card's shared up rows) and ln (the routed norm's output). One warp a block, one step a warp at
-// this model's 128 + 24 blocks over eight warps a block; only the produced bytes matter, so gu's and ln's halves are
-// independent and the grid is their blocks side by side.
-constexpr int MOE2_QW = 8;  // warps a block in the staging launch
-constexpr int moe2_q_blocks(int nb) { return (nb + MOE2_QW - 1) / MOE2_QW; }
-
-template <int WARPS, bool GU_PACKED, bool LN_PACKED>
-__global__ __launch_bounds__(32 * WARPS) void moe2_quantize_kernel(
-        const float * __restrict__ gu, uint8_t * __restrict__ qgu, int gu_nb,
-        const float * __restrict__ ln, uint8_t * __restrict__ qln, int ln_nb, unsigned gu_blocks) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (blockIdx.x < gu_blocks) {
-        if constexpr (GU_PACKED) {
-            moe2p_quantize(qgu, gu, gu_nb, warp, WARPS, lane);
-        } else {
-            moe2_quantize(qgu, gu, gu_nb, warp, WARPS, lane);
-        }
-    } else {
-        if constexpr (LN_PACKED) {
-            moe2p_quantize(qln, ln, ln_nb, warp, WARPS, lane);
-        } else {
-            moe2_quantize(qln, ln, ln_nb, warp, WARPS, lane);
-        }
-    }
-}
-
-// One launch: gu and ln as q8_1 slots in global, the bytes q8_1_quantize_kernel's blocks hold. The tail stages them.
-inline void moe_shared_quantize(const MoeSharedSlice & s, const float * ln, cudaStream_t stream = nullptr) {
-    if (s.gu == nullptr || ln == nullptr || s.qgu == nullptr || s.qln == nullptr) {
-        return;
-    }
-    if (s.down_in <= 0 || s.lat_in <= 0 || !moe2_q8_ok(s.down_in) || !moe2_q8_ok(s.lat_in)) {
-        return;
-    }
-    const int gu_nb = s.down_in / Q8_0_QK, ln_nb = s.lat_in / Q8_0_QK;
-    const unsigned gu_blocks = (unsigned) moe2_q_blocks(gu_nb), ln_blocks = (unsigned) moe2_q_blocks(ln_nb);
-    const unsigned blocks = gu_blocks + ln_blocks;
-    if (s.down_packed) {
-        if (s.lat_packed) {
-            moe2_quantize_kernel<MOE2_QW, true, true><<<blocks, 32 * MOE2_QW, 0, stream>>>(
-                    s.gu, s.qgu, gu_nb, ln, s.qln, ln_nb, gu_blocks);
-        } else {
-            moe2_quantize_kernel<MOE2_QW, true, false><<<blocks, 32 * MOE2_QW, 0, stream>>>(
-                    s.gu, s.qgu, gu_nb, ln, s.qln, ln_nb, gu_blocks);
-        }
-    } else if (s.lat_packed) {
-        moe2_quantize_kernel<MOE2_QW, false, true><<<blocks, 32 * MOE2_QW, 0, stream>>>(
-                s.gu, s.qgu, gu_nb, ln, s.qln, ln_nb, gu_blocks);
-    } else {
-        moe2_quantize_kernel<MOE2_QW, false, false><<<blocks, 32 * MOE2_QW, 0, stream>>>(
-                s.gu, s.qgu, gu_nb, ln, s.qln, ln_nb, gu_blocks);
-    }
-}
-
 // chonk_moe_fused.cuh's moe_down_mix_kernel plus the shared expert's up rows, appended to the same grid:
 // blocks [0, n_routed_blocks * n_exp) are the routed down/mix (block b: expert b / n_routed_blocks, row group
 // b % n_routed_blocks), the rest are the shared up: gu[row] = sqrelu(W_up_sh[row] cur) for row block (b -
@@ -585,7 +508,7 @@ template <int WARPS, int ROWS = 1, bool DOWN_PACKED = false, bool LAT_PACKED = f
 __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
         const uint8_t * __restrict__ down_w, int down_nb,
         const uint8_t * __restrict__ lat_w, int lat_nb,
-        const uint8_t * __restrict__ qgu, const uint8_t * __restrict__ qln,
+        const float * __restrict__ gu, const float * __restrict__ ln,
         int n_out, int lat_row0, int lat_rows,
         float * __restrict__ upd) {
     extern __shared__ __half2 smem[];
@@ -593,8 +516,16 @@ __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
     uint8_t * xl = xg + moe2_act_smem(down_nb, DOWN_PACKED);         // ln, lat_nb blocks
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
 
-    moe2_act_copy<DOWN_PACKED>(xg, qgu, down_nb, threadIdx.x, 32 * WARPS);
-    moe2_act_copy<LAT_PACKED>(xl, qln, lat_nb, threadIdx.x, 32 * WARPS);
+    if constexpr (DOWN_PACKED) {
+        moe2p_quantize(xg, gu, down_nb, warp, WARPS, lane);
+    } else {
+        moe2_quantize(xg, gu, down_nb, warp, WARPS, lane);
+    }
+    if constexpr (LAT_PACKED) {
+        moe2p_quantize(xl, ln, lat_nb, warp, WARPS, lane);
+    } else {
+        moe2_quantize(xl, ln, lat_nb, warp, WARPS, lane);
+    }
     __syncthreads();
 
     const int row0 = blockIdx.x * (WARPS * ROWS) + warp;
@@ -689,10 +620,10 @@ inline void moe_fused2(const void * up_w, int64_t up_stride, const void * down_w
     moe_fused2_down(down_w, down_stride, ids, sc.gu, n_ff, wts, sc.y, accum, lat, n_exp, sc.tickets, s, stream);
 }
 
-// The launch after the staged activations: upd[N] = this card's latent up rows + the shared expert's down rows. The two
-// q8 activations are moe_shared_quantize's, so a block stages them (moe2_act_copy) rather than quantizing them again.
-inline void moe_shared_tail(const MoeSharedSlice & s, float * upd, int n_out, cudaStream_t stream = nullptr) {
-    if (s.down == nullptr || s.lat_up == nullptr || s.qgu == nullptr || s.qln == nullptr || upd == nullptr) {
+// The launch after the routed norm: upd[N] = this card's latent up rows + the shared expert's down rows.
+inline void moe_shared_tail(const MoeSharedSlice & s, const float * ln, float * upd, int n_out,
+                            cudaStream_t stream = nullptr) {
+    if (s.down == nullptr || s.lat_up == nullptr || s.gu == nullptr || ln == nullptr || upd == nullptr) {
         return;
     }
     if (n_out <= 0 || !moe2_q8_ok(s.down_in) || !moe2_q8_ok(s.lat_in) || s.down_in > ELEM_N || s.up_in > ELEM_N) {
@@ -706,17 +637,17 @@ inline void moe_shared_tail(const MoeSharedSlice & s, float * upd, int n_out, cu
     if (s.down_packed) {
         if (s.lat_packed) {
             moe_shared_tail_kernel<MOE2_TAIL_WARPS, 1, true, true><<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
-                    dw, down_nb, lw, lat_nb, s.qgu, s.qln, n_out, s.lat_row0, s.lat_rows, upd);
+                    dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
         } else {
             moe_shared_tail_kernel<MOE2_TAIL_WARPS, 1, true, false><<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
-                    dw, down_nb, lw, lat_nb, s.qgu, s.qln, n_out, s.lat_row0, s.lat_rows, upd);
+                    dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
         }
     } else if (s.lat_packed) {
         moe_shared_tail_kernel<MOE2_TAIL_WARPS, 1, false, true><<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
-                dw, down_nb, lw, lat_nb, s.qgu, s.qln, n_out, s.lat_row0, s.lat_rows, upd);
+                dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
     } else {
         moe_shared_tail_kernel<MOE2_TAIL_WARPS, 1, false, false><<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
-                dw, down_nb, lw, lat_nb, s.qgu, s.qln, n_out, s.lat_row0, s.lat_rows, upd);
+                dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
     }
 }
 
