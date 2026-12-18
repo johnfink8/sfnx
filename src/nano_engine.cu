@@ -82,10 +82,13 @@ void ffn_slice(CardBuf& b, const DW& up, const DW& dn, int T) {
 // the MQA mixer's partial into b.bo (this card's query heads) from its read (b.x, b.xq): q, the K | V | indexer key of
 // each row stored at its position (slot: the block's in each page), past IDX_TOP positions the indexer's picks, the
 // attention, the output projection's columns
-void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const int* pos0, const LaneRows& lr, float eps_ln, int T) {
+void stage_mark(int c, CardBuf& b, const char* name);
+// (c: the card, for stage_mark; -1 marks nothing)
+void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const int* pos0, const LaneRows& lr, float eps_ln, int T, int c = -1) {
     mv(b, L.a_q, b.xq, b.aq, w.nq * HD, T);
     mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
     nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, pos0, b.pt, lr, L.idx_kn_w, L.idx_kn_b, eps_ln, T, b.st);
+    stage_mark(c, b, "mqa qkv");
     // past MAXT rows (a prompt chunk, one lane): the picks and the attention a window's rows at a time, each group at its
     // own first position (b.pf_ctl)
     const int ng = (T + MAXT - 1) / MAXT;
@@ -97,13 +100,16 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
         quantize_q8_1(b.iln, b.ilq, N, T, b.st);
         mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
         mv32(b, L.idx_proj, b.x, b.iw, nano::IDX_H, T);
+        stage_mark(c, b, "mqa idx proj");
         for (int g = 0; g < ng; ++g)
             nano_idx_select(b.iq + (size_t) g * MAXT * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g * MAXT * nano::IDX_H, (const uint16_t*) b.pool,
                             slot, gpos(g), b.pt, lr, b.iscore, b.iscore_w, b.isel + (size_t) g * MAXT * nano::IDX_TOP, grows(g), b.st);
+        stage_mark(c, b, "mqa idx select");
     }
     for (int g = 0; g < ng; ++g)
         nano_attn(b.aq + (size_t) g * MAXT * w.nq * HD, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, gpos(g), b.pt, lr,
                   b.isel ? b.isel + (size_t) g * MAXT * nano::IDX_TOP : nullptr, b.apart, b.att + (size_t) g * MAXT * w.nq * HD, grows(g), b.st);
+    stage_mark(c, b, "mqa attn");
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);
 }
@@ -692,13 +698,15 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             cudaEvent_t pass_ev = half >= 0 ? cb_[c]->pass_ev[(size_t) l] : nullptr;
             if (nano_mqa(l)) {
                 if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
-                mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
+                if (half == 1) stage_mark(mk(c), b, "pass wait");
+                mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T, mk(c));
                 if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
                 stage_mark(mk(c), b, "mqa");
             } else {
                 mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
                 stage_mark(mk(c), b, "gdp in");
                 if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
+                if (half == 1) stage_mark(mk(c), b, "pass wait");
                 gdn(b, w, L, l);
                 if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
                 stage_mark(mk(c), b, "gdp core");
