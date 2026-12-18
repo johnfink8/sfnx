@@ -287,7 +287,7 @@ bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
 $(LU)/build/bin/libmtmd.so:
-	test -d $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
+	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)
