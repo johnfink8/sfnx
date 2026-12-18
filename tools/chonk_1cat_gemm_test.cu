@@ -29,6 +29,9 @@
 #include "../src/chonk_mxfp4.cuh"
 #include "../src/chonk_q8.cuh"
 #include "../src/gguf.hpp"
+#include "../src/third_party/1cat/include/onecat/ops_gemm.h"
+#include "../src/third_party/1cat/kernels/gemm/gguf_codebooks.cuh"
+#include "../src/third_party/1cat/runtime/internal.hpp"
 
 namespace {
 
@@ -83,6 +86,56 @@ struct Buf {
 
 void up(Buf& b, const void* src, size_t bytes) {
   CK(cudaMemcpyAsync(b.p, src, bytes, cudaMemcpyHostToDevice));
+}
+
+// ---- the vendored kernel alone, with a prepacked 1Cat Q8_1 activation ------
+using OnecatQ81 = onecat::sm70::gguf::BlockQ8_1;
+
+__global__ __launch_bounds__(256) void fnx_q8_to_onecat_kernel(
+    const fnx::q8_1_block* __restrict__ src, OnecatQ81* __restrict__ dst,
+    int groups) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int warps = blockDim.x >> 5;
+  for (int g = blockIdx.x * warps + warp; g < groups; g += gridDim.x * warps) {
+    dst[g].qs[lane] = src[g].qs[lane];
+    if (lane == 0) dst[g].ds = __floats2half2_rn(src[g].d, 0.0f);
+  }
+}
+
+void fnx_q8_to_onecat(const fnx::q8_1_block* src, OnecatQ81* dst, int n_in,
+                      cudaStream_t stream) {
+  const int groups = n_in / 32;
+  const int blocks = (groups + 7) / 8;
+  fnx_q8_to_onecat_kernel<<<blocks, 256, 0, stream>>>(src, dst, groups);
+  CK(cudaGetLastError());
+}
+
+// onecat_gemm_gguf M=1 with the activation already in 1Cat's Q8_1 layout.
+void onecat_gemv_only(OnecatGgmlType type, const void* w, const OnecatQ81* xq,
+                      __half* out, void* partials, size_t partials_bytes,
+                      int n_out, int n_in, cudaStream_t stream) {
+  OnecatGemmGgufDesc d{};
+  d.input = xq;
+  d.weight = w;
+  d.bias = nullptr;
+  d.output = out;
+  d.workspace = partials;
+  d.workspace_bytes = partials_bytes;
+  d.m = 1;
+  d.n = n_out;
+  d.k = n_in;
+  d.ggml_type = type;
+  d.input_is_q8_1 = true;
+  d.fuse_silu_mul = false;
+  OnecatStreamImpl si;
+  si.stream = stream;
+  si.device_id = 0;
+  si.owned = false;
+  if (onecat_gemm_gguf(
+          reinterpret_cast<OnecatSession>(static_cast<uintptr_t>(1)), &d,
+          &si) != ONECAT_OK)
+    ++g_fail;
 }
 
 void down(void* dst, const Buf& b, size_t bytes) {
@@ -540,10 +593,23 @@ int main(int argc, char** argv) {
     const std::vector<float> x = gen_x(n_in, 13u);
     Buf dw(wb), dx((size_t) n_in * 4), dy((size_t) n_out * 4);
     Buf dxq((size_t) (n_in / 32) * sizeof(fnx::q8_1_block)), dy_ours((size_t) n_out * 4);
+    Buf dxq1cat((size_t) (n_in / 32) * sizeof(OnecatQ81)), dhalf((size_t) n_out * 2);
+    Buf dpart((size_t) n_out * 8 * 4);
     up(dw, wh, wb);
     up(dx, x.data(), x.size() * 4);
+    fnx::q8_1_quantize((const float*) dx.p, (fnx::q8_1_block*) dxq.p, n_in,
+                       stream);
+    fnx_q8_to_onecat((const fnx::q8_1_block*) dxq.p, (OnecatQ81*) dxq1cat.p,
+                     n_in, stream);
+    CK(cudaStreamSynchronize(stream));
 
     std::vector<BenchCase> cs;
+    cs.push_back({"1Cat gemv only (prepacked Q8_1)", [&] {
+                    onecat_gemv_only(ONECAT_GGML_Q8_0, dw.p,
+                                     (const OnecatQ81*) dxq1cat.p,
+                                     (__half*) dhalf.p, dpart.p, (size_t) n_out * 8 * 4,
+                                     n_out, n_in, stream);
+                  }, (double) wb});
     cs.push_back({"1Cat API q8 (quant inside)", [&] {
                     const cudaError_t st = one_cat_gemv_q8(
                         dw.p, (const float*) dx.p, (float*) dy.p, n_out, n_in,
@@ -565,7 +631,8 @@ int main(int argc, char** argv) {
                                           stream);
                   }, (double) wb});
     auto r = bench_section("(a) Q8_0 3072x3072, M=1", cs, 5, 20);
-    print_ratio("Q8 3072x3072", r[0], r[1]);
+    print_ratio("Q8 3072x3072 gemv only", r[0], r[2]);
+    print_ratio("Q8 3072x3072 API", r[1], r[2]);
     CK(cudaStreamSynchronize(stream));
   }
 
@@ -577,10 +644,21 @@ int main(int argc, char** argv) {
     const size_t wb = w_host.size();
     Buf dw(wb), dx((size_t) n_in * 4), dy((size_t) n_out * 4);
     Buf dxq((size_t) (n_in / 32) * sizeof(fnx::q8_1_block)), dy_ours((size_t) n_out * 4);
+    Buf dxq1cat((size_t) (n_in / 32) * sizeof(OnecatQ81)), dhalf((size_t) n_out * 2);
+    Buf dpart((size_t) n_out * 8 * 4);
     up(dw, w_host.data(), wb);
     up(dx, x.data(), x.size() * 4);
+    fnx::q8_1_quantize((const float*) dx.p, (fnx::q8_1_block*) dxq.p, n_in, stream);
+    fnx_q8_to_onecat((const fnx::q8_1_block*) dxq.p, (OnecatQ81*) dxq1cat.p,
+                     n_in, stream);
 
     std::vector<BenchCase> cs;
+    cs.push_back({"1Cat gemv only (prepacked Q8_1)", [&] {
+                    onecat_gemv_only(ONECAT_GGML_Q8_0, dw.p,
+                                     (const OnecatQ81*) dxq1cat.p,
+                                     (__half*) dhalf.p, dpart.p, (size_t) n_out * 8 * 4,
+                                     n_out, n_in, stream);
+                  }, (double) wb});
     cs.push_back({"1Cat API q8 (quant inside)", [&] {
                     const cudaError_t st = one_cat_gemv_q8(
                         dw.p, (const float*) dx.p, (float*) dy.p, n_out, n_in,
@@ -596,7 +674,8 @@ int main(int argc, char** argv) {
                                           stream);
                   }, (double) wb});
     auto r = bench_section("(c) Q8_0 3072x12288, M=1", cs, 4, 10);
-    print_ratio("Q8 3072x12288", r[0], r[1]);
+    print_ratio("Q8 3072x12288 gemv only", r[0], r[2]);
+    print_ratio("Q8 3072x12288 API", r[1], r[2]);
     CK(cudaStreamSynchronize(stream));
   }
 
@@ -608,13 +687,28 @@ int main(int argc, char** argv) {
     const std::vector<float> x = gen_x(n_in, 33u);
     Buf dw(one * experts), dx((size_t) n_in * 4), dy((size_t) n_out * 4),
         dy_ours((size_t) n_out * 4);
+    Buf dxq((size_t) (n_in / 32) * sizeof(fnx::q8_1_block));
+    Buf dxq1cat((size_t) (n_in / 32) * sizeof(OnecatQ81)), dhalf((size_t) n_out * 2);
+    Buf dpart((size_t) n_out * 8 * 4);
     for (int e = 0; e < experts; ++e)
       CK(cudaMemcpyAsync((uint8_t*) dw.p + (size_t) e * one, w_host.data(), one,
                          cudaMemcpyHostToDevice, stream));
     up(dx, x.data(), x.size() * 4);
+    fnx::q8_1_quantize((const float*) dx.p, (fnx::q8_1_block*) dxq.p, n_in,
+                       stream);
+    fnx_q8_to_onecat((const fnx::q8_1_block*) dxq.p, (OnecatQ81*) dxq1cat.p,
+                     n_in, stream);
     CK(cudaStreamSynchronize(stream));
 
     std::vector<BenchCase> cs;
+    cs.push_back({"1Cat gemv only x10 (prepacked)", [&] {
+                    for (int e = 0; e < experts; ++e)
+                      onecat_gemv_only(
+                          ONECAT_GGML_MXFP4,
+                          (const uint8_t*) dw.p + (size_t) e * one,
+                          (const OnecatQ81*) dxq1cat.p, (__half*) dhalf.p,
+                          dpart.p, (size_t) n_out * 8 * 4, n_out, n_in, stream);
+                  }, (double) one * experts});
     cs.push_back({"1Cat API mxfp4 x10", [&] {
                     for (int e = 0; e < experts; ++e) {
                       const cudaError_t st = one_cat_gemv_mxfp4(
@@ -634,7 +728,8 @@ int main(int argc, char** argv) {
                     }
                   }, (double) one * experts});
     auto r = bench_section("(b) MXFP4 3072x4096, 10 experts, M=1", cs, 4, 10);
-    print_ratio("MXFP4 3072x4096 x10", r[0], r[1]);
+    print_ratio("MXFP4 3072x4096 gemv only", r[0], r[2]);
+    print_ratio("MXFP4 3072x4096 API", r[1], r[2]);
     CK(cudaStreamSynchronize(stream));
   }
 
@@ -656,14 +751,29 @@ int main(int argc, char** argv) {
     const std::vector<float> x = gen_x(n_in, 34u);
     Buf dw(one * experts), dx((size_t) n_in * 4), dy((size_t) n_out * 4),
         dy_ours((size_t) n_out * 4);
+    Buf dxq((size_t) (n_in / 32) * sizeof(fnx::q8_1_block));
+    Buf dxq1cat((size_t) (n_in / 32) * sizeof(OnecatQ81)), dhalf((size_t) n_out * 2);
+    Buf dpart((size_t) n_out * 8 * 4);
     for (int e = 0; e < experts; ++e)
       CK(cudaMemcpyAsync((uint8_t*) dw.p + (size_t) e * one,
                          wh + (size_t) e * one, one, cudaMemcpyHostToDevice,
                          stream));
     up(dx, x.data(), x.size() * 4);
+    fnx::q8_1_quantize((const float*) dx.p, (fnx::q8_1_block*) dxq.p, n_in,
+                       stream);
+    fnx_q8_to_onecat((const fnx::q8_1_block*) dxq.p, (OnecatQ81*) dxq1cat.p,
+                     n_in, stream);
     CK(cudaStreamSynchronize(stream));
 
     std::vector<BenchCase> cs;
+    cs.push_back({"1Cat gemv only x10 (prepacked)", [&] {
+                    for (int e = 0; e < experts; ++e)
+                      onecat_gemv_only(
+                          ONECAT_GGML_MXFP4,
+                          (const uint8_t*) dw.p + (size_t) e * one,
+                          (const OnecatQ81*) dxq1cat.p, (__half*) dhalf.p,
+                          dpart.p, (size_t) n_out * 8 * 4, n_out, n_in, stream);
+                  }, (double) one * experts});
     cs.push_back({"1Cat API mxfp4 x10", [&] {
                     for (int e = 0; e < experts; ++e) {
                       const cudaError_t st = one_cat_gemv_mxfp4(
@@ -683,7 +793,8 @@ int main(int argc, char** argv) {
                     }
                   }, (double) one * experts});
     auto r = bench_section("(b') MXFP4 4096x768, 10 experts, M=1", cs, 4, 10);
-    print_ratio("MXFP4 4096x768 x10", r[0], r[1]);
+    print_ratio("MXFP4 4096x768 gemv only", r[0], r[2]);
+    print_ratio("MXFP4 4096x768 API", r[1], r[2]);
     CK(cudaStreamSynchronize(stream));
   }
 

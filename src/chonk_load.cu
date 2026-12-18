@@ -1,15 +1,23 @@
 // The NemoChonk loader's device side: one cudaMalloc arena per card, then each TensorPlan slice copied into it at
 // the plan's cursor. The slice rules are chonk_plan.hpp's: COPY the tensor, ROWS a row range of every expert, COLS a
 // column byte range of every row.
+//
+// A thread per card, its own stream. Every slice is staged through a small ring of page-locked host blocks and handed
+// to the copy engine with cudaMemcpyAsync, so the host fills the next block while the last one crosses PCIe. The
+// cards' copies run at the same time, and a COLS slice's gather (one row at a time out of a strided tensor) runs on
+// the host while that card's stream still drains the blocks before it.
 #include "chonk_load.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fnx::chonk {
@@ -42,8 +50,102 @@ BlockBytes block_bytes(const Tensor& t) {
     }
 }
 
-// the slice's bytes copied to dst (which has room); returns how many were written.
-size_t copy_slice(const TensorPlan& tp, const Slice& s, uint8_t* dst, size_t room) {
+// One card's staging ring: kStageSlots page-locked blocks, each submitted by cudaMemcpyAsync as soon as it fills, and
+// the block reused only once the copy that was in it has finished. 8 MiB is ~0.7 ms over a V100's PCIe link, and the
+// four of them keep the copy engine busy while the host gathers the next few.
+constexpr size_t kStageBlock = 8u << 20;
+constexpr int kStageSlots = 4;
+
+class Stage {
+public:
+    Stage(int dev, uint8_t* arena) : arena_(arena) {
+        ck(cudaSetDevice(dev), "cudaSetDevice");
+        const cudaError_t s = cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking);
+        if (s != cudaSuccess) bad("cudaStreamCreate: " + std::string(cudaGetErrorString(s)));
+        try {
+            for (int i = 0; i < kStageSlots; ++i) {
+                const cudaError_t h = cudaHostAlloc((void**) &slot_[i], kStageBlock, cudaHostAllocPortable);
+                if (h != cudaSuccess) bad("cudaHostAlloc " + std::to_string(kStageBlock >> 20) + " MiB: " + cudaGetErrorString(h));
+                const cudaError_t e = cudaEventCreateWithFlags(&done_[i], cudaEventDisableTiming);
+                if (e != cudaSuccess) bad("cudaEventCreate: " + std::string(cudaGetErrorString(e)));
+            }
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    ~Stage() { cleanup(); }
+
+    Stage(const Stage&) = delete;
+    Stage& operator=(const Stage&) = delete;
+
+    // src's n bytes go to the arena after the bytes already handed over. The write lands in the ring, so the caller
+    // may free or reuse src as soon as it returns.
+    void put(const uint8_t* src, size_t n) {
+        while (n != 0) {
+            if (filled_ == kStageBlock) submit(true);
+            const size_t take = std::min(n, kStageBlock - filled_);
+            std::memcpy(slot_[cur_] + filled_, src, take);
+            filled_ += take;
+            src += take;
+            n -= take;
+        }
+    }
+
+    // the last partial block, then the card's stream drained
+    void finish() {
+        submit(false);
+        ck(cudaStreamSynchronize(st_), "cudaStreamSynchronize");
+    }
+
+    size_t submitted() const { return at_; }
+
+private:
+    // The block in slot cur_ is handed to the stream; true moves on to the next slot (waiting for its old DMA first),
+    // false is the end of the card's data.
+    void submit(bool more) {
+        if (filled_ == 0) {
+            if (more) bad("staging: empty block submitted");
+            return;
+        }
+        ck(cudaMemcpyAsync(arena_ + at_, slot_[cur_], filled_, cudaMemcpyHostToDevice, st_), "cudaMemcpyAsync");
+        ck(cudaEventRecord(done_[cur_], st_), "cudaEventRecord");
+        at_ += filled_;
+        filled_ = 0;
+        used_[cur_] = true;
+        if (!more) return;
+        cur_ = (cur_ + 1) % kStageSlots;
+        if (used_[cur_]) {   // the block from kStageSlots submits ago is still crossing PCIe
+            ck(cudaEventSynchronize(done_[cur_]), "cudaEventSynchronize");
+            used_[cur_] = false;
+        }
+    }
+
+    void cleanup() {
+        if (st_ != nullptr) cudaStreamSynchronize(st_);
+        for (int i = 0; i < kStageSlots; ++i) {
+            if (done_[i] != nullptr) cudaEventDestroy(done_[i]);
+            done_[i] = nullptr;
+            if (slot_[i] != nullptr) cudaFreeHost(slot_[i]);
+            slot_[i] = nullptr;
+        }
+        if (st_ != nullptr) cudaStreamDestroy(st_);
+        st_ = nullptr;
+    }
+
+    uint8_t* arena_ = nullptr;
+    cudaStream_t st_ = nullptr;
+    char* slot_[kStageSlots] = {};
+    cudaEvent_t done_[kStageSlots] = {};
+    bool used_[kStageSlots] = {};   // the slot holds a submitted block whose DMA has not been waited for
+    int cur_ = 0;
+    size_t filled_ = 0;   // bytes in the block being filled
+    size_t at_ = 0;       // arena offset of the next block's DMA
+};
+
+// the slice's bytes handed to the card's staging ring; returns how many were written.
+size_t copy_slice(const TensorPlan& tp, const Slice& s, Stage& stage, size_t room) {
     const Tensor& t = *tp.t;
     if (t.data == nullptr && t.nbytes != 0) bad("tensor " + t.name + " has no data");
     if (t.ne[3] != 1) bad("tensor " + t.name + " is 4-D (" + std::to_string(t.ne[3]) + " of dim 3)");
@@ -68,20 +170,10 @@ size_t copy_slice(const TensorPlan& tp, const Slice& s, uint8_t* dst, size_t roo
             bad(t.name + ": COLS slice ends past the tensor");
         if (w * (size_t) rows > room) bad(t.name + ": COLS slice " + std::to_string(w * (size_t) rows) + " bytes, " +
                                           std::to_string(room) + " left");
-        // A row's columns are not contiguous in the source: gather whole rows into a staging buffer, one device copy
-        // per buffer-full, rather than one small transfer per row.
-        const size_t chunk = 8u << 20;
-        const size_t per = w == 0 ? 0 : std::max<size_t>(1, chunk / w);
-        std::vector<uint8_t> stage(w * per);
-        for (int64_t r = 0; r < rows;) {
-            const size_t n = per == 0 ? 0 : std::min<size_t>(per, (size_t) (rows - r));
-            for (size_t i = 0; i < n; ++i)
-                std::memcpy(stage.data() + i * w, t.data + (size_t) (r + (int64_t) i) * rowb + cbyte, w);
-            if (n != 0) ck(cudaMemcpy(dst + out, stage.data(), n * w, cudaMemcpyHostToDevice), "cudaMemcpy");
-            out += n * w;
-            r += (int64_t) n;
-            if (n == 0) break;
-        }
+        // A row's columns are not contiguous in the source: gather the slice's w bytes out of every row into the
+        // staging block, which the copy engine is draining in the background.
+        for (int64_t r = 0; r < rows; ++r) stage.put(t.data + (size_t) r * rowb + cbyte, w);
+        out = w * (size_t) rows;
     } else {  // COPY is the whole tensor: every expert's full row range
         if (s.col0 != 0 || s.ncols != t.ne[0]) bad(t.name + ": ROWS slice does not span the row");
         if (s.row0 < 0 || s.nrows < 0 || s.row0 + s.nrows > ne1)
@@ -93,7 +185,7 @@ size_t copy_slice(const TensorPlan& tp, const Slice& s, uint8_t* dst, size_t roo
         for (int64_t e = 0; e < ne2; ++e) {
             const size_t src = (size_t) (e * ne1 + s.row0) * rowb;
             if (src + w > t.nbytes) bad(t.name + ": ROWS slice ends past the tensor");
-            if (w != 0) ck(cudaMemcpy(dst + out, t.data + src, w, cudaMemcpyHostToDevice), "cudaMemcpy");
+            stage.put(t.data + src, w);
             out += w;
         }
     }
@@ -110,46 +202,62 @@ Loaded load_cards(const CardPlan& plan, const std::vector<int>& devs) {
 
     Loaded l;
     l.cards.resize((size_t) plan.ncard);
-    try {
-        for (int c = 0; c < plan.ncard; ++c) {
+    std::vector<std::exception_ptr> err((size_t) plan.ncard);
+    std::atomic<bool> failed{false};
+
+    // f on a thread per card: the first failure is rethrown once every thread has ended
+    std::vector<std::thread> th;
+    for (int c = 0; c < plan.ncard; ++c)
+        th.emplace_back([&, c] {
             CardLoad& cl = l.cards[(size_t) c];
-            cl.card = c;
-            cl.dev = devs[(size_t) c];
-            cl.planned = plan.bytes[(size_t) c];
+            try {
+                cl.card = c;
+                cl.dev = devs[(size_t) c];
+                cl.planned = plan.bytes[(size_t) c];
 
-            ck(cudaSetDevice(cl.dev), "cudaSetDevice");
-            size_t fr = 0, tot = 0;
-            ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            cl.free_before = fr;
-            if (cl.planned != 0) {
-                const cudaError_t e = cudaMalloc(&cl.base, cl.planned);
-                if (e != cudaSuccess)
-                    bad("cudaMalloc " + gb(cl.planned) + " on gpu " + std::to_string(cl.dev) + ": " +
-                        cudaGetErrorString(e) + " (" + gb(fr) + " free)");
-                cl.allocated = cl.planned;
-            }
-
-            uint8_t* dst = (uint8_t*) cl.base;
-            size_t cursor = 0;
-            for (const TensorPlan& tp : plan.tensors) {
-                for (const Slice& s : tp.slices) {
-                    if (s.card != c) continue;
-                    cl.refs.push_back({tp.name, tp.split, c, dst + cursor, s.row0, s.nrows, s.col0, s.ncols});
-                    cursor += copy_slice(tp, s, dst + cursor, cl.planned - cursor);
+                ck(cudaSetDevice(cl.dev), "cudaSetDevice");
+                size_t fr = 0, tot = 0;
+                ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+                cl.free_before = fr;
+                if (cl.planned != 0) {
+                    const cudaError_t e = cudaMalloc(&cl.base, cl.planned);
+                    if (e != cudaSuccess)
+                        bad("cudaMalloc " + gb(cl.planned) + " on gpu " + std::to_string(cl.dev) + ": " +
+                            cudaGetErrorString(e) + " (" + gb(fr) + " free)");
+                    cl.allocated = cl.planned;
                 }
+
+                Stage stage(cl.dev, (uint8_t*) cl.base);
+                uint8_t* dst = (uint8_t*) cl.base;
+                size_t cursor = 0;
+                for (const TensorPlan& tp : plan.tensors) {
+                    for (const Slice& s : tp.slices) {
+                        if (s.card != c) continue;
+                        cl.refs.push_back({tp.name, tp.split, c, dst + cursor, s.row0, s.nrows, s.col0, s.ncols});
+                        cursor += copy_slice(tp, s, stage, cl.planned - cursor);
+                        if (failed.load(std::memory_order_relaxed)) bad("another card's load failed");
+                    }
+                }
+                stage.finish();
+                if (stage.submitted() != cursor) bad("card " + std::to_string(c) + " submitted " + std::to_string(stage.submitted()) +
+                                                     " bytes, copied " + std::to_string(cursor));
+                cl.copied = cursor;
+                if (cl.copied != cl.planned)
+                    bad("card " + std::to_string(c) + " copied " + std::to_string(cl.copied) + " bytes, planned " +
+                        std::to_string(cl.planned));
+                ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
+                cl.free_after = fr;
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+                err[(size_t) c] = std::current_exception();
             }
-            ck(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
-            cl.copied = cursor;
-            if (cl.copied != cl.planned)
-                bad("card " + std::to_string(c) + " copied " + std::to_string(cl.copied) + " bytes, planned " +
-                    std::to_string(cl.planned));
-            ck(cudaMemGetInfo(&fr, &tot), "cudaMemGetInfo");
-            cl.free_after = fr;
+        });
+    for (std::thread& t : th) t.join();
+    for (const std::exception_ptr& e : err)
+        if (e) {
+            release(l);
+            std::rethrow_exception(e);
         }
-    } catch (...) {
-        release(l);
-        throw;
-    }
     return l;
 }
 

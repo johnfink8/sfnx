@@ -1,0 +1,328 @@
+// The MoE layer's shared expert folded into the fused MoE's kernels.
+//
+// chonk_moe_fused.cuh runs the ten routed experts in two launches. What the forward does around it, per card and per
+// MoE layer, is fifteen launches:
+//
+//    1  chonk_router            ids and weights for this row                    (moe_part1)
+//    2  quantize sc             q8_1 blocks for the latent down matvec
+//    3  latent down             latent = W_latent_down sc
+//    4  moe_up_act              gu[k] = sqrelu(clamp(W_up[ids[k]] latent))
+//    5  moe_down_mix            accum = sum_k wts[k] W_down[ids[k]] gu[k]
+//       ---- the cards' 768-wide sum, then moe_part2 ----
+//    6  elem_rms_norm           ln = rms(accum) * routed_norm
+//    7  memset upd              0
+//    8  quantize ln             q8_1 blocks for the latent up matvec
+//    9  latent up               upd[row0..] = W_latent_up ln        (this card's rows)
+//   10  quantize cur            q8_1 blocks for the shared up matvec
+//   11  shared up               gu = W_up_sh cur                    (this card's rows)
+//   12  sqrelu                  gu = sqrelu(gu)
+//   13  quantize gu             q8_1 blocks for the shared down matvec
+//   14  shared down             sh = W_down_sh gu                   (every output row, this card's columns)
+//   15  add                     upd += sh
+//
+// This header folds the shared up into the fused MoE's second launch (5) and the rest of moe_part2's 7..15 into one
+// launch after the norm, so a MoE layer is six launches a card: router, quantize sc, latent down, up, down + shared
+// up, norm, tail. Nothing is copied to the host and no shape changes.
+//
+// Placement. The shared up needs `cur` (ready before moe_part1) and writes gu (2048 floats a card) that only the
+// shared down reads, so it can join the down/mix launch: same stream, later launch, no dependency between the two
+// halves. It cannot join the up launch: that launch runs four warps to a block (its rows are 24 blocks wide) and a
+// shared up block quantizes its whole 3072-wide activation first, which is the one cost here that wants eight warps to
+// amortize. The latent up is the opposite: its input is ln, the norm of the cards' summed routed output, so it can
+// only run after the sum and the norm, i.e. after moe_part1's launches -- and the shared down's input gu is produced
+// by that same shared up, so the shared down is in the same post-norm launch with no barrier between them.
+//
+// Exactness. Every value here is the reference's, not merely close to it:
+//   * the q8_1 blocks are q8_1_quantize_kernel's: one warp to a 32-value block, the same five xor-shuffled fmaxf
+//     steps, d = m / 127, d == 0 stored as 1 and inverted to 0, rintf and the +-127 clamp;
+//   * the q8_0 rows are q8_0_matvec_dp4a_kernel's: a lane takes every 32nd block of its row, eight 16-bit loads and
+//     eight dp4a per block, the block scale as q8_0_scale_kb(row) * xq.d, fmaf into the f32 accumulator, then the same
+//     five-step shuffle reduce;
+//   * the activation is elem_sqrelu_clamp's own function, on the up row's f32 result;
+//   * the add is the reference's order: upd[row] = (latent | 0.0f) + sh, the memset's +0 for the rows this card's
+//     latent up does not write, then `a[i] += b[i]`.
+// The redundant quantization (one per block, from an activation that is L2-resident -- 12 KB for cur, 8 KB for gu,
+// 3 KB for ln) is what buys the launches: the blocks that pay it write the blocks their own rows read, so no kernel
+// barrier and no host round trip is needed.
+//
+// The weights are the plan's slices: a card's up_sh rows [row0, row0 + up_rows), its latent up rows [lat_row0,
+// lat_row0 + lat_rows), and all of down_sh's output rows over its columns [col0, col0 + down_in). The shared up's rows
+// are the shared down's columns (one ffn_up_shexp row per ffn_down_shexp column), so a card's gu is exactly the
+// activation its own down rows read.
+//
+// Launch 2's routed half is chonk_moe_fused.cuh's, unchanged: one block per row group and expert, the ticket that
+// makes the last block of a row group add the ten experts' rows in id order. The shared up's blocks are appended to
+// the same grid, so its grid is n_routed_blocks * n_exp + sh_blocks.
+
+#pragma once
+
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+#include "chonk_elem.cuh"
+#include "chonk_moe_fused.cuh"
+#include "chonk_mxfp4.cuh"
+#include "chonk_q8.cuh"
+
+namespace fnx {
+
+// A card's slice of the shared expert and of the latent up projection, all Q8_0, rows compacted as chonk_load's ROWS
+// and COLS slices write them (row_bytes = n_in / 32 * 34).
+struct MoeSharedSlice {
+    const void * up = nullptr;      // ffn_up_shexp: up_rows rows of up_in values
+    int up_rows = 0, up_in = 0;
+    const float * up_x = nullptr;   // [up_in] the up's activation, the FF norm
+    const void * down = nullptr;    // ffn_down_shexp: down_out rows, columns [col0, col0 + down_in)
+    int down_in = 0, down_out = 0;
+    const void * lat_up = nullptr;  // ffn_latent_up: lat_rows rows of lat_in values
+    int lat_rows = 0, lat_in = 0, lat_row0 = 0;
+    float * gu = nullptr;           // [up_rows] the up's rows after sqrelu; launch 2 writes, the tail reads
+};
+
+// One warp per row, so a block of 32 * WARPS threads takes WARPS rows.
+constexpr int MOE2_SHARED_WARPS = MOE_FUSED_DOWN_WARPS;  // the shared up's blocks, appended to launch 2
+constexpr int MOE2_TAIL_WARPS = 8;                       // the tail's blocks, one per WARPS output rows
+
+constexpr int moe2_up_blocks(int up_rows) { return (up_rows + MOE2_SHARED_WARPS - 1) / MOE2_SHARED_WARPS; }
+
+constexpr int moe2_tail_blocks(int n_out) { return (n_out + MOE2_TAIL_WARPS - 1) / MOE2_TAIL_WARPS; }
+
+// The activation as q8_1 blocks, the bytes q8_1_quantize_kernel writes: warp `warp` takes block b = warp, warp + warps,
+// ... and its 32 lanes take the block's 32 values, with the kernel's xor-shuffled fmaxf tree. Callers synchronize.
+__device__ __forceinline__ void moe2_quantize(q8_1_block * __restrict__ dst, const float * __restrict__ x, int nb,
+                                             int warp, int warps, int lane) {
+    for (int b = warp; b < nb; b += warps) {
+        const float v = x[(size_t) b * Q8_0_QK + lane];
+        float m = fabsf(v);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        }
+        const float d = m / 127.0f;
+        if (lane == 0) {
+            dst[b].d = d == 0.0f ? 1.0f : d;
+        }
+        const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+        int q = (int) rintf(v * inv);
+        q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        dst[b].qs[lane] = (int8_t) q;
+    }
+}
+
+// One row of a Q8_0 matrix times the quantized activation, the value q8_0_matvec_dp4a_kernel writes (and the same
+// arithmetic: every lane's blocks in ascending order, the warp reduce as the kernel's).
+__device__ __forceinline__ float moe2_q8_row(const uint8_t * __restrict__ row_w, const q8_1_block * __restrict__ xq,
+                                            int nb, int lane) {
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
+        uint32_t wq[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint16_t a, b;
+            memcpy(&a, wp + 4 * k, 2);
+            memcpy(&b, wp + 4 * k + 2, 2);
+            wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+        }
+        uint32_t xq4[8];
+        memcpy(xq4, xq[kb].qs, sizeof xq4);
+        int isum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            isum = __dp4a((int) wq[k], (int) xq4[k], isum);
+        }
+        const float d = q8_0_scale_kb(row_w, kb) * xq[kb].d;
+        acc = fmaf((float) isum, d, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    return acc;
+}
+
+// chonk_moe_fused.cuh's moe_down_mix_kernel plus the shared expert's up rows, appended to the same grid:
+// blocks [0, n_routed_blocks * n_exp) are the routed down/mix (block b: expert b / n_routed_blocks, row group
+// b % n_routed_blocks), the rest are the shared up: gu[row] = sqrelu(W_up_sh[row] cur) for row block (b -
+// n_routed_blocks * n_exp). Both halves stage into the same dynamic shared memory: the routed half its transposed
+// half2 activation (mxfp4_half2_smem(gu_n) bytes), the shared half its q8_1 activation ((up_in / 32) * 36 bytes).
+template <int WARPS>
+__global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
+        const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
+        const float * __restrict__ gu, int gu_n, const float * __restrict__ wts,
+        float * __restrict__ y, float * __restrict__ accum, int n_out, int n_in, int n_exp,
+        int * __restrict__ tickets, int n_routed_blocks,
+        const uint8_t * __restrict__ sh_w, int sh_rows, int sh_in,
+        const float * __restrict__ sh_x, float * __restrict__ sh_gu) {
+    extern __shared__ __half2 xs[];
+
+    if (blockIdx.x >= (unsigned) (n_routed_blocks * n_exp)) {
+        // the shared up: this block's warps quantize `sh_in` values, then each takes a row
+        q8_1_block * xq = (q8_1_block *) xs;
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        const int nb = sh_in / Q8_0_QK;
+        moe2_quantize(xq, sh_x, nb, warp, WARPS, lane);
+        __syncthreads();
+        const int row = ((int) blockIdx.x - n_routed_blocks * n_exp) * WARPS + warp;
+        if (row >= sh_rows) {
+            return;
+        }
+        const float acc = moe2_q8_row(sh_w + (size_t) row * (size_t) nb * sizeof(q8_0_block), xq, nb, lane);
+        if (lane == 0) {
+            sh_gu[row] = elem_sqrelu_clamp(acc);
+        }
+        return;
+    }
+
+    const int k = (int) blockIdx.x / n_routed_blocks;
+    const int xb = (int) blockIdx.x - k * n_routed_blocks;
+    moe_stage_half2(xs, gu + (size_t) k * gu_n, n_in);
+
+    const int row = xb * WARPS + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int nb = n_in >> 5;
+    if (row < n_out) {
+        const mxfp4_block * row_w =
+                (const mxfp4_block *) (w + (size_t) ids[k] * (size_t) w_stride) + (size_t) row * nb;
+        const float acc = moe_half2_row(row_w, xs, nb, lane);
+        if (lane == 0) {
+            y[(size_t) k * n_out + row] = acc;
+        }
+    }
+
+    // The experts' rows reach L2 before the ticket moves; the last block of a row group reads them all back, the
+    // volatile loads bypassing whatever this SM still has cached.
+    __shared__ int s_done;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_done = atomicAdd(tickets + xb, 1) + 1;
+    }
+    __syncthreads();
+    if (s_done != n_exp) {
+        return;
+    }
+    const volatile float * vy = y;
+    for (int r = threadIdx.x; r < WARPS; r += blockDim.x) {
+        const int rr = xb * WARPS + r;
+        if (rr >= n_out) {
+            continue;
+        }
+        float a = 0.0f;
+        for (int kk = 0; kk < n_exp; ++kk) {
+            a = fmaf(vy[(size_t) kk * n_out + rr], wts[kk], a);
+        }
+        accum[rr] = a;
+    }
+}
+
+// The shared expert's down projection and the latent up projection, then their sum into upd -- the launch after the
+// routed norm. Every output row of this card's down columns is written, so the reference's memset of upd disappears:
+// upd[row] = (this card's latent up row, or the memset's +0) + sh, the add the reference's k_add makes.
+template <int WARPS>
+__global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
+        const uint8_t * __restrict__ down_w, int down_nb,
+        const uint8_t * __restrict__ lat_w, int lat_nb,
+        const float * __restrict__ gu, const float * __restrict__ ln,
+        int n_out, int lat_row0, int lat_rows,
+        float * __restrict__ upd) {
+    extern __shared__ __half2 smem[];
+    q8_1_block * xg = (q8_1_block *) smem;      // gu, down_nb blocks
+    q8_1_block * xl = xg + down_nb;             // ln, lat_nb blocks
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+
+    moe2_quantize(xg, gu, down_nb, warp, WARPS, lane);
+    moe2_quantize(xl, ln, lat_nb, warp, WARPS, lane);
+    __syncthreads();
+
+    const int row = blockIdx.x * WARPS + warp;
+    if (row >= n_out) {
+        return;
+    }
+    const float sh = moe2_q8_row(down_w + (size_t) row * (size_t) down_nb * sizeof(q8_0_block), xg, down_nb, lane);
+    float a = 0.0f;
+    if (row >= lat_row0 && row < lat_row0 + lat_rows) {
+        a = moe2_q8_row(lat_w + (size_t) (row - lat_row0) * (size_t) lat_nb * sizeof(q8_0_block), xl, lat_nb, lane);
+    }
+    if (lane == 0) {
+        upd[row] = a + sh;
+    }
+}
+
+constexpr size_t moe2_down_smem(int n_in, int sh_in) {
+    const size_t half2 = mxfp4_half2_smem(n_in);
+    const size_t q8 = (size_t) (sh_in / Q8_0_QK) * sizeof(q8_1_block);
+    return half2 > q8 ? half2 : q8;
+}
+
+constexpr size_t moe2_tail_smem(int down_in, int lat_in) {
+    return (size_t) (down_in / Q8_0_QK + lat_in / Q8_0_QK) * sizeof(q8_1_block);
+}
+
+// Whether this path can take the shapes: the routed pair's (n_ff and lat multiples of 32) and the shared expert's
+// (every activation a multiple of 32, at least one row). A false answer is the reference's no-op.
+inline bool moe2_shapes_ok(int n_ff, int lat, const MoeSharedSlice & s) {
+    return n_ff > 0 && lat > 0 && (n_ff % MXFP4_QK) == 0 && (lat % MXFP4_QK) == 0 &&
+           s.up_rows > 0 && s.up_in > 0 && (s.up_in % Q8_0_QK) == 0 &&
+           s.down_out > 0 && s.down_in > 0 && (s.down_in % Q8_0_QK) == 0 &&
+           s.lat_rows > 0 && s.lat_in > 0 && (s.lat_in % Q8_0_QK) == 0;
+}
+
+// Launch 1 (chonk_moe_fused.cuh's up kernel, which also zeroes the down launch's tickets).
+inline void moe_fused2_up(const void * up_w, int64_t up_stride, const int * ids, const float * x, float * gu,
+                          int n_ff, int lat, int n_exp, int * tickets, cudaStream_t stream = nullptr) {
+    if (n_ff <= 0 || lat <= 0 || n_exp <= 0 || (n_ff % MXFP4_QK) != 0 || (lat % MXFP4_QK) != 0) {
+        return;
+    }
+    if (up_w == nullptr || ids == nullptr || x == nullptr || gu == nullptr || tickets == nullptr) {
+        return;
+    }
+    moe_up_act_kernel<MOE_FUSED_UP_WARPS>
+            <<<dim3(moe_up_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
+                    (const uint8_t *) up_w, up_stride, ids, x, gu, n_ff, lat, tickets, moe_down_blocks(lat));
+}
+
+// Launch 2: the routed down/mix and the shared expert's up, one launch.
+inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int * ids, const float * gu, int n_ff,
+                            const float * wts, float * y, float * accum, int lat, int n_exp, int * tickets,
+                            const MoeSharedSlice & s, cudaStream_t stream = nullptr) {
+    if (down_w == nullptr || ids == nullptr || gu == nullptr || wts == nullptr || y == nullptr || accum == nullptr ||
+        tickets == nullptr || s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
+        return;
+    }
+    const int nb_routed = moe_down_blocks(lat);
+    const unsigned blocks = (unsigned) (nb_routed * n_exp + moe2_up_blocks(s.up_rows));
+    moe_down_shared_kernel<MOE2_SHARED_WARPS>
+            <<<blocks, 32 * MOE2_SHARED_WARPS, moe2_down_smem(n_ff, s.up_in), stream>>>(
+                    (const uint8_t *) down_w, down_stride, ids, gu, n_ff, wts, y, accum, lat, n_ff, n_exp, tickets,
+                    nb_routed, (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, s.gu);
+}
+
+// Both launches of the routed pair with the shared up folded into the second.
+inline void moe_fused2(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride, int n_ff,
+                       int lat, const int * ids, const float * wts, int n_exp, const float * x, float * accum,
+                       const MoeFusedScratch & sc, const MoeSharedSlice & s, cudaStream_t stream = nullptr) {
+    if (!moe2_shapes_ok(n_ff, lat, s)) {
+        return;
+    }
+    moe_fused2_up(up_w, up_stride, ids, x, sc.gu, n_ff, lat, n_exp, sc.tickets, stream);
+    moe_fused2_down(down_w, down_stride, ids, sc.gu, n_ff, wts, sc.y, accum, lat, n_exp, sc.tickets, s, stream);
+}
+
+// The launch after the routed norm: upd[N] = this card's latent up rows + the shared expert's down rows.
+inline void moe_shared_tail(const MoeSharedSlice & s, const float * ln, float * upd, int n_out,
+                            cudaStream_t stream = nullptr) {
+    if (s.down == nullptr || s.lat_up == nullptr || s.gu == nullptr || ln == nullptr || upd == nullptr) {
+        return;
+    }
+    if (n_out <= 0 || s.down_in <= 0 || s.lat_in <= 0 || (s.down_in % Q8_0_QK) != 0 || (s.lat_in % Q8_0_QK) != 0) {
+        return;
+    }
+    moe_shared_tail_kernel<MOE2_TAIL_WARPS>
+            <<<moe2_tail_blocks(n_out), 32 * MOE2_TAIL_WARPS, moe2_tail_smem(s.down_in, s.lat_in), stream>>>(
+                    (const uint8_t *) s.down, s.down_in / Q8_0_QK, (const uint8_t *) s.lat_up, s.lat_in / Q8_0_QK,
+                    s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
+}
+
+}  // namespace fnx

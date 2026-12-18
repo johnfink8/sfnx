@@ -139,7 +139,11 @@ bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 # our q8/mxfp4 kernels against it on real blk.10 tensors and random ones, then the probe's four shapes
 bin/chonk_1cat_gemm_test: tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu src/chonk_1cat_gemv.hpp \
 		src/chonk_q8.cuh src/chonk_mxfp4.cuh src/gguf.cpp src/gguf.hpp build/model \
-		src/third_party/1cat/kernels/gemm/gguf_dp4a_decode.cu src/third_party/1cat/kernels/gemm/gguf_mxfp4.cuh
+		src/third_party/1cat/kernels/gemm/gguf_dp4a_decode.cu src/third_party/1cat/kernels/gemm/gguf_mxfp4.cuh \
+		src/third_party/1cat/kernels/gemm/gguf_blocks_q.cuh src/third_party/1cat/kernels/gemm/gguf_blocks_iq.cuh \
+		src/third_party/1cat/kernels/gemm/gguf_codebooks.cuh src/third_party/1cat/kernels/common/sm70_common.cuh \
+		src/third_party/1cat/include/onecat/types.h src/third_party/1cat/include/onecat/ops_gemm.h \
+		src/third_party/1cat/runtime/internal.hpp
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
 	    $(MODEL_DEFS) -I src/third_party/1cat/include -o $@ tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu \
 	    src/third_party/1cat/kernels/gemm/gguf_dp4a_decode.cu src/gguf.cpp -lcublas -lcublasLt
@@ -161,6 +165,11 @@ chonk-load: bin/chonk_load
 # host (no fast-math: the elementwise kernels' expf/tanhf are the reference's)
 bin/chonk_run: tools/chonk_run.cpp tools/ref_tokens.hpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -Xcompiler -pthread -o $@ tools/chonk_run.cpp src/chonk_forward.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
+# the regression bench: load, prefill and TTFT, decode rate, each card's VRAM and the top-1 match, one command
+bin/chonk_bench: tools/chonk_bench.cpp tools/ref_tokens.hpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -Xcompiler -pthread -o $@ tools/chonk_bench.cpp src/chonk_forward.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
+.PHONY: chonk-bench
+chonk-bench: bin/chonk_bench
 bin/chonk_serve: tools/chonk_serve.cpp src/chonk_forward.cu src/chonk_forward.hpp src/chonk_load.cu src/chonk_load.hpp src/chonk_model.cpp src/chonk_model.hpp src/chonk_plan.cpp src/chonk_plan.hpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -Xcompiler -pthread -o $@ tools/chonk_serve.cpp src/chonk_forward.cu src/chonk_load.cu src/chonk_model.cpp src/chonk_plan.cpp src/gguf.cpp
 bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.hpp src/env.hpp src/gguf.cpp src/gguf.hpp build/model

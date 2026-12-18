@@ -11,6 +11,10 @@
 // 4 readable bytes past its end for MXFP4 (the decoder reads its code window
 // through aligned 32-bit loads; see gguf_mxfp4.cuh).
 //
+// The vendored kernel accumulates in FP32 but stores each result as FP16
+// (its native output), which this wrapper widens to float: expect ~2e-4
+// relative error from that rounding, on top of the activation quantization.
+//
 // Scratch (Q8_1 activation, half result, Split-K partials) is owned by the
 // implementation and cached per host thread; calls from one thread are
 // stream-ordered, as usual. Returns the CUDA error of the launch, or

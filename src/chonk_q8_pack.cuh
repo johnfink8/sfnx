@@ -1,0 +1,299 @@
+// Packed Q8_0 (ggml type 8) for aligned 128-bit weight loads, sm_70.
+//
+// ggml's block_q8_0 is 34 bytes (f16 scale + 32 int8), so a row is not block aligned: block k
+// starts at byte 34k, which is 4-byte aligned only for even k, 8-byte aligned only for k % 4 == 0,
+// and 16-byte aligned for no k at all (34k = 0 mod 16 has no solution). Every 128-bit weight load
+// is therefore impossible; chonk_q8.cuh has to build each 32-bit word from two 16-bit loads.
+//
+// This layout pulls the scale out of the block ("32+4", planar):
+//   qs[i*32 .. i*32+32)   int8 values of block i, 32-byte aligned -> two aligned uint4 loads
+//   d[i]                  fp32 scale of block i
+// A 36-byte interleaved block (f32 scale + int8[32]) was rejected: 36k mod 16 = 4k mod 16, so
+// three of every four blocks would still straddle a 128-bit boundary, and its 4-byte alignment
+// would forbid uint4 loads outright.
+//
+// Cost: 36 bytes per block instead of 34 (+5.9% weight bytes) plus one repack pass at load time.
+// The scale is stored as fp32 through the same exact f16->f32 conversion the 34-byte path uses
+// (q8_0_f16_to_f32), so a packed matvec is bit-identical to the 34-byte dp4a matvec: the integer
+// sums are the same integers and the scale products are the same fp32 values.
+//
+// Matrix layout: row-major over blocks, block index (row * nb + kb) with nb = n_in / 32.
+//
+// Measured (tools/chonk_q8_pack_test.cu, V100, min-of-9 interleaved, results bit-exact):
+//   3072x12288  34B 104 us (383 GB/s)  packed 55 us (765 GB/s, p1 52 us / 810 GB/s)  1.87x, p1 1.98x
+//   3072x3072   34B 29-63 us           packed 16 us (650-690 GB/s)                  1.85x-3.9x
+// The 3072x3072 baseline is SM-clock sensitive (29 us at boost, 53-63 us with GPU0 held at 100%
+// by another tenant) while the packed kernel stays at 16 us: the 34-byte path is instruction
+// bound (8 16-bit loads + 8 dp4a per block vs 2 uint4 + 8 dp4a), so its deficit grows as clocks
+// drop. The 3072x12288 case is DRAM bound and stable at 1.87x-1.98x (91% of the 898 GB/s peak).
+//
+// Repack: 425 GB/s, i.e. 2.5 ms for one pass over 1.06 GB of q8_0 weights per card (a plain
+// device copy of the same bytes runs at 820 GB/s; the 34-byte source phase cannot be fully
+// coalesced against the 32-byte destination phase, and a 128-bit-load/128-bit-store variant
+// measured slower, 163 GB/s, because per-thread spans of 272 bytes diverge per lane). That is
+// ~3% of the 88 ms PCIe upload of the same bytes, once per model load, and it buys back ~50 us
+// per token for every 3072x12288 Q8 matrix on the critical path.
+//
+// Integration: callers keep the q8_1_block activation path with q8_pack_matvec_dp4a, or also
+// repack activations with q8_pack_1_quantize + q8_pack_matvec_dp4a_p1 (-6% matvec time again).
+
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+#include <cuda_runtime.h>
+
+#include "chonk_q8.cuh"
+
+namespace fnx {
+
+constexpr int Q8P_QK = Q8_0_QK;              // 32 values per block
+constexpr int Q8P_BLOCK_BYTES = Q8P_QK + 4;  // 32 int8 + one fp32 scale (in the d plane)
+
+struct q8_pack_view {
+    int8_t * qs;  // block i at qs + 32*i   (32-byte aligned when the allocation is)
+    float * d;    // block i at d[i]
+};
+
+// Bytes for nblocks packed blocks: the qs plane followed by the scale plane.
+inline size_t q8_pack_bytes(int64_t nblocks) {
+    return (size_t) nblocks * (size_t) Q8P_BLOCK_BYTES;
+}
+
+// Carve both planes out of one allocation (cudaMalloc is 256-byte aligned; nblocks*32 keeps the
+// scale plane aligned too).
+inline q8_pack_view q8_pack_carve(void * base, int64_t nblocks) {
+    q8_pack_view v;
+    v.qs = (int8_t *) base;
+    v.d = (float *) ((uint8_t *) base + (size_t) nblocks * Q8P_QK);
+    return v;
+}
+
+// ---- repack from q8_0 blocks -------------------------------------------------------------
+
+// Host-side repack (the loader can pack while it reads, or pack in place after a H2D copy).
+inline void q8_pack_host(const q8_0_block * w, q8_pack_view v, int64_t nblocks) {
+    const uint8_t * p = (const uint8_t *) w;
+    for (int64_t i = 0; i < nblocks; ++i) {
+        const uint8_t * src = p + (size_t) i * sizeof(q8_0_block);
+        uint16_t h;
+        std::memcpy(&h, src, sizeof h);
+        v.d[i] = q8_0_f16_to_f32(h);
+        std::memcpy(v.qs + (size_t) i * Q8P_QK, src + 2, Q8P_QK);
+    }
+}
+
+// Two source blocks (68 bytes) are 4-byte aligned in the 34-byte stream, so a thread reads 17
+// aligned 32-bit words, rotates the 2-byte scale holes out, and writes two 128-bit halves per
+// block. One pass, streaming: the source is read exactly once.
+__global__ void q8_pack_kernel(const uint8_t * __restrict__ src, int8_t * __restrict__ qs,
+                               float * __restrict__ d, int64_t npairs) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= npairs) {
+        return;
+    }
+    uint32_t w[17];
+#pragma unroll
+    for (int k = 0; k < 17; ++k) {
+        memcpy(&w[k], src + (size_t) i * 68 + (size_t) k * 4, 4);
+    }
+    // qs of the even block: bytes 2..33 of the span = 32 bits from offset 2, i.e. each output word
+    // is (w[j] >> 16) | (w[j+1] << 16).
+    uint32_t q0[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        q0[j] = __funnelshift_r(w[j], w[j + 1], 16);
+    }
+    uint4 a, b;
+    a.x = q0[0], a.y = q0[1], a.z = q0[2], a.w = q0[3];
+    b.x = q0[4], b.y = q0[5], b.z = q0[6], b.w = q0[7];
+    int8_t * dst = qs + (size_t) i * (2 * Q8P_QK);
+    *reinterpret_cast<uint4 *>(dst) = a;
+    *reinterpret_cast<uint4 *>(dst + 16) = b;
+    // qs of the odd block: bytes 36..67 = w[9..16] verbatim.
+    uint4 c, e;
+    c.x = w[9], c.y = w[10], c.z = w[11], c.w = w[12];
+    e.x = w[13], e.y = w[14], e.z = w[15], e.w = w[16];
+    *reinterpret_cast<uint4 *>(dst + 32) = c;
+    *reinterpret_cast<uint4 *>(dst + 48) = e;
+
+    d[2 * i] = q8_0_f16_to_f32((uint16_t) (w[0] & 0xFFFFu));
+    d[2 * i + 1] = q8_0_f16_to_f32((uint16_t) (w[8] >> 16));
+}
+
+// Odd block count: the leftover block, one thread.
+__global__ void q8_pack_tail_kernel(const uint8_t * __restrict__ src, int8_t * __restrict__ qs,
+                                    float * __restrict__ d, int64_t first) {
+    if (blockIdx.x || threadIdx.x) {
+        return;
+    }
+    const uint8_t * p = src + (size_t) first * sizeof(q8_0_block);
+    uint16_t h;
+    memcpy(&h, p, 2);
+    d[first] = q8_0_f16_to_f32(h);
+    uint32_t w[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        memcpy(&w[k], p + 2 + (size_t) k * 4, 4);
+    }
+    uint4 a, b;
+    a.x = w[0], a.y = w[1], a.z = w[2], a.w = w[3];
+    b.x = w[4], b.y = w[5], b.z = w[6], b.w = w[7];
+    int8_t * dst = qs + (size_t) first * Q8P_QK;
+    *reinterpret_cast<uint4 *>(dst) = a;
+    *reinterpret_cast<uint4 *>(dst + 16) = b;
+}
+
+// Repack nblocks contiguous q8_0 blocks (any count) into the 32+4 planes.
+inline void q8_pack(const q8_0_block * w, q8_pack_view v, int64_t nblocks,
+                    cudaStream_t stream = nullptr) {
+    if (nblocks <= 0) {
+        return;
+    }
+    const uint8_t * src = (const uint8_t *) w;
+    const int64_t npairs = nblocks / 2;
+    if (npairs > 0) {
+        const int threads = 256;
+        const int64_t blocks = (npairs + threads - 1) / threads;
+        q8_pack_kernel<<<(unsigned) blocks, threads, 0, stream>>>(src, v.qs, v.d, npairs);
+    }
+    if (nblocks & 1) {
+        q8_pack_tail_kernel<<<1, 1, 0, stream>>>(src, v.qs, v.d, nblocks - 1);
+    }
+}
+
+// ---- Q8_1 activations, planar (aligned 128-bit activation loads too) ----------------------
+
+struct q8_pack_1_view {
+    int8_t * qs;  // block b at qs + 32*b
+    float * d;    // block b at d[b]
+};
+
+// Same quantization as q8_1_quantize_kernel in chonk_q8.cuh (bit-identical int8 and scale); only
+// the destination layout differs.
+__global__ __launch_bounds__(32) void q8_pack_1_quantize_kernel(const float * __restrict__ x,
+                                                                int8_t * __restrict__ qs,
+                                                                float * __restrict__ d, int n) {
+    const int b = blockIdx.x, lane = threadIdx.x;
+    const float v = x[b * Q8P_QK + lane];
+    float m = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    }
+    const float s = m / 127.0f;
+    if (lane == 0) {
+        d[b] = s == 0.0f ? 1.0f : s;
+    }
+    const float inv = s == 0.0f ? 0.0f : 1.0f / s;
+    int q = (int) rintf(v * inv);
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    qs[(size_t) b * Q8P_QK + lane] = (int8_t) q;
+}
+
+inline void q8_pack_1_quantize(const float * x, q8_pack_1_view v, int n,
+                               cudaStream_t stream = nullptr) {
+    const int nb = n / Q8P_QK;
+    if (nb > 0) {
+        q8_pack_1_quantize_kernel<<<nb, 32, 0, stream>>>(x, v.qs, v.d, n);
+    }
+}
+
+// ---- matvec ------------------------------------------------------------------------------
+
+// Eight dp4a over the 32 values of one block, in ascending weight order (identical integer sum
+// to the 34-byte kernel, which runs the same chain over wq[0..7]).
+__device__ __forceinline__ int q8p_dp4a8(const uint4 wa, const uint4 wb, const uint4 xa,
+                                        const uint4 xb) {
+    int s = __dp4a((int) wa.x, (int) xa.x, 0);
+    s = __dp4a((int) wa.y, (int) xa.y, s);
+    s = __dp4a((int) wa.z, (int) xa.z, s);
+    s = __dp4a((int) wa.w, (int) xa.w, s);
+    s = __dp4a((int) wb.x, (int) xb.x, s);
+    s = __dp4a((int) wb.y, (int) xb.y, s);
+    s = __dp4a((int) wb.z, (int) xb.z, s);
+    s = __dp4a((int) wb.w, (int) xb.w, s);
+    return s;
+}
+
+// One warp per output row; lane kb = lane, lane + 32, ... so a warp reads 32 consecutive blocks
+// (1024 contiguous bytes) and 32 consecutive scales per step.
+__global__ __launch_bounds__(32) void q8_pack_matvec_dp4a_kernel(
+        const int8_t * __restrict__ wq, const float * __restrict__ wd,
+        const q8_1_block * __restrict__ xq, float * __restrict__ y, int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8P_QK;
+    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
+    const float * rd = wd + (size_t) row * nb;
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
+        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
+        // q8_1_block.qs sits at offset 4, so the activation side stays 32-bit loads here.
+        const uint32_t * xw = reinterpret_cast<const uint32_t *>(xq[kb].qs);
+        const uint4 xa = make_uint4(xw[0], xw[1], xw[2], xw[3]);
+        const uint4 xb = make_uint4(xw[4], xw[5], xw[6], xw[7]);
+        const int isum = q8p_dp4a8(wa, wb, xa, xb);
+        acc = fmaf((float) isum, rd[kb] * xq[kb].d, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// Same, with the planar activation layout: both weight and activation loads are 128-bit.
+__global__ __launch_bounds__(32) void q8_pack_matvec_dp4a_p1_kernel(
+        const int8_t * __restrict__ wq, const float * __restrict__ wd,
+        const int8_t * __restrict__ xqs, const float * __restrict__ xd, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x;
+    if (row >= n_out) {
+        return;
+    }
+    const int nb = n_in / Q8P_QK;
+    const int8_t * rq = wq + (size_t) row * nb * Q8P_QK;
+    const float * rd = wd + (size_t) row * nb;
+    float acc = 0.0f;
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint4 wa = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK);
+        const uint4 wb = *reinterpret_cast<const uint4 *>(rq + (size_t) kb * Q8P_QK + 16);
+        const uint4 xa = *reinterpret_cast<const uint4 *>(xqs + (size_t) kb * Q8P_QK);
+        const uint4 xb = *reinterpret_cast<const uint4 *>(xqs + (size_t) kb * Q8P_QK + 16);
+        const int isum = q8p_dp4a8(wa, wb, xa, xb);
+        acc = fmaf((float) isum, rd[kb] * xd[kb], acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// y[n_out] = w[n_out][n_in] * xq, n_in a multiple of 32, xq from q8_1_quantize (34-byte path).
+inline void q8_pack_matvec_dp4a(const q8_pack_view & w, const q8_1_block * xq, float * y,
+                               int n_out, int n_in, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0) return;
+    q8_pack_matvec_dp4a_kernel<<<n_out, 32, 0, stream>>>(w.qs, w.d, xq, y, n_out, n_in);
+}
+
+// Same, with planar Q8_1 activations.
+inline void q8_pack_matvec_dp4a_p1(const q8_pack_view & w, const q8_pack_1_view & xq, float * y,
+                                  int n_out, int n_in, cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0) return;
+    q8_pack_matvec_dp4a_p1_kernel<<<n_out, 32, 0, stream>>>(w.qs, w.d, xq.qs, xq.d, y, n_out,
+                                                          n_in);
+}
+
+}  // namespace fnx
