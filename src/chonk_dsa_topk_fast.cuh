@@ -57,7 +57,6 @@ constexpr int TF_CACHE   = 4096;  // gathered keys the resolve stages in shared 
 enum {
     TF_S_PFX1 = 0,  // level-1 prefix (bits 31..24)
     TF_S_RANK1,     // k minus the number of scores strictly above the level-1 bucket
-    TF_S_CNT1,      // level-1 bucket count
     TF_S_PFX2,      // level-2 prefix (bits 31..16)
     TF_S_RANK2,     // k minus the number of scores strictly above the level-2 bucket
     TF_S_CNT2,      // level-2 bucket count, i.e. the gathered candidates
@@ -252,7 +251,6 @@ __global__ __launch_bounds__(TF_THREADS) void tf_hist2_kernel(const float * __re
     if (blockIdx.x == 0 && tid == 0) {
         ws[TF_S_PFX1] = (int) pfx1;
         ws[TF_S_RANK1] = rank1;
-        ws[TF_S_CNT1] = out[2];
         ws[TF_S_NCAND] = 0;
     }
 

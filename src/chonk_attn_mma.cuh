@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
 
     if (np <= 0) {
         // An empty split contributes nothing: l = 0 keeps the fold from reading its (unwritten) output.
-        if (tid < CHONK_ATTN_HEADS) {
+        if (nsplit > 1 && tid < CHONK_ATTN_HEADS) {
             pm[slot * CHONK_ATTN_HEADS + tid] = -INFINITY;
             pl[slot * CHONK_ATTN_HEADS + tid] = 0.0f;
         }
@@ -168,29 +168,29 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
     const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
     const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
     const int hd_a = (quad >> 1) * 8 + rl;   // this lane's A row: a query head
-    const int po_b = (quad & 1) * 8 + rl;    // this lane's B column: a position of the warp's tile
-    const int dm_b = (quad & 1) * 8 + rl;    // this lane's B column in the PV pass: a dim of the warp's group
+    const int bc = (quad & 1) * 8 + rl;      // this lane's B column: a position (score) or a dim (PV)
     const int wpos = warp * 16;              // the warp's 16-position tile inside the split
 
-    // q as f16 hi + lo for this token.  256 threads, one dim each, 16 heads.
+    // q as f16 hi + lo for this token, a float4 of dims per thread.
     {
         const float * qg = q + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+        for (int e = tid * 4; e < CHONK_ATTN_HEADS * CHONK_ATTN_HDIM; e += ATTN_MMA_THREADS * 4) {
+            const float4 x = *reinterpret_cast<const float4 *>(qg + e);
+            const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
+            const float xv[4] = {x.x, x.y, x.z, x.w};
 #pragma unroll
-        for (int h = 0; h < CHONK_ATTN_HEADS; ++h) {
-            const float x = qg[h * CHONK_ATTN_HDIM + tid];
-            const __half hi = __float2half_rn(x);
-            s.qh[h * ATTN_MMA_SQ_LD + tid] = hi;
-            s.ql[h * ATTN_MMA_SQ_LD + tid] = __float2half_rn(x - __half2float(hi));
+            for (int j = 0; j < 4; ++j) {
+                const __half hi = __float2half_rn(xv[j]);
+                s.qh[h * ATTN_MMA_SQ_LD + d + j] = hi;
+                s.ql[h * ATTN_MMA_SQ_LD + d + j] = __float2half_rn(xv[j] - __half2float(hi));
+            }
         }
     }
 
     // Score pass: this warp's 16 positions x all 16 heads, over two dim stages.  A is q (head x 4 dims),
     // B is the cache (4 dims x 16 positions) -- native [dim][pos], so a lane's 4 k halves are 4 separate
     // halves of the tile, one per dim.
-    // Two accumulator sets: the hi and the lo half of q go to different ones, so the two HMMAs of a k step
-    // are independent instead of a 4-deep-latency chain through one register file.
     float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float scl[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const bool active = wpos < np;
     constexpr int NST = CHONK_ATTN_HDIM / ATTN_MMA_DK;
     AttnTile tl;
@@ -204,7 +204,7 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
         const int dchunk = i * ATTN_MMA_DK;
         if (i + 1 < NST) attn_tile_load(tl, kc, dchunk + ATTN_MMA_DK, p0, np, max_pos, false, tid);
         if (active) {
-            const __half * bp = s.kv + (wpos + po_b);
+            const __half * bp = s.kv + (wpos + bc);
             for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
                 const int kl = 4 * k4;
                 unsigned a0, a1, a0l, a1l;
@@ -213,7 +213,7 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
                 const unsigned b0 = attn_pack2(bp[kl * ATTN_MMA_SV_LD], bp[(kl + 1) * ATTN_MMA_SV_LD]);
                 const unsigned b1 = attn_pack2(bp[(kl + 2) * ATTN_MMA_SV_LD], bp[(kl + 3) * ATTN_MMA_SV_LD]);
                 attn_mma884(sc, a0, a1, b0, b1);
-                attn_mma884(scl, a0l, a1l, b0, b1);
+                attn_mma884(sc, a0l, a1l, b0, b1);
             }
         }
         __syncthreads();
@@ -234,8 +234,8 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int po = po0 + off[j];
-            const float v0 = po < np ? (sc[off[j]] + scl[off[j]]) * CHONK_ATTN_SCALE : -INFINITY;
-            const float v1 = po < np ? (sc[off[j] + 2] + scl[off[j] + 2]) * CHONK_ATTN_SCALE : -INFINITY;
+            const float v0 = po < np ? sc[off[j]] * CHONK_ATTN_SCALE : -INFINITY;
+            const float v1 = po < np ? sc[off[j] + 2] * CHONK_ATTN_SCALE : -INFINITY;
             s0[po] = v0;
             s1[po] = v1;
         }
@@ -278,7 +278,7 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
 
     // PV pass: warp w owns dim groups w (stage 0) and 8 + w (stage 1) of all 16 heads.  A is p
     // (head x 4 positions), B is v (4 positions x 16 dims), so both fragments are 4 adjacent halves.
-    float acc[2][8], accl[2][8];
+    float acc[2][8];
     attn_tile_load(tl, vc, 0, p0, np, max_pos, true, tid);
     attn_tile_store(s, tl, vc, 0, p0, np, max_pos, true, tid);
     __syncthreads();
@@ -286,22 +286,18 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
     for (int st = 0; st < 2; ++st) {
         if (st + 1 < 2) attn_tile_load(tl, vc, (st + 1) * ATTN_MMA_DK, p0, np, max_pos, true, tid);
         float (&a)[8] = acc[st];
-        float (&al)[8] = accl[st];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            a[j] = 0.0f;
-            al[j] = 0.0f;
-        }
+        for (int j = 0; j < 8; ++j) a[j] = 0.0f;
         const __half * aph = s.ph + hd_a * ATTN_MMA_SP_LD;
         const __half * apl = s.pl + hd_a * ATTN_MMA_SP_LD;
-        const __half * bv = s.kv + (warp * 16 + dm_b) * ATTN_MMA_SV_LD;
+        const __half * bv = s.kv + (warp * 16 + bc) * ATTN_MMA_SV_LD;
         for (int k4 = 0; k4 < (np + 3) / 4; ++k4) {
             unsigned a0, a1, a0l, a1l, b0, b1;
             attn_ld4(aph + 4 * k4, a0, a1);
             attn_ld4(apl + 4 * k4, a0l, a1l);
             attn_ld4(bv + 4 * k4, b0, b1);
             attn_mma884(a, a0, a1, b0, b1);
-            attn_mma884(al, a0l, a1l, b0, b1);
+            attn_mma884(a, a0l, a1l, b0, b1);
         }
         __syncthreads();
         if (st + 1 < 2) {
@@ -329,8 +325,8 @@ __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_mma_kernel(
             float * o1 = so + (hd0 + 2) * SLD + st * ATTN_MMA_DK + warp * 16 + dm0;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                o0[off[j]] = (acc[st][off[j]] + accl[st][off[j]]) * inv0;
-                o1[off[j]] = (acc[st][off[j] + 2] + accl[st][off[j] + 2]) * inv1;
+                o0[off[j]] = acc[st][off[j]] * inv0;
+                o1[off[j]] = acc[st][off[j] + 2] * inv1;
             }
         }
         __syncthreads();

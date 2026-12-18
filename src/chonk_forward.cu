@@ -19,6 +19,7 @@
 #include "chonk_gdp_batch.cuh"
 #include "chonk_gdp_fast.cuh"
 #include "chonk_gdp_mixer.cuh"
+#include "chonk_attn_mma.cuh"
 #include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
@@ -342,6 +343,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
         ck(cudaMalloc(&b.gdp_desc, (size_t) geo_.n_layer * 10 * sizeof(gdpmix::GdpMixDesc)), "gdp_desc");
+        ck(cudaMalloc((void**) &b.att_ws, chonk_attn_mma_workspace(1, 16)), "att_ws");
         ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
         ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
         ck(cudaMalloc((void**) &b.moe_tickets, moe_down_blocks(LAT) * sizeof(int)), "moe_tickets");
@@ -751,7 +753,9 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
     iw.bq = w.idx.bq;
     iw.wproj = w.idx.wproj;
     if (pos < CHONK_ATTN_MAXPOS) {
-        chonk_attn_step(b.q, b.k, b.v, kc, vc, pos, max_pos_, b.att, b.stream);
+        // tensor-core attention: 31-35x the half2 kernel at 2048 (max abs 2e-5), same cache and outputs
+        chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
+        chonk_attn_mma(b.q, kc, vc, pos, pos + 1, max_pos_, 1, b.att, b.att_ws, b.stream);
         // the indexer's key for this position, for the queries that will follow it past 2048
         if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
     } else {

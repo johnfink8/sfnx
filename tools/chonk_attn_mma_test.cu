@@ -191,7 +191,7 @@ void run_case(const char * name, int n_tok, int n_pos, int max_pos, int mode, fl
             }
         }
         if (worst_u > TOL) {
-            char msg[256];
+            char msg[448];
             std::snprintf(msg, sizeof(msg), "%s: uniform softmax output differs from the v mean by %.3e", label,
                           worst_u);
             fail(msg);
@@ -226,28 +226,37 @@ void bench(int n_tok, int n_pos, int max_pos, const std::vector<uint16_t> & kc, 
                             n_tok, (float *) dout.p, (float *) dws.p);
     }
     check_cuda(cudaDeviceSynchronize(), "bench warmup");
+    auto time_old = [&]() {
+        return fnx::chonk_attn((const float *) dq.p, (const __half *) dk.p, (const __half *) dv.p, pos0, n_pos, max_pos,
+                               n_tok, (float *) dref.p);
+    };
+    auto time_new = [&]() {
+        return fnx::chonk_attn_mma((const float *) dq.p, (const __half *) dk.p, (const __half *) dv.p, pos0, n_pos,
+                                   max_pos, n_tok, (float *) dout.p, (float *) dws.p);
+    };
     cudaEvent_t ea, eb;
     cudaEventCreate(&ea);
     cudaEventCreate(&eb);
+    auto timed = [&](auto &&fn) {
+        cudaEventRecord(ea);
+        fn();
+        cudaEventRecord(eb);
+        cudaEventSynchronize(eb);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ea, eb);
+        return ms;
+    };
+    // Interleaved: the half2 kernel reads 32 MB of cache per call, so it evicts the two the tensor-core one
+    // wants.  Both numbers are therefore reported: interleaved (worst case for the small kernel) and
+    // back-to-back with the data it just used still resident.
     float best_old = 1e9f, best_new = 1e9f;
     for (int r = 0; r < 40; ++r) {
-        cudaEventRecord(ea);
-        fnx::chonk_attn((const float *) dq.p, (const __half *) dk.p, (const __half *) dv.p, pos0, n_pos, max_pos, n_tok,
-                        (float *) dref.p);
-        cudaEventRecord(eb);
-        cudaEventSynchronize(eb);
-        float ms;
-        cudaEventElapsedTime(&ms, ea, eb);
-        best_old = std::min(best_old, ms);
-
-        cudaEventRecord(ea);
-        fnx::chonk_attn_mma((const float *) dq.p, (const __half *) dk.p, (const __half *) dv.p, pos0, n_pos, max_pos,
-                            n_tok, (float *) dout.p, (float *) dws.p);
-        cudaEventRecord(eb);
-        cudaEventSynchronize(eb);
-        cudaEventElapsedTime(&ms, ea, eb);
-        best_new = std::min(best_new, ms);
+        best_old = std::min(best_old, timed(time_old));
+        best_new = std::min(best_new, timed(time_new));
     }
+    float warm_old = 1e9f, warm_new = 1e9f;
+    for (int r = 0; r < 40; ++r) warm_old = std::min(warm_old, timed(time_old));
+    for (int r = 0; r < 40; ++r) warm_new = std::min(warm_new, timed(time_new));
     check_cuda(cudaGetLastError(), "bench launch");
 
     std::vector<float> a(ob / sizeof(float)), b(ob / sizeof(float));
@@ -255,9 +264,12 @@ void bench(int n_tok, int n_pos, int max_pos, const std::vector<uint16_t> & kc, 
     check_cuda(cudaMemcpy(b.data(), dout.p, ob, cudaMemcpyDeviceToHost), "D2H new");
     double diff = 0.0;
     for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, std::fabs((double) a[i] - (double) b[i]));
-    std::printf("BENCH n_pos %d, %d token%s, %d split%s: half2 %8.1f us | mma %8.1f us | %5.1fx  (outputs differ by %.1e)\n",
-                n_pos, n_tok, n_tok == 1 ? "" : "s", nsplit, nsplit == 1 ? "" : "s", best_old * 1000.0,
-                best_new * 1000.0, (double) best_old / best_new, diff);
+    std::printf("BENCH n_pos %d, %d token%s, %d split%s\n", n_pos, n_tok, n_tok == 1 ? "" : "s", nsplit,
+                nsplit == 1 ? "" : "s");
+    std::printf("      interleaved: half2 %7.2f us | mma %6.2f us | %5.1fx\n", best_old * 1000.0, best_new * 1000.0,
+                (double) best_old / best_new);
+    std::printf("      back-to-back: half2 %6.2f us | mma %6.2f us | %5.1fx   (outputs differ by %.1e)\n",
+                warm_old * 1000.0, warm_new * 1000.0, (double) warm_old / warm_new, diff);
 }
 
 }  // namespace
@@ -279,6 +291,13 @@ int main() {
         std::snprintf(name, sizeof(name), "large logits, %d positions", len);
         run_case(name, 1, len, max_pos, 2, 2.0f, 2.0f, 1.0f);
     }
+    // Split boundaries: a context that ends mid-tile, and a cache whose max_pos is not a multiple of 8 (the
+    // staging then takes its per-element path).
+    run_case("random scores, 129 positions", 1, 129, 129, 0, 1.0f, 1.0f, 1.0f);
+    run_case("large logits, 130 positions", 1, 130, 130, 2, 2.0f, 2.0f, 1.0f);
+    run_case("random scores, 257 positions", 1, 257, 257, 0, 1.0f, 1.0f, 1.0f);
+    run_case("causal batch of 3 at 131", 3, 131, 131, 0, 1.0f, 1.0f, 1.0f);
+
     // Causal batch: four tokens at positions 0..3, and four at the end of a full context (the last 4 splits
     // end mid-range, which exercises the masked tail of the scores).
     run_case("causal batch of 4 from position 0", 4, 4, 8, 0, 1.0f, 1.0f, 1.0f);

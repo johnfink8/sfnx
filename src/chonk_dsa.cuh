@@ -33,6 +33,8 @@
 
 #pragma once
 
+#include "chonk_dsa_topk_fast.cuh"
+
 #include <cstddef>
 
 #include <cuda_runtime.h>
@@ -66,12 +68,18 @@ struct chonk_dsa_weights {
 };
 
 // Scratch for chonk_dsa_step: kraw[128] qn[3072] q[512] w[4] score[max_pos].
+// The three fast-topk scratch arrays (ints) ride at the end of the float workspace, 16-byte aligned.
+inline size_t chonk_dsa_workspace_ints(int max_pos) {
+    return max_pos <= 0 ? 0 : chonk_dsa_topk_fast_workspace_ints(max_pos);
+}
+
 inline size_t chonk_dsa_workspace_floats(int max_pos) {
     if (max_pos <= 0) {
         return 0;
     }
-    return (size_t) CHONK_DSA_KEYDIM + CHONK_DSA_NEMBD + CHONK_DSA_QDIM + CHONK_DSA_QHEADS +
-           (size_t) max_pos;
+    const size_t base = (size_t) CHONK_DSA_KEYDIM + CHONK_DSA_NEMBD + CHONK_DSA_QDIM + CHONK_DSA_QHEADS +
+                        (size_t) max_pos;
+    return base + (chonk_dsa_workspace_ints(max_pos) * sizeof(int) + sizeof(float) - 1) / sizeof(float);
 }
 
 namespace dsa_detail {
@@ -424,8 +432,9 @@ inline void chonk_dsa_step(const float * x, float * kc, int max_pos, int pos,
     chonk_dsa_key(x, wt, kc + (size_t) pos * CHONK_DSA_KEYDIM, kraw, stream);
     chonk_dsa_query(x, wt, q, w4, qn, stream);
     chonk_dsa_scores(q, w4, kc, pos + 1, score, stream);
-    chonk_dsa_topk(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, mask, ids,
-                   n_kept, stream);
+    int * tws = (int *) (score + (size_t) max_pos);   // the fast topk's scratch, after the scores
+    chonk_dsa_topk_fast(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, tws, mask, ids,
+                        n_kept, stream);
 }
 
 }  // namespace fnx

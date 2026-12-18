@@ -37,7 +37,7 @@ struct dist {
 };
 
 // The score distributions the indexer produces, plus the shapes that stress ties and the key map.
-float score_at(int kind, int i, int n, std::mt19937 & rng) {
+float score_at(int kind, int i, std::mt19937 & rng) {
     auto u01 = [&rng]() { return (float) (rng() & 0xFFFFFFu) / (float) 0x1000000u; };
     switch (kind) {
     case 0:  // uniform over [0, 100): several exponent buckets, one of them holds most of the top
@@ -66,7 +66,6 @@ float score_at(int kind, int i, int n, std::mt19937 & rng) {
     default:  // positive NaN: the largest keys of the sort_key map
         return (i % 5 == 0) ? (float) NAN : 100.0f * u01();
     }
-    (void) n;
 }
 
 struct case_buf {
@@ -112,7 +111,7 @@ void free_buf(case_buf & b) {
 void fill(case_buf & b, int kind, unsigned seed) {
     std::mt19937 rng(seed);
     for (int i = 0; i < b.n; ++i) {
-        b.h_score[(size_t) i] = score_at(kind, i, b.n, rng);
+        b.h_score[(size_t) i] = score_at(kind, i, rng);
     }
     check_cuda(cudaMemcpy(b.score, b.h_score.data(), (size_t) b.n * sizeof(float),
                           cudaMemcpyHostToDevice),
@@ -215,7 +214,10 @@ void bench(case_buf & b, int k, float & ref_us, float & fast_us) {
     cudaEventDestroy(e);
 }
 
-// Per-kernel breakdown of the fast path, for the integration note.
+// Per-kernel breakdown of the fast path, for the integration note. Marginal cost from cumulative
+// runs: the final pass appends to the gather counter, so only the full deterministic sequence is
+// safe to repeat. 16 launches inside one event pair, because a lone launch on an idle card is
+// inflated by its wake-up and would not add up to the pipeline total.
 void breakdown(case_buf & b, int k) {
     using namespace fnx::tf_detail;
     int * gh1 = b.ws + TF_S_BASE;
@@ -223,15 +225,12 @@ void breakdown(case_buf & b, int k) {
     unsigned * ck = (unsigned *) (gh2 + TF_GRID * TF_BINS);
     int * cid = (int *) (ck + (size_t) b.n);
     unsigned * bits = (unsigned *) (cid + (size_t) b.n);
-    // Marginal cost: 16 launches inside one event pair. A single launch measured on its own is
-    // inflated by the idle card's wake-up and would not add up to the pipeline's total.
     constexpr int R = 16;
     auto t = [&](const char * name, auto && fn) {
         cudaEvent_t a, e;
         cudaEventCreate(&a);
         cudaEventCreate(&e);
         float best = 1e9f;
-        fn();
         check_cuda(cudaDeviceSynchronize(), "bd warm");
         for (int r = 0; r < 12; ++r) {
             cudaEventRecord(a);
@@ -246,23 +245,26 @@ void breakdown(case_buf & b, int k) {
         }
         cudaEventDestroy(a);
         cudaEventDestroy(e);
-        std::printf("    %-10s %7.3f us\n", name, best * 1000.0f / R);
+        return best * 1000.0f / R;
     };
     fnx::chonk_dsa_topk_fast(b.score, b.n, k, b.ws, b.mask_fast, b.ids_fast, b.nk_fast);
     check_cuda(cudaDeviceSynchronize(), "bd primes ws");
-    t("hist1", [&] { tf_hist1_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, gh1); });
-    t("hist2", [&] { tf_hist2_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, k, gh1, gh2, b.ws); });
-    t("final", [&] {
+    const float k1 = t("hist1", [&] { tf_hist1_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, gh1); });
+    const float k12 = t("hist1+2", [&] {
+        tf_hist1_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, gh1);
+        tf_hist2_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, k, gh1, gh2, b.ws);
+    });
+    const float k123 = t("hist1+2+3", [&] {
+        tf_hist1_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, gh1);
+        tf_hist2_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, k, gh1, gh2, b.ws);
         tf_final_kernel<<<TF_GRID, TF_THREADS>>>(b.score, b.n, gh2, b.ws, ck, cid, bits,
                                                  b.mask_fast);
     });
-    t("resolve", [&] {
-        tf_resolve_kernel<<<1, TF_THREADS>>>(ck, cid, b.n, b.ws, bits, b.mask_fast, b.ids_fast,
-                                             b.nk_fast);
-    });
-    t("pipeline", [&] {
+    const float all = t("pipeline", [&] {
         fnx::chonk_dsa_topk_fast(b.score, b.n, k, b.ws, b.mask_fast, b.ids_fast, b.nk_fast);
     });
+    std::printf("    hist1 %6.3f  hist2 %6.3f  final %6.3f  resolve %6.3f  = %6.3f us\n", k1,
+                k12 - k1, k123 - k12, all - k123, all);
 }
 
 }  // namespace
@@ -303,9 +305,11 @@ int main() {
                         dists[d].name, m.ok() ? "exact" : "MISMATCH", m.ids, m.ids_want, m.mask,
                         m.mask_want, ref_us, fast_us, ref_us / fast_us, ncand);
         }
-        std::printf("  breakdown, uniform:\n");
-        fill(b, 0, 999u);
-        breakdown(b, k);
+        if (k < n) {  // k == n takes the all-kept path, where the four passes never run
+            std::printf("  breakdown, uniform:\n");
+            fill(b, 0, 999u);
+            breakdown(b, k);
+        }
         free_buf(b);
     }
 

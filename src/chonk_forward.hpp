@@ -76,7 +76,8 @@ struct CardState {
     // the ring: this card's partial (two slots by tag parity) and the tag flags, both reachable by the peer
     float *ring_send = nullptr;
     float *gdp_gates = nullptr;
-    void *gdp_desc = nullptr;      // [n_layer][10] GdpMixDesc: the GDN layer's projection matvecs in one launch
+    void *gdp_desc = nullptr;
+    float *att_ws = nullptr;       // chonk_attn_mma scratch (264 KB for a 2048-position decode)      // [n_layer][10] GdpMixDesc: the GDN layer's projection matvecs in one launch
     float *moe_gu = nullptr, *moe_y = nullptr;   // fused MoE scratch: 10 activations + 10 outputs
     int *moe_tickets = nullptr;   // [n_layer][2][ngroup]: dt and a as the batch kernel reads them
     unsigned *ring_flag = nullptr;
