@@ -250,7 +250,8 @@ state per card beside the 26.83 GB of weights and loads.
 
     /home/joe/sfnx-q4/.venv/bin/python -m front.server --engine sfnx --config serve/nemochonk-2card.json
 
-Measured through the OpenAI endpoint: 8.2 tok/s decode, 124 ms/token prompt, correct answer to "the
+Measured through the OpenAI endpoint at the stage-4 kernels (current speeds in Speed): 8.2 tok/s decode,
+124 ms/token prompt, correct answer to "the
 capital of France" (after the model's reasoning). The pack's template starts with a literal `<s>` (the
 front renders `bos_token` as empty) and `[THINK]`/`[/THINK]` are hidden ids, as llama.cpp's detokenizer
 drops its control tokens. The model reasons before answering at the template's default low effort; that
@@ -313,43 +314,77 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
-**Current (2026-12-18, both paths bit-gated):** decode **115.7 tok/s** (8.6 ms/token, 79% of the 147 tok/s stream
-roofline) and prefill **1116 tok/s** on a 2418-token prompt at chunk 1024 (1183 at chunk 4096), against llama.cpp's
-58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635`. The prefill number rests on four
-structural changes, each with its own measurement in the headers: **1024-row chunks** (the union's expert traffic per
-token falls with the chunk — 4096-row chunks fit and are 1183), **layer-outer/chunk-inner** passes, the **GDN pipe**
-(prologue as a block per row/group, the chain a CTA per group with the state in registers and the y norms deferred:
-32.5 → 7.1 ms for 32 layers × 64 rows), and the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair jobs,
-weights staged to f16 in shared once per element: 13,835 → 3,685 µs per layer per card at T=1024). The tile is the one
-non-bit-identical path in the tree and it is admitted by *token* identity, not logits: at chunk 1024 it generates the
-same 64 tokens as the scalar chain and as llama.cpp, and against a host fp64 reference the tile is the more accurate
-of the two (8.9e-8 vs 1.79e-4 of the row's L1) — `CHONK_MOE_TILED=0` restores the strict bit-identical union.
+**Current (2026-12-18):** decode **117.9 tok/s** (8.48 ms/token, 80% of the 147 tok/s stream roofline at the cards'
+measured 815 GB/s) and prefill **1763 tok/s** on a 2418-token prompt at chunk 1024 (**1903 tok/s** at chunk 4096),
+against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
+25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The decode path moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** to **15.4 ms (65 tok/s)**;
-the 8/8 gate is on the current code. A quiet box measured 13.7 ms (73 tok/s) on the kernel set after that
-milestone; the current shared-box token is 14.5–14.6 ms (69 tok/s). The per-step table, the kernel table with each
-test program's before/after microseconds, the roofline and where the 14.5 ms goes, the build and 8/8-gate and
-262k-serve commands, the TTFT rows and what is not measured are in [nemochonk-speed.md](nemochonk-speed.md).
+The prefill path moved 199 → 1763 tok/s at chunk 1024 (1903 at 4096) in this order, each step with its measurement
+in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
+block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
+the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
+13,835 → 3,685 µs per layer per card at T=1024) → 1116 / 1183; the **chunk router GEMM** (`chonk_router.cuh`, the
+512 × 3072 f32 router read once a chunk instead of once a row: moe.rt 229 → 94 ms) and the **batched attention prep**
+(`chonk_attn_pre.cuh`, 68,544 → 876 launches, attn.pre 200 → 71 ms) → 1327 / 1487; the **GDN projection tile**
+(`chonk_gdp_proj_mma.cuh`, ten Q8 projections in one MMA launch, 2.25×, gdn.mm 302 → ~136 ms at 98% of the tile
+ceiling) → 1470 / 1658; the **general Q8 projection tile** for the shared expert, dense FFN and attention
+(`chonk_q8_proj_mma.cuh`) → 1528 / 1772; the **chunk-wide Q8_1 quantization** (`rows_q8_quant_kernel` 8 lanes a block,
+prep.qt 26.4 → 3.9 ms, 104 → 697 GB/s) → 1573 / 1832; the **expert tile from 32 tokens** (`MOE_TILED_MIN_TOK = 32`;
+the 370-row tail at chunk 1024 had cost 144.3 ms on the scalar union) → 1704 / 1808; and the **dense FFN f32 down
+tile** (`chonk_dense_down_mma.cuh`, hi+lo f16 MMA, the activation no longer re-read 192×: 64.5 → 15.3 ms, 45.7 →
+1.15 GB/card) → 1763 / 1903. At 4096 the 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370.
+
+Four tensor-core paths are non-bit-identical to the dp4a / scalar chain in their f32 rounding. Each is admitted by
+*token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
+tokens 2..33; token 1 is a leading-whitespace near-tie, two newlines against three) and `--ref` 8/8, not by logits;
+against a host fp64 reference they are the same class or closer than the chain they replace:
+
+| path | switch back to dp4a / scalar | accuracy vs host fp64 |
+|---|---|---|
+| expert tile, default from 32 tokens (`CHONK_MOE_TILED_MIN`) | `CHONK_MOE_TILED=0` | 8.9e-8 vs scalar 1.79e-4 of the row's L1 |
+| GDN projections (`chonk_gdp_proj_mma.cuh`) | `CHONK_GDP_PROJ_MMA=0` | max \|diff\| 2.86e-6 vs dp4a; 2e-8 of L1 |
+| Q8 projections: shared, dense, attention (`chonk_q8_proj_mma.cuh`) | `CHONK_Q8_PROJ_MMA=0` | ≤ 1.6e-8 of L1 (dp4a ≤ 8.6e-9) |
+| dense FFN f32 down hi+lo (`chonk_dense_down_mma.cuh`) | `CHONK_DENSE_DOWN_MMA=0` | 2.0–2.25e-8 of L1 (f32 chain 5–8e-9) |
+
+Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
+`CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0`.
+With the tiles on, `--check` at chunk 1024 is not bit-identical by design (with `CHONK_MOE_TILED=0`, the rest on:
+1016/1024 top-1, max |dlogit| 8.76).
+
+Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.48 ms
+(117.9 tok/s)**: MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
+reader's U16 tail gone), gdp_proj at 91% of the stream, head at 96% of DRAM. 147 tok/s is the stream roofline at
+5.53 GB/token and 815 GB/s. The per-step tables from the earlier milestones, the roofline arithmetic and the
+commands are in [nemochonk-speed.md](nemochonk-speed.md); the prefill stage profile is below and in the commit
+messages.
 
 **The 900 GB/s figure these tables use is an assumption, and the cards' measured plain-stream ceiling is 810–821 GB/s**
 (`gdp_proj`'s probe: a `uint4` stream of the same 30.4 MB runs at 809.9 GB/s on the PCIe-32GB card and 821.1 on the SXM2).
 Every roofline below should be read as ~90% of the number shown: decode's 5.53 GB/token at 815 GB/s is **6.8 ms
 (147 tok/s)**, not 6.4 ms, and the prefill floor is correspondingly ~10% higher than quoted.
 
-The roofline on 2x V100 is 162 tok/s (5.53 GB/token at 900 GB/s); llama.cpp's 58.6 tok/s is 36% of it, and a width
-split at 70% efficiency is 114 tok/s, so the remaining work is the host-issued launch stream and the ring, not more
-scalar kernel tweaks. Flash-Next's 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so
-the single-stream target is its per-request rate (~40-60 tok/s), not 250.
+Decode at 8.48 ms is 80% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
+gdp_proj at 91% of stream and the exchange latency. The prefill pass's stage profile (chunk 4096, before the last
+three commits): gdn 454.5 ms (gdn.mm at 98% of the projection tile's ceiling; gdn.step chain 253 ms at its
+4533-cycle dependency floor), ring 359.2 ms (24%: SM pull 6.5 GB/s, copy engine 9.2 GB/s isolated; overlap and CE
+lockstep both measured slower in situ), moe 216 ms (router scores 62.8 ms at 3.4 TFLOPS FP32; expert tile 121 ms at
+35 TFLOPS / 388 GB/s), attn core 45.5 + fold 5.6 ms, shared ~100, dense ~15, prep ~30. Flash-Next's 250 tok/s is
+batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the single-stream target is its per-request
+rate, not 250.
 
-Next: the Engine integration (lanes/windows/batch, ring sums, lookup/MTP speculation, graph replay).
+Next: the running prefill/decode speed loop; then the Engine integration (lanes/windows/batch, ring sums,
+lookup/MTP speculation, graph replay).
 
 ## Open questions
 
-- MXFP4 CUDA on sm_70: llama.cpp has the type in `ggml-cuda`; not run on these cards yet.
-- Whether the indexer's per-layer sharing (the release's `sharing` pattern) is already folded into the
-  GGUF tensors or needs engine logic. The GGUF carries distinct `indexer.*` tensors on each of the 8
-  attention layers, so a first build can treat them as ordinary.
-- Draft-layer q4_0 build: the provided MTP file is f16 (5 GB); sfnx's draft path wants its own
-  quantized expert file.
-- 3- and 4-card splits: 16 q heads divide by 2 and 4, not 3; 1 KV head aside, the attention split
-  already refuses a count the query heads do not divide.
+- 3- and 4-card splits: `chonk_plan` takes any count up to 8 with uneven runs (`run_lo`: 6/5/5 q heads, 8/8/8 GDP
+  groups, 43/43/42 FF blocks) and `chonk_forward` derives each card's slices from the plan. The exchange is written
+  for two cards only: `sum_across` (`chonk_forward.cu:874`), `ring_fused()` (`:950`), the fused `elem_*_ring` kernels
+  and prefill `sum_rows` (`chonk_rows.cu:970`) check `nc == 2` and otherwise fall back to a pinned-host D2H/add/H2D
+  sum (correct, slow). A third card needs both peers' partials per card (2N bytes; or a ring reduce-scatter at 4/3 N,
+  two serial hops).
+- The K/V cache and the DSA indexer key are replicated on every card (`attn_k/v` are COPY, `chonk_forward.cu:484-494`;
+  the 1 KV head is shared by each card's q heads), so only the weights shrink with card count: 26.87 GB -> ~17.9 GB a
+  card for MXFP4 at 3 cards (Q4_K_M 59 GB -> ~19.7 GB).
+- Draft-layer q4_0 build: the provided MTP file is f16 (5 GB); sfnx's draft path wants its own quantized expert
+  file. Vision (mmproj) is not wired into the speed path.
