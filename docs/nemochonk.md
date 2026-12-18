@@ -315,11 +315,11 @@ and the identity proof stay in the tree for that.
 ## Speed
 
 **Current (2026-12-18):** decode **117.9 tok/s** (8.48 ms/token, 80% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2017 tok/s** on a 2418-token prompt at chunk 1024 (**2211 tok/s** at chunk 4096),
+measured 815 GB/s) and prefill **2064 tok/s** on a 2418-token prompt at chunk 1024 (**2306 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2017 tok/s at chunk 1024 (2211 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2064 tok/s at chunk 1024 (2306 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -334,13 +334,16 @@ the 370-row tail at chunk 1024 had cost 144.3 ms on the scalar union) → 1704 /
 tile** (`chonk_dense_down_mma.cuh`, hi+lo f16 MMA, the activation no longer re-read 192×: 64.5 → 15.3 ms, 45.7 →
 1.15 GB/card) → 1763 / 1903; the **GDN output and MoE latent down** on the same Q8 tile (37.0 → 11.8 ms, 19.1 →
 12.7 ms) → 1798 / 1950; the **fused prep**: hc read + RMSNorm + Q8_1 quantization in one launch per site
-(33.6 → 12.1 ms at 4096, launches 272 → 72, 20.6 → 8.3 GB) → 1811 / 1975; and the **GDN WY sub-chunk solve default
+(33.6 → 12.1 ms at 4096, launches 272 → 72, 20.6 → 8.3 GB) → 1811 / 1975; the **GDN WY sub-chunk solve default
 from 128 rows** (`chonk_gdp_chunk.cuh`, the recurrence reassociated per sub-chunk; gdn 441 → 320 ms at 1024) → 2017
-/ 2211. At 4096 the 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370.
+/ 2211; and the **router scores on hi+lo f16 tensor cores** (`chonk_router.cuh`, chunk >= 512; the f32 scores kernel
+1.99 → 0.46 ms a layer at T=2418, moe 205 → 155 ms at chunk 4096) → 2064 / 2306. At 4096 the 2418-token prompt is
+one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's prefetch/stream form
+(20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
-Five non-bit-identical paths (four tensor-core projections and the GDN WY solve) are admitted by
+Six non-bit-identical paths (five tensor-core kernels and the GDN WY solve) are admitted by
 *token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (32 greedy tokens equal llama.cpp's
-tokens 2..33; token 1 is a leading-whitespace near-tie, two newlines against three) and `--ref` 8/8, not by logits;
+first 32 tokens, 1..32) and `--ref` 8/8, not by logits;
 against a host fp64 reference they are the same class or closer than the chain they replace:
 
 | path | switch back to dp4a / scalar | accuracy vs host fp64 |
@@ -350,11 +353,12 @@ against a host fp64 reference they are the same class or closer than the chain t
 | Q8 projections: shared, dense, attention (`chonk_q8_proj_mma.cuh`) | `CHONK_Q8_PROJ_MMA=0` | ≤ 1.6e-8 of L1 (dp4a ≤ 8.6e-9) |
 | dense FFN f32 down hi+lo (`chonk_dense_down_mma.cuh`) | `CHONK_DENSE_DOWN_MMA=0` | 2.0–2.25e-8 of L1 (f32 chain 5–8e-9) |
 | GDN WY sub-chunk solve, default at chunk ≥ 128 (`chonk_gdp_chunk.cuh`) | `CHONK_GDN_WY=0` | mixer y within 3.8e-5 of the bit-identical chain (state 2.1e-6); logits max \|dlogit\| 8.5, token identity holds at 128..4096 |
+| router scores hi+lo f16 MMA, chunk ≥ 512 (`chonk_router.cuh`) | `CHONK_ROUTER_MMA=0` | 1e-6 of the row's L1; 0 expert-id slots differ over 143k at width 256 and 287k at 1024; max wt diff 1.3e-6 |
 
 Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
 `CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0
-CHONK_GDN_WY=0`. With these paths on, `--check` at chunk 1024 is not bit-identical by design (with
-`CHONK_MOE_TILED=0`, the rest on: 1020/1024 top-1, max |dlogit| 8.14).
+CHONK_GDN_WY=0 CHONK_ROUTER_MMA=0`. With these paths on, `--check` at chunk 1024 is not bit-identical by design (with
+`CHONK_MOE_TILED=0`, the rest on: 1018/1024 top-1, max |dlogit| 8.43).
 
 Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.48 ms
 (117.9 tok/s)**: MoE fused block (routed up 406 → 480 GB/s with the chunk union's four-row geometry and the Q8
