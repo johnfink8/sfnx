@@ -1,6 +1,7 @@
 // Mistral 5 Nano's per-card buffers (nano_engine.cu, nano_prefill.cu): the Engine of engine.hpp built for FNX_MODEL=nano.
 #pragma once
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -35,6 +36,13 @@ struct CardBuf {
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr;                          // the routed experts, beside the mixer (fork / join)
     cudaEvent_t fork = nullptr, join = nullptr;
+    // a prompt chunk (rows past MAXT): its groups' (position, tag) pairs, the experts' grouping, the f16 staging of a
+    // GEMM's rows (xh) and of a matrix slice (wh)
+    int* pf_ctl = nullptr;
+    NanoGroup grp;
+    cublasHandle_t blas = nullptr;
+    __half *xh = nullptr, *wh = nullptr;
+    size_t xh_n = 0, wh_n = 0;
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     float* R = nullptr;       // [MAXT][N]: the window's token embeddings as uploaded (ROW_W)
     float* Rs = nullptr;      // [MAXT][3][N]: the three streams

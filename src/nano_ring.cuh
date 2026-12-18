@@ -7,6 +7,7 @@
 
 #include "kernels.hpp"
 #include "model.hpp"
+#include "nano_kernels.hpp"
 #include "s27_ring3.cuh"
 
 namespace fnx {
@@ -15,8 +16,9 @@ constexpr int NANO_RW = N + LAT;
 constexpr int NR_NT = (NANO_RW + 2) / 3;
 constexpr int NR_CH = NR_NT / NCARD + 1;
 constexpr int NR_BLOCKS = 40;
-inline size_t nr_in_words() { return (size_t) 2 * R3_STEPS * MAXT * NR_CH; }
-inline size_t nr_ag_words() { return (size_t) 2 * MAXT * NR_NT; }
+// rows of a call: a prompt chunk's at most
+inline size_t nr_in_words() { return (size_t) 2 * R3_STEPS * NANO_PFR * NR_CH; }
+inline size_t nr_ag_words() { return (size_t) 2 * NANO_PFR * NR_NT; }
 
 // x: T rows of `width` values at row stride `stride`; every card ends with the sum in place
 static __global__ void __launch_bounds__(256) k_nano_ring(R3 r, float* x, int width, int stride, int T, const unsigned* tagp, int call) {
@@ -25,12 +27,12 @@ static __global__ void __launch_bounds__(256) k_nano_ring(R3 r, float* x, int wi
     const int nt = (width + 2) / 3;
     auto lo_of = [&](int k) { return k * nt / NCARD; };
     auto xv = [&](int t, int i) { return i < width ? x[(size_t) t * stride + i] : 0.f; };
-    const size_t in_set = (size_t) R3_STEPS * MAXT * NR_CH, ag_set = (size_t) MAXT * NR_NT;
+    const size_t in_set = (size_t) R3_STEPS * NANO_PFR * NR_CH, ag_set = (size_t) NANO_PFR * NR_NT;
     unsigned long long* in = r.in + set * in_set;
     unsigned long long* nin = r.next_in + set * in_set;
     unsigned long long* ag = r.ag + set * ag_set;
     unsigned long long* nag = r.next_ag + set * ag_set;
-    auto slot = [&](unsigned long long* b, int s, int t, int i) { return b + ((size_t) s * MAXT + t) * NR_CH + i; };
+    auto slot = [&](unsigned long long* b, int s, int t, int i) { return b + ((size_t) s * NANO_PFR + t) * NR_CH + i; };
     {
         const int lo = lo_of(g), len = lo_of(g + 1) - lo;
         for (int e = tid; e < T * len; e += n) {

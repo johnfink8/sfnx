@@ -346,6 +346,10 @@ private:
     using GdnFn = std::function<void(CardBuf&, const CardW&, const LayerW&, int)>;
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
 #endif
+#if FNX_NANO
+    void nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool head);
+    void nano_prompt_chunk(const std::vector<int>& tokens);   // nano_prefill.cu: up to NANO_PFR rows at pos_, committed
+#endif
 };
 
 }  // namespace fnx

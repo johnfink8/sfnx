@@ -7,6 +7,7 @@
 #include "engine_parts.hpp"
 #include "env.hpp"
 #include "peer_probe.hpp"
+#include "pf_common.cuh"
 
 #include <cuda_runtime.h>
 
@@ -25,12 +26,44 @@ namespace {
 
 // out[t][r] = w[r] . y[t] for a Q8_0 matrix (the loader checked every window matrix is), rows at out_stride
 void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int T) {
-    q8s_gemv(w.s, w.n_out, w.n_in, y, out, out_stride, T, b.st);
+    if (T <= MAXT) {
+        q8s_gemv(w.s, w.n_out, w.n_in, y, out, out_stride, T, b.st);
+        return;
+    }
+    // a prompt chunk: the q8_1 rows to f16, the matrix to f16 in slices of whole 128-row tiles the staging holds, a GEMM
+    // each (f32 accumulation and output)
+    const int rows = w.n_out, cols = w.n_in;
+    if (!w.s.q || cols % 32 || (size_t) cols * 128 > b.wh_n || (size_t) cols * T > b.xh_n || T > NANO_PFR)
+        throw std::runtime_error("mv: a prompt chunk of " + std::to_string(T) + " rows by a matrix of " + std::to_string(rows) + " x " +
+                                 std::to_string(cols) + " (split Q8_0) does not fit the staging");
+    nano_q81_f16(y, cols, T, b.xh, b.st);
+    ckb(cublasSetStream(b.blas, b.st), "stream");
+    const int slice = (int) std::min<size_t>(rows, b.wh_n / cols / 128 * 128);
+    const float one = 1.0f, zero = 0.0f;
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, b.st>>>(w.s.q + (size_t) r0 * cols, w.s.d + (size_t) r0 * cols / 32,
+                                                                   (size_t) nr * cols, b.wh);
+        ckb(cublasGemmEx(b.blas, CUBLAS_OP_T, CUBLAS_OP_N, nr, T, cols, &one, b.wh, CUDA_R_16F, cols, b.xh, CUDA_R_16F, cols, &zero, out + r0,
+                         CUDA_R_32F, out_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "gemm");
+    }
+}
+
+// y[t][r] = W[r] . x[t], f32 weights [rows][N] and rows (a cuBLAS SGEMM for a prompt chunk)
+void mv32(CardBuf& b, const float* W, const float* x, float* y, int rows, int T) {
+    if (T <= MAXT) {
+        gemv_f32(W, x, y, rows, N, T, b.st);
+        return;
+    }
+    ckb(cublasSetStream(b.blas, b.st), "stream");
+    const float one = 1.0f, zero = 0.0f;
+    ckb(cublasSgemm(b.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, T, N, &one, W, N, x, N, &zero, y, rows), "sgemm");
 }
 
 // T rows of width values of b.bo summed across the cards (every card ends with the sum)
 void sum_cards(CardBuf& b, int width, int T, const int* ctl, int call) {
-    if (width < 1 || width > NANO_RW || width > NANO_BO || T < 1 || T > MAXT)
+    if (width < 1 || width > NANO_RW || width > NANO_BO || T < 1 || T > NANO_PFR)
         throw std::runtime_error("sum_cards: width " + std::to_string(width) + " or rows " + std::to_string(T) + " out of range");
     ring_call_check(call, "sum_cards");
     k_nano_ring<<<NR_BLOCKS, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
@@ -53,14 +86,24 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
     mv(b, L.a_q, b.xq, b.aq, w.nq * HD, T);
     mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
     nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, pos0, b.pt, lr, L.idx_kn_w, L.idx_kn_b, eps_ln, T, b.st);
+    // past MAXT rows (a prompt chunk, one lane): the picks and the attention a window's rows at a time, each group at its
+    // own first position (b.pf_ctl)
+    const int ng = (T + MAXT - 1) / MAXT;
+    if (T > MAXT && lr.pt) throw std::runtime_error("mqa_partial: a prompt chunk is one lane's");
+    auto gpos = [&](int g) { return T <= MAXT ? pos0 : b.pf_ctl + 2 * g; };
+    auto grows = [&](int g) { return std::min(MAXT, T - g * MAXT); };
     if (b.iscore) {
         nano_ln(b.x, L.idx_qn_w, L.idx_qn_b, b.iln, N, T, eps_ln, b.st);
         quantize_q8_1(b.iln, b.ilq, N, T, b.st);
         mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
-        gemv_f32(L.idx_proj, b.x, b.iw, nano::IDX_H, N, T, b.st);
-        nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st);
+        mv32(b, L.idx_proj, b.x, b.iw, nano::IDX_H, T);
+        for (int g = 0; g < ng; ++g)
+            nano_idx_select(b.iq + (size_t) g * MAXT * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g * MAXT * nano::IDX_H, (const uint16_t*) b.pool,
+                            slot, gpos(g), b.pt, lr, b.iscore, b.iscore_w, b.isel + (size_t) g * MAXT * nano::IDX_TOP, grows(g), b.st);
     }
-    nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.isel, b.apart, b.att, T, b.st);
+    for (int g = 0; g < ng; ++g)
+        nano_attn(b.aq + (size_t) g * MAXT * w.nq * HD, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, gpos(g), b.pt, lr,
+                  b.isel ? b.isel + (size_t) g * MAXT * nano::IDX_TOP : nullptr, b.apart, b.att + (size_t) g * MAXT * w.nq * HD, grows(g), b.st);
     quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
     mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);
 }
@@ -71,17 +114,23 @@ void stage_mark(int c, CardBuf& b, const char* name);
 // (c: the card, for stage_mark; -1 marks nothing)
 void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T, int c = -1) {
     const int ffs = w.ff1 - w.ff0;
-    gemv_f32(L.router, b.sx, b.lg, NEXP, N, T, b.st);
+    mv32(b, L.router, b.sx, b.lg, NEXP, T);
     stage_mark(c, b, "router gemv");
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
     quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
     stage_mark(c, b, "latent down");
-    nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
+    if (T > MAXT) {
+        nano_group(b.topi, T, b.grp, b.st);
+        nano_experts_up_g(L.e_up.p, L.e_up_stride, ffs, b.grp, b.latq, b.eh, b.st);
+    } else {
+        nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
+    }
     quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
     stage_mark(c, b, "experts up");
-    nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
+    if (T > MAXT) nano_experts_down_g(L.e_dn.p, L.e_dn_stride, ffs, b.grp, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
+    else nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
 }
 
 // FNX_NANO_STAGES=1: card 0 records an event after each stage of a window (in its graph too), and nano_stage_report()
@@ -184,46 +233,46 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaEventCreate(&b->ev1), "event");
         own_event(b->ev1);
         const int ffs = w.ff1 - w.ff0, fds = w.fd1 - w.fd0, hw = std::max(ffs, fds);
-        b->R = dalloc<float>((size_t) MAXT * N);
-        b->Rs = dalloc<float>((size_t) MAXT * NANO_ROW);
-        b->x = dalloc<float>((size_t) MAXT * N);
-        b->sx = dalloc<float>((size_t) MAXT * N);
-        b->xq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(NANO_XQ_COLS));
-        b->xtq = dalloc<int8_t>((size_t) MAXT * NANO_XQ_COLS);
-        b->xtd = dalloc<float>((size_t) MAXT * NANO_XQ_COLS / 32);
-        q8_twin(b->xq, (size_t) MAXT * q8_1_bytes(NANO_XQ_COLS), b->xtq, b->xtd);
-        b->sq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(N));
-        b->stq = dalloc<int8_t>((size_t) MAXT * N);
-        b->std_ = dalloc<float>((size_t) MAXT * N / 32);
-        q8_twin(b->sq, (size_t) MAXT * q8_1_bytes(N), b->stq, b->std_);
-        b->hq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(hw));
-        q8_twin(b->hq, (size_t) MAXT * q8_1_bytes(hw), dalloc<int8_t>((size_t) MAXT * hw), dalloc<float>((size_t) MAXT * hw / 32));
+        b->R = dalloc<float>((size_t) NANO_PFR * N);
+        b->Rs = dalloc<float>((size_t) NANO_PFR * NANO_ROW);
+        b->x = dalloc<float>((size_t) NANO_PFR * N);
+        b->sx = dalloc<float>((size_t) NANO_PFR * N);
+        b->xq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(NANO_XQ_COLS));
+        b->xtq = dalloc<int8_t>((size_t) NANO_PFR * NANO_XQ_COLS);
+        b->xtd = dalloc<float>((size_t) NANO_PFR * NANO_XQ_COLS / 32);
+        q8_twin(b->xq, (size_t) NANO_PFR * q8_1_bytes(NANO_XQ_COLS), b->xtq, b->xtd);
+        b->sq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(N));
+        b->stq = dalloc<int8_t>((size_t) NANO_PFR * N);
+        b->std_ = dalloc<float>((size_t) NANO_PFR * N / 32);
+        q8_twin(b->sq, (size_t) NANO_PFR * q8_1_bytes(N), b->stq, b->std_);
+        b->hq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(hw));
+        q8_twin(b->hq, (size_t) NANO_PFR * q8_1_bytes(hw), dalloc<int8_t>((size_t) NANO_PFR * hw), dalloc<float>((size_t) NANO_PFR * hw / 32));
         for (const void* q : {(const void*) b->xq, (const void*) b->sq, (const void*) b->hq}) own([q] { q8_untwin(q); });
-        b->gin = dalloc<float>((size_t) MAXT * gdp_gin(w.ngh));
-        b->aq = dalloc<float>((size_t) MAXT * w.nq * HD);
-        b->akv = dalloc<float>((size_t) MAXT * NANO_KV_ROWS);
-        b->att = dalloc<float>((size_t) MAXT * w.nq * HD);
+        b->gin = dalloc<float>((size_t) NANO_PFR * gdp_gin(w.ngh));
+        b->aq = dalloc<float>((size_t) NANO_PFR * w.nq * HD);
+        b->akv = dalloc<float>((size_t) NANO_PFR * NANO_KV_ROWS);
+        b->att = dalloc<float>((size_t) NANO_PFR * w.nq * HD);
         b->apart = dalloc<float>(nano_attn_part_floats());
         if (max_ctx > nano::IDX_TOP) {   // a row can see more positions than the MQA keeps: the indexer picks them
-            b->iln = dalloc<float>((size_t) MAXT * N);
-            b->ilq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(N));
-            b->iq = dalloc<float>((size_t) MAXT * nano::IDX_H * nano::IDX_D);
-            b->iw = dalloc<float>((size_t) MAXT * nano::IDX_H);
+            b->iln = dalloc<float>((size_t) NANO_PFR * N);
+            b->ilq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(N));
+            b->iq = dalloc<float>((size_t) NANO_PFR * nano::IDX_H * nano::IDX_D);
+            b->iw = dalloc<float>((size_t) NANO_PFR * nano::IDX_H);
             b->iscore_w = max_ctx;
             b->iscore = dalloc<float>((size_t) MAXT * max_ctx);
-            b->isel = dalloc<int>((size_t) MAXT * nano::IDX_TOP);
+            b->isel = dalloc<int>((size_t) NANO_PFR * nano::IDX_TOP);
         }
-        b->lg = dalloc<float>((size_t) MAXT * NEXP);
-        b->topi = dalloc<int>((size_t) MAXT * TOPK);
-        b->topw = dalloc<float>((size_t) MAXT * TOPK);
-        b->lat = dalloc<float>((size_t) MAXT * LAT);
-        b->latq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(LAT));
-        b->eh = dalloc<float>((size_t) MAXT * TOPK * ffs);
-        b->ehq = dalloc<uint8_t>((size_t) MAXT * TOPK * q8_1_bytes(ffs));
-        b->h = dalloc<float>((size_t) MAXT * hw);
-        b->lato = dalloc<float>((size_t) MAXT * N);
-        b->bo = dalloc<float>((size_t) MAXT * NANO_BO);
-        b->hfin = dalloc<float>((size_t) MAXT * N);
+        b->lg = dalloc<float>((size_t) NANO_PFR * NEXP);
+        b->topi = dalloc<int>((size_t) NANO_PFR * TOPK);
+        b->topw = dalloc<float>((size_t) NANO_PFR * TOPK);
+        b->lat = dalloc<float>((size_t) NANO_PFR * LAT);
+        b->latq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(LAT));
+        b->eh = dalloc<float>((size_t) NANO_PFR * TOPK * ffs);
+        b->ehq = dalloc<uint8_t>((size_t) NANO_PFR * TOPK * q8_1_bytes(ffs));
+        b->h = dalloc<float>((size_t) NANO_PFR * hw);
+        b->lato = dalloc<float>((size_t) NANO_PFR * N);
+        b->bo = dalloc<float>((size_t) NANO_PFR * NANO_BO);
+        b->hfin = dalloc<float>((size_t) NANO_PFR * N);
         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
         b->best_v = dalloc<float>(MAXT);
         b->best_i = dalloc<int>(MAXT);
@@ -246,6 +295,20 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 b->hsnap[l] = dalloc<float>((size_t) MAXT * 3 * w.conv_ch());
             }
         b->ctl = dalloc<int>(2);
+        b->pf_ctl = dalloc<int>(2 * (NANO_PFR / MAXT));
+        b->grp.off = dalloc<int>(NEXP + 1);
+        b->grp.list = dalloc<int>((size_t) NANO_PFR * TOPK);
+        b->grp.part = dalloc<float>((size_t) NANO_PFR * TOPK * LAT);
+        b->xh_n = (size_t) NANO_PFR * std::max(N, hw);
+        b->xh = dalloc<__half>(b->xh_n);
+        b->wh_n = (size_t) 8 << 20;   // 16 MiB of f16: a slice of a matrix at a time
+        b->wh = dalloc<__half>(b->wh_n);
+        ckb(cublasCreate(&b->blas), "create");
+        {
+            cublasHandle_t hb = b->blas;
+            own([hb] { cublasDestroy(hb); });
+        }
+        ckb(cublasSetMathMode(b->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         b->r3.card = c;
         b->r3.in = dalloc<unsigned long long>(nr_in_words());
         b->r3.ag = dalloc<unsigned long long>(nr_ag_words());
@@ -489,7 +552,13 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // vocabulary, its argmax. Each block: the write its last part left pending, then its reads, its mixer's partial and
 // (MoE) its routed latent's, one sum; then (with an FFN) the mixer's write, the FFN's read, the latent through
 // latent_up, the shared expert's or the dense FFN's partial, a second sum
-void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
+void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { nano_layers(T, lanes, gdn, dumps, true); }
+
+// the layers over T rows (up to NANO_PFR: a prompt chunk, one lane), and with head the head's argmax; without, only its
+// read (b.hfin, the draft block's source)
+void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool head) {
+    if (T < 1 || T > (lanes ? MAXT : NANO_PFR) || (head && T > MAXT))
+        throw std::runtime_error("nano_layers: " + std::to_string(T) + " rows" + (head ? " with the head" : ""));
     const float eps = m_.eps;
     int call = 0;
     auto each = [&](auto&& f) {
@@ -589,6 +658,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
         const Write p = pending(b, w);
         const NanoRead r0{w.hc_head, w.out_norm, b.hfin, b.xq, b.xtq, b.xtd};
         nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
+        if (!head) return;
         mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
         stage_mark(c, b, "head");

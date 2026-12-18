@@ -3,6 +3,7 @@
 // kernels.cu's. The math they follow is llama.cpp's (src/models/nemochonk.cpp at 3ea58b12).
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -16,6 +17,8 @@ namespace fnx {
 constexpr int NANO_NS = nano::NSTREAM;   // residual streams
 constexpr int NANO_ROW = NANO_NS * N;     // a window row: the streams side by side
 constexpr int NANO_BO = N + LAT;          // the mixer's sum row: its partial, then the routed latent's
+constexpr int NANO_PFR = 128;             // rows of a prompt chunk: the layers' row buffers hold this many (windows: MAXT)
+static_assert(NANO_PFR % MAXT == 0, "a prompt chunk is whole groups of a window's rows");
 
 // the GDP input projection of a card's g heads: q [g][128] | k [3][g][128] | v [3][g][64] | gate [g][64] | alpha [g] | beta [3][g]
 constexpr int gdp_k_off(int g) { return g * GK_; }
@@ -106,6 +109,20 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
 void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st);
 void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os,
                        int T, cudaStream_t st);
+
+// a prompt chunk's experts grouped by expert (rows past MAXT): nano_group lists each expert's picks (off [NEXP + 1],
+// list [NANO_PFR * TOPK]); the up and down passes then read each expert's weights once for all its picks, down's rows
+// through part [NANO_PFR * TOPK][LAT]. The sums are the window kernels', in their order
+struct NanoGroup {
+    int *off = nullptr, *list = nullptr;
+    float* part = nullptr;
+};
+void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st);
+void nano_experts_up_g(const void* up, size_t up_stride, int ffs, NanoGroup g, const void* latq, float* h, cudaStream_t st);
+void nano_experts_down_g(const void* dn, size_t dn_stride, int ffs, NanoGroup g, const float* topw, const void* hq, float* out, int os, int T,
+                         cudaStream_t st);
+// q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
+void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 
 // x = relu(16 tanh(x / 16))^2 in place, rows of n (stride n)
 void nano_act(float* x, int n, int rows, cudaStream_t st);
