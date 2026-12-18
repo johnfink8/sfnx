@@ -113,8 +113,13 @@ MoE's routing/normalization.
   `mmproj-*.f16.gguf` 3.3 GB.
 - All in `/home/joe/models/nemochonk/`; the tokenizer pack in `data/tokenizer-chonk`. The four
   sha256s match the Hub's LFS oids.
-- llama.cpp `80ca635` in `/home/joe/llama-nemochonk`, building for sm_70. CUDA 12.9 rejects the box's
-  default GCC; configure with `CC=gcc-14 CXX=g++-14 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14`.
+- llama.cpp `80ca635` in `/home/joe/llama-nemochonk`, built for sm_70 (`build/bin/llama-server`,
+  `llama-tokenize`). CUDA 12.9 rejects the box's default GCC; configure with `CC=gcc-14 CXX=g++-14
+  -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14`.
+- The pack tokenizes like llama.cpp: `llama-tokenize -m shard1 --ids --no-bos` with
+  `CUDA_VISIBLE_DEVICES=""` (vocab only, no GPU context) agreed on all 16 probes — prose, code,
+  digits from the right, accented and CJK text, emoji, controls, `[INST]`, `<|endoftext|>`, and
+  runs of spaces. Nothing has been run on the GPUs yet.
 - `src/gguf.hpp` now parses MXFP4 (39, 32 values / 17 bytes). Checked against the shards: 1048
   tensors, 53.363 GB of tensor bytes against 53.383 GB of files; 56 MXFP4 tensors, 28 MoE layers ×
   up/down, 47.92 GB of the total.
