@@ -69,7 +69,7 @@ $CUDA $F -DFNX_27B=0 tools/chonk_moe_fused_test.cu  src/gguf.cpp -o /tmp/chonk_m
 $CUDA $F -DFNX_27B=0 tools/chonk_moe_fused2_test.cu src/gguf.cpp -o /tmp/chonk_moe_fused2_test
 ```
 
-## The progression: 8.0 to 65 tok/s
+## The progression: 8.0 to 65 tok/s (commit `1c8f421`)
 
 Every row's ms/token is the whole token its commit reported from `bin/chonk_run` (its `N positions in T s (X
 ms/token)` line); tok/s is `1000 / ms`. These 8.0–65 rows are the 17-position gate run, the same run shape
@@ -94,10 +94,35 @@ exactness claims are the ones in the kernel table's `exact` column.
 **After the 65 tok/s milestone.** The next commit (MXFP4 fused pair, 16-byte code loads and PRMT decode) measured
 14.6 then 13.7 ms (73 tok/s) on a quiet box. The commits after it added the packed Q8 arena, DSA on the tensor-core
 attention with no readback, the fused argmax, the batched prefill rows, the masked router select and the two-kernel
-MoE part 2; their measured wins are in the kernel table below. The current whole-token runs are **14.5–14.6 ms**
-(309 positions, `bin/chonk_run`, three interleaved pairs), and the whole-token graph harness's stand-in token is
-14.48 ms min / 14.86 ms median. The 13.7 did not reproduce while the box was shared: it is a quiet-box number, not a
-current one. 14.5 ms is 69 tok/s; the quiet-box 13.7 is 73.
+MoE part 2; their measured wins are in the kernel table below.
+
+## 2026-12-18: 65 → 87.4 tok/s (89.3 served)
+
+Two things changed in how the number is taken, and they matter more than any single kernel. First, `bin/chonk_bench`
+runs the served path (`Forward::token`), while `bin/chonk_run --steps` goes through `Forward::rows` with T = 1, which
+carries the per-chunk overhead: the same commit reads 14.4–14.5 ms there and 11.4 ms in the bench. Second, the
+machine was quiet: one compiler process holding two cores was worth ~1.2 ms/token in a host-issue-bound loop.
+
+| commit | change | decode, `bin/chonk_bench --gen 256` |
+| --- | --- | --- |
+| `7e505d9` | MoE part 2 as two kernels | 15.0 ms, 66.7 tok/s |
+| `91a4024` | GDP state keeps only its 64 live columns (128 were dead: `v` is zero-padded); the hc read+norm preamble fused and float4 (`elem_hc_read_norm_f4`, 101 pairs a token, 9.7 → 5.65 µs each); DSA indexer 5 → 2 launches and the step 7 → 4; argmax ties by id across warps too | **11.98 ms, 83.5** |
+| `4ae65af` | DSA attention reads the paged K/V by id inside the tensor-core kernel (98.3 → 32.8 µs a layer at 2050, 3.0×, bit-identical); the sampler runs on device (0.102 vs 0.394 ms a token, 0 diffs over 12k seeded draws); the loader fills with 4 threads (6.0 → 4.6 s) | **11.44 ms, 87.4** |
+
+Measured now, all with the gate green (`top-1 match: 8/8`):
+
+```sh
+CUDA_VISIBLE_DEVICES=1,2 bin/chonk_bench MODEL.gguf --gpus 0,1 --prompt 10 --gen 256 \
+  --ref data/chonk-ref/mxfp4-greedy.lgr
+#   load 4.60 s | prefill 85.2 tok/s | ttft 0.118 s | decode 87.4 tok/s (11.44 ms/tok) | 8/8
+```
+
+Through the front end (`:8098`, `serve/nemochonk-2card.json`, 262144 context), three greedy requests of 64 tokens:
+**89.3 tok/s (11.20 ms/token)**. A 2418-token prompt on the same server, i.e. the DSA path live: prompt 199.1 tok/s,
+decode **85.0 tok/s**. VRAM 26,786 MiB a card at 2048 positions.
+
+For reference the same weights and cards under llama.cpp `80ca635` measured 58.6 tok/s at 8k context: the port is now
+1.49× that in the bench and 1.52× served, with the width split doing what it was built for.
 
 ## Kernel table
 
