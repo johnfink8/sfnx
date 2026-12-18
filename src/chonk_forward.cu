@@ -978,7 +978,8 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
     if (pos < CHONK_ATTN_MAXPOS) {
         // tensor-core attention (31-35x the half2 kernel at 2048, max abs 2e-5), same cache and outputs
         chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
-        chonk_attn_mma(b.q, kc, vc, pos, pos + 1, max_pos_, 1, b.att, b.att_ws, b.stream);
+        chonk_attn_mma_heads(b.q, kc, vc, pos, pos + 1, max_pos_, 1, b.head0, b.nhead, b.att, b.att_ws,
+                             b.stream, chonk_attn_mma_fast_on());
         // the indexer's key for this position, for the queries that will follow it past 2048
         if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
     } else {

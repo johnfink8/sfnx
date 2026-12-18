@@ -272,6 +272,149 @@ void bench(int n_tok, int n_pos, int max_pos, const std::vector<uint16_t> & kc, 
                 warm_old * 1000.0, warm_new * 1000.0, (double) warm_old / warm_new, diff);
 }
 
+// The card-owned head range and the opt-in decode fast path, on the real cache shapes.  The exact head-range call
+// (fast=false, the default) must be bit-identical to the 16-head kernel for the heads it computes; the fast path
+// changes the dim-split accumulation and split width, so it is checked against the 16-head kernel and the double
+// reference within the same 5e-4 bar (its measured difference is ~1e-6, and it must stay below the 2e-5 half2 bar).
+void heads_case(const char * name, int max_pos, int pos0, int n_pos, int n_tok) {
+    std::mt19937 rng(0x51eeu + (unsigned) (max_pos * 7 + pos0 * 13 + n_tok));
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> q((size_t) n_tok * HEADS * HD);
+    for (auto & x : q) x = nd(rng);
+    std::vector<uint16_t> kc(fnx::chonk_attn_cache_elems(max_pos)), vc(kc.size());
+    for (int p = 0; p < n_pos; ++p)
+        for (int d = 0; d < HD; ++d) {
+            kc[(size_t) d * max_pos + p] = to_h(nd(rng));
+            vc[(size_t) d * max_pos + p] = to_h(nd(rng));
+        }
+    const size_t ob = q.size() * sizeof(float);
+    const size_t wb = fnx::chonk_attn_mma_workspace(n_tok, fnx::ATTN_MMA_MAXSPLIT);   // covers fast 32 compact splits
+    device_buffer dq(ob), dk(kc.size() * 2), dv(vc.size() * 2), dref(ob), dex8(ob), dfast(ob), dws(wb);
+    check_cuda(cudaMemcpy(dq.p, q.data(), ob, cudaMemcpyHostToDevice), "H2D q");
+    check_cuda(cudaMemcpy(dk.p, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice), "H2D kc");
+    check_cuda(cudaMemcpy(dv.p, vc.data(), kc.size() * 2, cudaMemcpyHostToDevice), "H2D vc");
+    const float * qp = (const float *) dq.p;
+    const __half * kp = (const __half *) dk.p, *vp = (const __half *) dv.p;
+    fnx::chonk_attn_mma(qp, kp, vp, pos0, n_pos, max_pos, n_tok, (float *) dref.p, (float *) dws.p);
+    check_cuda(cudaDeviceSynchronize(), "ref");
+    std::vector<float> ref(q.size());
+    check_cuda(cudaMemcpy(ref.data(), dref.p, ob, cudaMemcpyDeviceToHost), "D2H ref");
+
+    // Exact head range: both cards' halves (and a 4-head slice) bit-identical to the 16-head kernel.
+    const int slices[][2] = {{0, 8}, {8, 8}, {0, 4}, {4, 4}};
+    for (const auto & s : slices) {
+        check_cuda(cudaMemset(dex8.p, 0, ob), "zero");
+        fnx::chonk_attn_mma_heads(qp, kp, vp, pos0, n_pos, max_pos, n_tok, s[0], s[1], (float *) dex8.p, (float *) dws.p);
+        check_cuda(cudaDeviceSynchronize(), "exact heads");
+        std::vector<float> got(q.size());
+        check_cuda(cudaMemcpy(got.data(), dex8.p, ob, cudaMemcpyDeviceToHost), "D2H exact");
+        bool same = true;
+        for (int t = 0; t < n_tok && same; ++t)
+            for (int h = s[0]; h < s[0] + s[1] && same; ++h)
+                if (std::memcmp(&got[((size_t) t * HEADS + h) * HD], &ref[((size_t) t * HEADS + h) * HD], HD * 4) != 0)
+                    same = false;
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "%s: exact heads %d..%d bit-identical to the 16-head kernel", name, s[0],
+                      s[0] + s[1] - 1);
+        if (!same) fail(msg); else std::printf("PASS: %s\n", msg);
+    }
+
+    // Fast path: both 8-head halves (the decode call's range) and an all-16 call (which must fall back to the exact
+    // 16-head kernel); compare against the 16-head kernel and the double reference.
+    for (int h0 : {0, 8}) {
+        check_cuda(cudaMemset(dfast.p, 0, ob), "zero");
+        fnx::chonk_attn_mma_heads(qp, kp, vp, pos0, n_pos, max_pos, n_tok, h0, 8, (float *) dfast.p, (float *) dws.p,
+                                  nullptr, true);
+        check_cuda(cudaDeviceSynchronize(), "fast heads");
+        std::vector<float> got(q.size());
+        check_cuda(cudaMemcpy(got.data(), dfast.p, ob, cudaMemcpyDeviceToHost), "D2H fast");
+        double max_old = 0.0, max_ref = 0.0, max_ref_old = 0.0;
+        for (int t = 0; t < n_tok; ++t)
+            for (int h = h0; h < h0 + 8; ++h)
+                for (int d = 0; d < HD; ++d) {
+                    const size_t i = ((size_t) t * HEADS + h) * HD + d;
+                    max_old = std::max(max_old, std::fabs((double) got[i] - (double) ref[i]));
+                }
+        // Double reference for the owned heads.
+        std::vector<double> want;
+        double smax = 0.0;
+        ref_attn(q, n_tok, kc, vc, max_pos, pos0, n_pos, want, smax);
+        for (int t = 0; t < n_tok; ++t)
+            for (int h = h0; h < h0 + 8; ++h)
+                for (int d = 0; d < HD; ++d) {
+                    const size_t i = ((size_t) t * HEADS + h) * HD + d;
+                    max_ref = std::max(max_ref, std::fabs((double) got[i] - want[i]));
+                    max_ref_old = std::max(max_ref_old, std::fabs((double) ref[i] - want[i]));
+                }
+        char msg[320];
+        std::snprintf(msg, sizeof(msg),
+                      "%s: fast heads %d..%d vs 16-head max %.3e, vs fp64 %.3e (16-head %.3e)", name, h0, h0 + 7,
+                      max_old, max_ref, max_ref_old);
+        if (max_old > 2e-5 || max_ref > TOL) {
+            fail(msg);
+        } else {
+            std::printf("PASS: %s (fast split width %d)\n", msg,
+                        fnx::chonk_attn_mma_heads_fast_ch(std::min(pos0 + n_tok, n_pos)));
+        }
+    }
+    {
+        check_cuda(cudaMemset(dfast.p, 0, ob), "zero");
+        fnx::chonk_attn_mma_heads(qp, kp, vp, pos0, n_pos, max_pos, n_tok, 0, 16, (float *) dfast.p, (float *) dws.p,
+                                  nullptr, true);
+        check_cuda(cudaDeviceSynchronize(), "full fast fallback");
+        std::vector<float> got(q.size());
+        check_cuda(cudaMemcpy(got.data(), dfast.p, ob, cudaMemcpyDeviceToHost), "D2H fallback");
+        if (std::memcmp(got.data(), ref.data(), ob) != 0) fail("all-16 fast call is not the exact 16-head kernel");
+        else std::printf("PASS: %s: all-16 call is the exact 16-head kernel\n", name);
+    }
+    // Graph (device-position) form: CH64 always; at >1024 positions it matches the host fast call bit for bit, at
+    // shorter ranges the split width differs (CH64 dev vs CH32 host) so it is held to the same 5e-4 / 2e-5 bar.
+    if (n_tok == 1 && n_pos > 1024) {
+        device_buffer dpos(sizeof(int2));
+        const int2 pv = make_int2(pos0, n_pos);
+        check_cuda(cudaMemcpy(dpos.p, &pv, sizeof(int2), cudaMemcpyHostToDevice), "H2D pos");
+        const int nsplit = fnx::chonk_attn_mma_heads_fast_splits(pos0, n_pos, 1);
+        device_buffer dhost(ob), ddev(ob), dws2(wb);
+        fnx::chonk_attn_mma_heads(qp, kp, vp, pos0, n_pos, max_pos, 1, 8, 8, (float *) dhost.p, (float *) dws2.p,
+                                  nullptr, true);
+        fnx::chonk_attn_mma_dev_heads(qp, kp, vp, (const int2 *) dpos.p, max_pos, 1, nsplit, 8, 8,
+                                      (float *) ddev.p, (float *) dws2.p, nullptr, true);
+        check_cuda(cudaDeviceSynchronize(), "dev fast");
+        std::vector<float> a(8 * HD), b(8 * HD);
+        check_cuda(cudaMemcpy(a.data(), (float *) dhost.p + 8 * HD, a.size() * 4, cudaMemcpyDeviceToHost), "a");
+        check_cuda(cudaMemcpy(b.data(), (float *) ddev.p + 8 * HD, b.size() * 4, cudaMemcpyDeviceToHost), "b");
+        double dmax = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) dmax = std::max(dmax, std::fabs((double) a[i] - (double) b[i]));
+        if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+            char m[160];
+            std::snprintf(m, sizeof(m), "dev fast vs host fast (pos > 1024): max diff %.3e", dmax);
+            fail(m);
+        } else {
+            std::printf("PASS: %s: dev-position fast form matches the host fast call\n", name);
+        }
+    } else if (n_tok == 1) {
+        device_buffer dpos(sizeof(int2)), ddev(ob), dws2(wb);
+        const int2 pv = make_int2(pos0, n_pos);
+        check_cuda(cudaMemcpy(dpos.p, &pv, sizeof(int2), cudaMemcpyHostToDevice), "H2D pos");
+        const int nsplit = fnx::chonk_attn_mma_heads_fast_splits(pos0, n_pos, 1);
+        fnx::chonk_attn_mma_dev_heads(qp, kp, vp, (const int2 *) dpos.p, max_pos, 1, nsplit, 8, 8,
+                                      (float *) ddev.p, (float *) dws2.p, nullptr, true);
+        check_cuda(cudaDeviceSynchronize(), "dev fast short");
+        std::vector<float> b(q.size());
+        check_cuda(cudaMemcpy(b.data(), ddev.p, ob, cudaMemcpyDeviceToHost), "D2H dev fast");
+        double dmax = 0.0;
+        for (int h = 8; h < 16; ++h)
+            for (int d = 0; d < HD; ++d) {
+                const size_t i = (size_t) h * HD + d;
+                dmax = std::max(dmax, std::fabs((double) b[i] - (double) ref[i]));
+            }
+        char m[192];
+        std::snprintf(m, sizeof(m), "%s: dev fast (CH64, %d splits) vs 16-head max %.3e", name, nsplit, dmax);
+        if (dmax > 2e-5) fail(m);
+        else std::printf("PASS: %s\n", m);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +448,16 @@ int main() {
     run_case("causal batch of 4, large logits, at the context end", 4, 2048, MAXPOS, 2, 2.0f, 2.0f, 1.0f);
     // 200 positions: the second split holds only 72 of its 128, and a token's causal range ends inside it.
     run_case("causal batch of 3 at position 200", 3, 200, 256, 0, 1.0f, 1.0f, 1.0f);
+
+    // Real cache shapes: both cards' head ranges, bit-identical exact path and the gated fast path.
+    heads_case("pos 64, n_tok 1, cache 2048", MAXPOS, 63, 64, 1);
+    heads_case("pos 512, n_tok 1, cache 2048", MAXPOS, 511, 512, 1);
+    heads_case("pos 2048, n_tok 1, cache 2048", MAXPOS, 2047, MAXPOS, 1);
+    heads_case("pos 2048, n_tok 1, cache 4096", 4096, 2047, MAXPOS, 1);
+    heads_case("pos 2048, n_tok 4, cache 2048", MAXPOS, 2044, MAXPOS, 4);
+    heads_case("pos 2048, n_tok 4, cache 4096", 4096, 2044, MAXPOS, 4);
+    heads_case("pos 131, n_tok 3, cache 131", 131, 128, 131, 3);
+    heads_case("split-boundary batch with empty tail splits", 131, 63, 67, 4);
 
     // A full 2048-position cache for the timings.
     {
