@@ -239,6 +239,68 @@ void time_case(fixture & f, const char * label, int T, int pos0, int n_dense, in
                 new_us > 0.0 ? old_us / new_us : 0.0);
 }
 
+
+// The fast per-card head-slice kernel against the 16-head chunk kernel on production-width calls: T = 64/1024/2418
+// dense, gather and the mixed prompt chunk.  Exact mode (hp=false) must match every float of the owned head slice;
+// the hi/lo-packed gather mode (hp=true) is the CHONK_ATTN_MMA_FAST gate and is reported by max |d|.
+void check_big_case(int max_pos, int T, int pos0, int n_dense, int n_ids, int head0, int nhead, bool hp,
+                    bool exact, const char * label) {
+    const size_t rowf = (size_t) ROW;
+    std::mt19937 rng(4321u + (unsigned) (T * 31 + pos0));
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<uint16_t> kc((size_t) HD * max_pos), vc((size_t) HD * max_pos);
+    std::vector<float> q((size_t) T * rowf);
+    for (size_t i = 0; i < kc.size(); ++i) {
+        kc[i] = to_h(nd(rng) * 0.5f);
+        vc[i] = to_h(nd(rng) * 0.5f);
+    }
+    for (float & x : q) x = nd(rng) * 0.5f;
+    std::vector<int> ids((size_t) T * TOPK, 0);
+    for (int t = n_dense; t < T; ++t) make_ids(ids.data() + (size_t) t * TOPK, n_ids, pos0 + t, t);
+    device_buffer dq(q.size() * sizeof(float)), dk(kc.size() * sizeof(uint16_t)), dv(vc.size() * sizeof(uint16_t));
+    device_buffer dids(ids.size() * sizeof(int)), dref((size_t) T * rowf * sizeof(float)), dout((size_t) T * rowf * sizeof(float));
+    device_buffer dws(std::max(fnx::chonk_attn_mma_workspace(T, fnx::ATTN_MMA_MAXSPLIT),
+                               fnx::chonk_attn_chunk_heads_workspace(T, fnx::ATTN_MMA_MAXSPLIT, 16)) * sizeof(float));
+    check_cuda(cudaMemcpy(dq.p, q.data(), q.size() * 4, cudaMemcpyHostToDevice), "big q");
+    check_cuda(cudaMemcpy(dk.p, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice), "big kc");
+    check_cuda(cudaMemcpy(dv.p, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice), "big vc");
+    check_cuda(cudaMemcpy(dids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "big ids");
+    check_cuda(cudaMemset(dref.p, 0, dref.bytes), "big ref zero");
+    check_cuda(cudaMemset(dout.p, 0, dout.bytes), "big out zero");
+    fnx::chonk_attn_chunk(reinterpret_cast<const float *>(dq.p), reinterpret_cast<const __half *>(dk.p),
+                          reinterpret_cast<const __half *>(dv.p), pos0, n_dense > 0 ? pos0 + n_dense : 0, max_pos, T,
+                          n_dense, n_dense < T ? reinterpret_cast<const int *>(dids.p) : nullptr, n_ids,
+                          reinterpret_cast<float *>(dref.p), reinterpret_cast<float *>(dws.p));
+    check_cuda(cudaDeviceSynchronize(), "big ref sync");
+    check_cuda(cudaGetLastError(), "big ref err");
+    fnx::chonk_attn_chunk_heads_mode(reinterpret_cast<const float *>(dq.p), ROW, head0,
+                                     reinterpret_cast<const __half *>(dk.p), reinterpret_cast<const __half *>(dv.p),
+                                     pos0, n_dense > 0 ? pos0 + n_dense : 0, max_pos, T, n_dense,
+                                     n_dense < T ? reinterpret_cast<const int *>(dids.p) : nullptr, n_ids, nhead,
+                                     reinterpret_cast<float *>(dout.p), ROW, reinterpret_cast<float *>(dws.p), hp);
+    check_cuda(cudaDeviceSynchronize(), "big new sync");
+    check_cuda(cudaGetLastError(), "big new err");
+    std::vector<float> ref((size_t) T * rowf), out((size_t) T * rowf);
+    check_cuda(cudaMemcpy(ref.data(), dref.p, ref.size() * 4, cudaMemcpyDeviceToHost), "big ref d2h");
+    check_cuda(cudaMemcpy(out.data(), dout.p, out.size() * 4, cudaMemcpyDeviceToHost), "big out d2h");
+    std::vector<float> a((size_t) T * nhead * HD), b((size_t) T * nhead * HD);
+    for (int t = 0; t < T; ++t)
+        for (int h = 0; h < nhead; ++h)
+            for (int d = 0; d < HD; ++d) {
+                a[(size_t) (t * nhead + h) * HD + d] = ref[(size_t) t * rowf + (size_t) (head0 + h) * HD + d];
+                b[(size_t) (t * nhead + h) * HD + d] = out[(size_t) t * rowf + (size_t) (head0 + h) * HD + d];
+            }
+    float max_abs = 0.0f;
+    const int ndiff = compare_bits(a, b, max_abs);
+    std::printf("  big %-24s T=%4d pos0=%4d nd=%4d ni=%4d h0=%d nh=%d hp=%d: %d diffs max |d| %g\n", label, T, pos0,
+                n_dense, n_ids, head0, nhead, (int) hp, ndiff, max_abs);
+    if (exact && ndiff != 0) {
+        char msg[256];
+        std::snprintf(msg, sizeof msg, "big bit identity %s T=%d: %d diffs max %g", label, T, ndiff, max_abs);
+        fail(msg);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -269,6 +331,26 @@ int main() {
         }
         std::printf("bit identity: %d cases, %s\n", checked,
                     g_failures == 0 ? "every output float equal" : "FAILURES above");
+    }
+
+
+    // Real-shape contract: T = 64/1024/2418, dense / kept-column / the prompt's mixed chunk, both cards' head
+    // slices.  Exact mode must match the 16-head kernel bit for bit; the packed gather mode reports max |d|.
+    std::printf("real shapes: fast 8-head kernel vs the 16-head chunk kernel\n");
+    {
+        check_big_case(4096, 64, 1900, 64, 0, 0, 8, false, true, "dense64");
+        check_big_case(4096, 64, 1900, 64, 0, 8, 8, true, true, "dense64-h8");   // dense ignores hp
+        check_big_case(4096, 64, 2048, 0, TOPK, 0, 8, false, true, "gather64");
+        check_big_case(4096, 64, 2048, 0, TOPK, 8, 8, false, true, "gather64-h8");
+        check_big_case(4096, 64, 2048, 0, TOPK, 8, 8, true, false, "gather64-hp");
+        check_big_case(4096, 1024, 0, 1024, 0, 0, 8, false, true, "dense1024-a");
+        check_big_case(4096, 1024, 1024, 1024, 0, 8, 8, false, true, "dense1024-b");
+        check_big_case(4096, 1024, 2048, 0, TOPK, 0, 8, false, true, "gather1024");
+        check_big_case(4096, 1024, 2048, 0, TOPK, 8, 8, true, false, "gather1024-hp");
+        check_big_case(4096, 2418, 0, 2048, TOPK, 0, 8, false, true, "mixed2418-a");
+        check_big_case(4096, 2418, 0, 2048, TOPK, 8, 8, false, true, "mixed2418-b");
+        check_big_case(4096, 2418, 0, 2048, TOPK, 8, 8, true, false, "mixed2418-hp");
+        check_big_case(4096, 2418, 0, 2048, TOPK, 0, 16, false, true, "mixed2418-16h");
     }
 
     // Speed: the per-row loop against the chunk call, at the three cache strides.

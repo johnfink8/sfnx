@@ -353,6 +353,7 @@ RowsBuf* rows_buf(int dev, int ld) {
         // the chunk attention's shared-memory opt-in, per device as the forward's own two are (chonk_attn_chunk.cuh's
         // static init covers whichever device runs first, which for a chunk is not necessarily this one)
         rck((cudaError_t) chonk_attn_chunk_init(), "attn chunk smem");
+        rck((cudaError_t) chonk_attn_chunk_heads_init(), "attn chunk heads smem");
         // The wide set first: a card that refuses it (one already holding its share of a 95B model's weights) gets
         // the widest half of that which fits, and the 16-row scratch the chunk was capped at before as the last
         // resort. CHONK_ROWS_ALLOC overrides the first attempt's row count.
@@ -868,10 +869,11 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
         const int gd = std::min(std::max(nd - g0, 0), gT);
         const bool gdsa = dsa_rows && gd < gT;
         ++rows_launches;
-        chonk_attn_chunk(rb.q + (int64_t) g0 * kAttRow, kc, vc, pos0 + g0,
-                         g0 < nd ? pos0 + nd : 0, max_pos, gT, gd,
-                         gdsa ? rb.dsa_ids_chunk + (size_t) g0 * CHONK_DSA_TOPK : nullptr,
-                         gdsa ? CHONK_DSA_TOPK : 0, rb.att + (int64_t) g0 * kAttRow, rb.att_ws, st);
+        chonk_attn_chunk_heads(rb.q + (int64_t) g0 * kAttRow, kAttRow, b.head0, kc, vc, pos0 + g0,
+                               g0 < nd ? pos0 + nd : 0, max_pos, gT, gd,
+                               gdsa ? rb.dsa_ids_chunk + (size_t) g0 * CHONK_DSA_TOPK : nullptr,
+                               gdsa ? CHONK_DSA_TOPK : 0, b.nhead, rb.att + (int64_t) g0 * kAttRow, kAttRow,
+                               rb.att_ws, st);
     }
     prof.end(b.dev, P_ACORE, st);
     prof.begin(b.dev, P_APROJ, st);
