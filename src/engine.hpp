@@ -347,8 +347,8 @@ private:
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
 #endif
 #if FNX_NANO
-    // half: -1 a window or a lone chunk on cb_; a prompt pass's first chunk (0, on cb_) or second (1, on cbh_)
-    void nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool head, int half);
+    // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_)
+    void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes
     void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);

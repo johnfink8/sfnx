@@ -77,15 +77,18 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
                "prompt groups");
         }
     const auto t1 = std::chrono::steady_clock::now();
+    for (int c = 0; c < NCARD; ++c) {
+        cb_[c]->rows = CA;
+        cbh_[c]->rows = CB;
+    }
+    nano_layers(
+        CA, CB, false,
+        [&](CardBuf& bb, const CardW& w, const LayerW& L, int l) {
+            gdp_core_pf(bb.gin, bb.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, bb.S[(size_t) l], bb.xq, bb.xtq, bb.xtd, bb.ctl,
+                        bb.gdp_prep, bb.gdp_o, w.ngh, bb.rows, m_.eps, bb.st);
+        },
+        false, false);
     for (int k = 0; k < nk; ++k) {
-        const int C = (int) chunk[k]->size();
-        nano_layers(
-            C, false,
-            [&](CardBuf& bb, const CardW& w, const LayerW& L, int l) {
-                gdp_core_pf(bb.gin, bb.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, bb.S[(size_t) l], bb.xq, bb.xtq, bb.xtd, bb.ctl,
-                            bb.gdp_prep, bb.gdp_o, w.ngh, C, m_.eps, bb.st);
-            },
-            false, false, nk == 1 ? -1 : k);
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& bb = k ? *cbh_[c] : *cb_[c];
             ck(cudaSetDevice(bb.dev), "set");

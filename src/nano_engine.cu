@@ -254,6 +254,13 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
         b->bo = dalloc<float>((size_t) NANO_PFR * NANO_BO);
         b->hfin = dalloc<float>((size_t) NANO_PFR * N);
         b->err = dalloc<unsigned>(1);
+        b->pass_ev.resize(NL);
+        b->ring_ev.resize(2 * NL);
+        for (auto* v : {&b->pass_ev, &b->ring_ev})
+            for (cudaEvent_t& e : *v) {
+                ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
+                own_event(e);
+            }
         b->ctl = dalloc<int>(2);
         b->pf_ctl = dalloc<int>(2 * (NANO_PFR / MAXT));
         b->gdp_prep = dalloc<float>((size_t) NANO_PFR * w.ngh * GDP_PREP);
@@ -347,11 +354,6 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         t->dev = m.cards[(size_t) c].dev;
         ck(cudaSetDevice(t->dev), "cudaSetDevice");
         alloc_rows(t, m.cards[(size_t) c], max_ctx, c);
-        t->pass_ev.resize(NL);
-        for (cudaEvent_t& e : t->pass_ev) {
-            ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event");
-            own_event(e);
-        }
         cbh_.push_back(t);
     }
     for (int c = 0; c < NCARD; ++c)
@@ -587,22 +589,43 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // vocabulary, its argmax. Each block: the write its last part left pending, then its reads, its mixer's partial and
 // (MoE) its routed latent's, one sum; then (with an FFN) the mixer's write, the FFN's read, the latent through
 // latent_up, the shared expert's or the dense FFN's partial, a second sum
-void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { nano_layers(T, lanes, gdn, dumps, true, -1); }
+void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { nano_layers(T, 0, lanes, gdn, dumps, true); }
 
 // the layers over T rows (up to NANO_PFR: a prompt chunk, one lane), and with head the head's argmax; without, only its
 // read (b.hfin, the draft block's source)
-void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool head, int half) {
-    if (T < 1 || T > (lanes ? MAXT : NANO_PFR) || (head && T > MAXT) || half < -1 || half > 1 || (half >= 0 && (lanes || head || dumps)))
-        throw std::runtime_error("nano_layers: " + std::to_string(T) + " rows" + (head ? " with the head" : "") +
-                                 (half >= 0 ? ", a prompt pass's chunk " + std::to_string(half) : std::string()));
+// TB > 0: a prompt pass of two chunks, TA rows on cb_ and TB on the twins (cbh_), enqueued step by step in turn. On
+// each card the second chunk's mixer of a layer follows the first's (pass_ev: it reads the state, history and K/V that
+// one leaves), and the two chunks' ring sums run one at a time in one order on every card (ring_ev: the first chunk's
+// call j, the second's, the first's call j + 1, ...): a ring kernel needs all its blocks resident, so two in flight in
+// different orders on two cards could each hold the SMs the other needs. One chunk's sum crosses the cards while the
+// other computes.
+void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head) {
+    if (TA < 1 || TA > (lanes ? MAXT : NANO_PFR) || (head && TA > MAXT) || TB < 0 || TB > NANO_PFR || (TB && (lanes || head || dumps)))
+        throw std::runtime_error("nano_layers: " + std::to_string(TA) + (TB ? " + " + std::to_string(TB) : std::string()) + " rows" +
+                                 (head ? " with the head" : ""));
     const float eps = m_.eps;
-    int call = 0;
-    std::vector<CardBuf*>& set = half == 1 ? cbh_ : cb_;
+    const int nk = TB ? 2 : 1;
+    int call = 0, T = TA, half = -1;
+    // stage marks: the pass's last chunk's (one chunk's marks a stage list)
+    auto mk = [&](int c) { return half == 0 ? -1 : c; };
     auto each = [&](auto&& f) {
-        for (int c = 0; c < NCARD; ++c) {
-            ck(cudaSetDevice(set[c]->dev), "set");
-            f(c, *set[c], m_.cards[(size_t) c]);
+        for (int k = 0; k < nk; ++k) {
+            T = k ? TB : TA;
+            half = nk == 1 ? -1 : k;
+            std::vector<CardBuf*>& set = k ? cbh_ : cb_;
+            for (int c = 0; c < NCARD; ++c) {
+                ck(cudaSetDevice(set[c]->dev), "set");
+                f(c, *set[c], m_.cards[(size_t) c]);
+            }
         }
+        T = TA;
+        half = -1;
+    };
+    auto ring = [&](int c, CardBuf& b, int width) {
+        if (half == 1) ck(cudaStreamWaitEvent(b.st, cb_[c]->ring_ev[(size_t) call], 0), "ring order");
+        if (half == 0 && call > 0) ck(cudaStreamWaitEvent(b.st, cbh_[c]->ring_ev[(size_t) call - 1], 0), "ring order");
+        sum_cards(b, width, T, b.ctl, call);
+        if (half >= 0) ck(cudaEventRecord(b.ring_ev[(size_t) call], b.st), "ring mark");
     };
     auto dd = [&](const std::string& name, int layer, const float* p, int n) {
         if (dumps) dump_dev(name, layer, p, T, n);
@@ -627,7 +650,7 @@ void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool h
     };
     stage_marks().k = 0;
     each([&](int c, CardBuf& b, const CardW&) {
-        stage_mark(c, b, "start");
+        stage_mark(mk(c), b, "start");
         nano_streams_init(b.R, b.Rs, T, b.st);
     });
     for (int l = 0; l < NL; ++l) {
@@ -638,36 +661,36 @@ void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool h
             const NanoRead r0{L.hc + HCW_ATTN_READ, L.attn_norm, b.x, b.xq, b.xtq, b.xtd};
             const NanoRead r1 = moe ? NanoRead{L.hc + HCW_MOE_READ, L.pre_exp_norm, b.sx, b.sq, b.stq, b.std_} : NanoRead{};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, r1, moe ? 2 : 1, T, eps, b.st);
-            stage_mark(c, b, "streams");
+            stage_mark(mk(c), b, "streams");
             if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
                 side_begin(b, T);
-                routed_partial(b, w, L, m_.expert_scale, T, c);
+                routed_partial(b, w, L, m_.expert_scale, T, mk(c));
                 side_end(b, T);
             }
             // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history it
             // reads, the K/V before its rows); the first chunk marks it
-            cudaEvent_t pass_ev = half >= 0 ? cbh_[c]->pass_ev[(size_t) l] : nullptr;
+            cudaEvent_t pass_ev = half >= 0 ? cb_[c]->pass_ev[(size_t) l] : nullptr;
             if (nano_mqa(l)) {
                 if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
                 mqa_partial(b, w, L, nano_slot(l), b.ctl, rows_of(b), m_.eps_ln, T);
                 if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
-                stage_mark(c, b, "mqa");
+                stage_mark(mk(c), b, "mqa");
             } else {
                 mv(b, L.g_in, b.xq, b.gin, L.g_in.n_out, T);
-                stage_mark(c, b, "gdp in");
+                stage_mark(mk(c), b, "gdp in");
                 if (half == 1) ck(cudaStreamWaitEvent(b.st, pass_ev, 0), "pass wait");
                 gdn(b, w, L, l);
                 if (half == 0) ck(cudaEventRecord(pass_ev, b.st), "pass mark");
-                stage_mark(c, b, "gdp core");
+                stage_mark(mk(c), b, "gdp core");
                 mv(b, L.g_out, b.xq, b.bo, NANO_BO, T);
-                stage_mark(c, b, "gdp out");
+                stage_mark(mk(c), b, "gdp out");
             }
             if (moe) {
                 side_join(b, T);
-                stage_mark(c, b, "routed experts (wait)");
+                stage_mark(mk(c), b, "routed experts (wait)");
             }
-            sum_cards(b, moe ? NANO_BO : N, T, b.ctl, call);
-            stage_mark(c, b, "ring");
+            ring(c, b, moe ? NANO_BO : N);
+            stage_mark(mk(c), b, "ring");
         });
         ++call;
         dd("attn_out", l, cb_[0]->bo, NANO_BO);
@@ -678,21 +701,21 @@ void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool h
             const Write p = pending(b, w);
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, b.x, b.xq, b.xtq, b.xtd};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st);
-            stage_mark(c, b, "streams");
+            stage_mark(mk(c), b, "streams");
             if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
                 side_begin(b, T);
                 latent_up(b, L, T, eps);
                 side_end(b, T);
                 ffn_slice(b, L.sh_up, L.sh_dn, T);
-                stage_mark(c, b, "shared expert");
+                stage_mark(mk(c), b, "shared expert");
                 side_join(b, T);
-                stage_mark(c, b, "latent up (wait)");
+                stage_mark(mk(c), b, "latent up (wait)");
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
-                stage_mark(c, b, "dense ffn");
+                stage_mark(mk(c), b, "dense ffn");
             }
-            sum_cards(b, N, T, b.ctl, call);
-            stage_mark(c, b, "ring");
+            ring(c, b, N);
+            stage_mark(mk(c), b, "ring");
         });
         ++call;
         dd("ffn_out", l, cb_[0]->bo, NANO_BO);
@@ -705,7 +728,7 @@ void Engine::nano_layers(int T, bool lanes, const GdnFn& gdn, bool dumps, bool h
         if (!head) return;
         mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
-        stage_mark(c, b, "head");
+        stage_mark(mk(c), b, "head");
     });
     dd("result_norm", -1, cb_[0]->hfin, N);
 }
