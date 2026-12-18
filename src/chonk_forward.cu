@@ -15,6 +15,7 @@
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_elem_fused.cuh"
+#include "chonk_elem_ring.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_moe_fused2.cuh"
 #include "chonk_gdp.cuh"
@@ -30,6 +31,7 @@
 #include "chonk_ring.cuh"
 #include "chonk_router.cuh"
 #include "chonk_topk.cuh"
+#include "hc_nobarrier.cuh"
 
 namespace fnx::chonk {
 namespace {
@@ -40,6 +42,11 @@ constexpr int LAT = 768;              // the MoE latent
 constexpr int S = kGdpS;              // 128: the GDN state's dim
 constexpr int GS = kGdpState;         // one group's state, [kGdpS][kGdpV]: columns 64..127 are dead
 constexpr int GCH = kGdpCh;           // 704: one group's conv channels
+// The hyper-connection mix's read side (hc_nobarrier.cuh): elem_hc_read_norm_f4's one block a row leaves a row's read
+// latency-bound, so the barrier-free form takes 12 blocks a row -- 4.87 us a read against 5.77 at N, and a MoE
+// layer's pre-attention read rides the attention read's launch as blockIdx.y's other half (tools/chc_nobarrier_test.cu).
+constexpr int HC_STREAMS = 3;         // the wide residual's three streams
+constexpr int HC_BPR = 12;            // blocks a row, the measured shape for one row
 
 [[noreturn]] void bad(const std::string& s) { throw std::runtime_error("nemochonk forward: " + s); }
 
@@ -313,6 +320,13 @@ void ring_dev_init(int dev) {
     ck(cudaMemset(g_ring[dev].cnt, 0, 2 * sizeof(unsigned)), "ring cnt init");
 }
 
+// The fused consumers of chonk_elem_ring.cuh keep their flags and their tag base in the same per-card allocation as the
+// dev_seq exchange's two tag words, so nothing new is allocated or freed: [0..1] the latter's, [2..3] the fused path's
+// flag slots (one per tag parity), [4] the token's base tag.
+constexpr int RING_FLAG_WORDS = 5;
+constexpr int RING_FUSED_FLAG = 2;
+constexpr int RING_FUSED_TAGW = 4;
+
 }  // namespace
 
 Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const std::vector<int>& devs, int max_pos)
@@ -444,7 +458,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.gdp_y = dev_alloc(b.dev, LAT);
         b.gdp_mixed = dev_alloc(b.dev, 4 * b.ld);
         ck(cudaMalloc((void**) &b.ring_send, 2 * (size_t) N * sizeof(float)), "ring_send");
-        ck(cudaMalloc((void**) &b.ring_flag, 2 * sizeof(unsigned)), "ring_flag");
+        ck(cudaMalloc((void**) &b.ring_flag, RING_FLAG_WORDS * sizeof(unsigned)), "ring_flag");
         ring_dev_init(b.dev);   // the ring's tag word and arrival counters, before any capture could want them
         ck(cudaMalloc((void**) &b.gdp_gates, (size_t) geo_.n_layer * 2 * geo_.n_ssm_groups * sizeof(float)),
            "gdp_gates");
@@ -455,7 +469,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         ck(cudaMalloc((void**) &b.moe_gu, moe_fused_gu_floats(geo_.n_ff_exp, geo_.n_topk) * sizeof(float)), "moe_gu");
         ck(cudaMalloc((void**) &b.moe_y, moe_fused_y_floats(LAT, geo_.n_topk) * sizeof(float)), "moe_y");
         ck(cudaMalloc((void**) &b.moe_tickets, moe_down_blocks(LAT) * sizeof(int)), "moe_tickets");
-        ck(cudaMemset(b.ring_flag, 0, 2 * sizeof(unsigned)), "ring_flag init");
+        ck(cudaMemset(b.ring_flag, 0, RING_FLAG_WORDS * sizeof(unsigned)), "ring_flag init");
         ck(cudaMemset(b.ring_send, 0, 2 * (size_t) N * sizeof(float)), "ring_send init");
         for (int d = 0; d < nc; ++d) {
             if (d == c) continue;
@@ -789,6 +803,8 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     hbytes_ = (int64_t) nc * 3072;
     ck(cudaHostAlloc((void**) &hpart_, (size_t) hbytes_ * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &hsum_, (size_t) 3072 * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
+    // the fused exchanges' base tag for the token in flight: one 4-byte copy a card a token stages it on the device
+    ck(cudaHostAlloc((void**) &h_tag_, sizeof(unsigned), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &h_bv_, (size_t) nc * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &h_bi_, (size_t) nc * sizeof(int), cudaHostAllocDefault), "cudaHostAlloc");
     // the sampler's 512 B, the cards' topk error bits, and (without peer access) one card's lists on their way over
@@ -804,6 +820,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
 Forward::~Forward() {
     if (hpart_ != nullptr) cudaFreeHost(hpart_);
     if (hsum_ != nullptr) cudaFreeHost(hsum_);
+    if (h_tag_ != nullptr) cudaFreeHost(h_tag_);
     if (h_bv_ != nullptr) cudaFreeHost(h_bv_);
     if (h_bi_ != nullptr) cudaFreeHost(h_bi_);
     if (h_top_v_ != nullptr) cudaFreeHost(h_top_v_);
@@ -896,6 +913,43 @@ void Forward::sum_across(int n) {
         ck(cudaMemcpyAsync(b.upd, hsum_, (size_t) n * sizeof(float), cudaMemcpyHostToDevice, b.stream),
            "sum_across H2D");
     }
+}
+
+// The fused exchange (chonk_elem_ring.cuh): publish this card's partial into the peer's slot, release the tag, wait
+// for the peer's tag, then run the consumer on upd + peer, so the add never leaves the consumer's registers and one
+// launch a card does what sum_across + the consumer did in two. Bit-identical to that pair (the tool asserts it with
+// memcmp, in-place included).
+//
+// The tag is the token's base plus the exchange's index within the token: the base is the 4-byte pinned copy the
+// token stages into ring_flag[RING_FUSED_TAGW] once, and the index is a capture-time constant of each call site, so a
+// captured replay publishes fresh tags without the host in the kernel argument (chonk_ring.cuh's tag note, and
+// chonk_graph2.cuh's constraint on what a replay cannot see). Both cards take the same index in the same order.
+//
+// ring_fused() is false when there is no peer to exchange with (the host fallback), when a dump or a trace wants the
+// summed upd between the sum and the consumer, or under CHONK_NOSUM -- the exchange's timing probe, which makes
+// sum_across() return at once so the consumer sees this card's own partial. All three keep the pair.
+bool Forward::ring_fused() const {
+    static const bool nosum = std::getenv("CHONK_NOSUM") != nullptr;
+    return peer_ && cards_.size() == 2 && !nosum && !trace_ && !dump_now_;
+}
+
+Forward::RingTag Forward::ring_tag() {
+    RingTag t;
+    if (!ring_fused()) return t;
+    t.on = true;
+    t.off = ring_off_++;
+    t.slot = (tag_ + t.off) & 1u;
+    return t;
+}
+
+void Forward::hc_write_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t) {
+    CardState& p = cards_[(size_t) (1 - b.card)];
+    const size_t off = (size_t) t.slot * (size_t) n;
+    // data push and flag push, RING_SUM_CFG's directions: this card writes the peer's slot and the peer's flag word,
+    // and reads (and polls) its own -- what has to be local is the read after the wake.
+    elem_hc_write_ring(b.x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
+                       p.ring_flag + RING_FUSED_FLAG + t.slot, b.ring_flag + RING_FUSED_FLAG + t.slot,
+                       b.ring_flag + RING_FUSED_TAGW, t.off, b.x, n, b.stream);
 }
 
 void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
@@ -1113,10 +1167,21 @@ void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
     }
 }
 
-void Forward::moe_part2(CardState& b, const LayerW& w, int l) {
-    // the cards' 768-wide sum is in upd; norm it, then one launch for the latent up rows, the shared expert's down
-    // rows and their sum into upd (the memset, the three quantizes, the sqrelu and the add are inside it)
-    elem_rms_norm(b.upd, w.routed_norm, b.ln, 1, LAT, geo_.eps, b.stream);
+void Forward::moe_part2(CardState& b, const LayerW& w, int l, const RingTag& t) {
+    // the cards' 768-wide sum, fused into the routed norm when there is a peer: publish this card's partial into the
+    // peer's slot, tag, wait, then norm upd + peer (one launch, the same push directions as hc_write_ring). With t.on
+    // false the sum_across(LAT) above put the total in upd and the plain norm runs. Then one launch for the latent up
+    // rows, the shared expert's down rows and their sum into upd (the memset, the three quantizes, the sqrelu and the
+    // add are inside it)
+    if (t.on) {
+        CardState& p = cards_[(size_t) (1 - b.card)];
+        const size_t off = (size_t) t.slot * (size_t) LAT;
+        elem_rms_norm_ring(b.upd, p.ring_send + off, b.ring_send + off, w.routed_norm, b.ln,
+                           p.ring_flag + RING_FUSED_FLAG + t.slot, b.ring_flag + RING_FUSED_FLAG + t.slot,
+                           b.ring_flag + RING_FUSED_TAGW, t.off, LAT, geo_.eps, b.stream);
+    } else {
+        elem_rms_norm(b.upd, w.routed_norm, b.ln, 1, LAT, geo_.eps, b.stream);
+    }
     MoeSharedSlice s;
     moe_shared_slice(b, w, s);
     moe_shared_tail(s, b.ln, b.upd, N, b.stream);
@@ -1188,6 +1253,16 @@ void Forward::token(int id, int pos) {
             ck(cudaMemcpyAsync(b.x + (int64_t) s * N, host_emb_.data(), (size_t) N * sizeof(float),
                                cudaMemcpyHostToDevice, b.stream), "embedding");
     }
+    // the fused exchanges' tags for this token: last token's are behind us, so this one's start above them, and the
+    // base goes to each card's device word once (the exchange's index is the constant each call site passes)
+    tag_ += ring_off_ - 1;
+    ring_off_ = 1;
+    *h_tag_ = tag_;
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        ck(cudaMemcpyAsync(b.ring_flag + RING_FUSED_TAGW, h_tag_, sizeof(unsigned), cudaMemcpyHostToDevice, b.stream),
+           "ring tag base");
+    }
     sync();
 
     for (int l = 0; l < geo_.n_layer; ++l) {
@@ -1199,9 +1274,12 @@ void Forward::token(int id, int pos) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
             if ((w.kind & MOE) != 0) {
-                elem_hc_read_norm_f4(b.x, w.moe_read, w.pre_exp_norm, b.sc, N, geo_.eps, b.stream);
+                hcn::read_norm2<HC_STREAMS>(b.x, HC_STREAMS * N, w.moe_read, w.pre_exp_norm, b.sc, w.hc_attn_read,
+                                            w.attn_norm, b.cur, 1, N, geo_.eps, HC_BPR, b.stream);
+            } else {
+                hcn::read_norm<HC_STREAMS>(b.x, HC_STREAMS * N, w.hc_attn_read, w.attn_norm, b.cur, 1, N, geo_.eps,
+                                           HC_BPR, b.stream);
             }
-            elem_hc_read_norm_f4(b.x, w.hc_attn_read, w.attn_norm, b.cur, N, geo_.eps, b.stream);
             if (dump_now_ && b.card == 0) put(b.card, "attn_norm", l, b.cur, N);
             if (attn) {
                 attn_mix(b, w, pos, l);
@@ -1209,13 +1287,18 @@ void Forward::token(int id, int pos) {
                 gdp_mix(b, w, pos, l);
             }
         }
-        sum_across(N);
+        const RingTag tm = ring_tag();
+        if (!tm.on) sum_across(N);
         if (trace_) where("mixer", l, pos);
         if (dump_now_) put(0, "mixer", l, cards_[0].upd, N);
         for (CardState& b : cards_) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-            elem_hc_write(b.x, w.hc_attn_mix, w.hc_attn_write, b.upd, b.x, N, b.stream);
+            if (tm.on) {
+                hc_write_ring(b, N, w.hc_attn_mix, w.hc_attn_write, tm);
+            } else {
+                elem_hc_write(b.x, w.hc_attn_mix, w.hc_attn_write, b.upd, b.x, N, b.stream);
+            }
         }
         if (dump_now_) put(0, "x_attn", l, cards_[0].x, 3 * N);
         if ((geo_.kinds[(size_t) l] & (DENSE | MOE)) == 0) {
@@ -1227,7 +1310,8 @@ void Forward::token(int id, int pos) {
         for (CardState& b : cards_) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-            elem_hc_read_norm_f4(b.x, w.hc_ffn_read, w.ffn_norm, b.cur, N, geo_.eps, b.stream);
+            hcn::read_norm<HC_STREAMS>(b.x, HC_STREAMS * N, w.hc_ffn_read, w.ffn_norm, b.cur, 1, N, geo_.eps, HC_BPR,
+                                       b.stream);
             if (dump_now_ && b.card == 0) put(b.card, "ffn_norm", l, b.cur, N);
             if ((w.kind & DENSE) != 0) {
                 dense_ffn(b, w, l);
@@ -1236,18 +1320,24 @@ void Forward::token(int id, int pos) {
             }
         }
         if ((geo_.kinds[(size_t) l] & MOE) != 0) {
-            sum_across(LAT);
+            const RingTag tl = ring_tag();
+            if (!tl.on) sum_across(LAT);
             for (CardState& b : cards_) {
                 cudaSetDevice(b.dev);
-                moe_part2(b, lw_[(size_t) b.card][(size_t) l], l);
+                moe_part2(b, lw_[(size_t) b.card][(size_t) l], l, tl);
             }
         }
-        sum_across(N);
+        const RingTag tf = ring_tag();
+        if (!tf.on) sum_across(N);
         if (trace_) where("ffn", l, pos);
         for (CardState& b : cards_) {
             cudaSetDevice(b.dev);
             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-            elem_hc_write(b.x, w.hc_ffn_mix, w.hc_ffn_write, b.upd, b.x, N, b.stream);
+            if (tf.on) {
+                hc_write_ring(b, N, w.hc_ffn_mix, w.hc_ffn_write, tf);
+            } else {
+                elem_hc_write(b.x, w.hc_ffn_mix, w.hc_ffn_write, b.upd, b.x, N, b.stream);
+            }
         }
         if (dump_now_) {
             put(0, "l_out", l, cards_[0].x, 3 * N);
@@ -1259,7 +1349,8 @@ void Forward::token(int id, int pos) {
     for (CardState& b : cards_) {
         cudaSetDevice(b.dev);
         const int c = b.card;
-        elem_hc_read_norm_f4(b.x, head_read_[(size_t) c], out_norm_[(size_t) c], b.cur, N, geo_.eps, b.stream);
+        hcn::read_norm<HC_STREAMS>(b.x, HC_STREAMS * N, head_read_[(size_t) c], out_norm_[(size_t) c], b.cur, 1, N,
+                                   geo_.eps, HC_BPR, b.stream);
         {
                 q8_1_block* xq = quant_act(b.cur, N, b.stream);
                 head_matvec(output_[(size_t) c].w, xq, b.logits, (int) vn_[(size_t) c], N, b.stream);
@@ -1311,6 +1402,18 @@ int Forward::head_argmax(const float* h) const {
         if (h_bv_[c] > h_bv_[best]) best = (int) c;
     }
     return (int) v0_[best] + h_bi_[best];
+}
+
+// The candidates of the hidden the last head_argmax() took: the head's logits are still in the cards' buffers, so this
+// is the sampler's own merge over them (no second head pass).
+int Forward::head_topk(int k, std::vector<int>& ids, std::vector<float>& vals) {
+    float* lg[16] = {};
+    for (CardState& b : cards_) lg[b.card] = b.logits;
+    merged_topk(lg);
+    const int n = k > 0 && k < CHONK_TOPK_N ? k : CHONK_TOPK_N;
+    ids.assign(h_top_i_, h_top_i_ + n);
+    vals.assign(h_top_v_, h_top_v_ + n);
+    return n;
 }
 
 int Forward::sample(float temp, float top_p, int top_k, float min_p, double u) {

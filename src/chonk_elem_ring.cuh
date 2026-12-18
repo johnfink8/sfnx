@@ -50,6 +50,7 @@
 #include <cuda_runtime.h>
 
 #include "chonk_elem.cuh"
+#include "chonk_ring.cuh"   // ring_st_release / ring_wait_tag_acquire: the exchange's tuned fence form
 
 namespace fnx::chonk {
 
@@ -76,20 +77,14 @@ __global__ __launch_bounds__(256) void k_elem_hc_write_ring(const float * x, con
         for (int j = threadIdx.x; j < n; j += blockDim.x) {
             send[j] = upd[j];
         }
-        __threadfence_system();
-        __syncthreads();
+        __syncthreads();   // the block's stores before thread 0's release (it covers the block: chonk_ring.cuh)
         if (threadIdx.x == 0) {
-            *my_flag = tag;
-            __threadfence_system();
-            while (*peer_flag != tag) {
-            }
-            __threadfence_system();
+            ring_st_release(my_flag, tag);
+            // the same acquire k_ring_sum's block does: observe the peer's flag, then read its slot
+            ring_wait_tag_acquire(peer_flag, tag);
         }
     } else if (threadIdx.x == 0) {
-        // the same acquire k_ring_sum's one block does: observe the peer's flag, then its slot
-        while (*peer_flag != tag) {
-        }
-        __threadfence_system();
+        ring_wait_tag_acquire(peer_flag, tag);
     }
     __syncthreads();
     if (live) {
@@ -126,14 +121,10 @@ __global__ __launch_bounds__(256) void k_elem_rms_norm_ring(const float * upd, f
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         send[i] = upd[i];
     }
-    __threadfence_system();
-    __syncthreads();
+    __syncthreads();   // the block's stores before the release, which covers them (chonk_ring.cuh)
     if (threadIdx.x == 0) {
-        *my_flag = tag;
-        __threadfence_system();
-        while (*peer_flag != tag) {
-        }
-        __threadfence_system();
+        ring_st_release(my_flag, tag);
+        ring_wait_tag_acquire(peer_flag, tag);
     }
     __syncthreads();
 

@@ -161,6 +161,10 @@ public:
     // the same merge and the same tie rule as argmax(). For the MTP draft layer (src/chonk_mtp_draft.cuh), whose own
     // last norm is the trunk's head input and whose weights have no head of their own.
     int head_argmax(const float* h) const;
+    // The same head pass's k best (k <= CHONK_TOPK_N), best first: the trunk's candidates from a hidden the caller
+    // holds, which is what the MTP draft's own top-k is. h must be the argument of the head_argmax() call this follows,
+    // i.e. the same hidden, already read (this runs over the logits that call left in place).
+    int head_topk(int k, std::vector<int>& ids, std::vector<float>& vals);
     // The trunk's read at a position the last pass ran: row < 0 is the one-token path's last token, else a row of the
     // last rows() chunk or the open window (0..window()-1), through the head's read and its output norm -- i.e. the
     // hidden both the head and the MTP draft take as their input. The caller must ask before the next pass.
@@ -219,11 +223,22 @@ private:
     int sample_lists(float* const* lg, float temp, float top_p, int top_k, float min_p, double u);
     void sync();
     void sum_across(int n);
+    // The fused ring exchange (src/chonk_elem_ring.cuh): the cross-card sum inside its consumer, one launch a card.
+    // An exchange's tag is tag_ + its index within the token (ring_off_), so the index is a capture-time constant and
+    // only the token's base tag crosses from the host, once, through pinned memory.
+    struct RingTag {
+        bool on = false;       // false: run sum_across + the plain consumer
+        unsigned off = 0;      // this exchange's index within the token
+        unsigned slot = 0;     // the ring slot its tag parity picks
+    };
+    bool ring_fused() const;
+    RingTag ring_tag();
+    void hc_write_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t);
     void attn_mix(CardState& b, const LayerW& w, int pos, int l);
     void gdp_mix(CardState& b, const LayerW& w, int pos, int l);
     void dense_ffn(CardState& b, const LayerW& w, int l);
     void moe_part1(CardState& b, const LayerW& w, int l);   // router, latent down, experts -> upd[768]
-    void moe_part2(CardState& b, const LayerW& w, int l);   // routed norm, latent up, shared expert -> upd[3072]
+    void moe_part2(CardState& b, const LayerW& w, int l, const RingTag& t);   // routed norm, latent up, shared expert -> upd[3072]
     void where(const char* stage, int l, int pos);
     void put(int card, const char* name, int l, const float* dev, int64_t n);
     void putf(int card, const std::string& stem, const float* dev, int64_t n);
@@ -233,7 +248,8 @@ private:
     Loaded ld_;
     int n_attn_ = 0;   // layers whose mixer is attention, in order: they own the indexer caches
     bool peer_ = false; // the cards reach each other: the cross-card sums run on the devices
-    unsigned tag_ = 0;  // the ring's tag, one per cross-card sum
+    unsigned tag_ = 0;     // the fused ring's tag base: the next token's exchanges start at tag_ + 1
+    unsigned ring_off_ = 1; // the next exchange's index within the token
     std::vector<int> gdp_blocks_;  // per layer, the CTA count its descriptor set needs
     std::vector<CardState> cards_;
     std::vector<std::vector<LayerW>> lw_;      // lw_[card][layer]
@@ -262,6 +278,7 @@ private:
     int *h_stg_i_ = nullptr;
     float *hpart_ = nullptr;                   // [ncard][3072]
     float *hsum_ = nullptr;                    // [3072]
+    unsigned *h_tag_ = nullptr;                // [1] the ring's tag base for the token in flight (pinned)
     int64_t hbytes_ = 0;
     std::vector<float> huge_a;                 // trace staging
     std::vector<float> huge_b;
