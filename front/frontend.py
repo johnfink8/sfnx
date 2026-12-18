@@ -189,7 +189,7 @@ class TemplateProfile:
     of being sent levels it raises on or closes it never writes."""
     name: str
     levels: dict[str, str]        # the client's level (EFFORT's values) -> the template's reasoning_effort
-    refused: str                  # a reasoning_effort the template raises on: told apart from one that takes anything
+    refused: str | None           # a reasoning_effort the template raises on; None when it takes any value
     opens: str                    # the generation prompt's end while thinking
     closed: str                   # the generation prompt's end with enable_thinking=false
     close: str                    # what the server writes to end the thinking (#1053)
@@ -219,7 +219,11 @@ QWEN38 = TemplateProfile("qwen3.8", {"low": "low", "medium": "medium", "high": "
 QWEN4 = TemplateProfile("qwen4", {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}, "medium",
                         "<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>",
                         "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "qwen4")
-PROFILES = (QWEN38, QWEN4)
+# Mistral 5 Nano (NemoChonk, data/tokenizer-chonk): "[MODEL_SETTINGS]{"reasoning_effort": ...}" with low/high/max, no
+# thinking block; any other value falls back to low instead of raising, so it has no refused level
+NEMOCHONK = TemplateProfile("nemochonk", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, None,
+                            "[/INST]", "[/INST]", "", "", 0, False, False, "nemochonk")
+PROFILES = (QWEN38, QWEN4, NEMOCHONK)
 
 
 def template_profile(template: ChatTemplate) -> TemplateProfile:
@@ -238,7 +242,7 @@ def template_profile(template: ChatTemplate) -> TemplateProfile:
         prompts = [render(reasoning_effort=v) for v in set(p.levels.values())]
         if (all(isinstance(x, str) and x.endswith(p.opens) for x in [seen["thinking"], *prompts])
                 and isinstance(seen["off"], str) and seen["off"].endswith(p.closed)
-                and isinstance(render(reasoning_effort=p.refused), Exception)):
+                and (p.refused is None or isinstance(render(reasoning_effort=p.refused), Exception))):
             return p
     raise ValueError(f"the chat template is none this server knows ({', '.join(p.name for p in PROFILES)}): its "
                      f"generation prompt ends {_tail(seen['thinking'])} thinking and {_tail(seen['off'])} with "

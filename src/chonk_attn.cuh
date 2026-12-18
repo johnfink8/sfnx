@@ -183,6 +183,155 @@ __global__ __launch_bounds__(CHONK_ATTN_THREADS) void chonk_attn_kernel(
     out[((size_t) tok * CHONK_ATTN_HEADS + head) * CHONK_ATTN_HDIM + tid] = (a0 + a1) + (a2 + a3);
 }
 
+// A compact cache of n (<= 2048) already-selected positions, layout [dim][n]: one query token attends
+// all of them, no mask, no append. The DSA path gathers the kept positions here and calls this.
+__global__ __launch_bounds__(CHONK_ATTN_THREADS) void chonk_attn_selected_kernel(
+        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        int n, float * __restrict__ out) {
+    __shared__ float  s_score[CHONK_ATTN_MAXPOS];
+    __shared__ __half s_tile[CHONK_ATTN_TILE * CHONK_ATTN_HDIM];
+    __shared__ float  s_red[CHONK_ATTN_THREADS];
+    __shared__ float  s_max, s_sum;
+
+    const int head = blockIdx.x;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    float qv[CHONK_ATTN_HDIM / 32];
+    const float * qh = q + (size_t) head * CHONK_ATTN_HDIM;
+#pragma unroll
+    for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) {
+        qv[k] = qh[lane + 32 * k];
+    }
+
+    for (int p0 = 0; p0 < n; p0 += CHONK_ATTN_TILE) {
+        const int np = min(CHONK_ATTN_TILE, n - p0);
+        __syncthreads();
+        for (int e = tid; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+            const int p = e % np, d = e / np;
+            s_tile[p * CHONK_ATTN_HDIM + d] = kc[(size_t) d * n + p0 + p];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < CHONK_ATTN_PPW; ++j) {
+            const int p = warp * CHONK_ATTN_PPW + j;
+            if (p < np) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) {
+                    s = fmaf(qv[k], __half2float(s_tile[p * CHONK_ATTN_HDIM + lane + 32 * k]), s);
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    s += __shfl_down_sync(0xffffffffu, s, off);
+                }
+                if (lane == 0) {
+                    s_score[p0 + p] = s * CHONK_ATTN_SCALE;
+                }
+            }
+        }
+    }
+
+    __syncthreads();
+    float m = -INFINITY;
+    for (int p = tid; p < n; p += CHONK_ATTN_THREADS) {
+        m = fmaxf(m, s_score[p]);
+    }
+    s_red[tid] = m;
+    __syncthreads();
+    for (int off = CHONK_ATTN_THREADS / 2; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_red[tid] = fmaxf(s_red[tid], s_red[tid + off]);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_max = s_red[0];
+    }
+    __syncthreads();
+
+    const float mx = s_max;
+    float sum = 0.0f;
+    for (int p = tid; p < n; p += CHONK_ATTN_THREADS) {
+        const float e = expf(s_score[p] - mx);
+        s_score[p] = e;
+        sum += e;
+    }
+    s_red[tid] = sum;
+    __syncthreads();
+    for (int off = CHONK_ATTN_THREADS / 2; off > 0; off >>= 1) {
+        if (tid < off) {
+            s_red[tid] += s_red[tid + off];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        s_sum = s_red[0];
+    }
+    __syncthreads();
+
+    const float inv = 1.0f / s_sum;
+    for (int p = tid; p < n; p += CHONK_ATTN_THREADS) {
+        s_score[p] *= inv;
+    }
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int p0 = 0; p0 < n; p0 += CHONK_ATTN_TILE) {
+        const int np = min(CHONK_ATTN_TILE, n - p0);
+        __syncthreads();
+        for (int e = tid; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+            const int p = e % np, d = e / np;
+            s_tile[p * CHONK_ATTN_HDIM + d] = vc[(size_t) d * n + p0 + p];
+        }
+        __syncthreads();
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (int p = 0; p < np; ++p) {
+            const float w = s_score[p0 + p];
+            const float v = __half2float(s_tile[p * CHONK_ATTN_HDIM + tid]);
+            switch (p & 3) {
+                case 0: t0 = fmaf(w, v, t0); break;
+                case 1: t1 = fmaf(w, v, t1); break;
+                case 2: t2 = fmaf(w, v, t2); break;
+                default: t3 = fmaf(w, v, t3); break;
+            }
+        }
+        a0 += t0;
+        a1 += t1;
+        a2 += t2;
+        a3 += t3;
+    }
+    out[(size_t) head * CHONK_ATTN_HDIM + tid] = (a0 + a1) + (a2 + a3);
+}
+
+// Gather the kept positions' columns from the big [dim][max_pos] cache into the compact [dim][n] one.
+__global__ __launch_bounds__(CHONK_ATTN_HDIM) void chonk_attn_gather_kernel(
+        const __half * __restrict__ kc, const __half * __restrict__ vc, int max_pos,
+        const int * __restrict__ ids, int n, __half * __restrict__ gk, __half * __restrict__ gv) {
+    const int j = blockIdx.x;
+    if (j >= n) {
+        return;
+    }
+    const int d = threadIdx.x;
+    const int p = ids[j];
+    gk[(size_t) d * n + j] = kc[(size_t) d * max_pos + p];
+    gv[(size_t) d * n + j] = vc[(size_t) d * max_pos + p];
+}
+
+inline void chonk_attn_selected(const float * q, const __half * gk, const __half * gv, int n, float * out,
+                                cudaStream_t stream = nullptr) {
+    if (n <= 0 || n > CHONK_ATTN_MAXPOS) {
+        return;
+    }
+    chonk_attn_selected_kernel<<<CHONK_ATTN_HEADS, CHONK_ATTN_THREADS, 0, stream>>>(q, gk, gv, n, out);
+}
+
+inline void chonk_attn_gather(const __half * kc, const __half * vc, int max_pos, const int * ids, int n,
+                              __half * gk, __half * gv, cudaStream_t stream = nullptr) {
+    if (n <= 0) {
+        return;
+    }
+    chonk_attn_gather_kernel<<<n, CHONK_ATTN_HDIM, 0, stream>>>(kc, vc, max_pos, ids, n, gk, gv);
+}
+
 // Append one position to both caches (pos in [0, max_pos)).
 inline void chonk_attn_append(__half * kc, __half * vc, const float * k, const float * v, int pos, int max_pos,
                               cudaStream_t stream = nullptr) {

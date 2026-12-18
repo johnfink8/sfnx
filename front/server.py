@@ -2276,6 +2276,9 @@ class Detokenizer:
     def __init__(self, tok):
         self.tok, self.ids, self.sent = tok, [], 0
         self.inc = codecs.getincrementaldecoder("utf-8")(errors="replace") if hasattr(tok, "token_bytes") else None
+        # a pack's hidden ids (tokenizer.json "hidden_ids": NemoChonk's `[THINK]`/`[/THINK]` control marks) are the
+        # tokenizer's own markers, not the model's text: llama.cpp's detokenizer drops them, and so does this one
+        self.control = set(getattr(tok, "hidden_ids", ()) or ())
 
     def pending(self) -> bool:
         """A character is split across the tokens so far: its first bytes are held."""
@@ -2284,6 +2287,8 @@ class Detokenizer:
         return self.tok.decode(self.ids).endswith("\ufffd")
 
     def push(self, t: int) -> str:
+        if t in self.control:
+            return ""
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
         self.ids.append(t)
@@ -2939,8 +2944,9 @@ class Service:
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
 
-        return Prompt(ids, self.late_notes_start(messages, ids)), kwargs.get("enable_thinking", True) is not False, \
-            max_new
+        # NemoChonk has no thinking block: its template only names a reasoning_effort, so every reply is the answer
+        thinking = kwargs.get("enable_thinking", True) is not False and self.profile.name != "nemochonk"
+        return Prompt(ids, self.late_notes_start(messages, ids)), thinking, max_new
 
     def late_notes_start(self, messages, ids):
         """-> where the closing run of LATE_NOTE messages starts in ids, or None without one."""
@@ -5085,9 +5091,14 @@ def load_tokenizer(tpath: Path):
     if not summary.is_file():
         raise ValueError(f"the tokenizer's {summary} is missing: it names the pre-tokenizer (tools/tokenizer_pack.py "
                          "writes it)")
+    decl = json.loads(summary.read_text(encoding="utf-8"))
     try:
-        tok = ST.Tokenizer(tokens, merges, types, pre=json.loads(summary.read_text(encoding="utf-8"))["pre"])
-        check_pack_ids(tok.ids)
+        tok = ST.Tokenizer(tokens, merges, types, pre=decl["pre"])
+        tok.hidden_ids = set(decl.get("hidden_ids") or ())
+        # a pack whose model is not Qwen4 names its own stop ids (nemochonk: EOS 2, no turn token): the engine
+        # reports the stop itself, so the Qwen ids are only checked when the pack does not declare them
+        if "eos_ids" not in decl:
+            check_pack_ids(tok.ids)
     except (KeyError, ValueError) as e:
         raise ValueError(f"the tokenizer's {summary}: {e}") from None
     return tok

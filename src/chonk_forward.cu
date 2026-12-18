@@ -11,6 +11,7 @@
 #include <string>
 
 #include "chonk_attn.cuh"
+#include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_gdp.cuh"
 #include "chonk_mxfp4.cuh"
@@ -142,8 +143,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     if (geo_.n_exp != CHONK_ROUTER_EXPERTS || geo_.n_topk != CHONK_ROUTER_TOPK)
         bad("this forward's router kernel is written for 512 experts, top 10");
     if (geo_.n_ssm_groups != 24 || geo_.n_latent != LAT) bad("this forward is written for 24 groups and a 768 latent");
-    if (max_pos < 1 || max_pos > CHONK_ATTN_MAXPOS)
-        bad("max_pos " + std::to_string(max_pos) + " outside 1.." + std::to_string(CHONK_ATTN_MAXPOS));
+    if (max_pos < 1 || max_pos > geo.ctx_train)
+        bad("max_pos " + std::to_string(max_pos) + " outside 1.." + std::to_string(geo.ctx_train));
+    for (int l = 0; l < geo.n_layer; ++l) n_attn_ += (geo.kinds[(size_t) l] & ATTN) != 0;
 
     const Tensor& te = g_.t("token_embd.weight");
     if (te.type != T_Q8_0) bad("token_embd.weight is " + type_name(te.type) + ", the embedding read is Q8_0");
@@ -254,13 +256,26 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.routers = dev_alloc(b.dev, (int64_t) geo_.n_moe * geo_.n_exp * N);
         int moe_slot = 0;
         // each attention layer has its own KV cache, kept across tokens
-        const size_t cache_elems = (size_t) geo_.n_layer * chonk_attn_cache_elems(max_pos_);
+        const size_t cache_elems = (size_t) n_attn_ * chonk_attn_cache_elems(max_pos_);
         ck(cudaMalloc((void**) &b.kc, cache_elems * sizeof(__half)), "cudaMalloc kc");
         ck(cudaMalloc((void**) &b.vc, cache_elems * sizeof(__half)), "cudaMalloc vc");
         ck(cudaMemset(b.kc, 0, cache_elems * sizeof(__half)), "cudaMemset kc");
         ck(cudaMemset(b.vc, 0, cache_elems * sizeof(__half)), "cudaMemset vc");
         ck(cudaMalloc((void**) &b.ids, 10 * sizeof(int)), "cudaMalloc ids");
         ck(cudaMalloc((void**) &b.wts, 10 * sizeof(float)), "cudaMalloc wts");
+
+        // DSA: one f32 key cache per attention layer; the indexer's weights dequantized once; one scratch set
+        b.idx_kc = dev_alloc(b.dev, (int64_t) n_attn_ * max_pos_ * CHONK_DSA_KEYDIM);
+        ck(cudaMemset(b.idx_kc, 0, (size_t) n_attn_ * max_pos_ * CHONK_DSA_KEYDIM * sizeof(float)), "memset idx_kc");
+        constexpr int64_t IDX_FLOATS = (int64_t) CHONK_DSA_KEYDIM * N + (int64_t) CHONK_DSA_QDIM * N +
+                                       (int64_t) CHONK_DSA_QHEADS * N + 2 * (int64_t) N + 2 * (int64_t) CHONK_DSA_KEYDIM;
+        b.idx_w = dev_alloc(b.dev, (int64_t) n_attn_ * IDX_FLOATS);
+        b.dsa_work = dev_alloc(b.dev, (int64_t) chonk_dsa_workspace_floats(max_pos_));
+        b.dsa_mask = dev_alloc(b.dev, max_pos_);
+        ck(cudaMalloc((void**) &b.dsa_ids, CHONK_DSA_TOPK * sizeof(int)), "cudaMalloc dsa_ids");
+        ck(cudaMalloc((void**) &b.dsa_n, sizeof(int)), "cudaMalloc dsa_n");
+        ck(cudaMalloc((void**) &b.gk, chonk_attn_cache_elems(CHONK_ATTN_MAXPOS) * sizeof(__half)), "cudaMalloc gk");
+        ck(cudaMalloc((void**) &b.gv, chonk_attn_cache_elems(CHONK_ATTN_MAXPOS) * sizeof(__half)), "cudaMalloc gv");
 
         // each GDN layer has its own conv window and recurrent state, kept across tokens
         b.win = dev_alloc(b.dev, (int64_t) geo_.n_layer * 4 * b.ld);
@@ -304,6 +319,43 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
                 for (int i = 0; i < 9; ++i) dst[i] = q8_0_f16_to_f32(src[i]);
             }
             if (w.is_attn) {
+                // the indexer's Q8_0 weights and F32 norms, f32 on the card: every attention layer in order
+                int idx_slot = 0;
+                for (int ll = 0; ll < l; ++ll) idx_slot += (geo_.kinds[(size_t) ll] & ATTN) != 0;
+                float* iw = b.idx_w + (int64_t) idx_slot * IDX_FLOATS;
+                w.idx_kc = b.idx_kc + (int64_t) idx_slot * max_pos_ * CHONK_DSA_KEYDIM;
+                std::vector<float> hiw((size_t) IDX_FLOATS, 0.f);   // built on the host, then copied once
+                auto deq = [&](const std::string& tn, int64_t rows, int64_t cols, float* dst) {
+                    const Tensor& t = g_.t(tn);
+                    if (t.type != T_Q8_0) bad(tn + " is " + type_name(t.type) + ", the indexer read is Q8_0");
+                    for (int64_t r = 0; r < rows; ++r)
+                        q8_0_dequant_row((const q8_0_block*) (t.data + (size_t) r * t.row_bytes()), dst + r * cols,
+                                         (int) cols);
+                };
+                float* h_qb = hiw.data() + CHONK_DSA_KEYDIM * N;
+                float* h_pr = h_qb + CHONK_DSA_QDIM * N;
+                float* h_gq = h_pr + CHONK_DSA_QHEADS * N;
+                float* h_bq = h_gq + N;
+                float* h_gk = h_bq + N;
+                float* h_bk = h_gk + CHONK_DSA_KEYDIM;
+                deq(p + "indexer.attn_k.weight", CHONK_DSA_KEYDIM, N, hiw.data());
+                deq(p + "indexer.attn_q_b.weight", CHONK_DSA_QDIM, N, h_qb);
+                deq(p + "indexer.proj.weight", CHONK_DSA_QHEADS, N, h_pr);
+                std::memcpy(h_gq, f32_src(g_, p + "indexer.q_norm.weight", N), (size_t) N * sizeof(float));
+                std::memcpy(h_bq, f32_src(g_, p + "indexer.q_norm.bias", N), (size_t) N * sizeof(float));
+                std::memcpy(h_gk, f32_src(g_, p + "indexer.k_norm.weight", CHONK_DSA_KEYDIM),
+                            (size_t) CHONK_DSA_KEYDIM * sizeof(float));
+                std::memcpy(h_bk, f32_src(g_, p + "indexer.k_norm.bias", CHONK_DSA_KEYDIM),
+                            (size_t) CHONK_DSA_KEYDIM * sizeof(float));
+                ck(cudaMemcpy(iw, hiw.data(), (size_t) IDX_FLOATS * sizeof(float), cudaMemcpyHostToDevice),
+                   "idx weights");
+                w.idx.wk = iw;
+                w.idx.wq_b = iw + CHONK_DSA_KEYDIM * N;
+                w.idx.wproj = w.idx.wq_b + CHONK_DSA_QDIM * N;
+                w.idx.gq = w.idx.wproj + CHONK_DSA_QHEADS * N;
+                w.idx.bq = w.idx.gq + N;
+                w.idx.gk = w.idx.bq + N;
+                w.idx.bk = w.idx.gk + CHONK_DSA_KEYDIM;
                 w.wq = rows_lin(ld_, c, g_, p + "attn_q.weight");
                 w.wk = rows_lin(ld_, c, g_, p + "attn_k.weight");
                 w.wv = rows_lin(ld_, c, g_, p + "attn_v.weight");
@@ -479,6 +531,12 @@ Forward::~Forward() {
         if (b.vc != nullptr) cudaFree(b.vc);
         if (b.ids != nullptr) cudaFree(b.ids);
         if (b.wts != nullptr) cudaFree(b.wts);
+        for (float* p : {b.idx_kc, b.idx_w, b.dsa_work, b.dsa_mask})
+            if (p != nullptr) cudaFree(p);
+        if (b.gk != nullptr) cudaFree(b.gk);
+        if (b.gv != nullptr) cudaFree(b.gv);
+        if (b.dsa_ids != nullptr) cudaFree(b.dsa_ids);
+        if (b.dsa_n != nullptr) cudaFree(b.dsa_n);
         if (b.stream != nullptr) cudaStreamDestroy(b.stream);
     }
     release(ld_);
@@ -519,13 +577,52 @@ void Forward::sum_across(int n) {
 void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
     const int64_t hd = (int64_t) b.head0 * CHONK_ATTN_HDIM;
     const size_t ce = chonk_attn_cache_elems(max_pos_);
-    __half* kc = b.kc + (size_t) l * ce;
-    __half* vc = b.vc + (size_t) l * ce;
+    int slot = 0;
+    for (int ll = 0; ll < l; ++ll) slot += (geo_.kinds[(size_t) ll] & ATTN) != 0;
+    __half* kc = b.kc + (size_t) slot * ce;
+    __half* vc = b.vc + (size_t) slot * ce;
     matvec(w.wq, b.cur, b.q + hd, b.stream);
     matvec(w.wk, b.cur, b.k, b.stream);
     matvec(w.wv, b.cur, b.v, b.stream);
-    chonk_attn_step(b.q, b.k, b.v, kc, vc, pos, max_pos_, b.att, b.stream);
+    const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
+    chonk_dsa_weights iw{};
+    iw.wk = w.idx.wk;
+    iw.gk = w.idx.gk;
+    iw.bk = w.idx.bk;
+    iw.wq_b = w.idx.wq_b;
+    iw.gq = w.idx.gq;
+    iw.bq = w.idx.bq;
+    iw.wproj = w.idx.wproj;
+    if (pos < CHONK_ATTN_MAXPOS) {
+        chonk_attn_step(b.q, b.k, b.v, kc, vc, pos, max_pos_, b.att, b.stream);
+        // the indexer's key for this position, for the queries that will follow it past 2048
+        if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
+    } else {
+        chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
+        chonk_dsa_step(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n, b.dsa_work,
+                       b.stream);
+        int n = 0;
+        ck(cudaMemcpyAsync(&n, b.dsa_n, sizeof(int), cudaMemcpyDeviceToHost, b.stream), "dsa n");
+        ck(cudaStreamSynchronize(b.stream), "dsa sync");
+        if (n <= 0 || n > CHONK_ATTN_MAXPOS) bad("DSA kept " + std::to_string(n) + " positions");
+        chonk_attn_gather(kc, vc, max_pos_, b.dsa_ids, n, b.gk, b.gv, b.stream);
+        chonk_attn_selected(b.q, b.gk, b.gv, n, b.att, b.stream);
+    }
     matvec(w.wo, b.att + hd, b.upd, b.stream);
+}
+
+void Forward::reset() {
+    for (CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        const size_t kv = (size_t) n_attn_ * chonk_attn_cache_elems(max_pos_);
+        ck(cudaMemset(b.kc, 0, kv * sizeof(__half)), "reset kc");
+        ck(cudaMemset(b.vc, 0, kv * sizeof(__half)), "reset vc");
+        ck(cudaMemset(b.idx_kc, 0, (size_t) n_attn_ * max_pos_ * CHONK_DSA_KEYDIM * sizeof(float)), "reset idx_kc");
+        ck(cudaMemset(b.win, 0, (size_t) geo_.n_layer * 4 * b.ld * sizeof(float)), "reset win");
+        ck(cudaMemset(b.hist, 0, (size_t) geo_.n_layer * 3 * b.ld * sizeof(float)), "reset hist");
+        ck(cudaMemset(b.state, 0, (size_t) geo_.n_layer * b.ngroup * GS * sizeof(float)), "reset state");
+    }
+    cur_pos_ = -1;
 }
 
 void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
@@ -696,8 +793,8 @@ void Forward::token(int id, int pos) {
 
     for (int l = 0; l < geo_.n_layer; ++l) {
         const bool attn = (geo_.kinds[(size_t) l] & ATTN) != 0;
-        if (attn && pos >= CHONK_ATTN_MAXPOS)
-            bad("position " + std::to_string(pos) + " needs the DSA indexer (this path covers the plain causal range)");
+        if (pos >= max_pos_)
+            bad("position " + std::to_string(pos) + " beyond the cache (" + std::to_string(max_pos_) + ")");
         // the MoE shortcut is the pre-attention read; the mixer's input is the attention read
         for (CardState& b : cards_) {
             cudaSetDevice(b.dev);

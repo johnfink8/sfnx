@@ -75,7 +75,7 @@ def main() -> int:
     out = Path(sys.argv[3])
     out.mkdir(parents=True, exist_ok=True)
     (out / "vocab.json").write_text(json.dumps({t: i for i, t in enumerate(tokens)}, ensure_ascii=False), encoding="utf-8")
-    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")   # no trailing newline: the front splits on it
     (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
     (out / "chat_template.jinja").write_text(template, encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")

@@ -22,6 +22,13 @@
 
 namespace fnx::chonk {
 
+// The indexer's weights as chonk_dsa.cuh's chonk_dsa_weights lays them out; named here so this header stays
+// compilable by a host compiler (the kernel header is CUDA code).
+struct DsaW {
+    const float *wk = nullptr, *gk = nullptr, *bk = nullptr, *wq_b = nullptr, *gq = nullptr, *bq = nullptr,
+                *wproj = nullptr;
+};
+
 // A linear tensor as one card holds it: the slice's address, and the shape q8_0_matvec/mxfp4_matvec take -- n_out
 // rows of n_in values. For a ROWS (or COPY) slice rows are the tensor's rows [row0, row0 + n_out); for a COLS slice
 // the rows are all of the tensor's rows and the values are columns [col0, col0 + n_in).
@@ -66,6 +73,12 @@ struct CardState {
     float *logits = nullptr;   // this card's vocabulary rows
     float *small = nullptr;    // the gathered conv weights, ssm_norm rows and hc mixes (see Forward's ctor)
     float *routers = nullptr;  // the F32 router weights, copied to 4-byte alignment (one block a MoE layer)
+    // DSA: every attention layer's indexer key cache (f32 [max_pos][128]), its weights, one scratch set
+    float *idx_kc = nullptr;
+    float *idx_w = nullptr;    // the gathered f32 indexer weights of every attention layer
+    float *dsa_work = nullptr, *dsa_mask = nullptr;
+    int *dsa_ids = nullptr, *dsa_n = nullptr;
+    __half *gk = nullptr, *gv = nullptr;   // [2048][256] the gathered K/V
     // the plan's split of this card: GDN groups and query heads, and the conv row's compact layout
     int ngroup = 0, group0 = 0, nhead = 0, head0 = 0;
     int64_t ld = 0, kbase = 0, vbase = 0;
@@ -91,6 +104,8 @@ struct LayerW {
     const float *routed_norm = nullptr;
     int64_t up_exps_stride = 0, down_exps_stride = 0, latent_up_row0 = 0;
     Lin ffn_up, ffn_down;
+    DsaW idx{};                           // attention layers only
+    float *idx_kc = nullptr;              // this layer's [max_pos][128] f32 key cache
 };
 
 class Forward {
@@ -109,6 +124,8 @@ public:
     void token(int id, int pos);
     // the vocabulary's logits on the host, in id order [n_vocab]
     void logits(std::vector<float>& out) const;
+    // clear every cache and recurrent state: a new sequence can start at position 0
+    void reset();
 
     // per-layer max|streams| and max|update| to stderr (the divergence trail); off by default
     void trace(bool on) { trace_ = on; }
@@ -132,6 +149,7 @@ private:
     const Gguf& g_;
     Geometry geo_;
     Loaded ld_;
+    int n_attn_ = 0;   // layers whose mixer is attention, in order: they own the indexer caches
     std::vector<CardState> cards_;
     std::vector<std::vector<LayerW>> lw_;      // lw_[card][layer]
     std::vector<int64_t> v0_, vn_;             // each card's vocabulary rows [v0, v0 + vn)

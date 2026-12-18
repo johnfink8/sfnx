@@ -1,0 +1,19 @@
+{
+ "exe": "bin/chonk_serve",
+ "args": [
+  "/home/joe/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+  "--gpus",
+  "0,1",
+  "--max-context",
+  "262144"
+ ],
+ "cwd": ".",
+ "tokenizer": "data/tokenizer-chonk",
+ "model_name": "nemochonk-95b",
+ "log": "serve/nemochonk-2card.log",
+ "port": 8098,
+ "gpu": [
+  1,
+  2
+ ]
+}
