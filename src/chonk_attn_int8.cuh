@@ -1,8 +1,8 @@
 // NemoChonk's multi-query decode attention (sm_70) on an int8 KV cache: 16 query heads x 256, one KV
 // head x 256. Same mathematics as chonk_attn.cuh -- no RoPE, no q/k normalization, no DSA mask, causal
 // by position, scale 1/16 -- but K and V are stored as symmetric int8 with one f32 scale per token per
-// dimension group (GROUP = 32 dims by default, i.e. eight scales per 256-dim row; GROUP = 256 gives a
-// single scale per token per tensor).
+// dimension group (GROUP dims, a multiple of 8 dividing 256: 32 by default, i.e. eight scales per
+// 256-dim row; GROUP = 256 gives a single scale per token per tensor).
 //
 //   k[d][p] = (float) kc[d][p] * ks[d / GROUP][p]        symmetric: kc in [-127, 127]
 //   v[d][p] = (float) vc[d][p] * vs[d / GROUP][p]
@@ -12,21 +12,25 @@
 //
 // Storage: kc / vc are int8 [dim 256][max_pos], ks / vs are f32 [NGROUPS][max_pos] -- positions
 // contiguous, exactly the axis the kernel walks, so both arrays are read coalesced along positions.
-// One token costs 2 * (256 + 4 * NG) bytes against f16's 1024: 576 bytes at GROUP = 32 (43.75% saved),
-// 520 bytes at GROUP = 256 (49.2% saved).
+// kc / vc must be 4-byte aligned (cudaMalloc's and the arena's are): the tile sweep reads four
+// positions at a time when the cache stride allows it.
+// One token costs 2 * (256 + 4 * NG) bytes against f16's 1024: 576 at GROUP = 32 (43.75% saved), 520 at
+// GROUP = 256 (49.2%), 640 at GROUP = 16 (37.5%), 768 at GROUP = 8 (25%). The accuracy each buys is in
+// tools/chonk_attn_int8_test.cu; finer groups trade bytes for quantization headroom (8-bit uniform is
+// at its error floor around 1e-3 absolute per output at 2048 positions on N(0,1) data).
 //
-// The append kernel computes the row's (or group's) abs-max with one warp per 32 dims (GROUP = 32) or a
-// block reduction (GROUP = 256), writes scale = amax / 127, and rounds each element with
-// __float2int_rn(x / scale), clamped to [-127, 127] (the symmetric range, so negation is exact and no
-// code is wasted). A zero row gets scale 1 and all-zero codes.
+// The append kernel computes each group's abs-max (a segmented warp reduction for GROUP <= 32, warp
+// maxima combined across the group's warps above that), writes scale = amax / 127, and rounds each
+// element with __float2int_rn(x / scale), clamped to [-127, 127] (the symmetric range, so negation is
+// exact and no code is wasted). A group that is all zero gets scale 1 and all-zero codes.
 //
 // The attention kernel keeps chonk_attn.cuh's structure: one block per (token, query head), 256
 // threads, the K tiles feed the scores in pass 1, the V tiles the weighted sum in pass 2, and the
-// scores of the whole context stay in shared memory in between. Scores use the same per-lane dim set
-// (lane, lane+32, ..., lane+224), the same warp shuffle reduction and the same 1/16 scale; the output
-// uses the same four f32 accumulators folded as (a0 + a1) + (a2 + a3). GROUP = 32 aligns each lane's
-// k-th dim with group k (dims lane+32k lie in group k), so a lane applies eight group scales; GROUP =
-// 256 applies the one scale once per position.
+// scores of the whole context stay in shared memory in between. Each lane owns eight *contiguous*
+// dims (lane*8 .. lane*8+7), so one 8-byte shared load covers its int8 codes and -- GROUP being a
+// multiple of 8 -- they all share one scale. The warp shuffle reduction and the 1/16 scale are
+// chonk_attn.cuh's; the output uses the same four f32 accumulators folded as (a0 + a1) + (a2 + a3).
+// All attention arithmetic is f32: the int8 dot is exact in f32, V is scaled by prob * scale.
 //
 // The compact (already-selected) cache and gather of the DSA path are here too, in the same [dim][n]
 // layout, so a kept set carries its own scales.
@@ -43,10 +47,17 @@
 namespace fnx {
 
 constexpr int CHONK_ATTN_INT8_GROUP = 32;  // dims per f32 scale; 256 = one scale per row
+// Shared tile strides, all padded by one word: the K tile is [p][d] (256 dims padded) and the V tile is
+// [d][p] (32 positions padded), so neither sweep hammers one bank; the scale rows are padded to 36 so
+// the pass-2 float4 scale read is 16-byte aligned and rows land on different banks.
+constexpr int CHONK_ATTN_INT8_TSTRIDE = CHONK_ATTN_HDIM + 4;
+constexpr int CHONK_ATTN_INT8_VSTRIDE = CHONK_ATTN_TILE + 4;
+constexpr int CHONK_ATTN_INT8_SSTRIDE = CHONK_ATTN_TILE + 4;
 
 template <int GROUP = CHONK_ATTN_INT8_GROUP>
 constexpr int chonk_attn_int8_groups() {
-    static_assert(GROUP == 32 || GROUP == CHONK_ATTN_HDIM, "int8 KV group must be 32 or 256 dims");
+    static_assert(GROUP >= 8 && GROUP <= CHONK_ATTN_HDIM && GROUP % 8 == 0 && CHONK_ATTN_HDIM % GROUP == 0,
+                  "int8 KV group must be a multiple of 8 dims dividing 256");
     return CHONK_ATTN_HDIM / GROUP;
 }
 
@@ -72,9 +83,10 @@ constexpr float chonk_attn_f16_bytes_per_token() {
 template <int GROUP = CHONK_ATTN_INT8_GROUP>
 struct chonk_attn_int8_smem {
     float s_score[CHONK_ATTN_MAXPOS];
-    int8_t s_tile[CHONK_ATTN_TILE * CHONK_ATTN_HDIM];
-    float s_ksc[chonk_attn_int8_groups<GROUP>() * CHONK_ATTN_TILE];
-    float s_vsc[chonk_attn_int8_groups<GROUP>() * CHONK_ATTN_TILE];
+    int8_t s_tile[CHONK_ATTN_TILE * CHONK_ATTN_INT8_TSTRIDE];
+    int8_t s_vtile[CHONK_ATTN_HDIM * CHONK_ATTN_INT8_VSTRIDE];
+    float s_ksc[chonk_attn_int8_groups<GROUP>() * CHONK_ATTN_INT8_SSTRIDE];
+    float s_vsc[chonk_attn_int8_groups<GROUP>() * CHONK_ATTN_INT8_SSTRIDE];
     float s_red[CHONK_ATTN_THREADS];
     float s_max, s_sum;
 };
@@ -86,67 +98,58 @@ __device__ __forceinline__ int8_t chonk_attn_int8_code(float x, float scale) {
     return (int8_t) q;
 }
 
-// Append one position: kc[d][pos] = int8(k[d] / scale), ks[g][pos] = scale. 256 threads, one per dim;
-// warp w owns dims 32w..32w+31, which is exactly group w at GROUP = 32.
+// Append one position: kc[d][pos] = int8(k[d] / scale), ks[g][pos] = scale. 256 threads, one per dim.
+// A group is 8, 16 or 32 lanes of one warp (segmented warp reduction), or GROUP/32 whole warps
+// (warp reduction, then the group's warps combined), so any multiple of 8 dims divides cleanly.
 template <int GROUP>
 __device__ __forceinline__ void chonk_attn_int8_append_body(
         int8_t * __restrict__ kc, int8_t * __restrict__ vc, float * __restrict__ ks, float * __restrict__ vs,
         const float * __restrict__ k, const float * __restrict__ v, int pos, int max_pos) {
-    const int tid = threadIdx.x;
-    __shared__ float s_amax[2 * CHONK_ATTN_WARPS];
-    __shared__ float s_scale[2];
+    constexpr int NG = CHONK_ATTN_HDIM / GROUP;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ float s_scale[2 * (CHONK_ATTN_HDIM / 8)];  // NG <= 32 for GROUP >= 8
+    __shared__ float s_wmax[2 * CHONK_ATTN_WARPS];
 
     float ak = fabsf(k[tid]), av = fabsf(v[tid]);
-    float scale_k, scale_v;
-    if constexpr (GROUP == CHONK_ATTN_INT8_GROUP) {
-        // One warp per group: lane 0 writes that group's scale.
-        const int g = tid >> 5;
+    if constexpr (GROUP <= 32) {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
+        for (int off = GROUP / 2; off > 0; off >>= 1) {
             ak = fmaxf(ak, __shfl_down_sync(0xffffffffu, ak, off));
             av = fmaxf(av, __shfl_down_sync(0xffffffffu, av, off));
         }
-        scale_k = (ak > 0.0f ? ak : 127.0f) / 127.0f;
-        scale_v = (av > 0.0f ? av : 127.0f) / 127.0f;
-        if ((tid & 31) == 0) {
-            ks[(size_t) g * max_pos + pos] = scale_k;
-            vs[(size_t) g * max_pos + pos] = scale_v;
+        if ((lane & (GROUP - 1)) == 0) {
+            const int g = tid / GROUP;
+            s_scale[g] = (ak > 0.0f ? ak : 127.0f) / 127.0f;
+            s_scale[NG + g] = (av > 0.0f ? av : 127.0f) / 127.0f;
         }
-        scale_k = __shfl_sync(0xffffffffu, scale_k, 0);
-        scale_v = __shfl_sync(0xffffffffu, scale_v, 0);
     } else {
-        // One scale per row: block-wide max.
-        const int warp = tid >> 5;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             ak = fmaxf(ak, __shfl_down_sync(0xffffffffu, ak, off));
             av = fmaxf(av, __shfl_down_sync(0xffffffffu, av, off));
         }
-        if ((tid & 31) == 0) {
-            s_amax[warp] = ak;
-            s_amax[CHONK_ATTN_WARPS + warp] = av;
+        if (lane == 0) {
+            s_wmax[warp] = ak;
+            s_wmax[CHONK_ATTN_WARPS + warp] = av;
         }
         __syncthreads();
-        float mk = 0.0f, mv = 0.0f;
-        if (tid < CHONK_ATTN_WARPS) mk = s_amax[tid];
-        if (tid >= CHONK_ATTN_WARPS && tid < 2 * CHONK_ATTN_WARPS) mv = s_amax[tid];
+        if (tid < 2 * NG) {
+            const bool is_v = tid >= NG;
+            const int g = tid - (is_v ? NG : 0);
+            const float * src = s_wmax + (is_v ? CHONK_ATTN_WARPS : 0);
+            float a = 0.0f;
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            mk = fmaxf(mk, __shfl_down_sync(0xffffffffu, mk, off));
-            mv = fmaxf(mv, __shfl_down_sync(0xffffffffu, mv, off));
+            for (int w = 0; w < GROUP / 32; ++w) a = fmaxf(a, src[g * (GROUP / 32) + w]);
+            s_scale[tid] = (a > 0.0f ? a : 127.0f) / 127.0f;
         }
-        scale_k = (mk > 0.0f ? mk : 127.0f) / 127.0f;
-        scale_v = (mv > 0.0f ? mv : 127.0f) / 127.0f;
-        if (tid == 0) {
-            ks[pos] = scale_k;
-            vs[pos] = scale_v;
-            s_scale[0] = scale_k;
-            s_scale[1] = scale_v;
-        }
-        __syncthreads();
-        scale_k = s_scale[0];
-        scale_v = s_scale[1];
     }
+    __syncthreads();
+    if (tid < NG) {
+        ks[(size_t) tid * max_pos + pos] = s_scale[tid];
+        vs[(size_t) tid * max_pos + pos] = s_scale[NG + tid];
+    }
+    const float scale_k = s_scale[tid / GROUP];
+    const float scale_v = s_scale[NG + tid / GROUP];
     kc[(size_t) tid * max_pos + pos] = chonk_attn_int8_code(k[tid], scale_k);
     vc[(size_t) tid * max_pos + pos] = chonk_attn_int8_code(v[tid], scale_v);
 }
@@ -156,6 +159,73 @@ __global__ __launch_bounds__(CHONK_ATTN_HDIM) void chonk_attn_int8_append_kernel
         int8_t * __restrict__ kc, int8_t * __restrict__ vc, float * __restrict__ ks, float * __restrict__ vs,
         const float * __restrict__ k, const float * __restrict__ v, int pos, int max_pos) {
     chonk_attn_int8_append_body<GROUP>(kc, vc, ks, vs, k, v, pos, max_pos);
+}
+
+// Cache column block -> shared [p][d] tile. When the cache stride is a multiple of four (always for the
+// big cache), each thread reads four consecutive positions of one dim with a single 32-bit load, a
+// quarter of the requests of a byte-at-a-time sweep; the tail positions go scalar.
+template <bool VEC4>
+__device__ __forceinline__ void chonk_attn_int8_tile_load(int8_t * __restrict__ tile,
+                                                          const int8_t * __restrict__ src, int stride, int p0,
+                                                          int np) {
+    if constexpr (VEC4) {
+        const int nv = np & ~3;
+        if (nv) {
+            const int groups = nv / 4;
+            for (int e = threadIdx.x; e < groups * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+                const int p4 = e % groups, d = e / groups;
+                const int p = p4 * 4;
+                const int w = *reinterpret_cast<const int *>(src + (size_t) d * stride + p0 + p);
+                tile[(p + 0) * CHONK_ATTN_INT8_TSTRIDE + d] = (int8_t) (w);
+                tile[(p + 1) * CHONK_ATTN_INT8_TSTRIDE + d] = (int8_t) (w >> 8);
+                tile[(p + 2) * CHONK_ATTN_INT8_TSTRIDE + d] = (int8_t) (w >> 16);
+                tile[(p + 3) * CHONK_ATTN_INT8_TSTRIDE + d] = (int8_t) (w >> 24);
+            }
+            if (np > nv) {
+                const int tail = np - nv;
+                for (int e = threadIdx.x; e < tail * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+                    const int p = nv + e % tail, d = e / tail;
+                    tile[p * CHONK_ATTN_INT8_TSTRIDE + d] = src[(size_t) d * stride + p0 + p];
+                }
+            }
+            return;
+        }
+    }
+    for (int e = threadIdx.x; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+        const int p = e % np, d = e / np;
+        tile[p * CHONK_ATTN_INT8_TSTRIDE + d] = src[(size_t) d * stride + p0 + p];
+    }
+}
+
+// Cache column block -> shared [d][p] tile for the value pass: four consecutive positions of one dim are
+// one 32-bit copy (the destination is padded to 4 bytes per row, so the store stays aligned).
+template <bool VEC4>
+__device__ __forceinline__ void chonk_attn_int8_vtile_load(int8_t * __restrict__ tile,
+                                                           const int8_t * __restrict__ src, int stride, int p0,
+                                                           int np) {
+    if constexpr (VEC4) {
+        const int nv = np & ~3;
+        if (nv) {
+            const int groups = nv / 4;
+            for (int e = threadIdx.x; e < groups * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+                const int p4 = e % groups, d = e / groups, p = p4 * 4;
+                const int w = *reinterpret_cast<const int *>(src + (size_t) d * stride + p0 + p);
+                *reinterpret_cast<int *>(&tile[d * CHONK_ATTN_INT8_VSTRIDE + p]) = w;
+            }
+            if (np > nv) {
+                const int tail = np - nv;
+                for (int e = threadIdx.x; e < tail * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+                    const int p = nv + e % tail, d = e / tail;
+                    tile[d * CHONK_ATTN_INT8_VSTRIDE + p] = src[(size_t) d * stride + p0 + p];
+                }
+            }
+            return;
+        }
+    }
+    for (int e = threadIdx.x; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
+        const int p = e % np, d = e / np;
+        tile[d * CHONK_ATTN_INT8_VSTRIDE + p] = src[(size_t) d * stride + p0 + p];
+    }
 }
 
 // Shared body of the causal and the compact kernels. nvalid positions (contiguous from 0) are attended;
@@ -169,44 +239,44 @@ __device__ __forceinline__ void chonk_attn_int8_attn(
     constexpr int NG = CHONK_ATTN_HDIM / GROUP;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
 
-    // q dims lane, lane+32, ..., lane+224 of this head: eight per lane, as in chonk_attn.cuh.
+    // q dims lane*8 .. lane*8+7 of this head: eight contiguous per lane, so one 8-byte shared load
+    // covers a lane's int8 codes and (GROUP being a multiple of 8) one scale group per lane.
     float qv[CHONK_ATTN_HDIM / 32];
 #pragma unroll
-    for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) qv[k] = qh[lane + 32 * k];
+    for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) qv[k] = qh[lane * 8 + k];
 
     // Pass 1: scores of every attended position.
     for (int p0 = 0; p0 < nvalid; p0 += CHONK_ATTN_TILE) {
         const int np = min(CHONK_ATTN_TILE, nvalid - p0);
         __syncthreads();
-        for (int e = tid; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
-            const int p = e % np, d = e / np;
-            sm.s_tile[p * CHONK_ATTN_HDIM + d] = kc[(size_t) d * stride + p0 + p];
+        if ((stride & 3) == 0) {
+            chonk_attn_int8_tile_load<true>(sm.s_tile, kc, stride, p0, np);
+        } else {
+            chonk_attn_int8_tile_load<false>(sm.s_tile, kc, stride, p0, np);
         }
         for (int e = tid; e < np * NG; e += CHONK_ATTN_THREADS) {
             const int p = e % np, g = e / np;
-            sm.s_ksc[g * CHONK_ATTN_TILE + p] = ks[(size_t) g * stride + p0 + p];
+            sm.s_ksc[g * CHONK_ATTN_INT8_SSTRIDE + p] = ks[(size_t) g * stride + p0 + p];
         }
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < CHONK_ATTN_PPW; ++j) {
             const int p = warp * CHONK_ATTN_PPW + j;
             if (p < np) {
+                // The lane's eight contiguous dims lie in one group, so the int8 dot is one f32 sum
+                // and one scaling. The int8 values themselves are exact in f32.
+                const int * w = reinterpret_cast<const int *>(&sm.s_tile[p * CHONK_ATTN_INT8_TSTRIDE + lane * 8]);
+                const int lo = w[0], hi = w[1];
                 float s = 0.0f;
-                if constexpr (GROUP == CHONK_ATTN_HDIM) {
-                    // One scale per position: the int8 dot is exact in f32, then one scaling.
-#pragma unroll
-                    for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) {
-                        s = fmaf(qv[k], (float) (int) sm.s_tile[p * CHONK_ATTN_HDIM + lane + 32 * k], s);
-                    }
-                    s *= sm.s_ksc[p];
-                } else {
-#pragma unroll
-                    for (int k = 0; k < CHONK_ATTN_HDIM / 32; ++k) {
-                        const int g = (lane + 32 * k) / GROUP;
-                        s = fmaf(qv[k] * sm.s_ksc[g * CHONK_ATTN_TILE + p],
-                                 (float) (int) sm.s_tile[p * CHONK_ATTN_HDIM + lane + 32 * k], s);
-                    }
-                }
+                s = fmaf(qv[0], (float) (int8_t) (lo), s);
+                s = fmaf(qv[1], (float) (int8_t) (lo >> 8), s);
+                s = fmaf(qv[2], (float) (int8_t) (lo >> 16), s);
+                s = fmaf(qv[3], (float) (int8_t) (lo >> 24), s);
+                s = fmaf(qv[4], (float) (int8_t) (hi), s);
+                s = fmaf(qv[5], (float) (int8_t) (hi >> 8), s);
+                s = fmaf(qv[6], (float) (int8_t) (hi >> 16), s);
+                s = fmaf(qv[7], (float) (int8_t) (hi >> 24), s);
+                s *= sm.s_ksc[(lane * 8 / GROUP) * CHONK_ATTN_INT8_SSTRIDE + p];
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
                 if (lane == 0) sm.s_score[p0 + p] = s * CHONK_ATTN_SCALE;
@@ -252,20 +322,34 @@ __device__ __forceinline__ void chonk_attn_int8_attn(
     for (int p0 = 0; p0 < nvalid; p0 += CHONK_ATTN_TILE) {
         const int np = min(CHONK_ATTN_TILE, nvalid - p0);
         __syncthreads();
-        for (int e = tid; e < np * CHONK_ATTN_HDIM; e += CHONK_ATTN_THREADS) {
-            const int p = e % np, d = e / np;
-            sm.s_tile[p * CHONK_ATTN_HDIM + d] = vc[(size_t) d * stride + p0 + p];
+        if ((stride & 3) == 0) {
+            chonk_attn_int8_vtile_load<true>(sm.s_vtile, vc, stride, p0, np);
+        } else {
+            chonk_attn_int8_vtile_load<false>(sm.s_vtile, vc, stride, p0, np);
         }
         for (int e = tid; e < np * NG; e += CHONK_ATTN_THREADS) {
             const int p = e % np, g = e / np;
-            sm.s_vsc[g * CHONK_ATTN_TILE + p] = vs[(size_t) g * stride + p0 + p];
+            sm.s_vsc[g * CHONK_ATTN_INT8_SSTRIDE + p] = vs[(size_t) g * stride + p0 + p];
         }
         __syncthreads();
-        // Same two-level (pairwise) f32 accumulation as the f16 kernel.
+        // Same two-level (pairwise) f32 accumulation as the f16 kernel, four positions per step: one
+        // 32-bit code load, one float4 of probabilities and one of this dim's group scales.
         float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-        for (int p = 0; p < np; ++p) {
-            const float w = sm.s_score[p0 + p] * sm.s_vsc[gd * CHONK_ATTN_TILE + p];
-            const float v = (float) (int) sm.s_tile[p * CHONK_ATTN_HDIM + tid];
+        const float *score = &sm.s_score[p0];
+        const float *vsc = &sm.s_vsc[gd * CHONK_ATTN_INT8_SSTRIDE];
+        int p = 0;
+        for (; p + 4 <= np; p += 4) {
+            const int w = *reinterpret_cast<const int *>(&sm.s_vtile[tid * CHONK_ATTN_INT8_VSTRIDE + p]);
+            const float4 sc = *reinterpret_cast<const float4 *>(&score[p]);
+            const float4 sv = *reinterpret_cast<const float4 *>(&vsc[p]);
+            t0 = fmaf(sc.x * sv.x, (float) (int8_t) (w), t0);
+            t1 = fmaf(sc.y * sv.y, (float) (int8_t) (w >> 8), t1);
+            t2 = fmaf(sc.z * sv.z, (float) (int8_t) (w >> 16), t2);
+            t3 = fmaf(sc.w * sv.w, (float) (int8_t) (w >> 24), t3);
+        }
+        for (; p < np; ++p) {
+            const float w = score[p] * vsc[p];
+            const float v = (float) (int) sm.s_vtile[tid * CHONK_ATTN_INT8_VSTRIDE + p];
             switch (p & 3) {
                 case 0: t0 = fmaf(w, v, t0); break;
                 case 1: t1 = fmaf(w, v, t1); break;
@@ -321,15 +405,12 @@ __global__ __launch_bounds__(CHONK_ATTN_HDIM) void chonk_attn_int8_gather_kernel
         return;
     }
     const int p = ids[j];
-    if (threadIdx.x < CHONK_ATTN_HDIM) {
-        const int d = threadIdx.x;
-        gk[(size_t) d * n + j] = kc[(size_t) d * max_pos + p];
-        gv[(size_t) d * n + j] = vc[(size_t) d * max_pos + p];
-    }
-    if (threadIdx.x < NG) {
-        const int g = threadIdx.x;
-        gks[(size_t) g * n + j] = ks[(size_t) g * max_pos + p];
-        gvs[(size_t) g * n + j] = vs[(size_t) g * max_pos + p];
+    const int d = threadIdx.x;
+    gk[(size_t) d * n + j] = kc[(size_t) d * max_pos + p];
+    gv[(size_t) d * n + j] = vc[(size_t) d * max_pos + p];
+    if (d < NG) {
+        gks[(size_t) d * n + j] = ks[(size_t) d * max_pos + p];
+        gvs[(size_t) d * n + j] = vs[(size_t) d * max_pos + p];
     }
 }
 

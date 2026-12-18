@@ -17,6 +17,8 @@
 #include "chonk_moe_fused.cuh"
 #include "chonk_gdp.cuh"
 #include "chonk_gdp_batch.cuh"
+#include "chonk_gdp_fast.cuh"
+#include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
 #include "chonk_router.cuh"
@@ -804,7 +806,7 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     a.y = b.gdp_y;
     a.hist_out = hist;
     a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
-    ck(gdp_groups_step_batch(a, ng, b.stream), "gdp_groups_step_batch");
+    ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast");
     ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
        "gdp history");
     matvec(w.wo, b.gdp_y, b.upd, b.stream);
@@ -994,7 +996,10 @@ void Forward::token(int id, int pos) {
         const int c = b.card;
         elem_hc_read(b.x, head_read_[(size_t) c], b.m, N, b.stream);
         elem_rms_norm(b.m, out_norm_[(size_t) c], b.cur, 1, N, geo_.eps, b.stream);
-        matvec(output_[(size_t) c], b.cur, b.logits, b.stream);
+        {
+                q8_1_block* xq = quant_act(b.cur, N, b.stream);
+                head_matvec(output_[(size_t) c].w, xq, b.logits, (int) vn_[(size_t) c], N, b.stream);
+            }
     }
     sync();
     if (dump_now_) put(0, "result_norm", -1, cards_[0].cur, N);

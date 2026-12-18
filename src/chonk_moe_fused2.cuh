@@ -20,9 +20,25 @@
 //   14  shared down             sh = W_down_sh gu                   (every output row, this card's columns)
 //   15  add                     upd += sh
 //
-// This header folds the shared up into the fused MoE's second launch (5) and the rest of moe_part2's 7..15 into one
-// launch after the norm, so a MoE layer is six launches a card: router, quantize sc, latent down, up, down + shared
-// up, norm, tail. Nothing is copied to the host and no shape changes.
+// This header folds the shared up into the fused MoE's second launch (5) and moe_part2's 7..15 into one launch after
+// the norm, so a MoE layer is seven launches a card -- router, quantize sc, latent down, up, down + shared up, norm,
+// tail -- fifteen before. Nothing is copied to the host and no shape changes. The one constraint is the split: a
+// card's down columns and the shared up's activation must stay within ELEM_N values, which every two-card-and-up
+// split of this model's 4096-value FF does (see moe2_shapes_ok).
+//
+// Measured (tools/chonk_moe_fused2_test.cu, blk.10's real weights, ten real experts, min of five blocks, V100 -- the
+// shared expert and the latent up are this header's, the routed pair chonk_moe_fused.cuh's, both as they are above):
+//
+//   per card, per MoE layer      part 1          part 2 (10 -> 2 launches)   layer
+//     two cards (plan's split)   62.6 -> 79.6     50.0 -> 28.7               112.6 -> 108.3 us
+//     four cards                 37.6 -> 52.6     39.9 -> 17.0                77.6 ->  69.5 us
+//
+// Part 2's 49-50 us is the reference's ten launches: its norm is 3.5 us and its three q8 matvecs (13.8 MB of weights)
+// run at 280 GB/s, which is not bandwidth but the 34-byte blocks' sixteen 2-byte loads a block -- matvec's shape, not
+// this fold's (a whole 2048-wide q8 row takes that path at the same rate). The tail is 23.8 us for the same rows from
+// two launches. The shared up costs 17.0 us inside launch 2 against 17.3 us as the three launches it replaces, so the
+// fold's gain is the launches: 8 a MoE layer a card (15 -> 7), 3.0-4.3 us a layer on the two-card split and 7-9 us on
+// the four-card one (28 MoE layers: ~0.1 ms a token on two cards).
 //
 // Placement. The shared up needs `cur` (ready before moe_part1) and writes gu (2048 floats a card) that only the
 // shared down reads, so it can join the down/mix launch: same stream, later launch, no dependency between the two
@@ -80,9 +96,13 @@ struct MoeSharedSlice {
     float * gu = nullptr;           // [up_rows] the up's rows after sqrelu; launch 2 writes, the tail reads
 };
 
-// One warp per row, so a block of 32 * WARPS threads takes WARPS rows.
+// One warp per row, so a block of 32 * WARPS threads takes WARPS rows. The widths are the test's sweep (min of five
+// blocks of 400 calls, V100, tools/chonk_moe_fused2_test.cu -sweep): the down/mix launch with the shared up came out
+// 80.8 / 81.6 / 85.7 us at 4 / 8 / 16 warps, so the shared up keeps the routed down's 8; the tail's 7.5 MB a
+// call (card split) came out 31.8 / 25.4 / 24.9 us, so it takes 16 -- its quantization is what the wider block
+// amortizes.
 constexpr int MOE2_SHARED_WARPS = MOE_FUSED_DOWN_WARPS;  // the shared up's blocks, appended to launch 2
-constexpr int MOE2_TAIL_WARPS = 8;                       // the tail's blocks, one per WARPS output rows
+constexpr int MOE2_TAIL_WARPS = 16;                      // the tail's blocks, one per WARPS output rows
 
 constexpr int moe2_up_blocks(int up_rows) { return (up_rows + MOE2_SHARED_WARPS - 1) / MOE2_SHARED_WARPS; }
 
@@ -261,11 +281,14 @@ constexpr size_t moe2_tail_smem(int down_in, int lat_in) {
 }
 
 // Whether this path can take the shapes: the routed pair's (n_ff and lat multiples of 32) and the shared expert's
-// (every activation a multiple of 32, at least one row). A false answer is the reference's no-op.
+// (every activation a multiple of 32, at least one row, and no wider than ELEM_N). The last bound is the reference's
+// own: matvec only takes Q8_0's dp4a path for n_in <= ELEM_N and falls back to the f32 kernel above it, which this
+// path does not reproduce -- so a split that leaves a card with more than ELEM_N down columns must not use it. A
+// false answer is the reference's no-op.
 inline bool moe2_shapes_ok(int n_ff, int lat, const MoeSharedSlice & s) {
     return n_ff > 0 && lat > 0 && (n_ff % MXFP4_QK) == 0 && (lat % MXFP4_QK) == 0 &&
-           s.up_rows > 0 && s.up_in > 0 && (s.up_in % Q8_0_QK) == 0 &&
-           s.down_out > 0 && s.down_in > 0 && (s.down_in % Q8_0_QK) == 0 &&
+           s.up_rows > 0 && s.up_in > 0 && (s.up_in % Q8_0_QK) == 0 && s.up_in <= ELEM_N &&
+           s.down_out > 0 && s.down_in > 0 && (s.down_in % Q8_0_QK) == 0 && s.down_in <= ELEM_N &&
            s.lat_rows > 0 && s.lat_in > 0 && (s.lat_in % Q8_0_QK) == 0;
 }
 
@@ -287,8 +310,9 @@ inline void moe_fused2_up(const void * up_w, int64_t up_stride, const int * ids,
 inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int * ids, const float * gu, int n_ff,
                             const float * wts, float * y, float * accum, int lat, int n_exp, int * tickets,
                             const MoeSharedSlice & s, cudaStream_t stream = nullptr) {
-    if (down_w == nullptr || ids == nullptr || gu == nullptr || wts == nullptr || y == nullptr || accum == nullptr ||
-        tickets == nullptr || s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
+    if (n_exp <= 0 || s.up_rows <= 0 || (s.up_in % Q8_0_QK) != 0 || down_w == nullptr || ids == nullptr ||
+        gu == nullptr || wts == nullptr || y == nullptr || accum == nullptr || tickets == nullptr ||
+        s.up == nullptr || s.up_x == nullptr || s.gu == nullptr) {
         return;
     }
     const int nb_routed = moe_down_blocks(lat);
@@ -303,7 +327,7 @@ inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int 
 inline void moe_fused2(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride, int n_ff,
                        int lat, const int * ids, const float * wts, int n_exp, const float * x, float * accum,
                        const MoeFusedScratch & sc, const MoeSharedSlice & s, cudaStream_t stream = nullptr) {
-    if (!moe2_shapes_ok(n_ff, lat, s)) {
+    if (n_exp <= 0 || !moe2_shapes_ok(n_ff, lat, s)) {
         return;
     }
     moe_fused2_up(up_w, up_stride, ids, x, sc.gu, n_ff, lat, n_exp, sc.tickets, stream);
@@ -316,7 +340,8 @@ inline void moe_shared_tail(const MoeSharedSlice & s, const float * ln, float * 
     if (s.down == nullptr || s.lat_up == nullptr || s.gu == nullptr || ln == nullptr || upd == nullptr) {
         return;
     }
-    if (n_out <= 0 || s.down_in <= 0 || s.lat_in <= 0 || (s.down_in % Q8_0_QK) != 0 || (s.lat_in % Q8_0_QK) != 0) {
+    if (n_out <= 0 || s.down_in <= 0 || s.lat_in <= 0 || (s.down_in % Q8_0_QK) != 0 || (s.lat_in % Q8_0_QK) != 0 ||
+        s.down_in > ELEM_N || s.up_in > ELEM_N) {
         return;
     }
     moe_shared_tail_kernel<MOE2_TAIL_WARPS>

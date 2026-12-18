@@ -8,6 +8,12 @@
 //   - the read keeps the reference's double accumulation, rounds to float exactly where elem_hc_read stores m,
 //     and feeds that rounded float to the same double square sum with the same 256-thread tree;
 //   - a qkv row runs the dp4a kernel's lane-strided block loop and warp shuffle tree unchanged.
+//
+// GPU0, 3072-wide, tools/chonk_elem_fused_test.cu (min of interleaved rounds; the model does two preamble
+// pairs a layer -- attn and ffn, plus a third on MoE layers -- and 2048/256/256 q/k/v rows a card on its
+// eight attention layers):
+//   preamble pair   2 launches 9.6 us  ->  fused 8.2 us
+//   q/k/v          3 launches 24.2 us  ->  fused 18.5 us   (4 warps a row block: +4% at 1, +1% at 8)
 #pragma once
 
 #include <cstdint>
@@ -16,6 +22,7 @@
 
 #include "chonk_elem.cuh"
 #include "chonk_q8.cuh"
+#include "chonk_q8_stream.cuh"
 
 namespace fnx {
 
@@ -85,7 +92,7 @@ inline void elem_hc_read_norm(const float * x, const float * r, const float * w,
 // carries a descriptor per tensor: rows are numbered across the concatenation q ++ k ++ v and warp g takes
 // global row g -- the arithmetic per row is the dp4a kernel's, unchanged.
 constexpr int QKV_TENSORS = 3;  // q, k, v of one attention layer
-constexpr int QKV_WARPS   = 8;
+constexpr int QKV_WARPS   = 4;  // rows a block: 4 measured fastest (128 threads), 1 and 8 are 4% and 1% slower
 
 struct qkv_desc {
     const q8_0_block * w;  // the tensor's [n_out][n_in] Q8_0 rows
@@ -107,27 +114,32 @@ __global__ __launch_bounds__(32 * QKV_WARPS) void qkv_matvec_kernel(qkv_args<T> 
     if (g >= n_out) {
         return;
     }
-    int ti = 0;
-    while (ti + 1 < T && g >= a.t[ti].n_out) {
-        g -= a.t[ti].n_out;
-        ++ti;
+    // The tensor is the last one whose first row is <= g. Every step reads the parameter at a constant
+    // offset: indexing it at a runtime index would spill the whole struct to a 72-byte-a-lane local depot.
+    const q8_0_block * __restrict__ w = a.t[0].w;
+    float * __restrict__ y = a.t[0].y;
+    int row = g, base = 0;
+#pragma unroll
+    for (int k = 1; k < T; ++k) {
+        base += a.t[k - 1].n_out;
+        if (g >= base) {
+            row = g - base;
+            w = a.t[k].w;
+            y = a.t[k].y;
+        }
     }
-    const q8_0_block * __restrict__ w = a.t[ti].w;
-    float * __restrict__ y = a.t[ti].y;
 
     const int nb = n_in / Q8_0_QK;
-    const uint8_t *row_w = (const uint8_t *) w + (size_t) g * nb * sizeof(q8_0_block);
+    const uint8_t *row_w = (const uint8_t *) w + (size_t) row * nb * sizeof(q8_0_block);
     float acc = 0.0f;
     for (int kb = lane; kb < nb; kb += 32) {
-        // 34-byte blocks make a 32-bit load misaligned; two 16-bit loads per word are the fast path
+        // 34-byte blocks make a 32-bit load misaligned; the typed 2-byte pair is the fast path (16
+        // LDG.E.U16 a block, where a memcpy pair lowers to 64 byte loads)
         const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
         uint32_t wq[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            uint16_t a16, b16;
-            memcpy(&a16, wp + 4 * k, 2);
-            memcpy(&b16, wp + 4 * k + 2, 2);
-            wq[k] = (uint32_t) a16 | ((uint32_t) b16 << 16);
+            wq[k] = q8_ld_w32<Q8_CACHED_2B>(wp + 4 * k);
         }
         uint32_t xq4[8];
         memcpy(xq4, xq[kb].qs, sizeof xq4);
@@ -144,7 +156,7 @@ __global__ __launch_bounds__(32 * QKV_WARPS) void qkv_matvec_kernel(qkv_args<T> 
         acc += __shfl_down_sync(0xffffffffu, acc, off);
     }
     if (lane == 0) {
-        y[g] = acc;
+        y[row] = acc;
     }
 }
 

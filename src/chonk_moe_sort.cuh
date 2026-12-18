@@ -1,9 +1,9 @@
 // Expert-ordered MoE decode: the fused path's work (chonk_moe_fused.cuh) with the expert id as the grid's z order,
 // plus a two-token form that merges the pair's expert lists.
 //
-//   moe_sorted   sort the ten (id, weight) pairs ascending by id on the device, then run the fused up kernel with the
-//                sorted ids (so z ascends through the weights' addresses) and a down kernel whose final mix adds the
-//                experts in the router's slot order, which keeps the output bit for bit the fused path's.
+//   moe_sorted   sort the ten ids ascending on the device, then run the fused up kernel with the sorted ids (so z
+//                ascends through the weights' addresses) and a down kernel whose final mix adds the experts in the
+//                router's slot order, which keeps the output bit for bit the fused path's.
 //   moe_batch2   two tokens in flight: their twenty pairs are rank-sorted together and equal ids are merged into one
 //                z block, so a shared expert's weight rows are read once and applied to both tokens' activations.
 //                Each token's mix still adds its ten experts in slot order, again bit for bit the fused path's.
@@ -15,6 +15,19 @@
 // The row arithmetic is moe_half2_row's (four f16 chains, f32 block scale, warp shuffle); the two-token row
 // (moe_half2_row2) reads each weight block once and feeds both tokens' chains from it, so its per-token sums are the
 // one-token kernel's exactly.
+//
+// Measured (GPU0, ten real blk.10 experts out of 64, min of nine blocks, tools/chonk_moe_sort_test.cu):
+//
+//   card slice 2048/2048, one token           fused 62.5 us      sorted 65.6 us (+4.9%, the sort kernel)
+//   card slice, two tokens, two streams       fused 103.0 us     sorted 120.6 us    batch2 136.3 -> 102.3 us
+//   whole expert 4096/4096, one token         fused 109.3 us     sorted 112.2 us (+2.6%)
+//   whole expert, two tokens, two streams     fused 189.3 us     sorted 203.4 us    batch2 228.9 -> 171.9 us
+//
+// (batch2's pair of numbers are the 0 and 10 shared experts of 10; at 1, 2 and 4 shared it lands between them.) The
+// sorted grid buys nothing: even when both tokens pick the same ten experts, so both streams walk the same weight
+// addresses in the same order and the second should hit L2, it is 19% slower than the router-order pair. These shapes
+// are latency-bound (255-306 GB/s of the card's 900), so the merged list's saved bytes only turn into time at full
+// overlap, which a router does not produce: at the realistic 1-2 of 10 it loses 13-22%.
 
 #pragma once
 
@@ -31,10 +44,10 @@ namespace fnx {
 // Top-k the router can hand this path; the merge kernel's tables are sized for two tokens.
 constexpr int MOE_SORT_MAX_EXP = 16;
 
-// s_ids[rank] = ids[slot] with ids ascending, s_wts its weight, pos[slot] = rank. One element per lane; the ids of
-// one token are distinct, so the rank is a permutation.
-__global__ void moe_sort_ids_kernel(const int * __restrict__ ids, const float * __restrict__ wts, int n,
-                                    int * __restrict__ s_ids, float * __restrict__ s_wts, int * __restrict__ pos) {
+// s_ids[rank] = ids[slot] with ids ascending, pos[slot] = rank. One element per lane; the ids of one token are
+// distinct, so the rank is a permutation.
+__global__ void moe_sort_ids_kernel(const int * __restrict__ ids, int n, int * __restrict__ s_ids,
+                                    int * __restrict__ pos) {
     const int i = threadIdx.x;
     if (i >= n) {
         return;
@@ -48,7 +61,6 @@ __global__ void moe_sort_ids_kernel(const int * __restrict__ ids, const float * 
         }
     }
     s_ids[r] = v;
-    s_wts[r] = wts[i];
     pos[i] = r;
 }
 
@@ -335,16 +347,15 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_b2_kernel(
     }
 }
 
-// What a sorted call needs beside the weights: the fused scratch (gu n_exp * n_ff floats, y n_exp * lat floats,
-// tickets moe_down_blocks(lat) ints) and one id table per token.
+// What a sorted call needs beside the fused scratch (gu n_exp * n_ff floats, y n_exp * lat floats, tickets
+// moe_down_blocks(lat) ints): one id table per token.
 struct MoeSortScratch {
     int * s_ids = nullptr;
-    float * s_wts = nullptr;
     int * pos = nullptr;
 };
 
-// Two tokens' merged pass: gu is 2 * n_exp * n_ff floats, y 2 * n_exp * lat floats, tickets 2 * moe_down_blocks(lat)
-// ints, the entry tables 2 * n_exp ints each and n_ent one int.
+// The two-token call's entry tables, 2 * n_exp ints each plus n_ent; its fused scratch must be sized for two tokens:
+// gu 2 * n_exp * n_ff floats, y 2 * n_exp * lat floats, tickets 2 * moe_down_blocks(lat) ints.
 struct MoeBatch2Scratch {
     int * e_ids = nullptr;
     int * e_k0 = nullptr;
@@ -364,10 +375,10 @@ inline void moe_sorted(const void * up_w, int64_t up_stride, const void * down_w
     }
     if (up_w == nullptr || down_w == nullptr || ids == nullptr || wts == nullptr || x == nullptr ||
         accum == nullptr || f.gu == nullptr || f.y == nullptr || f.tickets == nullptr || s.s_ids == nullptr ||
-        s.s_wts == nullptr || s.pos == nullptr) {
+        s.pos == nullptr) {
         return;
     }
-    moe_sort_ids_kernel<<<1, 32, 0, stream>>>(ids, wts, n_exp, s.s_ids, s.s_wts, s.pos);
+    moe_sort_ids_kernel<<<1, 32, 0, stream>>>(ids, n_exp, s.s_ids, s.pos);
     moe_up_act_kernel<MOE_FUSED_UP_WARPS>
             <<<dim3(moe_up_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
                     (const uint8_t *) up_w, up_stride, s.s_ids, x, f.gu, n_ff, lat, f.tickets,

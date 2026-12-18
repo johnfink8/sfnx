@@ -10,51 +10,69 @@
 //   MoE tickets moe_up_act_kernel zeroes them on every call (no memset, no D2H)
 //   embed/head  the token's row comes in by an async H2D from a pinned host buffer whose address never changes
 //
-// What is left is the host side of Forward::token, which capture refuses or silently freezes. Each line is the call
-// the harness (tools/chonk_graph_test.cu) puts inside a capture and reports:
+// What is left is the host side of Forward::token. Measured (tools/chonk_graph_test.cu, 2x V100, CUDA 12.9), the
+// calls there fall in two groups: refused outright, or accepted and silently *not* replayed (they run once, at
+// capture time, and contribute no node). Both need work; the second kind is the dangerous one because the capture
+// succeeds.
 //
-//   where                                   call                                  capture  fix
-//   Forward::sync() (2x/token)              cudaStreamSynchronize                 refused  drop it: stream order is
-//                                                                                            the dependency
-//   Forward::sum_across (no peer)           cudaEventSynchronize, host add, H2D    refused  the peer ring path
-//                                                                                            (already device-side)
-//   Forward::attn_mix, DSA branch           cudaMemcpyAsync(D2H)+stream sync      refused  dense path never takes it;
-//                                                                                            DSA needs a device-side
-//                                                                                            count + a fixed max grid
-//   quant_act's first call                  cudaMalloc                            refused  allocate in the ctor
-//   chonk_router's first call               cudaMalloc (static scratch)           refused  warm it once before capture
-//   Forward::reset()                        cudaMemset (sync)                     refused  cudaMemsetAsync, outside
-//                                                                                            the captured region
-//   Forward::logits/put/where               cudaMemcpy (sync D2H)                 refused  after the replay; keep
-//                                                                                            dump/trace off while
-//                                                                                            capturing
-//   Forward::sum_across, peer ring          tag_ = ++tag_ (host), slot = tag&1     FROZEN   one unsigned counter in
-//                                                                                            device memory, bumped
-//                                                                                            inside k_ring_sum
-//   cudaStreamBeginCapture(0, ...)          legacy default stream                 refused  a stream from
-//                                                                                            cudaStreamCreate[WithFlags]
-//   two cards in one graph                  kernels on both cards' streams        refused  one graph per card, each
-//                                                                                            on its own stream, launched
-//                                                                                            together (the ring is the
-//                                                                                            only cross-card dependency)
+//   where                                   call                                 behaviour in a capture
+//   Forward::sync() (2x/token)              cudaStreamSynchronize                REFUSED (operation not permitted
+//                                                                                when stream is capturing)
+//   Forward::sum_across (no peer)           cudaEventSynchronize                 REFUSED (event recorded in a
+//                                                                                capturing stream)
+//   Forward::attn_mix, DSA branch           cudaMemcpyAsync(D2H)+stream sync     REFUSED (the sync)
+//   quant_act's first call                  cudaMalloc                           REFUSED
+//   chonk_router's first call               cudaMalloc (static scratch)          REFUSED
+//   same stream, second BeginCapture        cudaStreamBeginCapture               REFUSED (present state)
+//   cudaStreamBeginCapture(0, ...)          legacy default stream                REFUSED
+//   Forward::reset()                        cudaMemset (sync)                    accepted, NOT captured: runs once at
+//                                                                                capture time, never replayed
+//   Forward::put/putf/where/logits          cudaMemcpy (sync D2H)                accepted, NOT captured: returns the
+//                                                                                capture-time value (a dump would be
+//                                                                                stale, silently)
+//   embedding (std::vector host_emb_)       cudaMemcpyAsync pageable H2D         captured as a node; the replay reads
+//                                                                                whatever the host has at launch
+//   Forward::sum_across, peer ring          tag_ = ++tag_ (host), slot = tag&1   FROZEN host constant: the peer's
+//                                                                                flag check passes on stale slots
 //
+// and the two multi-device facts the real forward's interleaved loop depends on:
+//
+//   - a graph belongs to one device, but two cudaStreamBeginCapture calls on two devices' streams can be open at the
+//     same time from one thread, and the interleaved loop then records each card's half into its own graph. That is
+//     how the harness captures a token (both graphs, 1384 nodes each) and it replays bit-exactly.
+//   - work on a stream that is NOT capturing is not refused: it runs eagerly, outside the graph, and the graph
+//     silently loses it. Capturing one card and not the other would drop that card's half of the token (and its ring
+//     kernel, so the captured card would spin at replay).
+//
+// Allocation-free, sync-free body required: everything the body allocates must exist before BeginCapture.
 // The ring is the one place a captured token is not just "the same launches replayed": the tag has to keep advancing
 // on the device (a frozen tag makes the peer's flag check pass on stale data) and each graph's ring kernel spins
 // until the peer card's kernel publishes, so both cards' graphs must be launched for every token. The unbounded
 // `while (*peer_flag != tag)` in chonk_forward.cu's k_ring_sum also turns a lost peer into a hung card; a clock64
 // bound with an error word (as here) makes that a failure instead.
 //
-// Usage (one TokenGraph per card, both launched per token):
+// Measured with the harness (40 layers, 1384 nodes/card, one 2-card token, 2x V100-PCIE-32GB, CUDA 12.9): capture
+// 28.7 ms of host time for both cards, instantiate 10.7 + 10.5 ms, first replay 16.2 ms (upload + module loads). A
+// replay is bit-identical to the eager token on x / upd / att / logits, both cards, at pos 0, pos 1, and a different
+// token row. Cost per token, 16 interleaved shots on shared cards, the quiet run: eager 14.48 ms min / 14.86 median
+// with 6.5 ms of host enqueue; replay 13.74 ms min / 14.93 median with 0.97 ms of host submit. The device time is
+// the token's own GPU work either way -- on V100 (no device-side graph launch before sm_90) a 1384-node graph costs
+// about what 1384 launches cost the device -- so the graph buys host time: 1384 launches/card become one, and
+// 5.5 ms/token of enqueue leaves the critical path.
+//
+// Usage: capture both cards at once from this thread (that is what keeps the interleaved loop capturable), then
+// launch both graphs per token.
 //
 //   fnx::chonk::TokenGraph g[2];
-//   for (int c = 0; c < 2; ++c) {
-//       cudaSetDevice(dev[c]);
-//       cudaError_t e = g[c].capture(stream[c], [&] { issue_token(c); });   // no host sync inside
-//       ...
-//       g[c].upload(stream[c]);
+//   {
+//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); BeginCapture(stream[c], ThreadLocal); }
+//       issue_token(token);                       // the loop as it is, minus its two stream syncs
+//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); EndCapture(stream[c], &g[c].graph); }
+//       for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); Instantiate(&g[c].exec, g[c].graph); }
 //   }
 //   // per token: write the pinned embedding/pos, then
 //   for (int c = 0; c < 2; ++c) { cudaSetDevice(dev[c]); g[c].launch(stream[c]); }
+//   // and only then read logits / dump (a sync D2H inside a capture is silently skipped)
 #pragma once
 
 #include <chrono>

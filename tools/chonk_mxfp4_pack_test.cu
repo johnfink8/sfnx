@@ -67,15 +67,6 @@ struct device_buffer {
     }
     device_buffer(const device_buffer &) = delete;
     device_buffer & operator=(const device_buffer &) = delete;
-    device_buffer(device_buffer && o) noexcept : p(o.p) { o.p = nullptr; }
-    device_buffer & operator=(device_buffer && o) noexcept {
-        if (this != &o) {
-            if (p) cudaFree(p);
-            p = o.p;
-            o.p = nullptr;
-        }
-        return *this;
-    }
 };
 
 __global__ void decode_probe_kernel(const uint32_t * in, __half * out, int n) {
@@ -306,6 +297,11 @@ void check_small_shapes() {
     check_matrix("random 512x1024", random_matrix(512, 1024, 0x1234u), random_x(1024, 0x4321u), 512, 1024);
     // nb = 3: exercises the bytewise pack path, and 137 rows leaves a partial last warp.
     check_matrix("random 137x96", random_matrix(137, 96, 0x999u), random_x(96, 0x777u), 137, 96);
+    // Both pack paths at other block counts, and nb just under and at one lane pass of 32 blocks.
+    check_matrix("random 37x160", random_matrix(37, 160, 0x111u), random_x(160, 0x222u), 37, 160);
+    check_matrix("random 200x224", random_matrix(200, 224, 0x333u), random_x(224, 0x444u), 200, 224);
+    check_matrix("random 64x992", random_matrix(64, 992, 0x555u), random_x(992, 0x666u), 64, 992);
+    check_matrix("random 64x1024", random_matrix(64, 1024, 0xAA55u), random_x(1024, 0x55AAu), 64, 1024);
     // nb = 1024 needs more than 48 KB of staged activations: the direct path.
     check_matrix("random 8x32768 (direct)", random_matrix(8, 32768, 0x321u), random_x(32768, 0x654u), 8, 32768);
 }
@@ -332,34 +328,10 @@ expert_matrix read_expert(const fnx::Gguf & g, const char * tensor, int which) {
     return m;
 }
 
-// One matrix packed on the device with its activations, ready to be timed.
-struct bench_matrix {
-    fnx::mxfp4_pack_dims d;
-    std::vector<fnx::mxfp4_block> host;   // for the CPU reference
-    std::vector<float> x;
-    device_buffer raw, codes, scales, dx, dy;
-    bench_matrix(const std::vector<fnx::mxfp4_block> & w, std::vector<float> xv, int n_out, int n_in)
-            : d(fnx::mxfp4_pack_dims_of(n_out, n_in)),
-              host(w),
-              x(std::move(xv)),
-              raw(w.size() * sizeof(fnx::mxfp4_block)),
-              codes(fnx::mxfp4_pack_codes_bytes(d)),
-              scales(fnx::mxfp4_pack_scales_bytes(d)),
-              dx(x.size() * sizeof(float)),
-              dy((size_t) n_out * sizeof(float)) {
-        check_cuda(cudaMemcpy(raw.p, host.data(), host.size() * sizeof(fnx::mxfp4_block), cudaMemcpyHostToDevice),
-                   "H2D bench weights");
-        check_cuda(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D bench x");
-        fnx::mxfp4_pack((const fnx::mxfp4_block *) raw.p, (uint8_t *) codes.p, (uint8_t *) scales.p, d);
-        check_cuda(cudaGetLastError(), "bench pack launch");
-        check_cuda(cudaDeviceSynchronize(), "bench pack sync");
-    }
-};
-
 struct bench_case {
     std::string name;
     std::function<void()> launch;
-    double bytes = 0.0;  // weight bytes touched per launch
+    double bytes = 0.0;  // weight bytes touched per pass
 };
 
 // Interleaved timing: every round runs every case back to back, the best mean per case wins.
@@ -387,67 +359,106 @@ std::vector<double> time_cases(std::vector<bench_case> & cases, int reps, int ro
     return best;
 }
 
-// 10 real experts of one shape: correctness of expert 0 against the double reference, then
-// interleaved timing of the existing half2 kernel against the packed one.
+__global__ void nop_kernel() {}
+
+// 10 real experts of one shape. The expert slices are identically shaped and contiguous, so their
+// packed slices concatenate into one packed matrix of 10 * n_out rows. Expert 0 is checked against
+// the double reference, then everything is timed interleaved:
+//   * the existing half2 kernel, per expert (how the model calls it) and in one launch over all
+//     10 experts (kernel throughput with ten launch boundaries merged),
+//   * the packed kernel both ways, default and evict-first weight loads,
+//   * an empty kernel, to show what ten launches cost on this shared GPU.
 void bench_real_shape(const char * label, const std::vector<expert_matrix> & experts) {
     const int n_out = experts[0].n_out, n_in = experts[0].n_in;
-    const size_t expert_bytes = experts[0].w.size() * sizeof(fnx::mxfp4_block);
+    const int ne = (int) experts.size();
+    const int rows = n_out * ne;
+    const fnx::mxfp4_pack_dims d = fnx::mxfp4_pack_dims_of(n_out, n_in);
+    const fnx::mxfp4_pack_dims dall = fnx::mxfp4_pack_dims_of(rows, n_in);
+    const size_t expert_bytes = (size_t) n_out * d.nb * sizeof(fnx::mxfp4_block);
+    const size_t codes_stride = (size_t) n_out * d.nb * fnx::MXFP4P_CODE_BYTES;
+    const size_t scales_stride = (size_t) n_out * d.scale_stride;
+    const size_t bytes = expert_bytes * ne;
 
-    std::vector<bench_matrix> mats;
-    mats.reserve(experts.size());
-    for (const expert_matrix & e : experts) mats.emplace_back(e.w, random_x(n_in, 0xBEEF1234u), n_out, n_in);
+    device_buffer draw(bytes), dcodes(codes_stride * ne), dscales(scales_stride * ne),
+            dx((size_t) n_in * sizeof(float)), dy((size_t) rows * sizeof(float));
+    for (int e = 0; e < ne; ++e) {
+        check_cuda(cudaMemcpy((uint8_t *) draw.p + e * expert_bytes, experts[e].w.data(), expert_bytes,
+                              cudaMemcpyHostToDevice),
+                   "H2D expert");
+    }
+    const std::vector<float> x = random_x(n_in, 0xBEEF1234u);
+    check_cuda(cudaMemcpy(dx.p, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
+    fnx::mxfp4_pack((const fnx::mxfp4_block *) draw.p, (uint8_t *) dcodes.p, (uint8_t *) dscales.p, dall);
+    check_cuda(cudaGetLastError(), "real pack launch");
+    check_cuda(cudaDeviceSynchronize(), "real pack sync");
+    check_pack_bytes(experts[0].w, d, (const uint8_t *) dcodes.p, (const uint8_t *) dscales.p, label);
 
-    // Correctness on the first expert (its packed buffers already hold the packed weights).
+    // Correctness on expert 0 (row 0 of both buffers).
     std::vector<float> y_old((size_t) n_out), y_new((size_t) n_out);
-    const bench_matrix & m0 = mats[0];
-    fnx::mxfp4_matvec_half2((const fnx::mxfp4_block *) m0.raw.p, (const float *) m0.dx.p, (float *) m0.dy.p,
-                            n_out, n_in);
+    fnx::mxfp4_matvec_half2((const fnx::mxfp4_block *) draw.p, (const float *) dx.p, (float *) dy.p, n_out, n_in);
     check_cuda(cudaGetLastError(), "real half2 launch");
     check_cuda(cudaDeviceSynchronize(), "real half2 sync");
-    check_cuda(cudaMemcpy(y_old.data(), m0.dy.p, y_old.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H old");
-    fnx::mxfp4_matvec_packed((const uint8_t *) m0.codes.p, (const uint8_t *) m0.scales.p, (const float *) m0.dx.p,
-                             (float *) m0.dy.p, m0.d);
+    check_cuda(cudaMemcpy(y_old.data(), dy.p, y_old.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H old");
+    fnx::mxfp4_matvec_packed((const uint8_t *) dcodes.p, (const uint8_t *) dscales.p, (const float *) dx.p,
+                             (float *) dy.p, d, true);
     check_cuda(cudaGetLastError(), "real packed launch");
     check_cuda(cudaDeviceSynchronize(), "real packed sync");
-    check_cuda(cudaMemcpy(y_new.data(), m0.dy.p, y_new.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H new");
+    check_cuda(cudaMemcpy(y_new.data(), dy.p, y_new.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H new");
 
-    check_pack_bytes(m0.host, m0.d, (const uint8_t *) m0.codes.p, (const uint8_t *) m0.scales.p, label);
     std::vector<double> y_ref;
-    cpu_matvec(m0.host, m0.x, y_ref, n_out, n_in);
+    cpu_matvec(experts[0].w, x, y_ref, n_out, n_in);
     std::printf("%s: real expert 0, %dx%d (e8m0 of first block %u)\n", label, n_out, n_in,
-                (unsigned) m0.host[0].e);
+                (unsigned) experts[0].w[0].e);
     report("half2 vs double", compare(y_ref, y_old), label);
     report("packed vs double", compare(y_ref, y_new), label);
     std::vector<double> ref_old(y_old.begin(), y_old.end());
     report("packed vs half2", compare(ref_old, y_new), label);
 
+    auto old_e = [&](int e) {
+        fnx::mxfp4_matvec_half2((const fnx::mxfp4_block *) ((const uint8_t *) draw.p + e * expert_bytes),
+                                (const float *) dx.p, (float *) ((uint8_t *) dy.p + (size_t) e * n_out * 4), n_out,
+                                n_in);
+    };
+    auto new_e = [&](int e, bool stream) {
+        fnx::mxfp4_matvec_packed((const uint8_t *) dcodes.p + e * codes_stride,
+                                 (const uint8_t *) dscales.p + e * scales_stride, (const float *) dx.p,
+                                 (float *) ((uint8_t *) dy.p + (size_t) e * n_out * 4), d, stream);
+    };
     std::vector<bench_case> cases;
-    cases.push_back({"half2 (17-byte blocks)", [&]() {
-                         for (const bench_matrix & m : mats) {
-                             fnx::mxfp4_matvec_half2((const fnx::mxfp4_block *) m.raw.p, (const float *) m.dx.p,
-                                                     (float *) m.dy.p, n_out, n_in);
-                         }
+    cases.push_back({"empty kernel, 10 launches", [&]() {
+                         for (int e = 0; e < ne; ++e) nop_kernel<<<1, 32>>>();
                      },
-                     (double) expert_bytes * experts.size()});
-    cases.push_back({"packed (ldg)", [&]() {
-                         for (const bench_matrix & m : mats) {
-                             fnx::mxfp4_matvec_packed((const uint8_t *) m.codes.p, (const uint8_t *) m.scales.p,
-                                                      (const float *) m.dx.p, (float *) m.dy.p, m.d, false);
-                         }
+                     0.0});
+    cases.push_back({"half2, 10 launches", [&]() {
+                         for (int e = 0; e < ne; ++e) old_e(e);
                      },
-                     (double) expert_bytes * experts.size()});
-    cases.push_back({"packed (ldcs)", [&]() {
-                         for (const bench_matrix & m : mats) {
-                             fnx::mxfp4_matvec_packed((const uint8_t *) m.codes.p, (const uint8_t *) m.scales.p,
-                                                      (const float *) m.dx.p, (float *) m.dy.p, m.d, true);
-                         }
+                     (double) bytes});
+    cases.push_back({"half2, 1 launch", [&]() {
+                         fnx::mxfp4_matvec_half2((const fnx::mxfp4_block *) draw.p, (const float *) dx.p,
+                                                 (float *) dy.p, rows, n_in);
                      },
-                     (double) expert_bytes * experts.size()});
+                     (double) bytes});
+    for (int stream = 1; stream >= 0; --stream) {
+        const std::string tag = stream ? "ldcs" : "ldg";
+        cases.push_back({"packed " + tag + ", 10 launches", [&, stream]() {
+                             for (int e = 0; e < ne; ++e) new_e(e, stream != 0);
+                         },
+                         (double) bytes});
+        cases.push_back({"packed " + tag + ", 1 launch", [&, stream]() {
+                             fnx::mxfp4_matvec_packed((const uint8_t *) dcodes.p, (const uint8_t *) dscales.p,
+                                                      (const float *) dx.p, (float *) dy.p, dall, stream != 0);
+                         },
+                         (double) bytes});
+    }
     const std::vector<double> ms = time_cases(cases, 4, 5);
-    std::printf("  %s: 10 experts, %.1f MB of weights per pass\n", label, cases[0].bytes / 1e6);
+    std::printf("  %s: 10 experts, %.1f MB of weights per pass\n", label, bytes / 1e6);
     for (size_t k = 0; k < cases.size(); ++k) {
-        std::printf("    %-26s %8.1f us   %7.1f GB/s   %.2fx the half2 kernel\n", cases[k].name.c_str(),
-                    ms[k] * 1e3, cases[k].bytes / (ms[k] * 1e-3) / 1e9, ms[0] / ms[k]);
+        if (cases[k].bytes > 0.0) {
+            std::printf("    %-28s %8.1f us   %7.1f GB/s   %.2fx the half2 kernel\n", cases[k].name.c_str(),
+                        ms[k] * 1e3, cases[k].bytes / (ms[k] * 1e-3) / 1e9, ms[1] / ms[k]);
+        } else {
+            std::printf("    %-28s %8.1f us\n", cases[k].name.c_str(), ms[k] * 1e3);
+        }
     }
 }
 
@@ -494,7 +505,8 @@ void bench_pack_pass() {
     cudaEvent_t start, stop;
     check_cuda(cudaEventCreate(&start), "cudaEventCreate");
     check_cuda(cudaEventCreate(&stop), "cudaEventCreate");
-    double best = 1e30;
+    // Interleaved: the pack kernel against a plain device-to-device copy of the same bytes.
+    double best = 1e30, best_copy = 1e30;
     for (int r = 0; r < 5; ++r) {
         check_cuda(cudaEventRecord(start), "cudaEventRecord");
         fnx::mxfp4_pack((const fnx::mxfp4_block *) draw.p, (uint8_t *) dcodes.p, (uint8_t *) dscales.p, d);
@@ -503,11 +515,20 @@ void bench_pack_pass() {
         float ms = 0.0f;
         check_cuda(cudaEventElapsedTime(&ms, start, stop), "cudaEventElapsedTime");
         best = std::min(best, (double) ms);
+
+        check_cuda(cudaEventRecord(start), "cudaEventRecord");
+        check_cuda(cudaMemcpyAsync(dcodes.p, draw.p, codes_bytes, cudaMemcpyDeviceToDevice), "D2D copy");
+        check_cuda(cudaEventRecord(stop), "cudaEventRecord");
+        check_cuda(cudaEventSynchronize(stop), "cudaEventSynchronize");
+        check_cuda(cudaEventElapsedTime(&ms, start, stop), "cudaEventElapsedTime");
+        best_copy = std::min(best_copy, (double) ms);
     }
     check_cuda(cudaGetLastError(), "pack pass launch");
     const double traffic = (double) (raw_bytes + codes_bytes + scales_bytes);
     std::printf("  one pass: %8.3f ms   %7.1f GB/s effective   (%.1f ms per GB of experts)\n", best,
                 traffic / (best * 1e-3) / 1e9, best / (raw_bytes / 1e9));
+    std::printf("  same bytes as one D2D copy: %8.3f ms   %7.1f GB/s   (%.2fx the copy)\n", best_copy,
+                (2.0 * codes_bytes) / (best_copy * 1e-3) / 1e9, best / best_copy);
 
     // Byte check at scale with a varying pattern, so a wrong row/stride shows up.
     const uint32_t seed = 0x51ED5EEDu;

@@ -323,11 +323,18 @@ void bench(int n, std::mt19937 & rng, const int rows[3]) {
         d[i].y = (float *) dyv[(size_t) i]->p;
         d[i].n_out = rows[i];
     }
-    double t_three = 1e30, t_one = 1e30;
+    // Three baselines, so the report separates the fusion from the load narrowing inside it: the shipping
+    // q8_0_matvec_dp4a (byte loads), the same kernel with the fused one's 2-byte loads, then the fused launch.
+    double t_three = 1e30, t_wide = 1e30, t_one = 1e30;
     for (int k = 0; k < alts; ++k) {
         t_three = std::min(t_three, time_us([&] {
             for (int i = 0; i < 3; ++i) {
                 q8_0_matvec_dp4a(d[i].w, (q8_1_block *) dxq.p, d[i].y, d[i].n_out, n);
+            }
+        }, iters, rounds));
+        t_wide = std::min(t_wide, time_us([&] {
+            for (int i = 0; i < 3; ++i) {
+                q8_0_matvec_dp4a_wide(d[i].w, (q8_1_block *) dxq.p, d[i].y, d[i].n_out, n);
             }
         }, iters, rounds));
         t_one = std::min(t_one, time_us([&] {
@@ -340,8 +347,9 @@ void bench(int n, std::mt19937 & rng, const int rows[3]) {
     std::printf("  one trivial launch: %.2f us\n", t_launch);
     std::printf("  preamble, 2 streams read+norm: 2 launches %.2f us  |  fused %.2f us  (%.2f us saved)\n",
                 t_pair, t_fused, t_pair - t_fused);
-    std::printf("  qkv matvec rows %d/%d/%d:      3 launches %.2f us  |  fused %.2f us  (%.2f us saved)\n",
-                rows[0], rows[1], rows[2], t_three, t_one, t_three - t_one);
+    std::printf("  qkv matvec rows %d/%d/%d: 3 dp4a %.2f us | 3 wide %.2f us | fused %.2f us "
+                "(%.2f vs dp4a, %.2f vs wide)\n",
+                rows[0], rows[1], rows[2], t_three, t_wide, t_one, t_three - t_one, t_wide - t_one);
     std::printf("  per layer: 4 launches saved -- 2 preamble pairs -> 2 launches, 3 qkv matvecs -> 1\n");
     for (int i = 0; i < 3; ++i) {
         delete dwv[(size_t) i];
@@ -410,6 +418,8 @@ int main() {
         test_qkv("qkv rows 1024/1024/1024", even, n_in, x, rng);
         const int zero_mid[3] = {2048, 0, 256};
         test_qkv("qkv rows 2048/0/256", zero_mid, n_in, x, rng);
+        const int zero_end[3] = {2048, 256, 0};
+        test_qkv("qkv rows 2048/256/0", zero_end, n_in, x, rng);
         // the GDP mixer's seven tensors: q, three k segments, three v segments of different heights
         const int gdp[7] = {1536, 512, 512, 512, 384, 384, 384};
         test_qkv("qkv seven tensors (GDP q, k x3, v x3)", gdp, n_in, x, rng);

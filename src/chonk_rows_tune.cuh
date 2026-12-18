@@ -24,6 +24,48 @@
 // xs[j][kb] = half2(x[kb*32 + j], x[kb*32 + j + 16]) and a block costs 16 table loads, 16 staged
 // loads and 16 __hfma2 instead of ~150 ALU ops. Both decode the same values (nibble 8 -> +0).
 
+// Measured on GPU0 (min of 5, interleaved) at the decode shapes, against the shipped kernels of
+// chonk_q8.cuh / chonk_mxfp4.cuh (d1f5127, the 16-bit-load dp4a kernel):
+//
+//   Q8 3072x3072 (9.56 MB)            ms       GB/s   vs shipped
+//     shipped q8_0_matvec_dp4a      0.0181     553        1.00x
+//     q8_rows<1,2,1>                0.0166     604        1.09x   <-- best
+//     q8_rows<1,5,1>                0.0167     600        1.09x
+//     q8_rows<2,4,1>                0.0171     586        1.05x
+//     q8_stage<1,1>                 0.0178     563        1.02x
+//     q8_pair32<2,*>                0.0386     260        0.47x
+//     q8_vec128<*>                  0.0347     289        0.52x
+//
+//   MXFP4 10 x 4096x768 (15.94 MB)    ms       GB/s   vs shipped
+//     shipped half2, 10 launches    0.0916     182        1.00x
+//     shipped half2, 1 launch       0.0573     291        1.60x
+//     mxfp4_half2_rows<4,4,1> 1 launch  0.0425  393       2.16x   <-- best
+//     mxfp4_half2_rows<4,3,1> 1 launch  0.0430  383       2.13x
+//     mxfp4_half2_rows<4,8,3> 1 launch  0.0466  359       1.97x
+//     mxfp4_half2_tbl<1,8,1>  1 launch  0.0522  320       1.75x
+//
+// What the sweep says:
+//   * Q8 is load-issue bound, not bandwidth bound: a warp's 32 per-block reads can never be
+//     coalesced (a 34-byte block start is 2-byte aligned), and the one-row-per-warp strided read
+//     pattern tops out near 600 GB/s on this GPU (a flat 40 MB stream probe: 788 GB/s). The
+//     coalesced ceiling for the same row-per-warp shape is 576-612 GB/s, so the winner is within
+//     ~2% of what the shape allows; staging the row through shared memory (q8_stage) buys nothing
+//     (the LDS reads cost what the coalescing saves). Wider loads lose outright: 32-bit pair loads
+//     (q8_pair32) and 128-bit 8-block runs (q8_vec128) both halve-or-worse the achieved rate,
+//     because widening the per-lane load widens the warp instruction's sector footprint (a 128-bit
+//     run makes one instruction touch the whole 3264-byte row) and the L1 cannot replay that.
+//   * The CTA width matters more than the row mapping: one row per warp with two warps per CTA
+//     (64 resident warps/SM at 32 CTAs) beats both one warp per CTA (32 CTAs, half the warps) and
+//     eight warps per CTA (grid too small to fill the machine: 3072/8 = 384 CTAs).
+//   * MXFP4 is limited by neither the decode nor the loads but by the launch/residency shape of the
+//     routed-expert matvec: 4096 rows per expert is only 512 CTAs, so ten expert launches leave the
+//     SMs at ~6 CTAs each. The decode is worth ~0.03 ms (a no-decode diagnostic runs 0.064 ms vs
+//     0.092 ms), so the cheap table decode helps the one-block-per-lane shapes (~10%) but loses to
+//     the plain E2M1 code once a lane has three blocks; what pays is 4 rows per warp (8 lanes/row,
+//     3 blocks/lane, so all 32 lanes work) plus issuing the ten experts as one launch over their
+//     contiguous row range (n_out = 10 * 4096): 1.60x from the batching alone.
+//   * Unrolling the per-lane block loop never paid: u1 was best or tied everywhere, u3/u6 lost.
+
 #pragma once
 
 #include <cstdint>
@@ -44,7 +86,7 @@ namespace tune {
 // Loads stay 16-bit: the widest legal load for a single 34-byte block.
 template <int ROWS, int WARPS, int UNROLL>
 __global__ __launch_bounds__(32 * WARPS) void q8_rows_kernel(
-        const uint8_t * __restrict__ w, const q8_1_block * __restrict__ xq, float * __restrict__ y,
+        const q8_0_block * __restrict__ w, const q8_1_block * __restrict__ xq, float * __restrict__ y,
         int n_out, int n_in) {
     constexpr int LANES = 32 / ROWS;
     const int lane = threadIdx.x & 31;
@@ -54,26 +96,25 @@ __global__ __launch_bounds__(32 * WARPS) void q8_rows_kernel(
         return;
     }
     const int nb = n_in >> 5;
-    const uint8_t * row_w = w + (size_t) row * nb * sizeof(q8_0_block);
+    const uint8_t * row_w = (const uint8_t *) (w + (size_t) row * nb);
 
     float acc = 0.0f;
 #pragma unroll(UNROLL)
     for (int kb = sub; kb < nb; kb += LANES) {
-        const uint8_t * wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
+        // 34-byte blocks: qs sits at offset 2, so 17 __ldg(uint16_t) joined by __byte_perm are the
+        // fast path (a memcpy here becomes 34 LDG.U8).
+        const uint16_t * wh =
+                (const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block) + 2);
         uint32_t wq[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            uint16_t a, b;
-            memcpy(&a, wp + 4 * k, 2);
-            memcpy(&b, wp + 4 * k + 2, 2);
-            wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+            wq[k] = __byte_perm(__ldg(wh + 2 * k), __ldg(wh + 2 * k + 1), 0x5410);
         }
-        uint32_t xw[8];
-        memcpy(xw, xq[kb].qs, sizeof xw);
+        const uint32_t * xw = (const uint32_t *) (const void *) xq[kb].qs;
         int isum = 0;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            isum = __dp4a((int) wq[k], (int) xw[k], isum);
+            isum = __dp4a((int) wq[k], (int) __ldg(xw + k), isum);
         }
         acc = fmaf((float) isum, q8_0_scale_kb(row_w, kb) * xq[kb].d, acc);
     }
@@ -221,7 +262,7 @@ inline void q8_rows(const void * w, const q8_1_block * xq, float * y, int n_out,
     if (n_out <= 0 || n_in <= 0 || (n_in % Q8_0_QK) != 0) return;
     const int per = WARPS * ROWS;
     q8_rows_kernel<ROWS, WARPS, UNROLL><<<(n_out + per - 1) / per, 32 * WARPS, 0, stream>>>(
-            (const uint8_t *) w, xq, y, n_out, n_in);
+            (const q8_0_block *) w, xq, y, n_out, n_in);
 }
 
 template <int ROWS, int WARPS, int UNROLL>
@@ -248,6 +289,81 @@ inline void q8_vec128(const void * w, const q8_1_block * xq, float * y, int n_ou
     const int per = WARPS * 2;
     q8_vec128_kernel<WARPS><<<(n_out + per - 1) / per, 32 * WARPS, 0, stream>>>(
             (const uint8_t *) w, xq, y, n_out, n_in);
+}
+
+// Warp-cooperative row: the warp stages the whole row into shared memory with coalesced 16-byte
+// loads, then each lane dots every 32nd block out of shared memory. A per-block read can never be
+// coalesced (a 34-byte block start is only 2-byte aligned, so a warp's 32 block reads straddle ~1 KB
+// of address space per instruction); staging makes each weight request 512 contiguous bytes.
+// Requires row_bytes % 16 == 0 (nb % 8 == 0) and a 16-byte-aligned base.
+template <int WARPS, int UNROLL>
+__global__ __launch_bounds__(32 * WARPS) void q8_stage_kernel(
+        const q8_0_block * __restrict__ w, const q8_1_block * __restrict__ xq, float * __restrict__ y,
+        int n_out, int n_in) {
+    const int nb = n_in >> 5;
+    const int nch = (nb * (int) sizeof(q8_0_block)) >> 4;
+    extern __shared__ uint4 srow[];  // WARPS * nch
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * WARPS + (threadIdx.x >> 5);
+    uint4 * const s = srow + (size_t) (threadIdx.x >> 5) * nch;
+    const bool live = row < n_out;
+    if (live) {
+        const uint4 * rp = (const uint4 *) (const void *) (w + (size_t) row * nb);
+        for (int c = lane; c < nch; c += 32) {
+            s[c] = __ldg(rp + c);
+        }
+    }
+    __syncwarp();
+    if (!live) {
+        return;
+    }
+    const uint8_t * row_w = (const uint8_t *) (const void *) s;
+
+    float acc = 0.0f;
+#pragma unroll(UNROLL)
+    for (int kb = lane; kb < nb; kb += 32) {
+        const uint16_t * wh =
+                (const uint16_t *) (const void *) (row_w + (size_t) kb * sizeof(q8_0_block) + 2);
+        uint32_t wq[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wq[k] = __byte_perm(wh[2 * k], wh[2 * k + 1], 0x5410);
+        }
+        const uint32_t * xw = (const uint32_t *) (const void *) xq[kb].qs;
+        int isum = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            isum = __dp4a((int) wq[k], (int) __ldg(xw + k), isum);
+        }
+        uint16_t dh;
+        memcpy(&dh, row_w + (size_t) kb * sizeof(q8_0_block), 2);
+        acc = fmaf((float) isum, q8_0_f16_to_f32(dh) * xq[kb].d, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        y[row] = acc;
+    }
+}
+
+// Bytes of shared memory the staged kernel needs for n_in values and WARPS warps per CTA.
+inline size_t q8_stage_smem(int n_in, int warps) {
+    return (size_t) warps * ((size_t) (n_in >> 5) * sizeof(q8_0_block) / 16) * sizeof(uint4);
+}
+
+template <int WARPS, int UNROLL>
+inline void q8_stage(const void * w, const q8_1_block * xq, float * y, int n_out, int n_in,
+                     cudaStream_t stream = nullptr) {
+    if (n_out <= 0 || n_in <= 0 || (n_in % Q8_0_QK) != 0) return;
+    const size_t smem = q8_stage_smem(n_in, WARPS);
+    if (((uintptr_t) w % 16 != 0) || ((n_in >> 5) % 8 != 0) || smem > 48 * 1024) {
+        q8_rows<1, WARPS, UNROLL>(w, xq, y, n_out, n_in, stream);
+        return;
+    }
+    q8_stage_kernel<WARPS, UNROLL><<<(n_out + WARPS - 1) / WARPS, 32 * WARPS, smem, stream>>>(
+            (const q8_0_block *) w, xq, y, n_out, n_in);
 }
 
 // ---------------------------------------------------------------- MXFP4 half2
@@ -332,8 +448,11 @@ __global__ __launch_bounds__(32 * WARPS) void mxfp4_half2_tbl_kernel(
     constexpr int LANES = 32 / ROWS;
     const int nb = n_in >> 5;
     const int stride = nb + 1;
-    __shared__ __half2 tbl[256];
-    extern __shared__ __half2 xs[];
+    // One dynamic buffer for the 256-entry table and the staged activations: a static array plus an
+    // extern one of the same type can be laid out on top of each other.
+    extern __shared__ __half2 smem[];
+    __half2 * const tbl = smem;
+    __half2 * const xs = smem + 256;
     const int tid = threadIdx.x;
     for (int i = tid; i < 256; i += blockDim.x) {
         tbl[i] = __halves2half2(__ushort_as_half(mxfp4_e2m1_half_bits((unsigned) i & 0xF)),
@@ -406,14 +525,19 @@ inline void mxfp4_half2_rows(const mxfp4_block * w, const float * x, float * y, 
                                                                                       n_in);
 }
 
+// Bytes of shared memory the table variant needs: the 256 half2 table plus the staged activations.
+inline size_t mxfp4_half2_tbl_smem(int n_in) {
+    return 256 * sizeof(__half2) + mxfp4_half2_smem(n_in);
+}
+
 template <int ROWS, int WARPS, int UNROLL>
 inline void mxfp4_half2_tbl(const mxfp4_block * w, const float * x, float * y, int n_out, int n_in,
                             cudaStream_t stream = nullptr) {
     if (n_out <= 0 || n_in <= 0 || (n_in % MXFP4_QK) != 0) return;
     const int per = WARPS * ROWS;
     mxfp4_half2_tbl_kernel<ROWS, WARPS, UNROLL>
-            <<<(n_out + per - 1) / per, 32 * WARPS, mxfp4_half2_smem(n_in), stream>>>(w, x, y, n_out,
-                                                                                      n_in);
+            <<<(n_out + per - 1) / per, 32 * WARPS, mxfp4_half2_tbl_smem(n_in), stream>>>(w, x, y, n_out,
+                                                                                           n_in);
 }
 
 }  // namespace tune

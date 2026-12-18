@@ -1,6 +1,32 @@
 // Variants of the 12-group GDP launch (src/chonk_gdp_batch.cuh). Same arithmetic, same layout, same args; only the
 // number of CTAs, where the 128x128 state lives and the global memory pattern change.
 //
+// Measured (V100-PCIE-32GB, 12 groups, 128x128 state, conv 4, v 64; idle device, min of 7 interleaved repeats of
+// 200 launches; tools/chonk_gdp_fast_test.cu):
+//
+//   gdp_groups_step_batch (today)   70.2 us/layer   1.00x   12 CTAs, 66 KB smem, 4 warps
+//   gdp_groups_step_split2          47.2 us/layer   1.49x   24 CTAs, 33 KB smem, 2 warps
+//   gdp_groups_step_reg<1>          22.1 us/layer   3.18x   12 CTAs, state in registers
+//   gdp_groups_step_fast            23.0 us/layer   3.06x   reg<1> with the prologue first
+//   gdp_groups_step_fast_st         21.2 us/layer   3.31x   reg<1> + 66 KB staged, coalesced state I/O  <- best
+//   gdp_groups_step_reg<2>          33.9 us/layer   2.07x   2 groups/CTA (packing)
+//   gdp_groups_step_reg<4>         222.7 us/layer   0.32x   4 groups/CTA (register file blown: 1496 B spill)
+//   gdp_groups_step_reg4acc         22.4 us/layer   3.14x   4 accumulators per delta dot (probe)
+//
+// What that says: the 12-CTA shape is not the problem, the 66 KB of smem holding the state is (removing it is the
+// 3.2x). Packing groups into fewer CTAs is not available on V100 either way: 2 groups need 132 KB of smem (of the
+// 96 KB per SM) and 2*128*128 floats of state are 2x the 65536-register file. Reassociating the delta dot buys
+// nothing (reg4acc 22.4 us), so the 3-update chain is not the limit either; the tuned kernel's remaining ~21 us is
+// spread over the conv gather, the four single-lane double norm chains, the three update passes and the state
+// store (clock64 phase table for the same shape, cycles of 29615: conv 5224, norms+gates 5636, state load 2038,
+// three updates 8227, state store 6513, epilogue 1977; 1380 MHz, i.e. 21.5 us).
+//
+// Integration: gdp_groups_step_fast_st is a drop-in for gdp_groups_step_batch (same args, one CTA per group), but
+// its 66048 B of dynamic smem has to be opted in on every device the forward runs on, exactly as today:
+//   for (const void* fn : {(const void*) gdp_groups_step_kernel, (const void*) gdpfast::gdp_groups_fast_st_kernel})
+//       cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, 66048);
+// gdp_groups_step_fast / _reg need no attribute at all (3088 B of static smem).
+//
 //   gdp_groups_step_split2    24 CTAs, 2 per group, 64 state columns per CTA, 33 KB dynamic smem   (bit-identical)
 //   gdp_groups_step_fast      12 CTAs x 128 thr, state column in registers, 3 KB smem, strided global access
 //                                                                                                 (bit-identical)
@@ -8,7 +34,7 @@
 //                             are coalesced (the plain register path moves 16 B per 512 B stride)  (bit-identical)
 //   gdp_groups_step_reg<G>    G groups per CTA, G*128 threads, state in registers: the packing probe (c).
 //                             G = 4 cannot work: 4*128*128 floats is the whole 65536-register file before any
-//                             temporaries, so ptxas spills 1496 B/thread and it measures 152 us/layer.
+//                             temporaries, so ptxas spills 1496 B/thread and it measures 223 us/layer.
 //   gdp_groups_step_reg4acc   the register kernel with 4 accumulators per delta dot (probe: reassociated, NOT
 //                             bit-identical; it measures what the 128-deep dot chain costs)
 //
@@ -391,14 +417,15 @@ __global__ void __launch_bounds__(kGdpS) gdp_groups_fast_st_kernel(GdpGroupsArgs
     const float* state_in = args.state + (std::size_t) gl * kGdpS * kGdpS;
     float* state_out = args.state_out + (std::size_t) gl * kGdpS * kGdpS;
 
-    prologue<kGdpS>(args, gl, ch, lane, true, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta);
-
-    // coalesced load: global row-major (row = k, i = lane) into the padded stair
+    // coalesced load first: global row-major (row = k, i = lane) into the padded stair, issued before the conv so
+    // its latency overlaps the conv and the norm chains (the prologue's first barrier publishes the stores, and no
+    // register is held while it is in flight)
 #pragma unroll 8
     for (int row = 0; row < kGdpS; ++row) {
         s_state[(std::size_t) row * (kGdpS + 1) + lane] = state_in[(std::size_t) row * kGdpS + lane];
     }
-    __syncthreads();
+    prologue<kGdpS>(args, gl, ch, lane, true, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta);
+
     float m[kGdpS];
     float* col = s_state + (std::size_t) lane * (kGdpS + 1);
 #pragma unroll
@@ -406,11 +433,11 @@ __global__ void __launch_bounds__(kGdpS) gdp_groups_fast_st_kernel(GdpGroupsArgs
         m[i] = col[i];
     }
     updates<1>(s_q, s_k, s_v, s_beta, expf(s_g), lane, m, s_u);
-    // no barrier: every lane only ever touches its own row of the stair
 #pragma unroll
     for (int i = 0; i < kGdpS; ++i) {
         col[i] = m[i];
     }
+    __syncthreads();  // the coalesced store below reads the other lanes' rows
 #pragma unroll 8
     for (int row = 0; row < kGdpS; ++row) {
         state_out[(std::size_t) row * kGdpS + lane] = s_state[(std::size_t) row * (kGdpS + 1) + lane];

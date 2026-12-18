@@ -14,12 +14,17 @@
 //       refuses, with the error it gets (plus two-devices-in-one-graph, second-capture and frozen-tag hazards)
 //   (b) numerics: replay vs eager on x / upd / att / logits, at pos 0 and again at pos 1 (the position and the ring
 //       tag are device-side, so the same graph replays at a new position with no graph update)
-//   (c) cost: eager launches vs one graph launch per card, device wall time, interleaved, min of REPS, plus host
-//       submit time
+//   (c) cost: eager launches vs one graph launch per card, device wall time, interleaved, min/median of REPS, plus
+//       host submit time
+//
+// Measured here (2x V100-PCIE-32GB, CUDA 12.9): 1384 nodes / 1383 edges per card; capture 28.7 ms host for both,
+// instantiate 10.7 + 10.5 ms; a replay is bit-identical to the eager token on x / upd / att / logits for both cards
+// at pos 0, pos 1 and a second token row; device wall time is the token's GPU work either way (eager 14.48 ms min vs
+// replay 13.74 ms min on a quiet card, medians 14.86 vs 14.93), while host submit drops from 6.5 ms to 0.97 ms.
 //
 // Build (no Makefile target; the files this owns are src/chonk_graph.cuh and this one):
-//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -o /tmp/chonk_graph_test \
-//       tools/chonk_graph_test.cu
+//   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_35B=0 -DFNX_CHONK=1 \
+//       -Xcompiler -pthread -o /tmp/chonk_graph_test tools/chonk_graph_test.cu
 // Run (GPU1,2 are the free cards; the harness wants both):
 //   CUDA_VISIBLE_DEVICES=1,2 /tmp/chonk_graph_test
 //
@@ -37,6 +42,7 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../src/chonk_attn.cuh"
@@ -86,7 +92,7 @@ constexpr int NVOCAB = 512;                // this card's vocabulary stand-in ro
 constexpr int NLAYER = 40;
 constexpr int RSLOT = N_EMB;               // ring slot stride, as chonk_forward's k_ring_sum uses it
 constexpr float EPS = 1e-5f;
-constexpr int REPS = 10;
+constexpr int REPS = 16;
 
 constexpr int64_t EXP_UP_STRIDE = (int64_t) NFF * (LAT / MXFP4_QK) * sizeof(mxfp4_block);
 constexpr int64_t EXP_DOWN_STRIDE = (int64_t) LAT * (NFF / MXFP4_QK) * sizeof(mxfp4_block);
@@ -405,7 +411,6 @@ void st_mixer_input(Ctx& c, int l) {
 }
 
 void st_mixer(Ctx& c, int l) {
-    const LayerCtx& w = c.lc[l];
     if (layer_kind(l) & ATTN) {
         // attention: the device-position step, then W_o over this card's head slice
         const int64_t hd = (int64_t) c.card * NHEAD * HDIM;
@@ -422,6 +427,7 @@ void st_mixer(Ctx& c, int l) {
         return;
     }
     // GDN mixer: the projections into the compact conv row, then one batch launch for the 12 groups
+    const LayerCtx& w = c.lc[l];
     float* win = c.win + (int64_t) l * 4 * LD;
     float* hist = c.hist + (int64_t) l * 3 * LD;
     float* row = win + 3 * LD;
@@ -480,7 +486,6 @@ void st_ffn_input(Ctx& c, int l) {
 }
 
 void st_ffn_part1(Ctx& c, int l) {
-    const LayerCtx& w = c.lc[l];
     if (layer_kind(l) & DENSE) {
         mxfp4_matvec_half2(c.w_dense_up, c.cur, c.gu, 6144, N_EMB, c.st);
         elem_sqrelu_clamp(c.gu, c.gu, 6144, c.st);
@@ -546,16 +551,16 @@ void issue_body(Ctx& c) {
     st_head(c);
 }
 
-// both cards, stage by stage, as Forward::token issues them (the ring's rendezvous is short because the peer's kernel
-// is only a stage behind) -- the eager baseline
-void issue_pair(Ctx& a, Ctx& b) {
+// both cards, stage by stage, as Forward::token issues them. The eager baseline is embed -> the token's mid-token
+// sync -> stages; the capture body is the same minus the sync.
+void st_embed_pair(Ctx& a, Ctx& b) {
     CK(cudaSetDevice(a.dev));
     st_embed(a);
     CK(cudaSetDevice(b.dev));
     st_embed(b);
-    CK(cudaStreamSynchronize(a.st));  // Forward::token's sync() after the embedding copies
-    CK(cudaStreamSynchronize(b.st));
+}
 
+void issue_pair_stages(Ctx& a, Ctx& b) {
     auto both = [&](const std::function<void(Ctx&)>& f) {
         CK(cudaSetDevice(a.dev));
         f(a);
@@ -578,6 +583,13 @@ void issue_pair(Ctx& a, Ctx& b) {
         both([&](Ctx& c) { st_hc_ffn_write(c, l); });
     }
     both([](Ctx& c) { st_head(c); });
+}
+
+void issue_pair(Ctx& a, Ctx& b) {
+    st_embed_pair(a, b);
+    CK(cudaStreamSynchronize(a.st));  // Forward::token's sync() after the embedding copies
+    CK(cudaStreamSynchronize(b.st));
+    issue_pair_stages(a, b);
 }
 
 // ---------------------------------------------------------------- state, readback, timing
@@ -618,10 +630,91 @@ Diff compare(const std::vector<float>& a, const std::vector<float>& b) {
         if (std::memcmp(&a[i], &b[i], sizeof(float)) != 0) {
             ++d.n_diff;
             const double e = std::fabs((double) a[i] - (double) b[i]);
-            if (!(e <= d.maxabs)) d.maxabs = e;  // NaN-safe: report it as the max
+            if (!(e <= d.maxabs)) d.maxabs = e;  // NaN-safe: a NaN is reported as the max
         }
     }
     return d;
+}
+
+std::array<double, 3> stat(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (double x : v) sum += x;
+    return {v.front(), v[v.size() / 2], sum / (double) v.size()};
+}
+
+int ring_calls_per_token() {
+    int n = 0;
+    for (int l = 0; l < NLAYER; ++l) {
+        n += 1;                                            // the mixer's cross-card sum
+        if ((layer_kind(l) & (DENSE | MOE)) == 0) continue;
+        if (layer_kind(l) & MOE) n += 1;                    // the MoE latent's 768-wide sum
+        n += 1;                                             // the FFN's sum
+    }
+    return n;
+}
+
+// One capture per card, both streams capturing at the same time from this thread, the interleaved loop unchanged --
+// what the real forward would do. Two graphs, because a graph belongs to one device; the ring is the only edge
+// between them, and it is device-side.
+bool capture_pair(Ctx& a, Ctx& b, fnx::chonk::TokenGraph out[2], std::string& how) {
+    cudaGraph_t g[2] = {nullptr, nullptr};
+    cudaGraphExec_t e[2] = {nullptr, nullptr};
+    CK(cudaSetDevice(a.dev));
+    const cudaError_t b0 = cudaStreamBeginCapture(a.st, cudaStreamCaptureModeThreadLocal);
+    cudaError_t b1 = b0;
+    if (b0 == cudaSuccess) {
+        CK(cudaSetDevice(b.dev));
+        b1 = cudaStreamBeginCapture(b.st, cudaStreamCaptureModeThreadLocal);
+        (void) cudaGetLastError();
+    }
+    cudaError_t body = b1;
+    if (b0 == cudaSuccess && b1 == cudaSuccess) {
+        st_embed_pair(a, b);
+        issue_pair_stages(a, b);
+        body = cudaGetLastError();
+    }
+    cudaError_t end0 = b0;
+    cudaError_t end1 = b1;
+    if (b0 == cudaSuccess) {
+        CK(cudaSetDevice(a.dev));
+        end0 = cudaStreamEndCapture(a.st, &g[0]);
+    }
+    if (b1 == cudaSuccess) {
+        CK(cudaSetDevice(b.dev));
+        end1 = cudaStreamEndCapture(b.st, &g[1]);
+    }
+    (void) cudaGetLastError();
+    if (b0 != cudaSuccess || b1 != cudaSuccess || body != cudaSuccess || end0 != cudaSuccess ||
+        end1 != cudaSuccess) {
+        std::printf("  both streams capturing at once: begin %s / %s, body %s, end %s / %s\n",
+                    cudaGetErrorString(b0), cudaGetErrorString(b1), cudaGetErrorString(body),
+                    cudaGetErrorString(end0), cudaGetErrorString(end1));
+        if (g[0]) CK(cudaGraphDestroy(g[0]));
+        if (g[1]) CK(cudaGraphDestroy(g[1]));
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        CK(cudaSetDevice(i == 0 ? a.dev : b.dev));
+        const auto i0 = std::chrono::steady_clock::now();
+        const cudaError_t ie = cudaGraphInstantiate(&e[i], g[i], 0ull);
+        out[i].instantiate_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - i0).count();
+        if (ie != cudaSuccess) {
+            std::printf("  instantiate card %d: %s\n", i, cudaGetErrorString(ie));
+            CK(cudaGraphDestroy(g[0]));
+            CK(cudaGraphDestroy(g[1]));
+            if (e[0]) CK(cudaGraphExecDestroy(e[0]));
+            return false;
+        }
+        out[i].graph = g[i];
+        out[i].exec = e[i];
+        out[i].nodes = out[i].edges = 0;
+        CK(cudaGraphGetNodes(g[i], nullptr, &out[i].nodes));
+        CK(cudaGraphGetEdges(g[i], nullptr, nullptr, &out[i].edges));
+    }
+    how = "one capture per card, both streams capturing at once (the forward's interleaved loop unchanged)";
+    return true;
 }
 
 }  // namespace
@@ -634,21 +727,20 @@ int main() {
         return 2;
     }
     std::printf("chonk whole-token CUDA graph test\n");
-    for (int d = 0; d < 2; ++d) {
-        cudaDeviceProp p{};
-        CK(cudaGetDeviceProperties(&p, d));
+    {
+        cudaDeviceProp p0{};
+        cudaDeviceProp p1{};
+        CK(cudaGetDeviceProperties(&p0, 0));
+        CK(cudaGetDeviceProperties(&p1, 1));
         int rt = 0, drv = 0;
         CK(cudaRuntimeGetVersion(&rt));
         CK(cudaDriverGetVersion(&drv));
-        std::printf("device %d: %s  SMs=%d  L2=%d KiB  runtime %d.%d  driver %d.%d\n", d, p.name,
-                    p.multiProcessorCount, (int) (p.l2CacheSize >> 10), rt / 1000, (rt % 1000) / 10, drv / 1000,
-                    (drv % 1000) / 10);
-        (void) d;
+        std::printf("devices: %s (SMs %d, L2 %d KiB), %s (SMs %d, L2 %d KiB); runtime %d.%d, driver %d.%d\n", p0.name,
+                    p0.multiProcessorCount, (int) (p0.l2CacheSize >> 10), p1.name, p1.multiProcessorCount,
+                    (int) (p1.l2CacheSize >> 10), rt / 1000, (rt % 1000) / 10, drv / 1000, (drv % 1000) / 10);
     }
 
-    // peer access: the ring's flag exchange needs it; without it the sum_across host path is not capturable at all
-    int can01 = 0;
-    int can10 = 0;
+    int can01 = 0, can10 = 0;
     CK(cudaSetDevice(0));
     CK(cudaDeviceCanAccessPeer(&can01, 0, 1));
     CK(cudaSetDevice(1));
@@ -664,7 +756,7 @@ int main() {
         peer = (e0 == cudaSuccess) && (e1 == cudaSuccess);
     }
     std::printf("peer access: canAccess %d/%d, enabled %s\n", can01, can10, peer ? "yes" : "no");
-    if (!peer) std::printf("  (single-card sum: the ring is skipped, so its capture behaviour is not exercised)\n");
+    if (!peer) std::printf("  (the ring is skipped: its capture behaviour is not exercised)\n");
 
     // the per-layer arena: norms near one, hc mixes at 1/3, conv weights small
     std::vector<float> arena((size_t) NLAYER * (3 * N_EMB + 3 * LAT + 3 * NG * kGdpV + 4 * LD + 9 * 4), 0.f);
@@ -701,10 +793,16 @@ int main() {
 
     CK(cudaHostAlloc((void**) &h_emb, N_EMB * sizeof(float), cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &h_pos, sizeof(int), cudaHostAllocDefault));
-    for (int i = 0; i < N_EMB; ++i) h_emb[i] = 0.15f * std::sin(0.01f * (float) i) + 0.05f * std::cos(0.003f * i);
+    auto set_emb = [&](int variant) {
+        for (int i = 0; i < N_EMB; ++i)
+            h_emb[i] = variant == 0 ? 0.15f * std::sin(0.01f * (float) i) + 0.05f * std::cos(0.003f * i)
+                                    : 0.2f * std::cos(0.007f * (float) i) - 0.1f * std::sin(0.02f * (float) i);
+    };
+    set_emb(0);
     *h_pos = 0;
 
-    std::printf("layers: 4 dense, 28 MoE (8 with attention), 8 mixer-only\n");
+    std::printf("layers: 4 dense, 28 MoE (8 with attention), 8 mixer-only; ring calls per token: %d\n",
+                ring_calls_per_token());
 
     auto sync_both = [&] {
         CK(cudaSetDevice(cs[0].dev));
@@ -712,52 +810,63 @@ int main() {
         CK(cudaSetDevice(cs[1].dev));
         CK(cudaStreamSynchronize(cs[1].st));
     };
-
-    // ---------------------------------------------------------------- warm up: the lazy allocations
-    // quant_act's static q8_1 buffer and chonk_router's static scratch allocate on first use, which is illegal
-    // inside a capture; one eager token before the capture is the fix the real forward needs too
-    *h_pos = 0;
-    reset(cs[0]);
-    reset(cs[1]);
-    issue_pair(cs[0], cs[1]);
-    sync_both();
-    reset(cs[0]);  // clean state and tag counters, so the capture's own signature is 0
-    reset(cs[1]);
-
-    // ---------------------------------------------------------------- (a) capture
-    fnx::chonk::TokenGraph g[2];
-    const char* cap_err[2] = {nullptr, nullptr};
-    for (int i = 0; i < 2; ++i) {
-        CK(cudaSetDevice(cs[i].dev));
-        const cudaError_t e = g[i].capture(cs[i].st, [&] { issue_body(cs[i]); });
-        cap_err[i] = e == cudaSuccess ? nullptr : cudaGetErrorString(e);
-        (void) cudaGetLastError();
-    }
-    std::printf("\n(a) capture legality\n");
-    for (int i = 0; i < 2; ++i) {
-        if (!g[i].valid()) {
-            std::printf("  card %d: capture FAILED: %s\n", i, cap_err[i] ? cap_err[i] : "?");
-        } else {
-            std::printf("  card %d: captured %zu nodes / %zu edges in %.2f ms host, instantiate %.2f ms\n", i,
-                        g[i].nodes, g[i].edges, g[i].capture_ms, g[i].instantiate_ms);
-        }
-    }
-    if (!g[0].valid() || !g[1].valid()) {
-        std::printf("  a card's graph did not capture; nothing to replay\n");
-        return 1;
-    }
     auto tag_of = [&](int i) {
         const std::vector<float> t = readback(cs[i], (const float*) cs[i].tag_ctr, 1);
         return *(const unsigned*) &t[0];
     };
-    // the capture must not have run anything: the ring's tag counter is still 0
+
+    // ---------------------------------------------------------------- warm up the lazy allocations
+    // quant_act's static q8_1 buffer and chonk_router's static scratch allocate on first use, which is illegal inside
+    // a capture; one eager token before the capture is the fix the real forward needs too
+    reset(cs[0]);
+    reset(cs[1]);
+    issue_pair(cs[0], cs[1]);
+    sync_both();
+    reset(cs[0]);
+    reset(cs[1]);
+
+    // ---------------------------------------------------------------- (a) capture
+    fnx::chonk::TokenGraph g[2];
+    std::string how;
+    const auto cap_t0 = std::chrono::steady_clock::now();
+    bool captured = capture_pair(cs[0], cs[1], g, how);
+    const double cap_pair_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+    if (!captured) {
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaStreamSynchronize(cs[0].st));
+        CK(cudaSetDevice(cs[1].dev));
+        CK(cudaStreamSynchronize(cs[1].st));
+        bool ok = true;
+        for (int i = 0; i < 2; ++i) {
+            CK(cudaSetDevice(cs[i].dev));
+            const cudaError_t e = g[i].capture(cs[i].st, [&] { issue_body(cs[i]); });
+            if (e != cudaSuccess) {
+                std::printf("  per-card capture, card %d: %s\n", i, cudaGetErrorString(e));
+                ok = false;
+            }
+            (void) cudaGetLastError();
+        }
+        captured = ok;
+        how = "one capture per card, sequentially (the per-card body)";
+    }
+    std::printf("\n(a) capture legality\n");
+    if (!captured) {
+        std::printf("  capture FAILED on this build/driver; nothing to replay\n");
+        return 1;
+    }
+    std::printf("  %s\n", how.c_str());
+    for (int i = 0; i < 2; ++i)
+        std::printf("  card %d: %zu nodes / %zu edges\n", i, g[i].nodes, g[i].edges);
+    std::printf("  capture host time %.2f ms (both cards), instantiate %.2f + %.2f ms\n", cap_pair_ms,
+                g[0].instantiate_ms, g[1].instantiate_ms);
     std::printf("  ring tag after capture (a captured kernel must not run): %u\n", tag_of(0));
+
     for (int i = 0; i < 2; ++i) {
         CK(cudaSetDevice(cs[i].dev));
         CK(g[i].upload(cs[i].st));
     }
     // cold: the first replay pays the upload and the deferred module loads
-    double cold_ms = 0;
     {
         cudaEvent_t e0, e1;
         CK(cudaSetDevice(cs[0].dev));
@@ -774,11 +883,10 @@ int main() {
         CK(cudaEventSynchronize(e1));
         float ms = 0;
         CK(cudaEventElapsedTime(&ms, e0, e1));
-        cold_ms = ms;
+        std::printf("  first replay (upload + module loads included): %.3f ms\n", ms);
         CK(cudaEventDestroy(e0));
         CK(cudaEventDestroy(e1));
     }
-    std::printf("  first replay (upload + module loads included): %.3f ms\n", cold_ms);
     // the ring's tag must advance per replay, or the peer's flag check would pass on stale slots
     {
         const unsigned t1 = tag_of(0);
@@ -788,7 +896,7 @@ int main() {
         }
         sync_both();
         const unsigned t2 = tag_of(0);
-        std::printf("  ring tag across replays with no reset: %u -> %u (device counter, one bump per ring call)\n",
+        std::printf("  ring tag across two replays with no reset: %u -> %u (device counter, one bump per ring call)\n",
                     t1, t2);
     }
 
@@ -810,8 +918,8 @@ int main() {
         }
         sync_both();
     };
-
-    auto check = [&](int pos) {
+    auto check = [&](int pos, int variant) {
+        set_emb(variant);
         const int64_t n_x = 3 * N_EMB;
         std::vector<std::vector<float>> e, r;
         run_eager(pos);
@@ -828,106 +936,115 @@ int main() {
             r.push_back(readback(cs[i], cs[i].att, HEADS * HDIM));
             r.push_back(readback(cs[i], cs[i].logits, NVOCAB));
         }
-        const char* names[4] = {"x[3N]", "upd[N]", "att[16*256]", "logits"};
-        std::printf("  pos %d:", pos);
+        const char* names[4] = {"x[3N]", "upd[N]", "att", "logits"};
+        std::printf("  pos %d, token row %d:", pos, variant);
         for (int i = 0; i < 2; ++i)
             for (int k = 0; k < 4; ++k) {
                 const Diff d = compare(e[(size_t) (i * 4 + k)], r[(size_t) (i * 4 + k)]);
-                std::printf(" c%d.%s %s(max|d| %.3g, %lld diff)", i, names[k],
-                            d.n_diff == 0 ? "exact" : "DIFF", d.maxabs, (long long) d.n_diff);
+                std::printf(" c%d.%s %s(%.3g|%lld)", i, names[k], d.n_diff == 0 ? "exact" : "DIFF", d.maxabs,
+                            (long long) d.n_diff);
             }
-        std::printf("\n");
-        return true;
+        {
+            unsigned err0 = 0, err1 = 0;
+            CK(cudaSetDevice(cs[0].dev));
+            CK(cudaMemcpy(&err0, cs[0].ring_err, sizeof(unsigned), cudaMemcpyDeviceToHost));
+            CK(cudaSetDevice(cs[1].dev));
+            CK(cudaMemcpy(&err1, cs[1].ring_err, sizeof(unsigned), cudaMemcpyDeviceToHost));
+            std::printf("  ring spin timeouts c0/c1: %u/%u\n", err0, err1);
+        }
     };
 
     std::printf("\n(b) replay vs eager (same kernels, same state reset before each run)\n");
-    check(0);
-    check(1);
-    {
-        // the graph carries no frozen host value: the tag advances per replay, the position comes from pinned memory
-        const std::vector<float> t = readback(cs[0], (const float*) cs[0].tag_ctr, 1);
-        std::printf("  ring tag after the replays: %u (device counter, one bump per ring call)\n",
-                    *(const unsigned*) &t[0]);
-        unsigned err = 0;
-        CK(cudaSetDevice(cs[0].dev));
-        CK(cudaMemcpy(&err, cs[0].ring_err, sizeof(unsigned), cudaMemcpyDeviceToHost));
-        CK(cudaSetDevice(cs[1].dev));
-        unsigned err1 = 0;
-        CK(cudaMemcpy(&err1, cs[1].ring_err, sizeof(unsigned), cudaMemcpyDeviceToHost));
-        std::printf("  ring spin timeouts: card0 %u, card1 %u\n", err, err1);
-    }
+    check(0, 0);
+    check(1, 0);
+    check(2, 1);  // a different token row and position: neither is baked into the graph
 
     // ---------------------------------------------------------------- (c) cost
     std::printf("\n(c) cost per token, %d interleaved shots, both cards\n", REPS);
-    std::vector<double> e_ms, g_ms, e_host, g_host, e_gpu_only, g_gpu_only;
-    for (int r = 0; r < REPS; ++r) {
-        // eager: issue, then wait (the events live on card 0; the ring couples both cards, and card 0's stream
-        // ends with the head like card 1's)
-        cudaEvent_t e0, e1;
-        CK(cudaSetDevice(cs[0].dev));
-        CK(cudaEventCreate(&e0));
-        CK(cudaEventCreate(&e1));
-        CK(cudaEventRecord(e0, cs[0].st));
-        const auto t0 = std::chrono::steady_clock::now();
-        issue_pair(cs[0], cs[1]);
-        const auto t1 = std::chrono::steady_clock::now();
-        sync_both();
-        const auto t2 = std::chrono::steady_clock::now();
-        CK(cudaSetDevice(cs[0].dev));
-        CK(cudaEventRecord(e1, cs[0].st));
-        CK(cudaEventSynchronize(e1));
-        float ems = 0;
-        CK(cudaEventElapsedTime(&ems, e0, e1));
-        e_ms.push_back(ems);
-        e_gpu_only.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
-        e_host.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-
-        // graph: two launches, then wait
-        CK(cudaSetDevice(cs[0].dev));
-        CK(cudaEventRecord(e0, cs[0].st));
-        const auto u0 = std::chrono::steady_clock::now();
+    std::vector<double> e_ms, gs_ms, gt_ms, e_host, gs_host, gt_host;
+    auto launch_seq = [&] {
         for (int i = 0; i < 2; ++i) {
             CK(cudaSetDevice(cs[i].dev));
             CK(g[i].launch(cs[i].st));
         }
-        const auto u1 = std::chrono::steady_clock::now();
+    };
+    auto launch_threaded = [&] {
+        std::thread t([&] {
+            CK(cudaSetDevice(cs[1].dev));
+            CK(g[1].launch(cs[1].st));
+        });
+        CK(cudaSetDevice(cs[0].dev));
+        CK(g[0].launch(cs[0].st));
+        t.join();
+    };
+    for (int r = 0; r < REPS; ++r) {
+        cudaEvent_t e0, e1;
+        float ms = 0;
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+
+        // eager: the forward's own issue order, then wait
+        CK(cudaEventRecord(e0, cs[0].st));
+        auto t0 = std::chrono::steady_clock::now();
+        issue_pair(cs[0], cs[1]);
+        auto t1 = std::chrono::steady_clock::now();
         sync_both();
-        const auto u2 = std::chrono::steady_clock::now();
         CK(cudaSetDevice(cs[0].dev));
         CK(cudaEventRecord(e1, cs[0].st));
         CK(cudaEventSynchronize(e1));
-        float gms = 0;
-        CK(cudaEventElapsedTime(&gms, e0, e1));
-        g_ms.push_back(gms);
-        g_gpu_only.push_back(std::chrono::duration<double, std::milli>(u2 - u1).count());
-        g_host.push_back(std::chrono::duration<double, std::micro>(u1 - u0).count());
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        e_ms.push_back(ms);
+        e_host.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+
+        // graph: two launches from this thread, then wait
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaEventRecord(e0, cs[0].st));
+        t0 = std::chrono::steady_clock::now();
+        launch_seq();
+        t1 = std::chrono::steady_clock::now();
+        sync_both();
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaEventRecord(e1, cs[0].st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        gs_ms.push_back(ms);
+        gs_host.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+
+        // graph: one launch per host thread, so the second card's submit does not delay the first
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaEventRecord(e0, cs[0].st));
+        t0 = std::chrono::steady_clock::now();
+        launch_threaded();
+        t1 = std::chrono::steady_clock::now();
+        sync_both();
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaEventRecord(e1, cs[0].st));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        gt_ms.push_back(ms);
+        gt_host.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+
         CK(cudaEventDestroy(e0));
         CK(cudaEventDestroy(e1));
     }
-    auto stat = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        double sum = 0;
-        for (double x : v) sum += x;
-        return std::array<double, 3>{v.front(), v[v.size() / 2], sum / (double) v.size()};
-    };
-    auto se = stat(e_ms), sg = stat(g_ms), seh = stat(e_host), sgh = stat(g_host);
-    auto sgo = stat(g_gpu_only), seo = stat(e_gpu_only);
-    std::printf("  eager (%d launches/card): min %8.3f  median %8.3f  mean %8.3f ms   host enqueue %7.1f us\n",
-                (int) g[0].nodes, se[0], se[1], se[2], seh[1]);
-    std::printf("  graph (1 launch/card)  : min %8.3f  median %8.3f  mean %8.3f ms   host submit  %7.1f us\n",
-                sg[0], sg[1], sg[2], sgh[1]);
-    std::printf("  saving: %.3f ms/token at the median (%.1f%%), %.1f us of host time\n", se[1] - sg[1],
-                100.0 * (se[1] - sg[1]) / (se[1] > 0 ? se[1] : 1), seh[1] - sgh[1]);
-    std::printf("  (wall clock incl. sync: eager %.3f ms, graph %.3f ms; events: eager %.3f, graph %.3f med)\n",
-                seo[1], sgo[1], se[1], sg[1]);
-    std::printf("  %zu nodes/card, %.1f us/node at the median\n", g[0].nodes,
-                (sg[1] * 1000.0) / (double) g[0].nodes);
+    const auto se = stat(e_ms), sgs = stat(gs_ms), sgt = stat(gt_ms);
+    const auto seh = stat(e_host), sgsh = stat(gs_host), sgth = stat(gt_host);
+    std::printf("  eager (%zu launches/card): min %8.3f  median %8.3f  mean %8.3f ms   host enqueue %7.1f us\n",
+                g[0].nodes, se[0], se[1], se[2], seh[1]);
+    std::printf("  graph, 2 launches/thread : min %8.3f  median %8.3f  mean %8.3f ms   host submit  %7.1f us\n",
+                sgs[0], sgs[1], sgs[2], sgsh[1]);
+    std::printf("  graph, 1 launch/thread   : min %8.3f  median %8.3f  mean %8.3f ms   host submit  %7.1f us\n",
+                sgt[0], sgt[1], sgt[2], sgth[1]);
+    std::printf("  median saving vs eager: per-thread launches %+.3f ms (%.1f%%), one thread %+.3f ms (%.1f%%)\n",
+                sgs[1] - se[1], 100.0 * (sgs[1] - se[1]) / (se[1] > 0 ? se[1] : 1), sgt[1] - se[1],
+                100.0 * (sgt[1] - se[1]) / (se[1] > 0 ? se[1] : 1));
+    std::printf("  host time saved: %.1f us/token (enqueue) -> %.1f us/token (graph submit)\n", seh[1], sgsh[1]);
+    std::printf("  %zu nodes/card = %.1f us of launch-covered work per node at the median\n", g[0].nodes,
+                (sgs[1] * 1000.0) / (double) g[0].nodes);
 
-    // ---------------------------------------------------------------- (a) the calls capture refuses
-    // Every case: begin a capture on card 0's stream, make the call Forward::token makes, end the capture.
-    // "inside" is the call's own return, "end" cudaStreamEndCapture's; a recovery capture after each proves the
-    // stream is usable again.
-    std::printf("\n(a) the host calls in Forward::token that a capture refuses (card 0's stream):\n");
+    // ---------------------------------------------------------------- (a) what a capture accepts
+    std::printf("\n(a) the host calls in Forward::token, inside a capture on card 0's stream:\n");
     cudaStream_t s = cs[0].st;
     cudaGraph_t g_trivial = nullptr;
     cudaGraphExec_t ge_trivial = nullptr;
@@ -939,6 +1056,7 @@ int main() {
         CK(cudaGraphInstantiate(&ge_trivial, g_trivial, 0ull));
     }
     auto recovery = [&] {
+        (void) cudaSetDevice(cs[0].dev);
         cudaGraph_t gt = nullptr;
         cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
         if (e != cudaSuccess) return e;
@@ -955,115 +1073,185 @@ int main() {
         }
         return e;
     };
-    int refused = 0;
-    auto inside = [&](const char* label, const std::function<cudaError_t()>& body) {
+    auto inside = [&](const char* label, const std::function<cudaError_t()>& body, const char* note) {
         (void) cudaGetLastError();
         const cudaError_t be = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
         if (be != cudaSuccess) {
-            std::printf("  %-44s begin=%s\n", label, cudaGetErrorString(be));
+            std::printf("  %-38s begin=%s\n", label, cudaGetErrorString(be));
             return;
         }
         const cudaError_t in = body();
         (void) cudaGetLastError();
         cudaGraph_t gg = nullptr;
         const cudaError_t en = cudaStreamEndCapture(s, &gg);
-        if (gg) CK(cudaGraphDestroy(gg));
+        size_t nodes = 0;
+        if (gg) {
+            CK(cudaGraphGetNodes(gg, nullptr, &nodes));
+            CK(cudaGraphDestroy(gg));
+        }
         const cudaError_t rec = recovery();
-        if (in != cudaSuccess || en != cudaSuccess) ++refused;
-        std::printf("  %-44s inside=%-30s end=%-30s recovery=%s\n", label, cudaGetErrorString(in),
-                    cudaGetErrorString(en), cudaGetErrorString(rec));
+        const bool refused = (in != cudaSuccess) || (en != cudaSuccess);
+        std::printf("  %-38s inside=%-26s end=%-26s nodes=%zu rec=%s  %s\n", label, cudaGetErrorString(in),
+                    cudaGetErrorString(en), nodes, cudaGetErrorString(rec),
+                    refused ? "REFUSED: remove it" : note);
     };
     {
         cudaEvent_t outer = nullptr;
+        CK(cudaSetDevice(cs[0].dev));
         CK(cudaEventCreateWithFlags(&outer, cudaEventDisableTiming));
         CK(cudaEventRecord(outer, s));
         CK(cudaStreamSynchronize(s));
-        inside("Forward::sync() cudaStreamSynchronize", [&] { return cudaStreamSynchronize(s); });
-        inside("sum_across cudaEventSynchronize", [&] {
-            CK(cudaEventRecord(outer, s));
-            return cudaEventSynchronize(outer);
-        });
-        inside("attn_mix DSA: D2H + stream sync", [&] {
-            const cudaError_t e = cudaMemcpyAsync(&cs[0].ids[0], cs[0].pos_dev, sizeof(int),
-                                                  cudaMemcpyDeviceToHost, s);
-            if (e != cudaSuccess) return e;
-            return cudaStreamSynchronize(s);
-        });
-        inside("quant_act/router first call: cudaMalloc", [&] {
+        inside("sync(): cudaStreamSynchronize", [&] { return cudaStreamSynchronize(s); }, "");
+        inside("sum_across: cudaEventSynchronize",
+               [&] {
+                   CK(cudaEventRecord(outer, s));
+                   return cudaEventSynchronize(outer);
+               },
+               "");
+        inside("DSA: cudaMemcpyAsync D2H + stream sync",
+               [&] {
+                   const cudaError_t e = cudaMemcpyAsync(&cs[0].ids[0], cs[0].pos_dev, sizeof(int),
+                                                         cudaMemcpyDeviceToHost, s);
+                   return e != cudaSuccess ? e : cudaStreamSynchronize(s);
+               },
+               "");
+        inside("quant_act/router: cudaMalloc", [&] {
             void* p = nullptr;
             return cudaMalloc(&p, 64);
-        });
-        inside("reset: cudaMemset (sync)", [&] { return cudaMemset(cs[0].m, 0, 64); });
+        }, "");
+        inside("reset: cudaMemset (sync)", [&] { return cudaMemset(cs[0].m, 0, 64); },
+               "accepted: runs once at capture time, no node, never replayed");
         inside("logits/put: cudaMemcpy (sync D2H)", [&] {
             float h = 0;
             return cudaMemcpy(&h, cs[0].m, sizeof(float), cudaMemcpyDeviceToHost);
-        });
-        inside("embedding if pageable: async H2D", [&] {
+        }, "accepted: runs at capture time, no node; a dump would be stale");
+        inside("embedding from pageable host memory", [&] {
             static float h = 1.0f;
             return cudaMemcpyAsync(cs[0].m, &h, sizeof(float), cudaMemcpyHostToDevice, s);
-        });
-        inside("ok: pinned H2D from h_emb", [&] {
+        }, "one node; the replay value is checked below");
+        inside("embedding from pinned memory (ours)", [&] {
             return cudaMemcpyAsync(cs[0].m, h_emb, sizeof(float), cudaMemcpyHostToDevice, s);
-        });
+        }, "one node; the per-token input path");
         CK(cudaEventDestroy(outer));
     }
     CK(cudaGetLastError());
-    // the two multi-device shapes
     {
         const cudaError_t be = cudaStreamBeginCapture(0, cudaStreamCaptureModeThreadLocal);
-        std::printf("  %-44s begin=%s\n", "legacy default stream", cudaGetErrorString(be));
+        std::printf("  %-38s begin=%s\n", "legacy default stream", cudaGetErrorString(be));
         (void) cudaGetLastError();
     }
     {
-        // a kernel on card 1's stream while card 0's stream is capturing: one graph cannot span two devices
+        // a kernel on card 1's stream while only card 0's stream is capturing
         CK(cudaSetDevice(cs[0].dev));
         (void) cudaGetLastError();
-        cudaError_t be = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        const cudaError_t be = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
         cudaError_t in = be;
         if (be == cudaSuccess) {
-            const cudaError_t se = cudaSetDevice(cs[1].dev);
-            if (se == cudaSuccess) {
+            const cudaError_t sd = cudaSetDevice(cs[1].dev);
+            if (sd == cudaSuccess) {
                 k_fill_uniform<<<1, 32, 0, cs[1].st>>>(cs[1].m, 1, 2u);
                 in = cudaGetLastError();
             } else {
-                in = se;
+                in = sd;
             }
             (void) cudaSetDevice(cs[0].dev);
         }
         cudaGraph_t gg = nullptr;
         const cudaError_t en = cudaStreamEndCapture(s, &gg);
-        if (gg) CK(cudaGraphDestroy(gg));
+        size_t nodes = 0;
+        if (gg) {
+            CK(cudaGraphGetNodes(gg, nullptr, &nodes));
+            CK(cudaGraphDestroy(gg));
+        }
         const cudaError_t rec = recovery();
-        std::printf("  %-44s inside=%-30s end=%-30s recovery=%s\n", "kernel on the other card's stream", 
-                    cudaGetErrorString(in), cudaGetErrorString(en), cudaGetErrorString(rec));
-        refused += (in != cudaSuccess || en != cudaSuccess);
+        std::printf("  %-38s inside=%-26s end=%-26s nodes=%zu rec=%s  %s\n", "kernel on the other card", 
+                    cudaGetErrorString(in), cudaGetErrorString(en), nodes, cudaGetErrorString(rec),
+                    "NOT refused: it runs eagerly, outside the graph (both streams must capture)");
     }
     {
-        // a second capture on card 1's stream while card 0's is active: per-device graphs, one at a time
+        // a second BeginCapture on the same stream while it is capturing
         CK(cudaSetDevice(cs[0].dev));
         (void) cudaGetLastError();
-        const cudaError_t be0 = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
-        cudaError_t be1 = be0;
-        if (be0 == cudaSuccess) {
-            if (cudaSetDevice(cs[1].dev) == cudaSuccess) {
-                be1 = cudaStreamBeginCapture(cs[1].st, cudaStreamCaptureModeThreadLocal);
-                (void) cudaGetLastError();
-            }
-            (void) cudaSetDevice(cs[0].dev);
-        }
+        const cudaError_t b0 = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        const cudaError_t b1 = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        (void) cudaGetLastError();
         cudaGraph_t gg = nullptr;
         const cudaError_t en = cudaStreamEndCapture(s, &gg);
         if (gg) CK(cudaGraphDestroy(gg));
         const cudaError_t rec = recovery();
-        std::printf("  %-44s begin1=%-30s end=%-30s recovery=%s\n", "second capture on the other card",
-                    cudaGetErrorString(be1), cudaGetErrorString(en), cudaGetErrorString(rec));
-        refused += (be1 != cudaSuccess);
+        std::printf("  %-38s begin2=%-26s end=%-26s nodes=0 rec=%s  %s\n", "begin again on the same stream",
+                    cudaGetErrorString(b1), cudaGetErrorString(en), cudaGetErrorString(rec),
+                    b1 == cudaSuccess ? "" : "REFUSED: one capture per stream");
+        (void) b0;
     }
-    std::printf("  %d of the calls above are refused by a capture\n", refused);
+
+    // what the two silently-captured copies do on a replay
+    {
+        std::printf("\n  replay values of the copies that a capture accepts:\n");
+        float* pageable = (float*) std::malloc(sizeof(float));
+        int* dev_i = cs[0].pos_dev;
+        // pageable H2D
+        *pageable = 1.0f;
+        cudaGraph_t gg = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CK(cudaSetDevice(cs[0].dev));
+        CK(cudaMemsetAsync(dev_i, 0, sizeof(int), s));
+        CK(cudaStreamSynchronize(s));
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(dev_i, pageable, sizeof(float), cudaMemcpyHostToDevice, s));
+        CK(cudaStreamEndCapture(s, &gg));
+        CK(cudaGraphInstantiate(&ge, gg, 0ull));
+        *pageable = 2.0f;
+        CK(cudaGraphLaunch(ge, s));
+        CK(cudaStreamSynchronize(s));
+        int got = 0;
+        CK(cudaMemcpy(&got, dev_i, sizeof(int), cudaMemcpyDeviceToHost));
+        std::printf("    pageable H2D: captured with host 1.0, host then set 2.0, replay -> 0x%08x (%g)\n",
+                    (unsigned) got, *(const float*) &got);
+        CK(cudaGraphExecDestroy(ge));
+        CK(cudaGraphDestroy(gg));
+        // pinned H2D
+        float* pin = nullptr;
+        CK(cudaHostAlloc((void**) &pin, sizeof(float), cudaHostAllocDefault));
+        *pin = 1.0f;
+        CK(cudaMemsetAsync(dev_i, 0, sizeof(int), s));
+        CK(cudaStreamSynchronize(s));
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        CK(cudaMemcpyAsync(dev_i, pin, sizeof(float), cudaMemcpyHostToDevice, s));
+        CK(cudaStreamEndCapture(s, &gg));
+        CK(cudaGraphInstantiate(&ge, gg, 0ull));
+        *pin = 2.0f;
+        CK(cudaGraphLaunch(ge, s));
+        CK(cudaStreamSynchronize(s));
+        CK(cudaMemcpy(&got, dev_i, sizeof(int), cudaMemcpyDeviceToHost));
+        std::printf("    pinned H2D  : captured with host 1.0, host then set 2.0, replay -> 0x%08x (%g)\n",
+                    (unsigned) got, *(const float*) &got);
+        CK(cudaGraphExecDestroy(ge));
+        CK(cudaGraphDestroy(gg));
+        CK(cudaFreeHost(pin));
+        // sync D2H inside a capture: refused, or captured as a node the host does not see until a replay?
+        CK(cudaMemsetAsync(dev_i, 7, sizeof(int), s));
+        CK(cudaStreamSynchronize(s));
+        int hv = -1;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        const cudaError_t d2h = cudaMemcpy(&hv, dev_i, sizeof(int), cudaMemcpyDeviceToHost);
+        (void) cudaGetLastError();
+        size_t dnodes = 0;
+        const cudaError_t d2h_end = cudaStreamEndCapture(s, &gg);
+        if (gg) {
+            CK(cudaGraphGetNodes(gg, nullptr, &dnodes));
+            CK(cudaGraphDestroy(gg));
+        }
+        (void) recovery();
+        std::printf("    sync D2H: inside=%s end=%s nodes=%zu host value 0x%08x (the device held 0x07070707)\n",
+                    cudaGetErrorString(d2h), cudaGetErrorString(d2h_end), dnodes, (unsigned) hv);
+        std::free(pageable);
+    }
 
     // ---------------------------------------------------------------- teardown
     for (int i = 0; i < 2; ++i) g[i].destroy();
     if (ge_trivial) CK(cudaGraphExecDestroy(ge_trivial));
     if (g_trivial) CK(cudaGraphDestroy(g_trivial));
+    std::printf("\ndone\n");
     return 0;
 }

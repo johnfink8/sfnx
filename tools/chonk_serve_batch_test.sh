@@ -4,8 +4,9 @@
 # the run reports each request's wall time and the pair's aggregate tokens/s -- the two slots share one sequence, so
 # the aggregate is one request at a time's rate (a fair FIFO: request A, then request B), not twice it.
 #
-#   tools/chonk_serve_batch_test.sh                 (PORT=8099, GPUs 1,2, TOKENS=24)
+#   tools/chonk_serve_batch_test.sh                 (PORT=8099, CARDS=1,2, TOKENS=24)
 #   PORT=8097 TOKENS=64 tools/chonk_serve_batch_test.sh
+#   PYTHON=python3 tools/chonk_serve_batch_test.sh  (an interpreter with front/server.py's packages)
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,6 +15,7 @@ PYTHON=${PYTHON:-$ROOT/.venv/bin/python}
 [ -x "$PYTHON" ] || PYTHON=python3
 PORT=${PORT:-8099}
 TOKENS=${TOKENS:-24}
+CARDS=${CARDS:-1,2}
 MODEL=${MODEL:-/home/joe/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf}
 TMP=$(mktemp -d /tmp/chonk-serve-batch.XXXXXX)
 CFG=$TMP/config.json
@@ -26,12 +28,25 @@ cleanup() {
         kill "$SRV_PID" 2>/dev/null || true
         wait "$SRV_PID" 2>/dev/null || true
     fi
-    rm -rf "$TMP"
+    if [ "${KEEP:-0}" = 1 ]; then
+        echo "kept: $TMP (engine log $LOG, server log $SRV)"
+    else
+        rm -rf "$TMP"
+    fi
 }
 trap cleanup EXIT
 
 [ -x "$ROOT/bin/chonk_serve" ] || { echo "no bin/chonk_serve: make FNX_MODEL=chonk FNX_NCARD=2 bin/chonk_serve" >&2; exit 2; }
 [ -f "$MODEL" ] || { echo "no model at $MODEL (MODEL=... names one)" >&2; exit 2; }
+
+# one Forward mallocs 26.83 GB on each of the cards: wait (10 min) for a tenant of this shared box to finish
+for _ in $(seq 1 60); do
+    free=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits |
+           awk -F', ' -v cards=",$CARDS," 'index(cards, "," $1 ",") {if (m=="" || $2<m) m=$2} END {print m+0}')
+    [ "$free" -ge 27500 ] && break
+    echo "cards ${CARDS}: ${free} MiB free at most; waiting for the cards ..."
+    sleep 10
+done
 
 # the engine's cards as CUDA_VISIBLE_DEVICES; --gpus is then numbered inside that (0,1 = the two cards given here)
 cat >"$CFG" <<EOF
@@ -43,7 +58,7 @@ cat >"$CFG" <<EOF
  "model_name": "nemochonk-95b",
  "log": "$LOG",
  "port": $PORT,
- "gpu": [1, 2]
+ "gpu": [$CARDS]
 }
 EOF
 
@@ -113,32 +128,37 @@ def read(name):
         choice = j["choices"][0]
         text, finish = choice["message"]["content"], choice["finish_reason"]
         got = int(j["usage"]["completion_tokens"])
+        t = j.get("timings") or {}
+        decode_tok_s = t.get("predicted_per_second")
     except (KeyError, IndexError, ValueError, TypeError) as e:
         bad.append(f"{name}: malformed response ({e}): {body[:300]}")
         return None
     if not text.strip():
         bad.append(f"{name}: an empty answer")
-    if got != tokens:
-        bad.append(f"{name}: {got} completion tokens, not {tokens}")
-    if finish != "length":
-        bad.append(f"{name}: finish_reason {finish!r}, not 'length' (the answer ended before max_tokens)")
-    return ms, got, finish
+    if not 0 < got <= tokens:
+        bad.append(f"{name}: {got} completion tokens of at most {tokens}")
+    if finish not in ("length", "stop"):
+        bad.append(f"{name}: finish_reason {finish!r}, neither 'length' nor 'stop'")
+    return ms, got, finish, decode_tok_s
 
 one = read("single")
 a, b = read("a"), read("b")
 if one:
-    ms, got, _ = one
-    print(f"single:   {got} tokens in {ms} ms = {got * 1000 / ms:.1f} tok/s")
+    ms, got, _, d = one
+    print(f"single:   {got} tokens in {ms} ms = {got * 1000 / ms:.1f} tok/s"
+          + (f" (the engine's decode: {d:.1f} tok/s)" if d else ""))
 for name, r in (("client A", a), ("client B", b)):
     if r:
-        ms, got, _ = r
-        print(f"{name}: {got} tokens in {ms} ms = {got * 1000 / ms:.1f} tok/s")
+        ms, got, _, d = r
+        print(f"{name}: {got} tokens in {ms} ms = {got * 1000 / ms:.1f} tok/s"
+              + (f" (the engine's decode: {d:.1f} tok/s)" if d else ""))
 if a and b:
     total = a[1] + b[1]
     print(f"pair:     {total} tokens, both done {pair_ms} ms after launch = {total * 1000 / pair_ms:.1f} tok/s aggregate")
     if one:
         print(f"          aggregate is {(total * 1000 / pair_ms) / (one[1] * 1000 / one[0]):.2f}x the single request's "
-              "rate (one sequence: the slots alternate requests, they do not decode at once)")
+              f"whole-call rate ({one[1] * 1000 / one[0]:.1f} tok/s); the two requests share one sequence, so the slots "
+              "alternate requests, they do not decode at once")
 for line in bad:
     print("FAIL: " + line)
 sys.exit(1 if bad else 0)

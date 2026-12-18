@@ -6,9 +6,9 @@
 // random x/mix/wr/upd, a random peer send slot, and the peer's tag pre-set so the spin completes immediately (a
 // single-card test cannot make the peer's store, and a real cross-card spin would need the second card).
 //
-// Timings: 1000 launches per variant between two events on one stream, min of 5 interleaved rounds (GPU0 is shared,
-// so interleaved min-of-N).  Fused variants use a fresh `go` word per launch (tag constant) so no call can ride a
-// previous call's release; the cleared `go` range is memset before the start event, so it is not timed.
+// Timings: 500 launches per variant between two events on one stream, min of 9 interleaved rounds (GPU0 is shared,
+// so interleaved min-of-N; another agent's burst inflates every variant in that window, and the minimum is the
+// clean one).  The fused consumer needs no extra state beyond the existing ring flags.
 //
 //   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -I src \
 //       -o /tmp/chonk_elem_ring_test tools/chonk_elem_ring_test.cu
@@ -41,9 +41,8 @@ using namespace fnx::chonk;
 
 static constexpr int N = ELEM_N;      // 3072 floats, the hyper-connection sums
 static constexpr int LAT = 768;       // the MoE routed latent
-static constexpr int ITERS = 1000;
-static constexpr int ROUNDS = 5;
-static constexpr int GO_WORDS = 1024; // one fresh release word per launch in a round
+static constexpr int ITERS = 500;
+static constexpr int ROUNDS = 9;
 
 // chonk_forward.cu's k_ring_sum, verbatim (it is in an anonymous namespace there).
 __global__ __launch_bounds__(1024) void k_ring_sum_ref(float * __restrict__ upd, float * __restrict__ send,
@@ -161,7 +160,6 @@ int main() {
     unsigned * my_f = ualloc(1);
     unsigned * my_b = ualloc(1);
     unsigned * peer_f = ualloc(1);
-    unsigned * go = ualloc(GO_WORDS);
 
     std::vector<float> hx(3 * N), hmix(ELEM_HC * ELEM_HC), hwr(ELEM_HC), hpeer(N), hupd(N);
     fill(hx, 11);
@@ -180,13 +178,12 @@ int main() {
     CK(cudaMemset(my_ref, 0, sizeof(unsigned)));
     CK(cudaMemset(my_f, 0, sizeof(unsigned)));
     CK(cudaMemset(my_b, 0, sizeof(unsigned)));
-    CK(cudaMemset(go, 0, GO_WORDS * sizeof(unsigned)));
 
     // the reference path: one k_ring_sum and then the old consumer, both on this stream
     k_ring_sum_ref<<<1, 1024>>>(upd_ref, send_ref, peer, my_ref, peer_f, N, tag);
     elem_hc_write(x, mix, wr, upd_ref, y_ref, N);
     // (a) publish + wait + write, one launch
-    elem_hc_write_ring(x, mix, wr, upd_f, send_f, peer, my_f, peer_f, go, y_f, N, tag);
+    elem_hc_write_ring(x, mix, wr, upd_f, send_f, peer, my_f, peer_f, y_f, N, tag);
     // (b) barrier only, consumer reads both buffers (here with the second consumer kernel)
     ring_barrier(upd_b, send_b, my_b, peer_f, N, tag);
     elem_hc_write_2buf(x, mix, wr, upd_b, peer, y_b, N);
@@ -251,45 +248,60 @@ int main() {
     report("fused latent publishes the partial", hls_f, hlupd);
     report("fused leaves the latent partial", hlu_f, hlupd);
 
+    // the real call site updates the streams in place (x == y); each thread reads its three x values before it
+    // writes its three y values, so the fused prefetch and the old per-thread read/write see the same inputs
+    float * xi_ref = dalloc(3 * N);
+    float * xi_f = dalloc(3 * N);
+    CK(cudaMemcpy(xi_ref, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(xi_f, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(upd_ref, hupd.data(), hupd.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(upd_f, hupd.data(), hupd.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const unsigned tag2 = 2;
+    CK(cudaMemcpy(peer_f, &tag2, sizeof(unsigned), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(send_f, hupd.data(), hupd.size() * sizeof(float), cudaMemcpyHostToDevice));
+    k_ring_sum_ref<<<1, 1024>>>(upd_ref, send_ref, peer, my_ref, peer_f, N, tag2);
+    elem_hc_write(xi_ref, mix, wr, upd_ref, xi_ref, N);
+    elem_hc_write_ring(xi_f, mix, wr, upd_f, send_f, peer, my_f, peer_f, xi_f, N, tag2);
+    CK(cudaStreamSynchronize(nullptr));
+    report("in-place x == y streams", to_host(xi_f, 3 * N), to_host(xi_ref, 3 * N));
+    CK(cudaMemcpy(peer_f, &tag, sizeof(unsigned), cudaMemcpyHostToDevice));   // back to the bench's tag
+
     // ---- cost: one stream, both cards' work shapes, min of interleaved rounds ----
     const size_t blocks = (N + 255) / 256;
-    auto prep_go = [&] {
-        CK(cudaMemset(go, 0, GO_WORDS * sizeof(unsigned)));
-    };
+    auto prep_none = [] {};
 
     double best_cur = 1e9, best_sum = 1e9, best_cons = 1e9, best_fus = 1e9, best_bar = 1e9,
            best_cons2 = 1e9, best_lat_cur = 1e9, best_lat_fus = 1e9, best_norm = 1e9;
     for (int r = 0; r < ROUNDS; ++r) {
-        best_cur = std::min(best_cur, us_per(prep_go, [&](int) {
+        best_cur = std::min(best_cur, us_per(prep_none, [&](int) {
                                 k_ring_sum_ref<<<1, 1024>>>(upd_ref, send_ref, peer, my_ref, peer_f, N, tag);
                                 elem_hc_write(x, mix, wr, upd_ref, y_ref, N);
                             }));
-        best_sum = std::min(best_sum, us_per(prep_go, [&](int) {
+        best_sum = std::min(best_sum, us_per(prep_none, [&](int) {
                                 k_ring_sum_ref<<<1, 1024>>>(upd_ref, send_ref, peer, my_ref, peer_f, N, tag);
                             }));
-        best_cons = std::min(best_cons, us_per(prep_go, [&](int) {
+        best_cons = std::min(best_cons, us_per(prep_none, [&](int) {
                                  elem_hc_write(x, mix, wr, upd_ref, y_ref, N);
                              }));
-        best_fus = std::min(best_fus, us_per(prep_go, [&](int i) {
-                                elem_hc_write_ring(x, mix, wr, upd_f, send_f, peer, my_f, peer_f,
-                                                   go + (i % GO_WORDS), y_f, N, tag);
+        best_fus = std::min(best_fus, us_per(prep_none, [&](int) {
+                                elem_hc_write_ring(x, mix, wr, upd_f, send_f, peer, my_f, peer_f, y_f, N, tag);
                             }));
-        best_bar = std::min(best_bar, us_per(prep_go, [&](int) {
+        best_bar = std::min(best_bar, us_per(prep_none, [&](int) {
                                 ring_barrier(upd_b, send_b, my_b, peer_f, N, tag);
                             }));
-        best_cons2 = std::min(best_cons2, us_per(prep_go, [&](int) {
+        best_cons2 = std::min(best_cons2, us_per(prep_none, [&](int) {
                                   elem_hc_write_2buf(x, mix, wr, upd_b, peer, y_b, N);
                               }));
-        best_lat_cur = std::min(best_lat_cur, us_per(prep_go, [&](int) {
+        best_lat_cur = std::min(best_lat_cur, us_per(prep_none, [&](int) {
                                     k_ring_sum_ref<<<1, 1024>>>(lupd_ref, lsend_ref, lpeer, lmy_ref, lpeer_f, LAT,
                                                                 tag);
                                     elem_rms_norm(lupd_ref, w768, ly_ref, 1, LAT, eps);
                                 }));
-        best_lat_fus = std::min(best_lat_fus, us_per(prep_go, [&](int) {
+        best_lat_fus = std::min(best_lat_fus, us_per(prep_none, [&](int) {
                                     elem_rms_norm_ring(lupd_f, lsend_f, lpeer, w768, ly_f, lmy_f, lpeer_f, LAT,
                                                        eps, tag);
                                 }));
-        best_norm = std::min(best_norm, us_per(prep_go, [&](int) {
+        best_norm = std::min(best_norm, us_per(prep_none, [&](int) {
                                  elem_rms_norm(lupd_ref, w768, ly_ref, 1, LAT, eps);
                              }));
     }
@@ -316,9 +328,9 @@ int main() {
 
     // release
     for (float * p : {x, mix, wr, peer, upd_ref, upd_f, upd_b, send_ref, send_f, send_b, y_ref, y_f, y_b,
-                      w768, lpeer, lupd_ref, lupd_f, lsend_ref, lsend_f, ly_ref, ly_f})
+                      w768, lpeer, lupd_ref, lupd_f, lsend_ref, lsend_f, ly_ref, ly_f, xi_ref, xi_f})
         CK(cudaFree(p));
-    for (unsigned * p : {my_ref, my_f, my_b, peer_f, go, lmy_ref, lmy_f, lpeer_f})
+    for (unsigned * p : {my_ref, my_f, my_b, peer_f, lmy_ref, lmy_f, lpeer_f})
         CK(cudaFree(p));
     std::printf("\nall bit-identity checks passed\n");
     return 0;

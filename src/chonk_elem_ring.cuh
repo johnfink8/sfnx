@@ -16,12 +16,11 @@
 // double-precision accumulate the consumer already does, exactly like k_ring_sum's in-place `upd[i] += recv[i]`
 // followed by the old consumer.  The norm reduction is a verbatim copy of chonk_elem.cuh's elem_rms_norm_kernel.
 //
-// Barrier shape: the fused kernels publish from block 0 (as k_ring_sum's one block does), signal, spin for the
-// peer, and then release this card's other blocks through a device-local `go` word, so only one thread per card
-// touches the peer's flag.  The grid must be resident (blocks <= the device's SMs; the forward's N = 3072 needs
-// just 12 blocks of 256), and `go` must be a device word this card can write (it needs one more unsigned next to
-// the two ring_flag slots, or one word reused by every call -- tags increase monotonically, so a stale go never
-// matches).
+// Barrier shape: block 0 publishes the whole row (as k_ring_sum's one block does), fences and signals; every block
+// then spins on the peer's tag itself and reads the peer's slot.  A block depends only on the peer card, never on
+// another block of its own launch, so any grid is deadlock-free, and the existing ring_send/ring_flag buffers are
+// all the fused consumers need.  The x/upd prefetch happens before that spin, so the barrier overlaps the only
+// reads that do not need the peer; what remains after it is one peer read, one float add and the consumer's stores.
 #pragma once
 
 #include <cstdint>
@@ -83,16 +82,30 @@ inline void elem_hc_write_2buf(const float * x, const float * mix, const float *
     k_elem_hc_write_2buf<<<blocks, 256, 0, stream>>>(x, mix, wr, u, peer, y, n);
 }
 
-// Publish, signal, wait, and write the hyper-connection streams in the same launch.  `go` releases this card's
-// blocks 1.. after block 0 has seen the peer's tag (see the header comment).
+// Publish, signal, wait, and write the hyper-connection streams in the same launch.  Block 0 owns the ring (as
+// k_ring_sum's only block does) and publishes the whole row before it signals; this card's other blocks spin on the
+// peer's tag themselves (the peer's flag is the only thing they need) and then consume.  Every thread loads x and
+// its own upd value before that wait: those loads do not depend on the peer, so they overlap the barrier, and the
+// work left after it is one peer read, one add and the 3n stores.  One element per thread (the launcher's grid is
+// ceil(n / 256) blocks of 256), so the prefetched values fit in registers.  No extra buffer: the existing ring
+// flags are enough.
 __global__ void k_elem_hc_write_ring(const float * __restrict__ x, const float * __restrict__ mix,
                                      const float * __restrict__ wr, const float * __restrict__ upd,
                                      float * __restrict__ send, const float * __restrict__ recv,
                                      unsigned * my_flag, const volatile unsigned * peer_flag,
-                                     unsigned * go, float * __restrict__ y, int n, unsigned tag) {
+                                     float * __restrict__ y, int n, unsigned tag) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool live = i < n;
+    float x0 = 0.f, x1 = 0.f, x2 = 0.f, u0 = 0.f;
+    if (live) {
+        x0 = x[i];
+        x1 = x[n + i];
+        x2 = x[2 * (int64_t) n + i];
+        u0 = upd[i];
+    }
     if (blockIdx.x == 0) {
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            send[i] = upd[i];
+        for (int j = threadIdx.x; j < n; j += blockDim.x) {
+            send[j] = upd[j];
         }
         __threadfence_system();
         __syncthreads();
@@ -102,19 +115,16 @@ __global__ void k_elem_hc_write_ring(const float * __restrict__ x, const float *
             while (*peer_flag != tag) {
             }
             __threadfence_system();
-            *reinterpret_cast<volatile unsigned *>(go) = tag;
         }
     } else if (threadIdx.x == 0) {
-        while (*reinterpret_cast<volatile unsigned *>(go) != tag) {
+        // the same acquire k_ring_sum's one block does: observe the peer's flag, then its slot
+        while (*peer_flag != tag) {
         }
         __threadfence_system();
     }
     __syncthreads();
-    int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
-    for (; i < n; i += stride) {
-        const float x0 = x[i], x1 = x[n + i], x2 = x[2 * (int64_t) n + i];
-        const float ui = upd[i] + recv[i];
+    if (live) {
+        const float ui = u0 + recv[i];
 #pragma unroll
         for (int s = 0; s < ELEM_HC; ++s) {
             const double acc = (double) mix[s * ELEM_HC + 0] * x0 +
@@ -127,11 +137,10 @@ __global__ void k_elem_hc_write_ring(const float * __restrict__ x, const float *
 
 inline void elem_hc_write_ring(const float * x, const float * mix, const float * wr, const float * upd, float * send,
                                const float * recv, unsigned * my_flag, const volatile unsigned * peer_flag,
-                               unsigned * go, float * y, int n = ELEM_N, unsigned tag = 1,
-                               cudaStream_t stream = nullptr) {
+                               float * y, int n = ELEM_N, unsigned tag = 1, cudaStream_t stream = nullptr) {
     if (n <= 0) return;
     const unsigned blocks = (unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096);
-    k_elem_hc_write_ring<<<blocks, 256, 0, stream>>>(x, mix, wr, upd, send, recv, my_flag, peer_flag, go, y, n, tag);
+    k_elem_hc_write_ring<<<blocks, 256, 0, stream>>>(x, mix, wr, upd, send, recv, my_flag, peer_flag, y, n, tag);
 }
 
 // The routed latent's sum: publish, signal, wait, then the RMS norm of upd + recv (one block, as elem_rms_norm).

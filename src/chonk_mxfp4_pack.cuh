@@ -68,10 +68,6 @@ inline size_t mxfp4_pack_scales_bytes(const mxfp4_pack_dims & d) {
     return (size_t) d.n_out * (size_t) d.scale_stride;
 }
 
-inline size_t mxfp4_pack_bytes(const mxfp4_pack_dims & d) {
-    return mxfp4_pack_codes_bytes(d) + mxfp4_pack_scales_bytes(d);
-}
-
 // -- decode -----------------------------------------------------------------
 //
 // Doubled E2M1 magnitudes as the high byte of their FP16 bits, sign in bit 7.
@@ -85,6 +81,10 @@ __device__ __forceinline__ __half2 mxfp4p_half2_bits(uint32_t bits) {
     return *reinterpret_cast<const __half2 *>(&bits);
 }
 
+__device__ __forceinline__ uint32_t mxfp4p_half2_u32(__half2 v) {
+    return *reinterpret_cast<const uint32_t *>(&v);
+}
+
 // 4 packed nibble bytes -> the 8 values they hold as 4 __half2 pairs:
 //   v01 = elements 0,1   v23 = elements 2,3   (low nibbles, in byte order)
 //   v16 = elements 16,17 v18 = elements 18,19 (high nibbles, in byte order)
@@ -94,10 +94,10 @@ __device__ __forceinline__ void mxfp4p_decode8(uint32_t q, __half2 & v01, __half
     const uint32_t s1 = (q >> 16) & 0x7777u;      // ... for bytes 2,3
     const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);  // sign bit -> operand select
     const uint32_t p0 = __byte_perm(__byte_perm(MXFP4P_HALF_HI_POS_0, MXFP4P_HALF_HI_POS_1, s0),
-                                   __byte_perm(MXFP4P_HALF_HI_NEG_0, MXFP4P_HALF_HI_NEG_1, s0), sel);
+                                    __byte_perm(MXFP4P_HALF_HI_NEG_0, MXFP4P_HALF_HI_NEG_1, s0), sel);
     const uint32_t p1 = __byte_perm(__byte_perm(MXFP4P_HALF_HI_POS_0, MXFP4P_HALF_HI_POS_1, s1),
-                                   __byte_perm(MXFP4P_HALF_HI_NEG_0, MXFP4P_HALF_HI_NEG_1, s1),
-                                   sel >> 16);
+                                    __byte_perm(MXFP4P_HALF_HI_NEG_0, MXFP4P_HALF_HI_NEG_1, s1),
+                                    sel >> 16);
     // p0 bytes: [lo(b0), hi(b0), lo(b1), hi(b1)]; p1 the same for bytes 2,3. Spread each high
     // byte into the high byte of one half with a zero low byte.
     v01 = mxfp4p_half2_bits(__byte_perm(0u, p0, 0x6040u));  // (p0.b0, p0.b2)
@@ -111,33 +111,28 @@ __device__ __forceinline__ void mxfp4p_decode8(uint32_t q, __half2 & v01, __half
 // 4 consecutive blocks (68 source bytes, 4-byte aligned) -> 64 code bytes + 4 scale bytes,
 // entirely with aligned 32-bit loads and PRMT byte moves. Used for rows whose block count is a
 // multiple of 4 (every n_in multiple of 128).
-__global__ void mxfp4_pack_group_kernel(const uint8_t * __restrict__ raw, uint8_t * __restrict__ codes,
-                                        uint8_t * __restrict__ scales, int nb, int scale_stride) {
-    const int g = blockIdx.x * blockDim.x + threadIdx.x;  // group of 4 blocks in the row
-    if (g >= nb / 4) {
-        return;
-    }
-    const int row = blockIdx.y;
+__device__ __forceinline__ void mxfp4_pack_group4(const uint8_t * __restrict__ raw,
+                                                 uint8_t * __restrict__ codes, uint8_t * __restrict__ scales,
+                                                 int row, int g, int nb, int scale_stride) {
     const uint8_t * p = raw + ((size_t) row * nb + (size_t) g * 4) * sizeof(mxfp4_block);
     const uint32_t * w = (const uint32_t *) p;  // 68 bytes from a 4-byte-aligned address
-    uint32_t w0 = __ldg(w + 0), w1 = __ldg(w + 1), w2 = __ldg(w + 2), w3 = __ldg(w + 3);
-    uint32_t w4 = __ldg(w + 4), w5 = __ldg(w + 5), w6 = __ldg(w + 6), w7 = __ldg(w + 7);
-    uint32_t w8 = __ldg(w + 8), w9 = __ldg(w + 9), w10 = __ldg(w + 10), w11 = __ldg(w + 11);
-    uint32_t w12 = __ldg(w + 12), w13 = __ldg(w + 13), w14 = __ldg(w + 14), w15 = __ldg(w + 15);
+    const uint32_t w0 = __ldg(w + 0), w1 = __ldg(w + 1), w2 = __ldg(w + 2), w3 = __ldg(w + 3);
+    const uint32_t w4 = __ldg(w + 4), w5 = __ldg(w + 5), w6 = __ldg(w + 6), w7 = __ldg(w + 7);
+    const uint32_t w8 = __ldg(w + 8), w9 = __ldg(w + 9), w10 = __ldg(w + 10), w11 = __ldg(w + 11);
+    const uint32_t w12 = __ldg(w + 12), w13 = __ldg(w + 13), w14 = __ldg(w + 14), w15 = __ldg(w + 15);
     const uint32_t w16 = __ldg(w + 16);
 
-    uint4 c[4];
     // Block 0: code bytes 1..16 (r = 1 in word w0).
-    c[0] = make_uint4(__byte_perm(w0, w1, 0x4321u), __byte_perm(w1, w2, 0x4321u),
-                      __byte_perm(w2, w3, 0x4321u), __byte_perm(w3, w4, 0x4321u));
+    const uint4 c0 = make_uint4(__byte_perm(w0, w1, 0x4321u), __byte_perm(w1, w2, 0x4321u),
+                                __byte_perm(w2, w3, 0x4321u), __byte_perm(w3, w4, 0x4321u));
     // Block 1: code bytes 18..33 (r = 2 in w4).
-    c[1] = make_uint4(__byte_perm(w4, w5, 0x5432u), __byte_perm(w5, w6, 0x5432u),
-                      __byte_perm(w6, w7, 0x5432u), __byte_perm(w7, w8, 0x5432u));
+    const uint4 c1 = make_uint4(__byte_perm(w4, w5, 0x5432u), __byte_perm(w5, w6, 0x5432u),
+                                __byte_perm(w6, w7, 0x5432u), __byte_perm(w7, w8, 0x5432u));
     // Block 2: code bytes 35..50 (r = 3 in w8).
-    c[2] = make_uint4(__byte_perm(w8, w9, 0x6543u), __byte_perm(w9, w10, 0x6543u),
-                      __byte_perm(w10, w11, 0x6543u), __byte_perm(w11, w12, 0x6543u));
+    const uint4 c2 = make_uint4(__byte_perm(w8, w9, 0x6543u), __byte_perm(w9, w10, 0x6543u),
+                                __byte_perm(w10, w11, 0x6543u), __byte_perm(w11, w12, 0x6543u));
     // Block 3: code bytes 52..67 (r = 0: whole words w13..w16).
-    c[3] = make_uint4(w13, w14, w15, w16);
+    const uint4 c3 = make_uint4(w13, w14, w15, w16);
 
     // Scales at bytes 0, 17, 34, 51 = w0.b0, w4.b1, w8.b2, w12.b3.
     const uint32_t sa = __byte_perm(w0, w4, 0x0050u);   // [w0.b0, w4.b1, -, -]
@@ -146,21 +141,34 @@ __global__ void mxfp4_pack_group_kernel(const uint8_t * __restrict__ raw, uint8_
 
     const size_t b = (size_t) row * nb + (size_t) g * 4;
     uint4 * out = (uint4 *) (codes + b * MXFP4P_CODE_BYTES);
-    out[0] = c[0];
-    out[1] = c[1];
-    out[2] = c[2];
-    out[3] = c[3];
+    out[0] = c0;
+    out[1] = c1;
+    out[2] = c2;
+    out[3] = c3;
     *(uint32_t *) (scales + (size_t) row * scale_stride + (size_t) g * 4) = sc;
+}
+
+// One row per block (rows go on grid.x: grid.y is capped at 65535 and a card's experts have far
+// more rows than that), the row's groups over grid.y. 32 threads per block for the row sizes the
+// experts use: wider blocks were 1.4x slower here, their warps reading more rows at once.
+__global__ void mxfp4_pack_group_kernel(const uint8_t * __restrict__ raw, uint8_t * __restrict__ codes,
+                                        uint8_t * __restrict__ scales, int nb, int scale_stride) {
+    const int row = blockIdx.x;
+    const int g = blockIdx.y * blockDim.x + threadIdx.x;
+    if (g >= nb / 4) {
+        return;
+    }
+    mxfp4_pack_group4(raw, codes, scales, row, g, nb, scale_stride);
 }
 
 // Any nb: one block per thread. Slower (17 byte loads) and only used when nb % 4 != 0.
 __global__ void mxfp4_pack_block_kernel(const uint8_t * __restrict__ raw, uint8_t * __restrict__ codes,
                                         uint8_t * __restrict__ scales, int nb, int scale_stride) {
-    const int kb = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.x;
+    const int kb = blockIdx.y * blockDim.x + threadIdx.x;
     if (kb >= nb) {
         return;
     }
-    const int row = blockIdx.y;
     const size_t b = (size_t) row * nb + kb;
     const uint8_t * p = raw + b * sizeof(mxfp4_block);
     const uint4 c = make_uint4((uint32_t) p[1] | ((uint32_t) p[2] << 8) | ((uint32_t) p[3] << 16) |
@@ -176,21 +184,24 @@ __global__ void mxfp4_pack_block_kernel(const uint8_t * __restrict__ raw, uint8_
 }
 
 // raw holds n_out rows of n_in / 32 17-byte blocks; codes and scales are sized by
-// mxfp4_pack_codes_bytes / mxfp4_pack_scales_bytes. Both outputs must be 16-byte aligned
-// (every CUDA allocation is); codes must be 16-byte aligned for the uint4 stores below.
+// mxfp4_pack_codes_bytes / mxfp4_pack_scales_bytes. raw must be 4-byte aligned (every CUDA
+// allocation is) and codes 16-byte aligned, for the uint4 stores below.
 inline void mxfp4_pack(const mxfp4_block * raw, uint8_t * codes, uint8_t * scales,
                        const mxfp4_pack_dims & d, cudaStream_t stream = nullptr) {
-    if (d.n_out <= 0 || d.nb <= 0) {
+    if (d.n_out <= 0 || d.nb <= 0 || (d.n_in % MXFP4P_QK) != 0) {
         return;
     }
     const uint8_t * src = (const uint8_t *) raw;
+    // Rows go on grid.x (up to 2^31 blocks); the row is one launch unit so no division by nb is
+    // needed, and the thread count covers the row's blocks without wasting lanes.
     if ((d.nb % 4) == 0) {
-        const int threads = 128;
-        const dim3 grid((unsigned) ((d.nb / 4 + threads - 1) / threads), (unsigned) d.n_out);
+        const int groups = d.nb / 4;
+        const int threads = groups < 128 ? ((groups + 31) / 32) * 32 : 128;
+        const dim3 grid((unsigned) d.n_out, (unsigned) ((groups + threads - 1) / threads));
         mxfp4_pack_group_kernel<<<grid, threads, 0, stream>>>(src, codes, scales, d.nb, d.scale_stride);
     } else {
-        const int threads = 128;
-        const dim3 grid((unsigned) ((d.nb + threads - 1) / threads), (unsigned) d.n_out);
+        const int threads = d.nb < 128 ? ((d.nb + 31) / 32) * 32 : 128;
+        const dim3 grid((unsigned) d.n_out, (unsigned) ((d.nb + threads - 1) / threads));
         mxfp4_pack_block_kernel<<<grid, threads, 0, stream>>>(src, codes, scales, d.nb, d.scale_stride);
     }
 }
@@ -214,7 +225,8 @@ __global__ __launch_bounds__(32 * MXFP4P_WARPS) void mxfp4_matvec_packed_kernel(
         int scale_stride) {
     const int nb = n_in / MXFP4P_QK;
     const int stride = nb + 1;
-    extern __shared__ __half2 xs[];  // [MXFP4P_QK/2][stride]
+    extern __shared__ __half2 xs[];  // [MXFP4P_QK/4][stride] of uint2, 4 activations each
+    uint2 * const xp = (uint2 *) xs;
     const int tid = threadIdx.x;
     if (STAGE) {
         const int n4 = n_in / 4;
@@ -222,9 +234,9 @@ __global__ __launch_bounds__(32 * MXFP4P_WARPS) void mxfp4_matvec_packed_kernel(
         for (int i = tid; i < n4; i += blockDim.x) {
             const float4 v = x4[i];
             const int kb = i >> 3;      // 8 float4 per 32-value block
-            const int p = 2 * (i & 7);  // half2 p holds elements 2p, 2p+1
-            xs[p * stride + kb] = __floats2half2_rn(v.x, v.y);
-            xs[(p + 1) * stride + kb] = __floats2half2_rn(v.z, v.w);
+            const uint2 h = make_uint2(mxfp4p_half2_u32(__floats2half2_rn(v.x, v.y)),
+                                       mxfp4p_half2_u32(__floats2half2_rn(v.z, v.w)));
+            xp[(size_t) (i & 7) * stride + kb] = h;  // pair (4q, 4q+1) low, (4q+2, 4q+3) high
         }
         __syncthreads();
     }
@@ -248,12 +260,14 @@ __global__ __launch_bounds__(32 * MXFP4P_WARPS) void mxfp4_matvec_packed_kernel(
             mxfp4p_decode8(q, w0, w1, w2, w3);
             __half2 xa, xb, xc, xd;
             if (STAGE) {
-                xa = xs[(2 * j) * stride + kb];
-                xb = xs[(2 * j + 1) * stride + kb];
-                xc = xs[(8 + 2 * j) * stride + kb];
-                xd = xs[(9 + 2 * j) * stride + kb];
+                const uint2 lo = xp[(size_t) j * stride + kb];
+                const uint2 hi = xp[(size_t) (4 + j) * stride + kb];
+                xa = mxfp4p_half2_bits(lo.x);
+                xb = mxfp4p_half2_bits(lo.y);
+                xc = mxfp4p_half2_bits(hi.x);
+                xd = mxfp4p_half2_bits(hi.y);
             } else {
-                const float4 v0 = ((const float4 *) (x + (size_t) kb * MXFP4P_QK))[2 * j];
+                const float4 v0 = ((const float4 *) (x + (size_t) kb * MXFP4P_QK))[j];
                 const float4 v1 = ((const float4 *) (x + (size_t) kb * MXFP4P_QK))[4 + j];
                 xa = __floats2half2_rn(v0.x, v0.y);
                 xb = __floats2half2_rn(v0.z, v0.w);

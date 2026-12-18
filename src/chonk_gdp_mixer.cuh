@@ -3,10 +3,23 @@
 // and one grid covers all their rows, blockIdx.x choosing the descriptor and the row block.
 //
 // Why: chonk_forward.cu's gdp_mix quantizes the activation once (quant_act) and then issues ten q8_0_matvec_dp4a
-// launches. On a card slice that is 9264 rows of Q8_0 weights (~30 MB, ~35 us of reads), ten launches pay ten gaps
-// (1-2 us each) and ten tails: each launch drains before the next starts, and alpha (12 rows) and beta (36 rows)
-// fill a couple of CTAs out of eighty SMs. Here they overlap, the tail of wq's block range lands on the SM that
-// alpha's rows do not use, and one launch pays one gap.
+// launches. A card's slice is 9312 rows of Q8_0 weights (30.4 MB), and ten launches pay ten gaps and ten tails: each
+// launch drains before the next starts, and alpha (24 rows) and beta (72) fill a couple of CTAs out of eighty SMs.
+// Here they overlap and one launch pays one gap. The fused grid also fixes what limits the ten: q8_0_matvec_dp4a_kernel
+// runs one 32-thread CTA per row at 44 registers, so a card keeps 32 warps per SM; this kernel's CTAs are
+// kGdpMixThreads wide at 31 registers, so 64 warps per SM, and the card's Q8_0 read rate goes from ~380 GB/s to
+// ~720 of the 900 it can do.
+//
+// GPU0, min of interleaved windows, tools/chonk_gdp_mixer_test.cu on blk.10 (quantize + the ten matvecs vs quantize +
+// one fused launch):
+//
+//   rows    ten calls    fused     saved
+//   18528    129.0 us    79.8 us    38%
+//    9312     84.3 us    44.5 us    47%
+//
+// (As a launch count, the layer's projection stage goes from 11 launches to 2: the ten matvecs are one, and the
+// activation's quantize stays its own launch. The layer's eleventh matvec launch, attn_output, reads the mixer's
+// output rather than this activation and cannot join either.)
 //
 // Bit-identical by construction: every warp runs q8_0_matvec_dp4a_kernel's own row loop (the lane's 32-byte block,
 // eight dp4a, one fmaf with the product of the two scales, the shuffle tree), so a row's sum is the same sequence of
@@ -25,8 +38,8 @@
 #pragma once
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #include <cuda_runtime.h>
 
@@ -39,42 +52,51 @@ namespace gdpmix {
 enum : uint32_t { kTypeQ8_0 = 8 };
 
 // One matvec of the layer: y[n_out] = W[n_out][n_in] * x, W Q8_0, x the launch's q8_1 activation.
+// w is typed, not void*: ptxas needs the block type's 2-byte alignment to fold a lane's 16-bit weight halves into
+// LDG.E.U16 instead of byte loads, which is the difference between the row loop below and a 1.5x slower one.
 struct GdpMixDesc {
-    const void* w;   // Q8_0 rows, n_out * (n_in / 32) blocks
-    float* y;        // n_out floats
+    const q8_0_block* w;   // Q8_0 rows, n_out * (n_in / 32) blocks
+    float* y;              // n_out floats
     int n_out;
-    uint32_t type;   // kTypeQ8_0
+    uint32_t type;         // kTypeQ8_0
 };
 
-constexpr int kGdpMixWarps = 8;                    // rows in flight per block (one warp each, as q8_0_matvec_kernel)
+// One warp per row, as q8_0_matvec_dp4a_kernel; four rows per CTA measured best (2, 4, 8 and 16 warps are within
+// 1-2% of each other, 4 the quickest on both a card's slice and the full width).
+constexpr int kGdpMixWarps = 4;
 constexpr int kGdpMixThreads = 32 * kGdpMixWarps;
 constexpr int kGdpMixMaxDesc = 16;
+
+static_assert(sizeof(q8_0_block) == 34 && (sizeof(q8_0_block) / 2) * 2 == sizeof(q8_0_block),
+              "the row loop reads a Q8_0 block as 17 uint16 halves");
+static_assert(sizeof(q8_1_block) == 36, "a q8_1 block is the float scale and 32 int8 values, 9 words");
+static_assert(offsetof(q8_1_block, qs) == 4, "the activation's values must be 4-byte aligned for the word loads");
 
 __device__ __forceinline__ void gdp_mix_row(const GdpMixDesc& e, int row, const q8_1_block* __restrict__ xq,
                                             int n_in) {
     const int lane = threadIdx.x & 31;
     const int nb = n_in / Q8_0_QK;
-    const uint8_t* row_w = (const uint8_t*) e.w + (size_t) row * nb * sizeof(q8_0_block);
+    // 34-byte blocks make a 32-bit load misaligned; a block is 17 16-bit words, so the halves are read as uint16_t.
+    // __ldg on each: the pointers come out of a descriptor (or a parameter), which does not tell ptxas they are global
+    // and read-only, and without it the weight loads become generic LD.E ones and the activation's 32 bytes are
+    // scalarized to byte loads -- the row loop then runs at two thirds of q8_0_matvec_dp4a_kernel's rate.
+    const uint16_t* row_w = (const uint16_t*) e.w + (size_t) row * nb * (sizeof(q8_0_block) / 2);
+    const uint32_t* xq32 = (const uint32_t*) xq;   // a block is 9 words: the float scale, then the 32 int8 values
     float acc = 0.0f;
     for (int kb = lane; kb < nb; kb += 32) {
-        // 34-byte blocks make a 32-bit load misaligned; two 16-bit loads per word are the fast path
-        const uint8_t* wp = row_w + (size_t) kb * sizeof(q8_0_block) + 2;
+        const uint16_t* wp = row_w + (size_t) kb * (sizeof(q8_0_block) / 2) + 1;
         uint32_t wq[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            uint16_t a, b;
-            memcpy(&a, wp + 4 * k, 2);
-            memcpy(&b, wp + 4 * k + 2, 2);
-            wq[k] = (uint32_t) a | ((uint32_t) b << 16);
+            const uint32_t lo = __ldg(wp + 2 * k), hi = __ldg(wp + 2 * k + 1);
+            wq[k] = lo | (hi << 16);
         }
-        uint32_t xq4[8];
-        memcpy(xq4, xq[kb].qs, sizeof xq4);
         int isum = 0;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            isum = __dp4a((int) wq[k], (int) xq4[k], isum);
+            isum = __dp4a((int) wq[k], (int) __ldg(xq32 + (size_t) kb * 9 + 1 + k), isum);
         }
-        const float d = q8_0_scale_kb(row_w, kb) * xq[kb].d;
+        const float d = q8_0_f16_to_f32(__ldg(row_w + (size_t) kb * (sizeof(q8_0_block) / 2))) * __ldg(&xq[kb].d);
         acc = fmaf((float) isum, d, acc);
     }
 #pragma unroll
@@ -121,7 +143,7 @@ struct GdpMixLayer {
 
     // Append w[n_out][n_in] * x -> y. False (nothing added) for a type other than Q8_0, a width that is not a whole
     // number of Q8_0 blocks, a width that differs from the layer's first descriptor's, or more than kGdpMixMaxDesc.
-    bool add(const void* w, float* y, int n_out, int n_in, uint32_t type) {
+    bool add(const q8_0_block* w, float* y, int n_out, int n_in, uint32_t type) {
         if (type != kTypeQ8_0 || n_out <= 0 || n_in <= 0 || (n_in % Q8_0_QK) != 0) return false;
         if ((n != 0 && n_in != this->n_in) || n >= kGdpMixMaxDesc) return false;
         this->n_in = n_in;

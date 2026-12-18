@@ -1,0 +1,578 @@
+// Exactness and speed test for chonk_moe_fused2.cuh against the sequence chonk_forward.cu runs today.
+//
+// The reference is the production sequence, launch for launch, on real blk.10 weights:
+//
+//   part 1  moe_fused (chonk_moe_fused.cuh): moe_up_act, moe_down_mix
+//   sum     the cards' 768-wide sum of the routed output (host here: one f32 add, the ring sum's arithmetic)
+//   part 2  elem_rms_norm, memset upd, q8_1_quantize + q8_0_matvec_dp4a (ffn_latent_up), q8_1_quantize +
+//           q8_0_matvec_dp4a (ffn_up_shexp), elem_sqrelu_clamp, q8_1_quantize + q8_0_matvec_dp4a
+//           (ffn_down_shexp), k_add
+//
+// The candidate is moe_fused2_up + moe_fused2_down (the routed pair with the shared up appended to the second
+// launch), then the same norm, then moe_shared_tail (shared down, latent up, add): 7 launches a layer against 15.
+//
+// The weights are the loader's slices for the plan's two-card split (ff = 2048 up rows and 2048 down columns a card,
+// 1536 latent up rows) and for one card (4096 / 4096 / 3072). The routed experts are a pool of real blk.10 experts;
+// the latent and the FF norm's activation are random.
+//
+// Checks: the routed accum, the shared up's sqrelu and the final upd, all bit-identical to the reference (the routed
+// accum to the per-expert loop as well). Then the timings, CUDA events, interleaved and min of five blocks.
+//
+// Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0
+//            tools/chonk_moe_fused2_test.cu src/gguf.cpp -o bin/chonk_moe_fused2_test
+// Run:   CUDA_VISIBLE_DEVICES=0 bin/chonk_moe_fused2_test [first GGUF shard] [-sweep] [-reps N]
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "../src/chonk_moe_fused2.cuh"
+
+#ifndef FNX_27B
+#define FNX_27B 0
+#endif
+#ifndef FNX_CHONK
+#define FNX_CHONK 1
+#endif
+#include "../src/gguf.hpp"
+
+namespace {
+
+using namespace fnx;
+
+constexpr int N = ELEM_N;   // 3072
+constexpr int LAT = 768;    // the MoE latent
+
+int g_failures = 0;
+
+void fail(const char * what) {
+    std::printf("FAIL: %s\n", what);
+    ++g_failures;
+}
+
+void ck(cudaError_t err, const char * what) {
+    if (err != cudaSuccess) {
+        std::printf("FAIL: %s: %s\n", what, cudaGetErrorString(err));
+        ++g_failures;
+    }
+}
+
+struct dev_buf {
+    void * p = nullptr;
+    size_t bytes = 0;
+    explicit dev_buf(size_t n) : bytes(n ? n : 1) { ck(cudaMalloc(&p, bytes), "cudaMalloc"); }
+    ~dev_buf() {
+        if (p) cudaFree(p);
+    }
+    dev_buf(dev_buf && o) noexcept : p(o.p), bytes(o.bytes) { o.p = nullptr; }
+    dev_buf & operator=(dev_buf && o) noexcept {
+        if (this != &o) {
+            if (p) cudaFree(p);
+            p = o.p;
+            bytes = o.bytes;
+            o.p = nullptr;
+        }
+        return *this;
+    }
+    dev_buf(const dev_buf &) = delete;
+    dev_buf & operator=(const dev_buf &) = delete;
+    template <typename T>
+    T * as() const {
+        return (T *) p;
+    }
+};
+
+__global__ void k_add_kernel(float * __restrict__ a, const float * __restrict__ b, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] += b[i];
+}
+
+void k_add(float * a, const float * b, int n) {
+    k_add_kernel<<<(n + 255) / 256, 256>>>(a, b, n);
+}
+
+__global__ void axpy_kernel(float * __restrict__ a, const float * __restrict__ y, const float * __restrict__ s,
+                            int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[i] = fmaf(y[i], *s, a[i]);
+}
+
+// min of `blocks` blocks of `reps` timed calls, in microseconds: GPU0 is shared, so a mean over one block is only as
+// good as the neighbours' load.
+template <typename F>
+double min_us(F && call, int reps, int blocks) {
+    cudaEvent_t a, b;
+    ck(cudaEventCreate(&a), "event");
+    ck(cudaEventCreate(&b), "event");
+    for (int i = 0; i < 3; ++i) call();
+    double best = 1e30;
+    for (int bl = 0; bl < blocks; ++bl) {
+        ck(cudaEventRecord(a), "record");
+        for (int r = 0; r < reps; ++r) call();
+        ck(cudaEventRecord(b), "record");
+        ck(cudaEventSynchronize(b), "sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+        best = std::min(best, (double) ms * 1000.0 / (double) reps);
+    }
+    ck(cudaEventDestroy(a), "event");
+    ck(cudaEventDestroy(b), "event");
+    return best;
+}
+
+// Compares two vectors; every value must be the reference's own bits (the assignment's bar), and the L2/max-error
+// numbers are printed so a failure says how far off it is.
+void must_match(const std::vector<float> & ref, const std::vector<float> & got, const char * what) {
+    int differing = 0;
+    double num = 0.0, den = 0.0;
+    float max_abs = 0.0f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) ++differing;
+        const double d = (double) got[i] - (double) ref[i];
+        num += d * d;
+        den += (double) ref[i] * (double) ref[i];
+        max_abs = std::max(max_abs, (float) std::fabs(d));
+    }
+    const double l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+    std::printf("  %-26s bit-identical %zu/%zu, L2 rel %.3e, max abs %.3e\n", what, ref.size() - (size_t) differing,
+                ref.size(), l2, (double) max_abs);
+    if (differing != 0) fail(what);
+}
+
+// One row range of a Q8_0 tensor, the loader's ROWS slice (rows compacted, row_bytes = n_in / 32 * 34).
+std::vector<uint8_t> q8_rows(const Tensor & t, int64_t row0, int64_t nrows) {
+    const int64_t rb = (int64_t) t.row_bytes();
+    std::vector<uint8_t> v((size_t) (rb * nrows));
+    for (int64_t r = 0; r < nrows; ++r)
+        std::memcpy(v.data() + (size_t) (r * rb), t.data + (size_t) ((row0 + r) * rb), (size_t) rb);
+    return v;
+}
+
+// Every row's columns [col0, col0 + ncols), compacted, the loader's COLS slice.
+std::vector<uint8_t> q8_cols(const Tensor & t, int64_t col0, int64_t ncols) {
+    const int64_t rb = (int64_t) t.row_bytes();
+    const int64_t cbyte = col0 / Q8_0_QK * (int64_t) sizeof(q8_0_block);
+    const int64_t w = ncols / Q8_0_QK * (int64_t) sizeof(q8_0_block);
+    std::vector<uint8_t> v((size_t) (w * t.nrows()));
+    for (int64_t r = 0; r < t.nrows(); ++r)
+        std::memcpy(v.data() + (size_t) (r * w), t.data + (size_t) (r * rb + cbyte), (size_t) w);
+    return v;
+}
+
+// A card's slice of the stacked routed experts: the up matrix's first `keep` rows, and the down matrix's first `keep`
+// columns gathered compactly per row (chonk_load's ROWS and COLS slices for the plan's ff).
+void pool_stack(const Tensor & t, int n_pool, bool rows_split, int keep, std::vector<uint8_t> & out,
+                int64_t * stride_out) {
+    const int64_t rowb = (int64_t) t.row_bytes();
+    const int64_t rowb_keep = rows_split ? rowb : (int64_t) keep / 32 * 17;
+    const int64_t nrows_per_expert = rows_split ? (int64_t) keep : t.ne[1];
+    const int64_t stride = nrows_per_expert * rowb_keep;
+    out.assign((size_t) (stride * (int64_t) n_pool), 0);
+    for (int e = 0; e < n_pool; ++e) {
+        const uint8_t * src = t.data + (size_t) e * (size_t) t.ne[1] * (size_t) rowb;
+        for (int64_t r = 0; r < nrows_per_expert; ++r)
+            std::memcpy(out.data() + (size_t) (e * stride + r * rowb_keep), src + (size_t) (r * rowb),
+                        (size_t) rowb_keep);
+    }
+    if (stride_out) *stride_out = stride;
+}
+
+// Everything one card holds for this layer.
+struct card_fixture {
+    int ff = 0;          // this card's up rows and down columns
+    int lat_rows = 0;    // this card's latent up rows
+    int lat_row0 = 0;
+    int n_exp = 0;
+
+    int64_t up_stride = 0, down_stride = 0;
+    dev_buf up, down;    // the routed experts' stack
+    dev_buf sh_up, sh_down, lat_up, routed_norm;
+    dev_buf ids, wts, latent, cur;
+    dev_buf gu_ref, gu_lat, gu_cand, sh_ref, ln, xq;
+    dev_buf upd_ref, upd_cand, accum_ref, accum_cand, accum_loop;
+    dev_buf gu_routed, y, tickets;
+    dev_buf gu_routed2, y2, tickets2;
+
+    card_fixture(const Gguf & g, int card, int ncard, int ne, const std::vector<int> & ids_in,
+                 const std::vector<float> & wts_in, const std::vector<float> & latent_in,
+                 const std::vector<float> & cur_in, const std::vector<uint8_t> & up_bytes,
+                 const std::vector<uint8_t> & down_bytes, int64_t us, int64_t ds)
+        : ff((int) g.t("blk.10.ffn_up_shexp.weight").ne[1] / ncard),
+          lat_rows(N / ncard),
+          lat_row0(card * (N / ncard)),
+          n_exp(ne),
+          up_stride(us),
+          down_stride(ds),
+          up(up_bytes.size()),
+          down(down_bytes.size()),
+          sh_up((size_t) ff * (size_t) (N / Q8_0_QK) * sizeof(q8_0_block)),
+          sh_down((size_t) N * (size_t) (ff / Q8_0_QK) * sizeof(q8_0_block)),
+          lat_up((size_t) lat_rows * (size_t) (LAT / Q8_0_QK) * sizeof(q8_0_block)),
+          routed_norm((size_t) LAT * sizeof(float)),
+          ids((size_t) ne * sizeof(int)),
+          wts((size_t) ne * sizeof(float)),
+          latent((size_t) LAT * sizeof(float)),
+          cur((size_t) N * sizeof(float)),
+          gu_ref((size_t) ff * sizeof(float)),
+          gu_lat((size_t) ff * sizeof(float)),
+          gu_cand((size_t) ff * sizeof(float)),
+          sh_ref((size_t) N * sizeof(float)),
+          ln((size_t) LAT * sizeof(float)),
+          xq((size_t) (N / Q8_0_QK) * sizeof(q8_1_block)),
+          upd_ref((size_t) N * sizeof(float)),
+          upd_cand((size_t) N * sizeof(float)),
+          accum_ref((size_t) LAT * sizeof(float)),
+          accum_cand((size_t) LAT * sizeof(float)),
+          accum_loop((size_t) LAT * sizeof(float)),
+          gu_routed((size_t) ne * (size_t) ff * sizeof(float)),
+          y((size_t) ne * LAT * sizeof(float)),
+          tickets((size_t) moe_down_blocks(LAT) * sizeof(int)),
+          gu_routed2((size_t) ne * (size_t) ff * sizeof(float)),
+          y2((size_t) ne * LAT * sizeof(float)),
+          tickets2((size_t) moe_down_blocks(LAT) * sizeof(int)) {
+        const std::vector<uint8_t> sh_up_b = q8_rows(g.t("blk.10.ffn_up_shexp.weight"), (int64_t) card * ff, ff);
+        const std::vector<uint8_t> sh_down_b = q8_cols(g.t("blk.10.ffn_down_shexp.weight"), (int64_t) card * ff, ff);
+        const std::vector<uint8_t> lat_b = q8_rows(g.t("blk.10.ffn_latent_up.weight"), lat_row0, lat_rows);
+        if (sh_up_b.size() != sh_up.bytes) fail("up_shexp slice size");
+        if (sh_down_b.size() != sh_down.bytes) fail("down_shexp slice size");
+        if (lat_b.size() != lat_up.bytes) fail("latent_up slice size");
+
+        ck(cudaMemcpy(up.p, up_bytes.data(), up_bytes.size(), cudaMemcpyHostToDevice), "up H2D");
+        ck(cudaMemcpy(down.p, down_bytes.data(), down_bytes.size(), cudaMemcpyHostToDevice), "down H2D");
+        ck(cudaMemcpy(sh_up.p, sh_up_b.data(), sh_up_b.size(), cudaMemcpyHostToDevice), "sh up H2D");
+        ck(cudaMemcpy(sh_down.p, sh_down_b.data(), sh_down_b.size(), cudaMemcpyHostToDevice), "sh down H2D");
+        ck(cudaMemcpy(lat_up.p, lat_b.data(), lat_b.size(), cudaMemcpyHostToDevice), "lat up H2D");
+        ck(cudaMemcpy(routed_norm.p, g.t("blk.10.ffn_routed_norm.weight").data, (size_t) LAT * sizeof(float),
+                      cudaMemcpyHostToDevice), "routed norm H2D");
+        ck(cudaMemcpy(ids.p, ids_in.data(), ids_in.size() * sizeof(int), cudaMemcpyHostToDevice), "ids H2D");
+        ck(cudaMemcpy(wts.p, wts_in.data(), wts_in.size() * sizeof(float), cudaMemcpyHostToDevice), "wts H2D");
+        ck(cudaMemcpy(latent.p, latent_in.data(), latent_in.size() * sizeof(float), cudaMemcpyHostToDevice),
+           "latent H2D");
+        ck(cudaMemcpy(cur.p, cur_in.data(), cur_in.size() * sizeof(float), cudaMemcpyHostToDevice), "cur H2D");
+    }
+
+    MoeFusedScratch scratch() const { return {gu_routed.as<float>(), y.as<float>(), tickets.as<int>()}; }
+    MoeFusedScratch scratch2() const { return {gu_routed2.as<float>(), y2.as<float>(), tickets2.as<int>()}; }
+
+    MoeSharedSlice shared() const {
+        MoeSharedSlice s;
+        s.up = sh_up.p;
+        s.up_rows = ff;
+        s.up_in = N;
+        s.up_x = cur.as<const float>();
+        s.down = sh_down.p;
+        s.down_in = ff;
+        s.down_out = N;
+        s.lat_up = lat_up.p;
+        s.lat_rows = lat_rows;
+        s.lat_in = LAT;
+        s.lat_row0 = lat_row0;
+        s.gu = gu_cand.as<float>();
+        return s;
+    }
+
+    // The production part 1.
+    void ref_part1() const {
+        moe_fused(up.p, up_stride, down.p, down_stride, ff, LAT, ids.as<const int>(), wts.as<const float>(), n_exp,
+                  latent.as<const float>(), accum_ref.as<float>(), scratch());
+    }
+
+    // The loop the fused pair replaced: ids to the host, one memset, per expert up, sqrelu, down, axpy.
+    void ref_loop() const {
+        int ids_h[64] = {};
+        ck(cudaMemcpy(ids_h, ids.p, (size_t) n_exp * sizeof(int), cudaMemcpyDeviceToHost), "ids D2H");
+        ck(cudaMemset(accum_loop.p, 0, (size_t) LAT * sizeof(float)), "accum zero");
+        for (int k = 0; k < n_exp; ++k) {
+            mxfp4_matvec_half2((const mxfp4_block *) ((const uint8_t *) up.p + (size_t) ids_h[k] * (size_t) up_stride),
+                               latent.as<const float>(), gu_lat.as<float>(), ff, LAT);
+            elem_sqrelu_clamp(gu_lat.as<const float>(), gu_lat.as<float>(), ff);
+            mxfp4_matvec_half2(
+                    (const mxfp4_block *) ((const uint8_t *) down.p + (size_t) ids_h[k] * (size_t) down_stride),
+                    gu_lat.as<const float>(), sh_ref.as<float>(), LAT, ff);
+            axpy_kernel<<<(LAT + 255) / 256, 256>>>(accum_loop.as<float>(), sh_ref.as<const float>(),
+                                                    wts.as<const float>() + k, LAT);
+        }
+    }
+
+    // The reference's shared up, its own three launches: quantize cur, the matvec, the sqrelu.
+    void ref_shared_up() const {
+        q8_1_quantize(cur.as<const float>(), xq.as<q8_1_block>(), N);
+        q8_0_matvec_dp4a((const q8_0_block *) sh_up.p, xq.as<q8_1_block>(), gu_ref.as<float>(), ff, N);
+        elem_sqrelu_clamp(gu_ref.as<const float>(), gu_ref.as<float>(), ff);
+    }
+
+    // Part 2 of the reference: ten launches, the norm through the add.
+    void ref_part2(const float * upd_sum) {
+        elem_rms_norm(upd_sum, routed_norm.as<const float>(), ln.as<float>(), 1, LAT);
+        ck(cudaMemset(upd_ref.p, 0, (size_t) N * sizeof(float)), "memset upd");
+        q8_1_quantize(ln.as<const float>(), xq.as<q8_1_block>(), LAT);
+        q8_0_matvec_dp4a((const q8_0_block *) lat_up.p, xq.as<q8_1_block>(), upd_ref.as<float>() + lat_row0, lat_rows,
+                         LAT);
+        q8_1_quantize(cur.as<const float>(), xq.as<q8_1_block>(), N);
+        q8_0_matvec_dp4a((const q8_0_block *) sh_up.p, xq.as<q8_1_block>(), gu_lat.as<float>(), ff, N);
+        elem_sqrelu_clamp(gu_lat.as<const float>(), gu_lat.as<float>(), ff);
+        q8_1_quantize(gu_lat.as<const float>(), xq.as<q8_1_block>(), ff);
+        q8_0_matvec_dp4a((const q8_0_block *) sh_down.p, xq.as<q8_1_block>(), sh_ref.as<float>(), N, ff);
+        k_add(upd_ref.as<float>(), sh_ref.as<const float>(), N);
+    }
+
+    // The candidate's part 1: the fused pair, the shared up in its second launch.
+    void cand_part1() {
+        MoeSharedSlice s = shared();
+        moe_fused2_up(up.p, up_stride, ids.as<const int>(), latent.as<const float>(), gu_routed2.as<float>(), ff, LAT,
+                      n_exp, tickets2.as<int>());
+        moe_fused2_down(down.p, down_stride, ids.as<const int>(), gu_routed2.as<const float>(), ff,
+                        wts.as<const float>(), y2.as<float>(), accum_cand.as<float>(), LAT, n_exp,
+                        tickets2.as<int>(), s);
+    }
+
+    void cand_part2(const float * upd_sum) {
+        MoeSharedSlice s = shared();
+        elem_rms_norm(upd_sum, routed_norm.as<const float>(), ln.as<float>(), 1, LAT);
+        moe_shared_tail(s, ln.as<const float>(), upd_cand.as<float>(), N);
+    }
+};
+
+// One launch pair (up, then down + shared up) at a given block width, and the tail alone at one.
+template <int W>
+double time_down_shared(card_fixture & f, const MoeSharedSlice & s, int reps) {
+    const int nb_routed = moe_down_blocks(LAT);
+    const unsigned blocks = (unsigned) (nb_routed * f.n_exp + (s.up_rows + W - 1) / W);
+    const size_t smem = moe2_down_smem(f.ff, s.up_in);
+    return min_us(
+            [&] {
+                moe_up_act_kernel<MOE_FUSED_UP_WARPS>
+                        <<<dim3(moe_up_blocks(f.ff), 1, f.n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(LAT)>>>(
+                                (const uint8_t *) f.up.p, f.up_stride, f.ids.as<const int>(),
+                                f.latent.as<const float>(), f.gu_routed2.as<float>(), f.ff, LAT,
+                                f.tickets2.as<int>(), moe_down_blocks(LAT));
+                moe_down_shared_kernel<W><<<blocks, 32 * W, smem>>>(
+                        (const uint8_t *) f.down.p, f.down_stride, f.ids.as<const int>(),
+                        f.gu_routed2.as<const float>(), f.ff, f.wts.as<const float>(), f.y2.as<float>(),
+                        f.accum_cand.as<float>(), LAT, f.ff, f.n_exp, f.tickets2.as<int>(), nb_routed,
+                        (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, s.gu);
+            },
+            reps, 5);
+}
+
+template <int W>
+double time_tail(card_fixture & f, const MoeSharedSlice & s, int reps) {
+    return min_us(
+            [&] {
+                moe_shared_tail_kernel<W>
+                        <<<(N + W - 1) / W, 32 * W, moe2_tail_smem(s.down_in, s.lat_in)>>>(
+                                (const uint8_t *) s.down, s.down_in / Q8_0_QK, (const uint8_t *) s.lat_up,
+                                s.lat_in / Q8_0_QK, s.gu, f.ln.as<const float>(), N, s.lat_row0, s.lat_rows,
+                                f.upd_cand.as<float>());
+            },
+            reps, 5);
+}
+
+std::vector<float> read(const dev_buf & b, size_t n) {
+    std::vector<float> v(n);
+    ck(cudaMemcpy(v.data(), b.p, n * sizeof(float), cudaMemcpyDeviceToHost), "read");
+    return v;
+}
+
+void check_and_time(std::vector<card_fixture> & cards, const char * label, int reps, bool sweep) {
+    const int n = (int) cards.size();
+    std::printf("\n%s: %d card(s), ff %d, %d experts\n", label, n, cards[0].ff, cards[0].n_exp);
+
+    // part 1: the candidate's pair, then the reference's shared up (its own buffers), then the loop and the
+    // production pair on theirs.
+    for (int c = 0; c < n; ++c) cards[(size_t) c].cand_part1();
+    ck(cudaDeviceSynchronize(), "cand part1 sync");
+    for (int c = 0; c < n; ++c) {
+        std::printf(" card %d:\n", c);
+        cards[(size_t) c].ref_shared_up();
+        ck(cudaDeviceSynchronize(), "shared up sync");
+        must_match(read(cards[(size_t) c].gu_ref, (size_t) cards[(size_t) c].ff),
+                   read(cards[(size_t) c].gu_cand, (size_t) cards[(size_t) c].ff), "shared up + sqrelu");
+    }
+    for (int c = 0; c < n; ++c) cards[(size_t) c].ref_loop();
+    ck(cudaDeviceSynchronize(), "loop sync");
+    for (int c = 0; c < n; ++c) cards[(size_t) c].ref_part1();
+    ck(cudaDeviceSynchronize(), "ref part1 sync");
+    for (int c = 0; c < n; ++c) {
+        must_match(read(cards[(size_t) c].accum_loop, LAT), read(cards[(size_t) c].accum_ref, LAT),
+                   "routed: pair vs loop");
+        must_match(read(cards[(size_t) c].accum_ref, LAT), read(cards[(size_t) c].accum_cand, LAT),
+                   "routed: cand vs pair");
+    }
+
+    // the cards' 768-wide sum, then part 2 on both paths
+    std::vector<float> sum((size_t) LAT, 0.0f);
+    for (int c = 0; c < n; ++c) {
+        const std::vector<float> part = read(cards[(size_t) c].accum_cand, LAT);
+        for (int i = 0; i < LAT; ++i) sum[(size_t) i] = (float) (sum[(size_t) i] + part[(size_t) i]);
+    }
+    dev_buf upd_sum((size_t) N * sizeof(float));
+    ck(cudaMemset(upd_sum.p, 0, (size_t) N * sizeof(float)), "upd zero");
+    ck(cudaMemcpy(upd_sum.p, sum.data(), (size_t) LAT * sizeof(float), cudaMemcpyHostToDevice), "sum H2D");
+    for (int c = 0; c < n; ++c) {
+        cards[(size_t) c].ref_part2(upd_sum.as<const float>());
+        cards[(size_t) c].cand_part2(upd_sum.as<const float>());
+    }
+    ck(cudaDeviceSynchronize(), "part2 sync");
+    for (int c = 0; c < n; ++c) {
+        card_fixture & f = cards[(size_t) c];
+        must_match(read(f.upd_ref, N), read(f.upd_cand, N), "upd: cand vs reference");
+    }
+
+    // timings
+    for (int c = 0; c < n; ++c) {
+        card_fixture & f = cards[(size_t) c];
+        const MoeSharedSlice s = f.shared();
+        const double t_ref2 = min_us([&] { f.ref_part2(upd_sum.as<const float>()); }, reps, 5);
+        const double t_cand2 = min_us([&] { f.cand_part2(upd_sum.as<const float>()); }, reps, 5);
+        const double t_norm = min_us([&] {
+            elem_rms_norm(upd_sum.as<const float>(), f.routed_norm.as<const float>(), f.ln.as<float>(), 1, LAT);
+        }, reps, 5);
+        const double t_tail = min_us([&] { moe_shared_tail(s, f.ln.as<const float>(), f.upd_cand.as<float>(), N); },
+                                     reps, 5);
+        const double t_up_pair = min_us([&] { f.ref_shared_up(); }, reps, 5);
+        const double t_pair_ref = min_us([&] { f.ref_part1(); }, reps, 5);
+        const double t_pair_cand = min_us([&] { f.cand_part1(); }, reps, 5);
+        const double mb = ((double) f.ff * N + (double) N * f.ff + (double) f.lat_rows * LAT) / 1e6;
+        std::printf(" card %d: part 1 %.1f us (was %.1f), part 2 %.1f us (was %.1f): norm %.1f, tail %.1f\n", c,
+                    t_pair_cand, t_pair_ref, t_cand2, t_ref2, t_norm, t_tail);
+        std::printf("          MoE layer %.1f us (was %.1f), %.1f us saved; part 2 streams %.1f MB of weights "
+                    "(%.0f GB/s at %.1f us); the shared up's own 3 launches were %.1f us\n",
+                    t_pair_cand + t_cand2, t_pair_ref + t_ref2, (t_pair_ref + t_ref2) - (t_pair_cand + t_cand2), mb,
+                    mb / t_ref2 * 1e3, t_ref2, t_up_pair);
+    }
+
+    if (sweep) {
+        card_fixture & f = cards[0];
+        const MoeSharedSlice s = f.shared();
+        const int r2 = std::max(1, reps / 2);
+        std::printf(" card 0 block sweep: launch 2 (up + down + shared up) at 4/8/16 warps: %.1f / %.1f / %.1f us\n",
+                    time_down_shared<4>(f, s, r2), time_down_shared<8>(f, s, r2), time_down_shared<16>(f, s, r2));
+        std::printf("                     tail (shared down + latent up + add) at 4/8/16 warps: %.1f / %.1f / %.1f us\n",
+                    time_tail<4>(f, s, r2), time_tail<8>(f, s, r2), time_tail<16>(f, s, r2));
+    }
+}
+
+}  // namespace
+
+int main(int argc, char ** argv) {
+    const char * gguf = "/home/joe/models/nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf";
+    int reps = 100;
+    bool sweep = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "-reps" && i + 1 < argc) {
+            reps = std::atoi(argv[++i]);
+        } else if (a == "-sweep") {
+            sweep = true;
+        } else {
+            gguf = argv[i];
+        }
+    }
+
+    cudaDeviceProp prop{};
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "cudaGetDevice");
+    ck(cudaGetDeviceProperties(&prop, dev), "cudaGetDeviceProperties");
+    std::printf("device: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+    try {
+        Gguf g(gguf);
+        const Tensor & up_t = g.t("blk.10.ffn_up_exps.weight");
+        const Tensor & dn_t = g.t("blk.10.ffn_down_exps.weight");
+        for (const char * nm : {"blk.10.ffn_latent_up.weight", "blk.10.ffn_up_shexp.weight",
+                                "blk.10.ffn_down_shexp.weight"}) {
+            if (g.t(nm).type != T_Q8_0) fail((std::string(nm) + " is not Q8_0").c_str());
+        }
+        if (up_t.type != T_MXFP4 || dn_t.type != T_MXFP4) {
+            fail("blk.10's routed experts are not MXFP4");
+            return 1;
+        }
+        std::printf("blk.10: up_exps %d x %d x %d, down_exps %d x %d, latent_up %d x %d, up_shexp %d x %d, "
+                    "down_shexp %d x %d\n",
+                    (int) up_t.ne[0], (int) up_t.ne[1], (int) up_t.ne[2], (int) dn_t.ne[0], (int) dn_t.ne[1],
+                    (int) g.t("blk.10.ffn_latent_up.weight").ne[0], (int) g.t("blk.10.ffn_latent_up.weight").ne[1],
+                    (int) g.t("blk.10.ffn_up_shexp.weight").ne[0], (int) g.t("blk.10.ffn_up_shexp.weight").ne[1],
+                    (int) g.t("blk.10.ffn_down_shexp.weight").ne[0], (int) g.t("blk.10.ffn_down_shexp.weight").ne[1]);
+
+        const int n_exp = 10;
+        const int n_pool = 16;
+        std::mt19937 rng(20251218u);
+        auto pick_ids = [&]() {
+            std::vector<int> all((size_t) n_pool);
+            for (int i = 0; i < n_pool; ++i) all[(size_t) i] = i;
+            std::shuffle(all.begin(), all.end(), rng);
+            return std::vector<int>(all.begin(), all.begin() + n_exp);
+        };
+        std::vector<int> ids = pick_ids();
+        std::vector<float> wts((size_t) n_exp);
+        {
+            float sum = 0.0f;
+            for (int i = 0; i < n_exp; ++i) {
+                wts[(size_t) i] = 0.1f + (float) (rng() % 1000u) / 1000.0f;
+                sum += wts[(size_t) i];
+            }
+            for (float & w : wts) w /= sum;
+        }
+        std::vector<float> latent((size_t) LAT), cur((size_t) N);
+        for (float & v : latent) v = (float) (int) (rng() % 2001u) / 1000.0f - 1.0f;
+        for (float & v : cur) v = (float) (int) (rng() % 2001u) / 1000.0f - 1.0f;
+        std::printf("ids:");
+        for (int i = 0; i < n_exp; ++i) std::printf(" %d", ids[(size_t) i]);
+        std::printf("\n");
+
+        // The plan's split is by 32-value units: ff = 4096 / ncard up rows and down columns a card, N / ncard latent
+        // up rows. Only splits whose widest activation stays within ELEM_N are this path's (matvec falls back to the
+        // f32 kernel above that), which every split of 2 or more cards is.
+        auto make = [&](int ncard) {
+            const int keep = (int) up_t.ne[1] / ncard;
+            std::vector<uint8_t> ups, downs;
+            int64_t up_stride = 0, down_stride = 0;
+            pool_stack(up_t, n_pool, true, keep, ups, &up_stride);
+            pool_stack(dn_t, n_pool, false, keep, downs, &down_stride);
+            std::vector<card_fixture> cards;
+            for (int c = 0; c < ncard; ++c)
+                cards.emplace_back(g, c, ncard, n_exp, ids, wts, latent, cur, ups, downs, up_stride, down_stride);
+            return cards;
+        };
+
+        {
+            std::vector<card_fixture> cards = make(2);
+            check_and_time(cards, "two cards (ff 2048, latent rows 1536)", reps, sweep);
+        }
+        {
+            std::vector<card_fixture> cards = make(4);
+            check_and_time(cards, "four cards (ff 1024, latent rows 768)", std::max(1, reps / 2), false);
+        }
+        {
+            ids = pick_ids();
+            for (float & w : wts) w = 0.05f + (float) (rng() % 100u) / 200.0f;
+            std::printf("\nsecond id set:");
+            for (int i = 0; i < n_exp; ++i) std::printf(" %d", ids[(size_t) i]);
+            std::printf("\n");
+            std::vector<card_fixture> cards = make(2);
+            check_and_time(cards, "two cards, second ids", std::max(1, reps / 5), false);
+        }
+
+        std::printf("\nlaunches a MoE layer makes, per card, per token:\n");
+        std::printf("  before 15: router, quantize sc, latent down, up, down/mix | norm, memset, quantize ln, latent up,\n"
+                    "             quantize cur, shared up, sqrelu, quantize gu, shared down, add\n");
+        std::printf("  after   7: router, quantize sc, latent down, up, down + shared up | norm, tail\n");
+        std::printf("  saved   8: memset, quantize ln, latent up, quantize cur, shared up, sqrelu, quantize gu,\n"
+                    "             shared down, add -> the shared up joins launch 2, the other eight become the tail\n");
+    } catch (const std::exception & e) {
+        std::printf("FAIL: %s\n", e.what());
+        ++g_failures;
+    }
+
+    if (g_failures == 0) std::printf("\nPASS: all checks\n");
+    else std::printf("\nFAIL: %d checks\n", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

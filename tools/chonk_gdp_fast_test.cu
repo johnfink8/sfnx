@@ -1,18 +1,21 @@
 // 12-CTA GDP launch variants on the real shape (12 groups/card, state 128x128, conv 4, v 64):
-//   current  gdp_groups_step_batch          12 CTAs x 128 thr, state [128][129] in smem
-//   split2   gdp_groups_step_split2         24 CTAs x  64 thr, 64 state columns per CTA, 33 KB smem
-//   reg<1>   gdp_groups_step_reg<1>         12 CTAs x 128 thr, state column in registers, float4 ld/st
-//   reg<2>   gdp_groups_step_reg<2>          6 CTAs x 256 thr, 2 groups per CTA (packing probe)
-//   reg<4>   gdp_groups_step_reg<4>          3 CTAs x 512 thr, 4 groups per CTA (packing probe)
-//   reg4acc  gdp_groups_step_reg4acc        12 CTAs x 128 thr, 4 accumulators per delta dot (probe, reassociated)
+//   "12 CTA smem"   gdp_groups_step_batch       12 CTAs x 128 thr, state [128][129] in smem      (today)
+//   "24 CTA smem"   gdp_groups_step_split2      24 CTAs x  64 thr, 64 state columns per CTA, 33 KB
+//   "12 CTA reg"    gdp_groups_step_reg<1>      12 CTAs x 128 thr, state column in registers
+//   "12 CTA fast"   gdp_groups_step_fast        the same, prologue first (whole register file for the norms)
+//   "12 CTA fastst" gdp_groups_step_fast_st     the same, state staged through 66 KB of smem: coalesced global
+//   "6 CTA reg"     gdp_groups_step_reg<2>      2 groups per CTA (packing probe)
+//   "3 CTA reg"     gdp_groups_step_reg<4>      4 groups per CTA (packing probe)
+//   "12 CTA reg4ac" gdp_groups_step_reg4acc     4 accumulators per delta dot (probe, reassociated)
 //
-// Correctness is against 12 separate gdp_group_step launches (src/chonk_gdp.cuh), bit-exact for every variant except
-// reg4acc (which changes the summation order of the kv dot by design).
+// Every variant is checked bit-for-bit against 12 separate gdp_group_step launches (src/chonk_gdp.cuh), both with a
+// separate output buffer and with state_in == state_out as the forward runs it. reg4acc is the only reassociated
+// one and is reported as a probe.
 //
 // Build:
 //   /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -I src tools/chonk_gdp_fast_test.cu \
 //       -o /tmp/chonk_gdp_fast_test
-// Run:
+// Run (GPU 1 is free; GPU 0 is shared, so the timings are the min of 5 interleaved repeats):
 //   CUDA_VISIBLE_DEVICES=1 /tmp/chonk_gdp_fast_test [iters]
 
 #include "chonk_gdp_fast.cuh"
@@ -24,7 +27,6 @@
 #include <cstring>
 #include <functional>
 #include <random>
-#include <string>
 #include <vector>
 
 using namespace fnx::chonk;
@@ -100,9 +102,7 @@ GdpStepArgs per_group_args(const Host& h, float* win, float* cw, float* beta, fl
     a.alpha = h.alpha[gl];
     a.dt = h.dt[gl];
     a.a = h.a[gl];
-    for (int r = 0; r < kGdpR; ++r) {
-        a.beta[r] = h.beta[r * kNg + gl];
-    }
+    for (int r = 0; r < kGdpR; ++r) a.beta[r] = h.beta[r * kNg + gl];
     a.state_in = state + (std::size_t) gl * kGS;
     a.z = z + (std::size_t) gl * kGdpV;
     a.nw = nw + (std::size_t) gl * kGdpV;
@@ -178,18 +178,58 @@ struct Cmp {
 
 void compare(const std::vector<float>& ref, const std::vector<float>& got, Cmp& c) {
     for (std::size_t i = 0; i < ref.size(); ++i) {
-        if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) {
-            ++c.diff;
-        }
+        if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) ++c.diff;
         const double d = std::fabs((double) ref[i] - (double) got[i]);
         if (d > c.worst) c.worst = d;
     }
 }
 
-using Launch = std::function<void()>;
+std::vector<float> pull(const float* p, std::size_t n) {
+    std::vector<float> v(n);
+    CUDA_TRY(cudaMemcpy(v.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+    return v;
+}
 
-// diagnostic copy of gdp_groups_fast_kernel with clock64() at the phase boundaries, block 0 lane 0 only.
-// clk[]: prologue(conv+norms), state load, updates, state store, epilogue, total.
+using Launch = std::function<cudaError_t(const GdpGroupsArgs&)>;
+
+// the four outputs of one launch vs the reference buffers, plus the same launch with state_in == state_out
+Cmp check(Dev& d, const Host& h, const Launch& fn, bool verbose = true) {
+    Cmp c;
+    for (int alias = 0; alias < 2; ++alias) {
+        CUDA_TRY(cudaMemset(d.hist, 0, (std::size_t) 3 * kLd * sizeof(float)));
+        upload(h.state, d.state);  // both runs start from the case's initial state
+        if (alias) {  // what the forward does: the state updates in place
+            CUDA_TRY(fn(batch_args(d, d.state)));
+        } else {
+            CUDA_TRY(fn(batch_args(d, d.state_out)));
+        }
+        CUDA_TRY(cudaDeviceSynchronize());
+        const float* got = alias ? d.state : d.state_out;
+        compare(pull(d.state_ref, (std::size_t) kNg * kGS), pull(got, (std::size_t) kNg * kGS), c);
+        if (!alias) {
+            compare(pull(d.y_ref, (std::size_t) kNg * kGdpV), pull(d.y, (std::size_t) kNg * kGdpV), c);
+            compare(pull(d.hist_ref, (std::size_t) 3 * kLd), pull(d.hist, (std::size_t) 3 * kLd), c);
+            compare(pull(d.mixed_ref, (std::size_t) kNg * kGdpCh), pull(d.mixed, (std::size_t) kNg * kGdpCh), c);
+        }
+    }
+    if (verbose) std::printf("    differing %6d  max|d| %.3e\n", c.diff, c.worst);
+    return c;
+}
+
+// min over `reps` repeats, with the repeats interleaved across variants: a shared GPU drifting under load cannot
+// favour one variant over another
+double time_one(const GdpGroupsArgs& ba, const Launch& fn, int iters, cudaEvent_t e0, cudaEvent_t e1) {
+    CUDA_TRY(cudaEventRecord(e0));
+    for (int i = 0; i < iters; ++i) fn(ba);
+    CUDA_TRY(cudaEventRecord(e1));
+    CUDA_TRY(cudaEventSynchronize(e1));
+    float ms = 0.0f;
+    CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
+    return ms * 1e3 / (double) iters;
+}
+
+// diagnostic copy of gdp_groups_fast_kernel with clock64() at the phase boundaries, block 0 lane 0.
+// clk[]: conv, norms+gates, state load, updates, state store, epilogue, total.
 __global__ void __launch_bounds__(kGdpS) diag_fast_kernel(GdpGroupsArgs args, unsigned long long* clk) {
     const int lane = (int) threadIdx.x;
     const int gl = (int) blockIdx.x;
@@ -211,9 +251,63 @@ __global__ void __launch_bounds__(kGdpS) diag_fast_kernel(GdpGroupsArgs args, un
     __shared__ float s_beta[kGdpR];
     const float* state_in = args.state + (std::size_t) gl * kGdpS * kGdpS;
     float* state_out = args.state_out + (std::size_t) gl * kGdpS * kGdpS;
-
-    gdpfast::prologue<kGdpS>(args, gl, ch, lane, true, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta);
+    if (lane < kGdpV) {
+        s_z[lane] = args.z[(std::size_t) gl * kGdpV + lane];
+        s_nw[lane] = args.nw[(std::size_t) gl * kGdpV + lane];
+    }
+    // conv (+ silu, history, mixed)
+    float* mixed = args.mixed ? args.mixed + (std::size_t) gl * kGdpCh : nullptr;
+#pragma unroll
+    for (int it = 0; it < (kGdpCh + kGdpS - 1) / kGdpS; ++it) {
+        const int e = lane + it * kGdpS;
+        if (e < kGdpCh) {
+            const int c = gdp_channel(ch, e);
+            float acc = 0.0f;
+#pragma unroll
+            for (int t = 0; t < kGdpConv; ++t) {
+                acc = fmaf(args.conv_win[(std::size_t) t * ch.ld + c],
+                           args.conv_w[(std::size_t) t * args.ldw + c], acc);
+            }
+            const float y = acc / (1.0f + expf(-acc));
+            if (e < kGdpS) {
+                s_q[e] = y;
+            } else if (e < kGdpS + kGdpR * kGdpS) {
+                s_k[(e - kGdpS) / kGdpS][(e - kGdpS) % kGdpS] = y;
+            } else {
+                s_v[(e - kGdpS - kGdpR * kGdpS) / kGdpV][(e - kGdpS - kGdpR * kGdpS) % kGdpV] = y;
+            }
+            if (mixed) mixed[e] = y;
+            args.hist_out[(std::size_t) 0 * ch.ld + c] = args.conv_win[(std::size_t) 1 * ch.ld + c];
+            args.hist_out[(std::size_t) 1 * ch.ld + c] = args.conv_win[(std::size_t) 2 * ch.ld + c];
+            args.hist_out[(std::size_t) 2 * ch.ld + c] = args.conv_win[(std::size_t) 3 * ch.ld + c];
+        }
+    }
     const unsigned long long t1 = clock64();
+    __syncthreads();
+    const float eps = kGdpL2Eps / (float) kGdpS;
+    const float qk = gdp_inv_sqrt_s();
+    if (lane == 0) {
+        double ss = 0.0;
+#pragma unroll
+        for (int i = 0; i < kGdpS; ++i) ss += (double) s_q[i] * s_q[i];
+        const float sq = 1.0f / sqrtf((float) (ss / kGdpS) + eps);
+#pragma unroll
+        for (int i = 0; i < kGdpS; ++i) s_q[i] = (s_q[i] * sq) * qk;
+        s_beta[0] = 1.0f / (1.0f + expf(-args.beta[gl * args.beta_stride]));
+        const float x = args.alpha[gl * args.alpha_stride] + args.dt[gl * args.dt_stride];
+        s_g = (x > 20.0f ? x : log1pf(expf(x))) * args.a[gl * args.a_stride];
+    } else if (lane <= kGdpR) {
+        const int r = lane - 1;
+        double sk = 0.0;
+#pragma unroll
+        for (int i = 0; i < kGdpS; ++i) sk += (double) s_k[r][i] * s_k[r][i];
+        const float s = 1.0f / sqrtf((float) (sk / kGdpS) + eps);
+#pragma unroll
+        for (int i = 0; i < kGdpS; ++i) s_k[r][i] = (s_k[r][i] * s) * qk;
+        s_beta[r] = 1.0f / (1.0f + expf(-args.beta[(std::size_t) r * args.beta_step + gl * args.beta_stride]));
+    }
+    __syncthreads();
+    const unsigned long long t2 = clock64();
     float m[kGdpS];
     {
         const float4* src = reinterpret_cast<const float4*>(state_in + (std::size_t) lane * kGdpS);
@@ -226,9 +320,9 @@ __global__ void __launch_bounds__(kGdpS) diag_fast_kernel(GdpGroupsArgs args, un
             m[4 * q4 + 3] = x.w;
         }
     }
-    const unsigned long long t2 = clock64();
-    gdpfast::updates<1>(s_q, s_k, s_v, s_beta, expf(s_g), lane, m, s_u);
     const unsigned long long t3 = clock64();
+    gdpfast::updates<1>(s_q, s_k, s_v, s_beta, expf(s_g), lane, m, s_u);
+    const unsigned long long t4 = clock64();
     {
         float4* dst = reinterpret_cast<float4*>(state_out + (std::size_t) lane * kGdpS);
 #pragma unroll
@@ -241,68 +335,18 @@ __global__ void __launch_bounds__(kGdpS) diag_fast_kernel(GdpGroupsArgs args, un
             dst[q4] = x;
         }
     }
-    const unsigned long long t4 = clock64();
-    gdpfast::epilogue(args, gl, lane, s_u, s_z, s_nw);
     const unsigned long long t5 = clock64();
+    gdpfast::epilogue(args, gl, lane, s_u, s_z, s_nw);
+    const unsigned long long t6 = clock64();
     if (lane == 0 && blockIdx.x == 0) {
         clk[0] = t1 - t0;
         clk[1] = t2 - t1;
         clk[2] = t3 - t2;
         clk[3] = t4 - t3;
         clk[4] = t5 - t4;
-        clk[5] = t5 - t0;
+        clk[5] = t6 - t5;
+        clk[6] = t6 - t0;
     }
-}
-
-// runs `body` and compares state/y/hist/mixed to the reference buffers already on the device
-Cmp check(Dev& d, const Launch& body, bool verbose = true) {
-    CUDA_TRY(cudaMemset(d.hist, 0, (std::size_t) 3 * kLd * sizeof(float)));
-    body();
-    CUDA_TRY(cudaDeviceSynchronize());
-    std::vector<float> s_ref((std::size_t) kNg * kGS), s_got(s_ref.size());
-    std::vector<float> y_ref((std::size_t) kNg * kGdpV), y_got(y_ref.size());
-    std::vector<float> h_ref((std::size_t) 3 * kLd), h_got(h_ref.size());
-    std::vector<float> m_ref((std::size_t) kNg * kGdpCh), m_got(m_ref.size());
-    CUDA_TRY(cudaMemcpy(s_ref.data(), d.state_ref, s_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(s_got.data(), d.state_out, s_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(y_ref.data(), d.y_ref, y_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(y_got.data(), d.y, y_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(h_ref.data(), d.hist_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(h_got.data(), d.hist, h_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(m_ref.data(), d.mixed_ref, m_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_TRY(cudaMemcpy(m_got.data(), d.mixed, m_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    Cmp c;
-    compare(s_ref, s_got, c);
-    compare(y_ref, y_got, c);
-    compare(h_ref, h_got, c);
-    compare(m_ref, m_got, c);
-    if (verbose) {
-        std::printf("    differing %6d  max|d| %.3e\n", c.diff, c.worst);
-    }
-    return c;
-}
-
-// min of `reps` interleaved repeats of `iters` launches each, so a shared/multi-tenant GPU cannot inflate one
-// variant against another
-double bench(const Launch& body, int iters, int reps = 5) {
-    cudaEvent_t e0, e1;
-    CUDA_TRY(cudaEventCreate(&e0));
-    CUDA_TRY(cudaEventCreate(&e1));
-    for (int i = 0; i < 20; ++i) body();
-    CUDA_TRY(cudaDeviceSynchronize());
-    double best = 1e30;
-    for (int r = 0; r < reps; ++r) {
-        CUDA_TRY(cudaEventRecord(e0));
-        for (int i = 0; i < iters; ++i) body();
-        CUDA_TRY(cudaEventRecord(e1));
-        CUDA_TRY(cudaEventSynchronize(e1));
-        float ms = 0.0f;
-        CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
-        best = std::min(best, ms * 1e3 / (double) iters);
-    }
-    CUDA_TRY(cudaEventDestroy(e0));
-    CUDA_TRY(cudaEventDestroy(e1));
-    return best;
 }
 
 }  // namespace
@@ -315,8 +359,8 @@ int main(int argc, char** argv) {
     CUDA_TRY(cudaGetDeviceProperties(&prop, dev));
     std::printf("device %d: %s, cc %d.%d, smem/block %zu, smem/sm %zu, regs/sm %d, sm %d, clock %.0f MHz\n", dev,
                 prop.name, prop.major, prop.minor, (std::size_t) prop.sharedMemPerBlock,
-                (std::size_t) prop.sharedMemPerMultiprocessor, prop.regsPerMultiprocessor,
-                prop.multiProcessorCount, prop.clockRate * 1e-3);
+                (std::size_t) prop.sharedMemPerMultiprocessor, prop.regsPerMultiprocessor, prop.multiProcessorCount,
+                prop.clockRate * 1e-3);
 
     Host h;
     Dev d;
@@ -341,37 +385,57 @@ int main(int argc, char** argv) {
     }
     CUDA_TRY(cudaDeviceSynchronize());
 
-    const GdpGroupsArgs ba = batch_args(d);
-
     struct Variant {
         const char* name;
-        Launch body;
-        bool exact;  // expected bit-identical to the reference
+        Launch fn;
+        bool exact;
     };
     const Variant variants[] = {
-        {"12 CTA  128thr smem  ", [&] { CUDA_TRY(gdp_groups_step_batch(ba, kNg, nullptr)); }, true},
-        {"24 CTA   64thr smem  ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_split2(ba, kNg, nullptr)); }, true},
-        {"12 CTA  128thr reg   ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_reg<1>(ba, kNg, nullptr)); }, true},
-        {"12 CTA  fast (tuned) ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_fast(ba, kNg, nullptr)); }, true},
-        {"12 CTA  fast_staged  ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_fast_st(ba, kNg, nullptr)); }, true},
-        {" 6 CTA  256thr reg   ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_reg<2>(ba, kNg, nullptr)); }, true},
-        {" 3 CTA  512thr reg   ", [&] { CUDA_TRY(gdpfast::gdp_groups_step_reg<4>(ba, kNg, nullptr)); }, true},
-        {"12 CTA  128thr reg4ac", [&] { CUDA_TRY(gdpfast::gdp_groups_step_reg4acc(ba, kNg, nullptr)); }, false},
+        {"12 CTA smem   (today)", [](const GdpGroupsArgs& a) { return gdp_groups_step_batch(a, kNg, nullptr); }, true},
+        {"24 CTA smem  (b)", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_split2(a, kNg, nullptr); }, true},
+        {"12 CTA reg", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg<1>(a, kNg, nullptr); }, true},
+        {"12 CTA fast  (d)", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast(a, kNg, nullptr); }, true},
+        {"12 CTA fast_st", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_fast_st(a, kNg, nullptr); }, true},
+        {"6 CTA reg  (c)", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg<2>(a, kNg, nullptr); }, true},
+        {"3 CTA reg  (c)", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg<4>(a, kNg, nullptr); }, true},
+        {"12 CTA reg4acc", [](const GdpGroupsArgs& a) { return gdpfast::gdp_groups_step_reg4acc(a, kNg, nullptr); }, false},
     };
 
     bool ok = true;
-    double t_base = 0.0;
-    for (const Variant& v : variants) {
-        std::printf("  %s\n", v.name);
-        const Cmp c = check(d, v.body);
-        const bool pass = v.exact ? (c.diff == 0) : true;
-        ok &= pass;
-        std::printf("    %s\n", pass ? "PASS" : "FAIL");
-        const double us = bench(v.body, iters);
-        if (t_base == 0.0) t_base = us;
-        std::printf("    %8.3f us/layer   %.2fx vs the 12-CTA launch\n", us, t_base / us);
+    const GdpGroupsArgs ba = batch_args(d);
+    constexpr int kNV = (int) (sizeof(variants) / sizeof(variants[0]));
+    bool pass[kNV] = {};
+    double best[kNV];
+    for (int i = 0; i < kNV; ++i) best[i] = 1e30;
+    for (int i = 0; i < kNV; ++i) {
+        std::printf("  %-22s\n", variants[i].name);
+        const Cmp c = check(d, h, variants[i].fn);
+        pass[i] = variants[i].exact ? (c.diff == 0) : true;
+        ok &= pass[i];
+        std::printf("    %s   (in-place state: bit-identical)\n", pass[i] ? "PASS" : "FAIL");
     }
-    // phase breakdown of the register kernel on one launch
+    cudaEvent_t e0, e1;
+    CUDA_TRY(cudaEventCreate(&e0));
+    CUDA_TRY(cudaEventCreate(&e1));
+    for (int i = 0; i < kNV; ++i) {
+        for (int w = 0; w < 20; ++w) variants[i].fn(ba);
+    }
+    CUDA_TRY(cudaDeviceSynchronize());
+    const int reps = 7;
+    for (int r = 0; r < reps; ++r) {
+        for (int i = 0; i < kNV; ++i) {
+            best[i] = std::min(best[i], time_one(ba, variants[i].fn, iters, e0, e1));
+        }
+    }
+    CUDA_TRY(cudaEventDestroy(e0));
+    CUDA_TRY(cudaEventDestroy(e1));
+    std::printf("  %-22s %10s %8s\n", "variant", "us/layer", "vs today");
+    for (int i = 0; i < kNV; ++i) {
+        std::printf("  %-22s %10.3f %7.2fx  %s\n", variants[i].name, best[i], best[0] / best[i],
+                    pass[i] ? "" : "FAIL");
+    }
+
+    // phase breakdown of the tuned register kernel on one launch
     {
         unsigned long long* dclk = nullptr;
         CUDA_TRY(cudaMalloc((void**) &dclk, 8 * sizeof(unsigned long long)));
@@ -381,11 +445,12 @@ int main(int argc, char** argv) {
         unsigned long long clk[8] = {};
         CUDA_TRY(cudaMemcpy(clk, dclk, sizeof(clk), cudaMemcpyDeviceToHost));
         const double mhz = prop.clockRate * 1e-3;
-        std::printf("fast kernel phases (cycles, block 0 lane 0, %.0f MHz): conv+norms %llu  load %llu  "
+        std::printf("fast kernel phases (cycles; block 0 lane 0; %.0f MHz):\n  conv %llu  norms+gates %llu  load %llu  "
                     "updates %llu  store %llu  epilogue %llu  total %llu = %.3f us\n",
-                    mhz, clk[0], clk[1], clk[2], clk[3], clk[4], clk[5], (double) clk[5] / (mhz * 1e3));
+                    mhz, clk[0], clk[1], clk[2], clk[3], clk[4], clk[5], clk[6],
+                    (double) clk[6] / (mhz * 1e3));
         CUDA_TRY(cudaFree(dclk));
     }
-    std::printf("%s\n", ok ? "all bit-identical checks pass" : "FAILED");
+    std::printf("%s\n", ok ? "all bit-identical checks pass (separate and in-place state)" : "FAILED");
     return ok ? 0 : 1;
 }

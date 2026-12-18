@@ -168,7 +168,7 @@ struct pair_fixture {
     dev_buf up, down;
     dev_buf ids, wts, x, accum;
     dev_buf gu, y, tickets;
-    dev_buf s_ids, s_wts, pos;
+    dev_buf s_ids, pos;
     dev_buf e_ids, e_k0, e_k1, n_ent;
 
     pair_fixture(int ff, int l, int ne, const std::vector<uint8_t> & up_bytes, const std::vector<uint8_t> & down_bytes,
@@ -189,7 +189,6 @@ struct pair_fixture {
           y((size_t) 2 * ne * (size_t) l * sizeof(float)),
           tickets((size_t) 2 * tblocks * sizeof(int)),
           s_ids((size_t) 2 * ne * sizeof(int)),
-          s_wts((size_t) 2 * ne * sizeof(float)),
           pos((size_t) 2 * ne * sizeof(int)),
           e_ids((size_t) 2 * ne * sizeof(int)),
           e_k0((size_t) 2 * ne * sizeof(int)),
@@ -210,8 +209,7 @@ struct pair_fixture {
                 tickets.as<int>() + (size_t) t * tblocks};
     }
     fnx::MoeSortScratch sscr(int t) const {
-        return {s_ids.as<int>() + (size_t) t * n_exp, s_wts.as<float>() + (size_t) t * n_exp,
-                pos.as<int>() + (size_t) t * n_exp};
+        return {s_ids.as<int>() + (size_t) t * n_exp, pos.as<int>() + (size_t) t * n_exp};
     }
     fnx::MoeBatch2Scratch bscr() const {
         return {e_ids.as<int>(), e_k0.as<int>(), e_k1.as<int>(), n_ent.as<int>()};
@@ -251,6 +249,11 @@ void check_exact(const pair_fixture & f) {
     f.fused(1);
     ck(cudaDeviceSynchronize(), "sync");
     const std::vector<float> ref0 = read_accum(f, 0), ref1 = read_accum(f, 1);
+    double n0 = 0.0, n1 = 0.0;
+    for (float v : ref0) n0 += (double) v * v;
+    for (float v : ref1) n1 += (double) v * v;
+    if (!(n0 > 0.0) || !(n1 > 0.0)) fail("fused output is all zeros: the shape did not run");
+    std::printf("  fused |accum|_2: token 0 %.4f, token 1 %.4f\n", std::sqrt(n0), std::sqrt(n1));
 
     ck(cudaMemset(f.accum.p, 0, f.accum.bytes), "accum zero");
     f.sorted(0);
