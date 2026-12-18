@@ -501,10 +501,37 @@ void Engine::enqueue(int T, bool dumps) {
         dumps);
 }
 
-// batched windows (several lanes) need the GDP core over each row's own lane state: not wired yet
-void Engine::enqueue_batch(const std::vector<int>&) { throw std::runtime_error("nano: batched windows over several lanes are not wired yet"); }
-void Engine::enqueue_rows(const std::vector<int>&, const std::vector<int>&) {
-    throw std::runtime_error("nano: batched windows over several lanes are not wired yet");
+// enqueue()'s blocks for a window of one row a lane (row r: lanes[r]): each row's GDP core on its lane's state, its
+// attention at its lane's position on its lane's pages (b.lane_rows[T])
+void Engine::enqueue_batch(const std::vector<int>& lanes) {
+    const int T = (int) lanes.size();
+    enqueue_layers(
+        T, true,
+        [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
+            float** rec = b.lane_gdn[(size_t) T];
+            const GdnLanes gl{rec + (size_t) l * MAXT, rec + (size_t) (NL + l) * MAXT, b.lane_rows[(size_t) T]};
+            gdp_core_lanes(b.gin, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.xtq, b.xtd, gl, w.ngh, T, m_.eps, b.st);
+        },
+        false);
+}
+
+// enqueue_batch()'s blocks for a window of several rows a lane (verify_rows): each lane's GDP rows chained through its
+// state as a window of their own (snapshots kept for commit_rows), every row's attention at its own position (b.row_pos)
+// on its lane's pages
+void Engine::enqueue_rows(const std::vector<int>& lanes, const std::vector<int>& counts) {
+    const RowSegs sg = row_segs(counts);
+    (void) lanes;
+    enqueue_layers(
+        sg.T, true,
+        [&](CardBuf& b, const CardW& w, const LayerW& L, int l) {
+            float** rec = b.lane_gdn[(size_t) sg.T];
+            for (const RowGroup& g : sg.groups) {
+                const GdnLanes gl{rec + (size_t) l * MAXT + g.s0, rec + (size_t) (NL + l) * MAXT + g.s0, b.seg_ctl[(size_t) sg.T] + g.s0,
+                                  b.seg_row0[(size_t) sg.T] + g.s0, b.snap[(size_t) l], b.hsnap[(size_t) l]};
+                gdp_core_segs(b.gin, L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, b.xq, b.xtq, b.xtd, gl, g.n, g.count, w.ngh, m_.eps, b.st);
+            }
+        },
+        false);
 }
 
 void Engine::mtp_attach(const Mtp&) { throw std::runtime_error("nano: the draft block is not wired yet"); }

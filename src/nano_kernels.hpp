@@ -66,6 +66,14 @@ void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u
 // hsnap [T - 1][3][ch] the history left when only the first n rows are kept (at n - 1)
 void gdp_core(const float* gin, float* hist, const float* convw, const float* dt, const float* a, const float* nw, float* S, void* yq,
               int8_t* tq, float* td, const int* ctl, float* snap, float* hsnap, int g, int T, float eps, cudaStream_t st);
+// the same over a batched window's T rows, a row a lane (gl: device arrays of each row's lane's state, history and ctl;
+// no snapshots)
+void gdp_core_lanes(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,
+                    const GdnLanes& gl, int g, int T, float eps, cudaStream_t st);
+// over nseg segments of n rows (gl with row0, snap and hsnap: segment s's rows from window row row0[s], chained through
+// its lane's state as a window of n rows on that lane, its snapshots at its window rows for a cut-back)
+void gdp_core_segs(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,
+                   const GdnLanes& gl, int nseg, int n, int g, float eps, cudaStream_t st);
 
 // MQA: each row's K, V and indexer key (LayerNorm with kn_w, kn_b) into the pool at its position. kv rows (stride kvs):
 // K 256 | V 256 | the indexer's raw key 128. A row's position and page table: LaneRows' when given, else *pos0 + t on pt0

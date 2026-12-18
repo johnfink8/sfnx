@@ -149,18 +149,23 @@ __device__ __forceinline__ int gdp_card_ch(int c, int h, int g) {
     return g * GK_ * (1 + GR) + (s * g + h) * GV + j;
 }
 
-__global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ gin, float* __restrict__ hist, const float* __restrict__ convw,
+__global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ gin, float* __restrict__ hist0, const float* __restrict__ convw,
                                                     const float* __restrict__ dt, const float* __restrict__ ssm_a, const float* __restrict__ nw,
-                                                    float* __restrict__ S, block_q8_1* __restrict__ yq, int8_t* __restrict__ tq,
-                                                    float* __restrict__ td, const int* __restrict__ ctl, float* __restrict__ snap,
+                                                    float* __restrict__ S0, block_q8_1* __restrict__ yq, int8_t* __restrict__ tq,
+                                                    float* __restrict__ td, const int* __restrict__ ctl0, GdnLanes gl, float* __restrict__ snap,
                                                     float* __restrict__ hsnap, int g, int T, float eps) {
-    const int h = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int h = blockIdx.x, seg = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // the segment's state, history, position word and first window row (gl's arrays; a lone window's own when null)
+    float* const S = gl.S ? gl.S[seg] : S0;
+    float* const hist = gl.hist ? gl.hist[seg] : hist0;
+    const int* const ctl = gl.ctl ? gl.ctl[seg] : ctl0;
+    const int r0 = gl.row0 ? gl.row0[seg] : gl.S ? seg : 0;
     const int ch = gdp_ch(g), gs = gdp_gin(g);
     const unsigned parity = ((const unsigned*) ctl)[1] & 1u;
     const float* hin = hist + (size_t) parity * 3 * ch;
     float* hout = hist + (size_t) (parity ^ 1u) * 3 * ch;
-    // the conv's input at row t (-3 .. T - 1: before the window, the history)
-    auto xin = [&](int t, int c) { return t < 0 ? hin[(size_t) (3 + t) * ch + c] : gin[(size_t) t * gs + c]; };
+    // the conv's input at the segment's row t (-3 .. T - 1: before it, the history)
+    auto xin = [&](int t, int c) { return t < 0 ? hin[(size_t) (3 + t) * ch + c] : gin[(size_t) (r0 + t) * gs + c]; };
 
     __shared__ float qs[32][4], ks[GR][32][4], vs[GR][GV], red[GDP_THREADS / 32], ys[GV];
     __shared__ float gate_s[1 + GR];   // exp(g), then the three betas
@@ -189,11 +194,11 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
             }
         }
         if (tid == 0) {
-            const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
+            const float x = gin[(size_t) (r0 + t) * gs + gdp_alpha_off(g) + h] + dt[h];
             const float sp = x > 20.0f ? x : log1pf(expf(x));
             gate_s[0] = expf(sp * ssm_a[h]);
         } else if (tid <= GR) {
-            gate_s[tid] = sigmoid_(gin[(size_t) t * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
+            gate_s[tid] = sigmoid_(gin[(size_t) (r0 + t) * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
         }
         __syncthreads();
         // L2 norms of q and the three k: x * rsqrt(Σx² / 128 + 1e-6 / 128) / sqrt(128); a vector two warps
@@ -246,17 +251,17 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
             o *= oscale;
         }
         if (snap && t < T - 1) {
-            float* sp = snap + (size_t) t * g * GK_ * GV + (st - S);
+            float* sp = snap + (size_t) (r0 + t) * g * GK_ * GV + (st - S);
 #pragma unroll
             for (int r = 0; r < 32; ++r) sp[(size_t) r * GV] = s[r];
         }
         // gated by silu(gate), RMS-normed over the head's 64, times the norm, as two q8_1 blocks
-        if (part == 0) ys[j] = o * silu__(gin[(size_t) t * gs + gdp_gate_off(g) + h * GV + j]);
+        if (part == 0) ys[j] = o * silu__(gin[(size_t) (r0 + t) * gs + gdp_gate_off(g) + h * GV + j]);
         __syncthreads();
         if (warp == 0) {
             const float y0 = ys[lane], y1 = ys[32 + lane];
             const float sc = rsqrtf(wsum(y0 * y0 + y1 * y1) / (float) GV + eps);
-            const size_t b = (size_t) t * (g * GV / 32) + h * 2;
+            const size_t b = (size_t) (r0 + t) * (g * GV / 32) + h * 2;
             q8_put(y0 * sc * nw[h * GV + lane], yq + b, tq ? tq + b * 32 : nullptr, td ? td + b : nullptr);
             q8_put(y1 * sc * nw[h * GV + 32 + lane], yq + b + 1, tq ? tq + (b + 1) * 32 : nullptr, td ? td + b + 1 : nullptr);
         }
@@ -272,7 +277,7 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
         if (hsnap)
             for (int n = 1; n < T; ++n)
 #pragma unroll
-                for (int k = 0; k < 3; ++k) hsnap[((size_t) (n - 1) * 3 + k) * ch + cc] = xin(n - 3 + k, cc);
+                for (int k = 0; k < 3; ++k) hsnap[((size_t) (r0 + n - 1) * 3 + k) * ch + cc] = xin(n - 3 + k, cc);
     }
 }
 
@@ -677,8 +682,26 @@ void gdp_core(const float* gin, float* hist, const float* convw, const float* dt
               float* td, const int* ctl, float* snap, float* hsnap, int g, int T, float eps, cudaStream_t st) {
     need(g >= 1 && g <= nano::GH && T >= 1 && T <= MAXT, "gdp_core: heads or rows out of range");
     need(!snap == !hsnap, "gdp_core: a speculative window takes both the states and the histories");
-    k_gdp<<<g, GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, nw, S, (block_q8_1*) yq, tq, td, ctl, snap, hsnap, g, T, eps);
+    k_gdp<<<g, GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, nw, S, (block_q8_1*) yq, tq, td, ctl, GdnLanes{}, snap, hsnap, g, T, eps);
     ck("gdp_core");
+}
+
+void gdp_core_lanes(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,
+                    const GdnLanes& gl, int g, int T, float eps, cudaStream_t st) {
+    need(g >= 1 && g <= nano::GH && T >= 1 && T <= MAXT, "gdp_core_lanes: heads or rows out of range");
+    need(gl.S && gl.hist && gl.ctl && !gl.row0 && !gl.snap && !gl.hsnap, "gdp_core_lanes: a row a lane, its state, history and ctl");
+    k_gdp<<<dim3(g, T), GDP_THREADS, 0, st>>>(gin, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, tq, td, nullptr, gl, nullptr, nullptr,
+                                             g, 1, eps);
+    ck("gdp_core_lanes");
+}
+
+void gdp_core_segs(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,
+                   const GdnLanes& gl, int nseg, int n, int g, float eps, cudaStream_t st) {
+    need(g >= 1 && g <= nano::GH && nseg >= 1 && n >= 1 && nseg * n <= MAXT, "gdp_core_segs: heads, segments or rows out of range");
+    need(gl.S && gl.hist && gl.ctl && gl.row0 && gl.snap && gl.hsnap, "gdp_core_segs: each segment's state, history, ctl, first row and snapshots");
+    k_gdp<<<dim3(g, nseg), GDP_THREADS, 0, st>>>(gin, nullptr, convw, dt, a, nw, nullptr, (block_q8_1*) yq, tq, td, nullptr, gl, gl.snap, gl.hsnap,
+                                                g, n, eps);
+    ck("gdp_core_segs");
 }
 
 void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const float* kn_w,
