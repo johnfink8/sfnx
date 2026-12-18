@@ -66,6 +66,7 @@
 #include "chonk_moe_chunk.cuh"
 #include "chonk_moe_fused.cuh"
 #include "chonk_q8.cuh"
+#include "chonk_q8_proj_mma.cuh"
 #include "chonk_ring.cuh"
 #include "chonk_ring_chunk.cuh"
 #include "chonk_rows.cuh"
@@ -423,6 +424,31 @@ void rows_mm(const Lin& L, const q8_1_block* xq, float* y, int n_rows, int ystri
     }
 }
 
+// The same at chunk width on the tensor-core tile (chonk_q8_proj_mma.cuh): the tile is gdp_proj_mma's arithmetic for
+// both Q8 layouts, exact integer block sums through HMMA.884 and the same per-block fmaf in ascending k; the dense
+// FFN's packed pair takes the double-scale form (fp64_scale), which is the rounding class the router-sensitive row
+// path preserves. Shapes the tile does not cover -- below its chunk-width gate, an odd Q8 block count, or a non-Q8
+// slice -- fall through to rows_mm's dp4a tile; CHONK_Q8_PROJ_MMA=0 forces dp4a at every width. Decode (T = 1) never
+// enters the tile.
+void rows_mm_q8_mma(const Lin& L, const q8_1_block* xq, float* y, int n_rows, int ystride, cudaStream_t st,
+                    bool fp64_scale) {
+    if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) rbad("rows matmul on an empty slice");
+    if (q8proj::q8_proj_mma_on()) {
+        if (L.type == T_Q8_0 && q8proj::q8_proj_mma_shape((int) L.n_in, n_rows)) {
+            q8proj::q8_proj_mma((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+            return;
+        }
+        if (L.type == T_Q8_PACK && q8proj::q8p_proj_mma_shape((int) L.n_in, n_rows)) {
+            if (fp64_scale)
+                q8proj::q8p_proj_mma_d(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+            else
+                q8proj::q8p_proj_mma(pack_view(L), xq, y, (int) L.n_out, (int) L.n_in, n_rows, ystride, st);
+            return;
+        }
+    }
+    rows_mm(L, xq, y, n_rows, ystride, st);
+}
+
 // The same with the activation still f32, for the slices wider than a q8_1 scratch: matvec's T_Q8_PACK fallback (the
 // dense FFN's and the shared expert's down projections), q8_pack_matvec_f32's arithmetic per row.
 //
@@ -719,9 +745,9 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
                cudaStream_t st) {
     RProf& prof = rows_prof();
     prof.begin(b.dev, P_APROJ, st);
-    rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
-    rows_mm(w.wk, rb.xq_n, rb.k, T, kHd, st);
-    rows_mm(w.wv, rb.xq_n, rb.v, T, kHd, st);
+    rows_mm_q8_mma(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st, false);
+    rows_mm_q8_mma(w.wk, rb.xq_n, rb.k, T, kHd, st, false);
+    rows_mm_q8_mma(w.wv, rb.xq_n, rb.v, T, kHd, st, false);
     prof.end(b.dev, P_APROJ, st);
     const size_t ce = chonk_attn_cache_elems(max_pos);
     __half* kc = b.kc + (size_t) slot * ce;
@@ -831,7 +857,7 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
     prof.end(b.dev, P_ACORE, st);
     prof.begin(b.dev, P_APROJ, st);
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
-    rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
+    rows_mm_q8_mma(w.wo, rb.xq_att, rb.upd, T, N, st, false);
     prof.end(b.dev, P_APROJ, st);
 }
 
@@ -1080,7 +1106,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 prof.end(b.dev, P_PREP, b.stream);
                 prof.begin(b.dev, (kind & DENSE) != 0 ? P_DENSE : P_MOE, b.stream);
                 if ((kind & DENSE) != 0) {
-                    rows_mm(w.ffn_up, rb.xq_n, rb.gu, T, kGuMax, b.stream);
+                    rows_mm_q8_mma(w.ffn_up, rb.xq_n, rb.gu, T, kGuMax, b.stream, true);
                     rows_sqrelu(rb.gu, kGuMax, (int) w.ffn_up.n_out, T, b.stream);
                     // a down projection wider than the q8_1 scratch takes matvec's f32 fallback, as token() does
                     // (rows_mm_f32 says why the chunk cannot afford to widen that one to q8)
@@ -1088,7 +1114,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                         rows_mm_f32(w.ffn_down, rb.gu, kGuMax, rb.upd, T, N, b.stream);
                     } else {
                         rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.ffn_down.n_in, T, b.stream);
-                        rows_mm(w.ffn_down, rb.xq_gu, rb.upd, T, N, b.stream);
+                        rows_mm_q8_mma(w.ffn_down, rb.xq_gu, rb.upd, T, N, b.stream, true);
                     }
                 } else {
                     // the router over the chunk, then the latent down projection and the ten experts per row.
@@ -1169,15 +1195,15 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     ++rows_launches;
                     rck(cudaMemsetAsync(rb.upd, 0, (size_t) T * N * sizeof(float), b.stream), "rows upd zero");
                     rows_q8_quant(rb.ln, LAT, rb.xq_lat, LAT, T, b.stream);
-                    rows_mm(w.latent_up, rb.xq_lat, rb.upd + w.latent_up_row0, T, N, b.stream);
-                    rows_mm(w.up_sh, rb.xq_n, rb.gu, T, kGuMax, b.stream);
+                    rows_mm_q8_mma(w.latent_up, rb.xq_lat, rb.upd + w.latent_up_row0, T, N, b.stream, false);
+                    rows_mm_q8_mma(w.up_sh, rb.xq_n, rb.gu, T, kGuMax, b.stream, false);
                     rows_sqrelu(rb.gu, kGuMax, (int) w.up_sh.n_out, T, b.stream);
                     // the shared expert's down projection is the same 6144-wide shape and the same f32 fallback
                     if (w.down_sh.n_in > N) {
                         rows_mm_f32(w.down_sh, rb.gu, kGuMax, rb.sh, T, N, b.stream);
                     } else {
                         rows_q8_quant(rb.gu, kGuMax, rb.xq_gu, (int) w.down_sh.n_in, T, b.stream);
-                        rows_mm(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream);
+                        rows_mm_q8_mma(w.down_sh, rb.xq_gu, rb.sh, T, N, b.stream, false);
                     }
                     rows_add(rb.upd, rb.sh, (int64_t) T * N, b.stream);
                     prof.end(b.dev, P_SH, b.stream);

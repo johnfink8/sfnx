@@ -161,6 +161,12 @@ bin/chonk_gdp_proj_test: tools/chonk_gdp_proj_test.cu src/chonk_gdp_proj_mma.cuh
 		src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -I src \
 	    -o $@ tools/chonk_gdp_proj_test.cu src/gguf.cpp
+# the general Q8 dense projection tile (chonk_q8_proj_mma.cuh: shared expert 34-byte, dense FFN and attention packed)
+# against the dp4a tile and a host fp64 dot on real weights at T = 64 / 1024: max |diff| per shape, us and TFLOPS
+bin/chonk_q8_proj_test: tools/chonk_q8_proj_test.cu src/chonk_q8_proj_mma.cuh src/chonk_gdp_proj_mma.cuh src/gguf.cpp \
+		src/gguf.hpp build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(MODEL_DEFS) -I src \
+	    -o $@ tools/chonk_q8_proj_test.cu src/gguf.cpp
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against
