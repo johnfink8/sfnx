@@ -319,6 +319,11 @@ milestone; the current shared-box token is 14.5–14.6 ms (69 tok/s). The per-st
 test program's before/after microseconds, the roofline and where the 14.5 ms goes, the build and 8/8-gate and
 262k-serve commands, the TTFT rows and what is not measured are in [nemochonk-speed.md](nemochonk-speed.md).
 
+**The 900 GB/s figure these tables use is an assumption, and the cards' measured plain-stream ceiling is 810–821 GB/s**
+(`gdp_proj`'s probe: a `uint4` stream of the same 30.4 MB runs at 809.9 GB/s on the PCIe-32GB card and 821.1 on the SXM2).
+Every roofline below should be read as ~90% of the number shown: decode's 5.53 GB/token at 815 GB/s is **6.8 ms
+(147 tok/s)**, not 6.4 ms, and the prefill floor is correspondingly ~10% higher than quoted.
+
 The roofline on 2x V100 is 162 tok/s (5.53 GB/token at 900 GB/s); llama.cpp's 58.6 tok/s is 36% of it, and a width
 split at 70% efficiency is 114 tok/s, so the remaining work is the host-issued launch stream and the ring, not more
 scalar kernel tweaks. Flash-Next's 250 tok/s is batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so
