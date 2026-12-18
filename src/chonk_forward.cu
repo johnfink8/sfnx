@@ -990,8 +990,10 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
         // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
         static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
         const int n = CHONK_DSA_TOPK;
-        // the kept columns are read out of the cache by id inside the attention kernel: no compact copy
-        chonk_attn_gather_mma(b.q, kc, vc, max_pos_, b.dsa_ids, n, b.att, b.att_ws, b.stream);
+        // the kept columns are read out of the cache by id inside the attention kernel: no compact copy, and
+        // only this card's 8 heads are computed (bit-identical to the 16-head gather for the owned heads)
+        chonk_attn_gather_mma_heads(b.q, kc, vc, max_pos_, b.dsa_ids, n, b.head0, b.nhead, b.att, b.att_ws,
+                                    b.stream);
     }
     matvec(w.wo, b.att + hd, b.upd, b.stream);
 }

@@ -254,6 +254,36 @@ void run_case(const char * name, int max_pos, int nvalid, unsigned seed) {
                     label, a.size(), max_mag, max_vs_half2);
     }
 
+    // The owned-head range API: exact path bit-identical to the 16-head fused kernel for the owned heads, leaving
+    // the other card's heads untouched.
+    {
+        device_buffer dout_h((size_t) HEADS * HD * sizeof(float)),
+                dws_h(fnx::chonk_attn_gather_mma_workspace(1, nsplit) + 1);
+        std::vector<float> h((size_t) HEADS * HD);
+        for (int h0 : {0, 8}) {
+            check_cuda(cudaMemset(dout_h.p, 0, h.size() * sizeof(float)), "zero range out");
+            fnx::chonk_attn_gather_mma_heads((const float *) dq.p, (const __half *) dk.p, (const __half *) dv.p,
+                                             max_pos, (const int *) dids.p, n_kept, h0, 8, (float *) dout_h.p,
+                                             (float *) dws_h.p);
+            check_cuda(cudaDeviceSynchronize(), "range exact sync");
+            check_cuda(cudaMemcpy(h.data(), dout_h.p, h.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H range");
+            bool same = true, untouched = true;
+            for (int hh = 0; hh < 16; ++hh)
+                for (int d = 0; d < HD; ++d) {
+                    const size_t i = (size_t) hh * HD + d;
+                    if (hh >= h0 && hh < h0 + 8) {
+                        if (std::memcmp(&h[i], &b[i], sizeof(float)) != 0) same = false;
+                    } else if (h[i] != 0.0f) {
+                        untouched = false;
+                    }
+                }
+            char msg[256];
+            std::snprintf(msg, sizeof(msg), "%s: exact gather range heads %d..%d bit-identical to the 16-head fused",
+                          label, h0, h0 + 7);
+            if (!same || !untouched) fail(msg); else std::printf("PASS: %s\n", msg);
+        }
+    }
+
     // Speed: the two paths interleaved, best of many, so neither is measured against a cold cache the
     // other one warmed.
     const int reps = 60;
