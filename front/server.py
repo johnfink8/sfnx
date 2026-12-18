@@ -2856,7 +2856,7 @@ class Service:
         # between pictures and raise ClientGone
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
-        if force and kwargs.get("enable_thinking", True) is False:
+        if force and not self.thinks(kwargs):
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
         self.embeddings.keys = None
@@ -2943,8 +2943,12 @@ class Service:
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
 
-        return Prompt(ids, self.late_notes_start(messages, ids)), kwargs.get("enable_thinking", True) is not False, \
+        return Prompt(ids, self.late_notes_start(messages, ids)), self.thinks(kwargs), \
             max_new
+
+    def thinks(self, kwargs) -> bool:
+        """Whether the reply may open with thinking: unless the request turned it off, in a template that can."""
+        return kwargs.get("enable_thinking", True) is not False or self.profile.no_thinking is not None
 
     def late_notes_start(self, messages, ids):
         """-> where the closing run of LATE_NOTE messages starts in ids, or None without one."""
