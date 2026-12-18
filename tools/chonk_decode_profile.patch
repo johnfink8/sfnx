@@ -1,0 +1,283 @@
+--- a/src/chonk_forward.cu
++++ b/src/chonk_forward.cu
+@@ -29,6 +29,7 @@
+ #include "chonk_q8_pack.cuh"
+ #include "chonk_ring.cuh"
+ #include "chonk_router.cuh"
++#include "chonk_time.cuh"
+ #include "chonk_topk.cuh"
+ 
+ namespace fnx::chonk {
+@@ -161,6 +162,17 @@
+     }
+ }
+ 
++// The bytes one launch of a stage reads for the profiler: a matvec's weight slice by its block format, or 0 for a
++// launch whose traffic is activations (the caller passes those itself).
++double lin_bytes(const Lin& L) {
++    if (L.w == nullptr || L.n_out <= 0 || L.n_in <= 0) return 0.0;
++    const double v = (double) L.n_out * (double) L.n_in;
++    if (L.type == T_Q8_PACK) return v * (36.0 / 32.0);
++    if (L.type == T_Q8_0) return v * (34.0 / 32.0);
++    if (L.type == T_MXFP4) return v * (17.0 / 32.0);
++    return 0.0;
++}
++
+ // expert matvec with the activation already quantized (the 10 experts share one latent)
+ void expert_matvec_q(const Lin& L, int64_t stride, int expert, const q8_1_block* xq, float* y, cudaStream_t st) {
+     const uint8_t* base = (const uint8_t*) L.w + (size_t) expert * (size_t) stride;
+@@ -905,10 +917,13 @@
+     for (int ll = 0; ll < l; ++ll) slot += (geo_.kinds[(size_t) ll] & ATTN) != 0;
+     __half* kc = b.kc + (size_t) slot * ce;
+     __half* vc = b.vc + (size_t) slot * ce;
++    dprof::Prof& dp = dprof::prof();
++    dp.begin(b.dev, dprof::ATTN_QKV, b.stream);
+     q8_1_block* xq = quant_act(b.cur, N, b.stream);
+     matvec_q(w.wq, xq, b.q + hd, b.stream);
+     matvec_q(w.wk, xq, b.k, b.stream);
+     matvec_q(w.wv, xq, b.v, b.stream);
++    dp.end(b.dev, dprof::ATTN_QKV, b.stream, lin_bytes(w.wq) + lin_bytes(w.wk) + lin_bytes(w.wv), 4);
+     const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
+     chonk_dsa_weights iw{};
+     iw.wk = w.idx.wk;
+@@ -920,22 +935,38 @@
+     iw.wproj = w.idx.wproj;
+     if (pos < CHONK_ATTN_MAXPOS) {
+         // tensor-core attention (31-35x the half2 kernel at 2048, max abs 2e-5), same cache and outputs
++        dp.begin(b.dev, dprof::ATTN_APPEND, b.stream);
+         chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
++        dp.end(b.dev, dprof::ATTN_APPEND, b.stream, 2.0 * 256 * sizeof(__half));
++        dp.begin(b.dev, dprof::ATTN_MMA, b.stream);
+         chonk_attn_mma(b.q, kc, vc, pos, pos + 1, max_pos_, 1, b.att, b.att_ws, b.stream);
++        dp.end(b.dev, dprof::ATTN_MMA, b.stream, 0.0, 2);
+         // the indexer's key for this position, for the queries that will follow it past 2048
+-        if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
++        if (dsa) {
++            dp.begin(b.dev, dprof::ATTN_DSA, b.stream);
++            chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
++            dp.end(b.dev, dprof::ATTN_DSA, b.stream, lin_bytes(w.wk) + 128.0 * sizeof(float), 1);
++        }
+     } else {
++        dp.begin(b.dev, dprof::ATTN_APPEND, b.stream);
+         chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
++        dp.end(b.dev, dprof::ATTN_APPEND, b.stream, 2.0 * 256 * sizeof(__half));
++        dp.begin(b.dev, dprof::ATTN_DSA, b.stream);
+         chonk_dsa_step_fused(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
+                              b.dsa_work, b.stream);
++        dp.end(b.dev, dprof::ATTN_DSA, b.stream, 0.0, 7);
+         // n is a host-side constant: this branch runs only at pos >= CHONK_ATTN_MAXPOS, and the top-k keeps
+         // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
+         static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
+         const int n = CHONK_DSA_TOPK;
+         // the kept columns are read out of the cache by id inside the attention kernel: no compact copy
++        dp.begin(b.dev, dprof::ATTN_MMA, b.stream);
+         chonk_attn_gather_mma(b.q, kc, vc, max_pos_, b.dsa_ids, n, b.att, b.att_ws, b.stream);
++        dp.end(b.dev, dprof::ATTN_MMA, b.stream, 0.0, 2);
+     }
++    dp.begin(b.dev, dprof::ATTN_WO, b.stream);
+     matvec(w.wo, b.att + hd, b.upd, b.stream);
++    dp.end(b.dev, dprof::ATTN_WO, b.stream, lin_bytes(w.wo), 2);
+ }
+ 
+ void Forward::reset() {
+@@ -1017,9 +1048,17 @@
+     float* state = b.state + L * (int64_t) b.ngroup * GS;
+     float* row = win + 3 * b.ld;
+     const int ng = b.ngroup;
++    dprof::Prof& dp = dprof::prof();
++    dp.begin(b.dev, dprof::GDP_PROJ, b.stream);
+     q8_1_block* xq = quant_act(b.cur, N, b.stream);
+     gdpmix::gdp_mix((const gdpmix::GdpMixDesc*) ((const char*) b.gdp_desc + (size_t) l * 10 * sizeof(gdpmix::GdpMixDesc)),
+                     10, gdp_blocks_[(size_t) b.card * geo_.n_layer + (size_t) l], xq, N, b.stream);
++    {
++        const double bq = lin_bytes(w.wq) + lin_bytes(w.wg) + lin_bytes(w.alpha_w) + lin_bytes(w.beta_w);
++        double bkv = 0.0;
++        for (int i = 0; i < 3; ++i) bkv += lin_bytes(w.wk_seg[i]) + lin_bytes(w.wv_seg[i]);
++        dp.end(b.dev, dprof::GDP_PROJ, b.stream, bq + bkv, 2);
++    }
+ 
+     // one launch for the layer: every group's arguments are the base pointer plus the group strides. The gate
+     // scalars are already device-resident: alph/bet hold every group of the model, so the card's groups start at
+@@ -1053,10 +1092,16 @@
+     a.y = b.gdp_y;
+     a.hist_out = hist;
+     a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
++    dp.begin(b.dev, dprof::GDP_STEP, b.stream);
+     ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast_st");
++    dp.end(b.dev, dprof::GDP_STEP, b.stream, 2.0 * ng * GS * sizeof(float));
++    dp.begin(b.dev, dprof::GDP_HIST, b.stream);
+     ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
+        "gdp history");
++    dp.end(b.dev, dprof::GDP_HIST, b.stream, 2.0 * 3 * b.ld * sizeof(float));
++    dp.begin(b.dev, dprof::GDP_WO, b.stream);
+     matvec(w.wo, b.gdp_y, b.upd, b.stream);
++    dp.end(b.dev, dprof::GDP_WO, b.stream, lin_bytes(w.wo), 2);
+     if (dump_now_) {
+         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
+         putf(b.card, "gdp_in" + tag, row, b.ld);
+@@ -1067,11 +1112,18 @@
+ }
+ 
+ void Forward::dense_ffn(CardState& b, const LayerW& w, int l) {
++    dprof::Prof& dp = dprof::prof();
++    dp.begin(b.dev, dprof::DENSE_UP, b.stream);
+     matvec(w.ffn_up, b.cur, b.gu, b.stream);
++    dp.end(b.dev, dprof::DENSE_UP, b.stream, lin_bytes(w.ffn_up), 2);
++    dp.begin(b.dev, dprof::DENSE_ACT, b.stream);
+     elem_sqrelu_clamp(b.gu, b.gu, (int) w.ffn_up.n_out, b.stream);
++    dp.end(b.dev, dprof::DENSE_ACT, b.stream, 2.0 * w.ffn_up.n_out * sizeof(float));
+     if (dump_now_)
+         putf(b.card, "gu-" + std::to_string(l) + "-c" + std::to_string(b.card), b.gu, w.ffn_up.n_out);
++    dp.begin(b.dev, dprof::DENSE_DOWN, b.stream);
+     matvec(w.ffn_down, b.gu, b.upd, b.stream);
++    dp.end(b.dev, dprof::DENSE_DOWN, b.stream, lin_bytes(w.ffn_down));
+ }
+ 
+ // one card's slice of the shared expert and of the latent up for chonk_moe_fused2.cuh: the three Lins' pre-pack
+@@ -1092,9 +1144,14 @@
+ }
+ 
+ void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
++    dprof::Prof& dp = dprof::prof();
++    dp.begin(b.dev, dprof::MOE_ROUTER, b.stream);
+     chonk_router((const float*) w.router.w, b.sc, w.router_bias, 1, geo_.n_exp, N, geo_.n_topk, CHONK_ROUTER_SCALE,
+                  b.ids, b.wts, b.stream);
++    dp.end(b.dev, dprof::MOE_ROUTER, b.stream, (double) w.router.n_out * w.router.n_in * sizeof(float), 2);
++    dp.begin(b.dev, dprof::MOE_LDOWN, b.stream);
+     matvec(w.latent_down, b.sc, b.latent, b.stream);
++    dp.end(b.dev, dprof::MOE_LDOWN, b.stream, lin_bytes(w.latent_down), 2);
+     MoeFusedScratch sc;
+     sc.gu = b.moe_gu;
+     sc.y = b.moe_y;
+@@ -1103,8 +1160,12 @@
+     moe_shared_slice(b, w, s);
+     // the routed pair with the shared up appended to the down/mix launch: same grid, its blocks after
+     // n_routed_blocks * n_topk. gu (this card's up_sh rows) is written here; moe_part2's tail reads it
++    dp.begin(b.dev, dprof::MOE_FUSED, b.stream);
+     moe_fused2(w.up_exps.w, w.up_exps_stride, w.down_exps.w, w.down_exps_stride, (int) w.up_exps.n_out, LAT,
+                b.ids, b.wts, geo_.n_topk, b.latent, b.upd, sc, s, b.stream);
++    dp.end(b.dev, dprof::MOE_FUSED, b.stream,
++           geo_.n_topk * (lin_bytes(w.up_exps) + lin_bytes(w.down_exps)) +
++               (double) w.up_sh.n_out * w.up_sh.n_in * (34.0 / 32.0), 2);
+     if (dump_now_) {
+         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
+         putf(b.card, "moe_accum" + tag, b.upd, LAT);
+@@ -1116,10 +1177,15 @@
+ void Forward::moe_part2(CardState& b, const LayerW& w, int l) {
+     // the cards' 768-wide sum is in upd; norm it, then one launch for the latent up rows, the shared expert's down
+     // rows and their sum into upd (the memset, the three quantizes, the sqrelu and the add are inside it)
++    dprof::Prof& dp = dprof::prof();
++    dp.begin(b.dev, dprof::MOE_RNORM, b.stream);
+     elem_rms_norm(b.upd, w.routed_norm, b.ln, 1, LAT, geo_.eps, b.stream);
++    dp.end(b.dev, dprof::MOE_RNORM, b.stream, 3.0 * LAT * sizeof(float));
+     MoeSharedSlice s;
+     moe_shared_slice(b, w, s);
++    dp.begin(b.dev, dprof::MOE_TAIL, b.stream);
+     moe_shared_tail(s, b.ln, b.upd, N, b.stream);
++    dp.end(b.dev, dprof::MOE_TAIL, b.stream, lin_bytes(w.latent_up) + lin_bytes(w.down_sh), 1);
+ }
+ 
+ void Forward::dump(const std::string& dir, int pos) {
+@@ -1180,13 +1246,18 @@
+     dump_now_ = (dump_pos_ == pos || dump_pos_ == -2) && !dump_dir_.empty();
+     const Tensor& te = g_.t("token_embd.weight");
+     if (id < 0 || id >= geo_.n_vocab) bad("token id " + std::to_string(id));
++    dprof::Prof& dp = dprof::prof();
++    dp.hbegin(dprof::EMB);   // the row's dequant is host work: an event pair on a stream cannot see it
+     q8_0_dequant_row((const q8_0_block*) (te.data + (size_t) id * te.row_bytes()), host_emb_.data(), N);
++    dp.hend(dprof::EMB);
+ 
+     for (CardState& b : cards_) {
+         cudaSetDevice(b.dev);
++        dp.begin(b.dev, dprof::EMB, b.stream);
+         for (int s = 0; s < 3; ++s)
+             ck(cudaMemcpyAsync(b.x + (int64_t) s * N, host_emb_.data(), (size_t) N * sizeof(float),
+                                cudaMemcpyHostToDevice, b.stream), "embedding");
++        dp.end(b.dev, dprof::EMB, b.stream, 3.0 * N * sizeof(float), 3);
+     }
+     sync();
+ 
+@@ -1199,9 +1270,13 @@
+             cudaSetDevice(b.dev);
+             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+             if ((w.kind & MOE) != 0) {
++                dp.begin(b.dev, dprof::HC_MOE_PRE, b.stream);
+                 elem_hc_read_norm_f4(b.x, w.moe_read, w.pre_exp_norm, b.sc, N, geo_.eps, b.stream);
++                dp.end(b.dev, dprof::HC_MOE_PRE, b.stream, 4.0 * N * sizeof(float));
+             }
++            dp.begin(b.dev, dprof::HC_ATTN, b.stream);
+             elem_hc_read_norm_f4(b.x, w.hc_attn_read, w.attn_norm, b.cur, N, geo_.eps, b.stream);
++            dp.end(b.dev, dprof::HC_ATTN, b.stream, 4.0 * N * sizeof(float));
+             if (dump_now_ && b.card == 0) put(b.card, "attn_norm", l, b.cur, N);
+             if (attn) {
+                 attn_mix(b, w, pos, l);
+@@ -1209,13 +1284,17 @@
+                 gdp_mix(b, w, pos, l);
+             }
+         }
++        for (CardState& b : cards_) dp.begin(b.dev, dprof::SUM_MIX, b.stream);
+         sum_across(N);
++        for (CardState& b : cards_) dp.end(b.dev, dprof::SUM_MIX, b.stream, 2.0 * N * sizeof(float));
+         if (trace_) where("mixer", l, pos);
+         if (dump_now_) put(0, "mixer", l, cards_[0].upd, N);
+         for (CardState& b : cards_) {
+             cudaSetDevice(b.dev);
+             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
++            dp.begin(b.dev, dprof::HC_W_ATTN, b.stream);
+             elem_hc_write(b.x, w.hc_attn_mix, w.hc_attn_write, b.upd, b.x, N, b.stream);
++            dp.end(b.dev, dprof::HC_W_ATTN, b.stream, 7.0 * N * sizeof(float));
+         }
+         if (dump_now_) put(0, "x_attn", l, cards_[0].x, 3 * N);
+         if ((geo_.kinds[(size_t) l] & (DENSE | MOE)) == 0) {
+@@ -1227,7 +1306,9 @@
+         for (CardState& b : cards_) {
+             cudaSetDevice(b.dev);
+             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
++            dp.begin(b.dev, dprof::HC_R_FFN, b.stream);
+             elem_hc_read_norm_f4(b.x, w.hc_ffn_read, w.ffn_norm, b.cur, N, geo_.eps, b.stream);
++            dp.end(b.dev, dprof::HC_R_FFN, b.stream, 4.0 * N * sizeof(float));
+             if (dump_now_ && b.card == 0) put(b.card, "ffn_norm", l, b.cur, N);
+             if ((w.kind & DENSE) != 0) {
+                 dense_ffn(b, w, l);
+@@ -1236,18 +1317,24 @@
+             }
+         }
+         if ((geo_.kinds[(size_t) l] & MOE) != 0) {
++            for (CardState& b : cards_) dp.begin(b.dev, dprof::SUM_LAT, b.stream);
+             sum_across(LAT);
++            for (CardState& b : cards_) dp.end(b.dev, dprof::SUM_LAT, b.stream, 2.0 * LAT * sizeof(float));
+             for (CardState& b : cards_) {
+                 cudaSetDevice(b.dev);
+                 moe_part2(b, lw_[(size_t) b.card][(size_t) l], l);
+             }
+         }
++        for (CardState& b : cards_) dp.begin(b.dev, dprof::SUM_FFN, b.stream);
+         sum_across(N);
++        for (CardState& b : cards_) dp.end(b.dev, dprof::SUM_FFN, b.stream, 2.0 * N * sizeof(float));
+         if (trace_) where("ffn", l, pos);
+         for (CardState& b : cards_) {
+             cudaSetDevice(b.dev);
+             const LayerW& w = lw_[(size_t) b.card][(size_t) l];
++            dp.begin(b.dev, dprof::HC_W_FFN, b.stream);
+             elem_hc_write(b.x, w.hc_ffn_mix, w.hc_ffn_write, b.upd, b.x, N, b.stream);
++            dp.end(b.dev, dprof::HC_W_FFN, b.stream, 7.0 * N * sizeof(float));
+         }
+         if (dump_now_) {
+             put(0, "l_out", l, cards_[0].x, 3 * N);
+@@ -1259,10 +1346,16 @@
+     for (CardState& b : cards_) {
+         cudaSetDevice(b.dev);
+         const int c = b.card;
++        dp.begin(b.dev, dprof::HEAD_READ, b.stream);
+         elem_hc_read_norm_f4(b.x, head_read_[(size_t) c], out_norm_[(size_t) c], b.cur, N, geo_.eps, b.stream);
++        dp.end(b.dev, dprof::HEAD_READ, b.stream, 4.0 * N * sizeof(float));
+         {
++                dp.begin(b.dev, dprof::HEAD_QUANT, b.stream);
+                 q8_1_block* xq = quant_act(b.cur, N, b.stream);
++                dp.end(b.dev, dprof::HEAD_QUANT, b.stream, 2.125 * N * sizeof(float));
++                dp.begin(b.dev, dprof::HEAD_MMA, b.stream);
+                 head_matvec(output_[(size_t) c].w, xq, b.logits, (int) vn_[(size_t) c], N, b.stream);
++                dp.end(b.dev, dprof::HEAD_MMA, b.stream, lin_bytes(output_[(size_t) c]));
+             }
+     }
+     sync();

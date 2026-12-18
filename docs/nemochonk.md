@@ -294,9 +294,22 @@ token it replaces, while the lookup offers 0.1-0.5 drafts a round on fresh prose
 | 8 | 16.33 | 61.3 | 1.11 | 0.5 |
 | 15 | 16.26 | 61.5 | 1.02 | 0.1 |
 
+**The MTP draft was built, measured, and rejected.** `src/chonk_mtp_draft.cuh` implements the draft layer as
+`build_mtp` does (pair `[h(p-1); e(t_p)]`, one attention block with the indexer mask, latent MoE + shared expert,
+`shared_head_norm`, argmax through the trunk's tied output — verified by feeding the trunk's own read through the
+draft's head path, which reproduces the trunk's token 256/256). Its token acceptance on natural text is **60.5%
+top-1 (100% top-3 == top-1, so the head is confidently wrong rather than spread, and no tree gains anything)** and
+the chain's expected yield is 2.08 tokens a round. Through the engine, `--mtp-k 6` measures **17.9 ms/token against
+9.33 sequential (56 vs 107 tok/s) — a 1.9x loss**, with an identical token stream. The cost structure explains it:
+a draft step is 1.31 ms, of which the **trunk's own head pass is 855 MB ≈ 0.95 ms** (argmax needs all 262144 rows)
+against ~0.2 ms for the draft layer's own traffic, so even at 100% acceptance the cap is ~1.8-2x. MTP is dead on
+this model and box; the flags stay behind `--mtp-k` for a future head that costs less.
+
 160 greedy tokens after a 400-token prompt, two cards, one process a width, each arm a cold read. Break-even at
-this window cost is ~2.5-3 tokens a round, so the draft source has to be one that stands far more often on new text
-(the MTP chain) or the window's fixed cost has to fall to a token's; the flags and the identity proof stay for then.
+this window cost is ~2.5-3 tokens a round, and neither draft source this tree can offer clears it: the n-gram lookup
+stands 17-24% and the MTP chain 60.5% at a step cost the head dominates (above). Speculation therefore needs either a
+window whose fixed cost falls to a token's or a draft that costs less than a token — not a better lookup. The flags
+and the identity proof stay in the tree for that.
 
 ## Speed
 
