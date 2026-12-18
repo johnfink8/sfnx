@@ -146,6 +146,11 @@ bin/chonk_router_chunk_test: tools/chonk_router_chunk_test.cu src/chonk_router.c
 		src/gguf.hpp build/model
 	mkdir -p bin && $(NVCC) -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 $(MODEL_DEFS) -o $@ \
 	    tools/chonk_router_chunk_test.cu src/gguf.cpp
+# the batched attention prep (src/chonk_attn_pre.cuh): chunk-width K/V append and the DSA scores/top-k over a group
+# of rows against the per-row kernels, memcmp on the cache and on every ids/count/mask slot, then timings
+bin/chonk_attn_pre_test: tools/chonk_attn_pre_test.cu src/chonk_attn_pre.cuh
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets \
+	    --expt-relaxed-constexpr -o $@ $<
 bin/chonk_q8_test: tools/chonk_q8_test.cu src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the packed arena's f32-activation matvec at decode's shape (the dense down projections): the staged kernel against

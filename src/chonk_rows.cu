@@ -54,6 +54,7 @@
 #include "chonk_attn_chunk.cuh"
 #include "chonk_attn_gather_fused.cuh"
 #include "chonk_attn_mma.cuh"
+#include "chonk_attn_pre.cuh"
 #include "chonk_dsa.cuh"
 #include "chonk_elem.cuh"
 #include "chonk_elem_fused.cuh"
@@ -102,9 +103,13 @@ void rck(cudaError_t e, const char* what) {
 // over the chunk's layers and chunks, then set against the wall clock the chunk took. What the phases do not account
 // for is host time between launches, which is the launch overhead a wider chunk exists to cut. Nothing here runs
 // unless the variable is set.
-enum RPhase { P_EMB, P_PREP, P_ATTN, P_GDN, P_RING, P_MOE, P_SH, P_DENSE, P_WRITE, P_HEAD, P_COUNT };
-const char* const kPhaseName[P_COUNT] = {"embed", "prep", "attn",  "gdn",   "ring", "moe",
-                                         "shared", "dense", "write", "head"};
+enum RPhase {
+    P_EMB, P_PREP, P_APROJ, P_AAPP, P_AKEY, P_AIDX, P_ASEL, P_ACORE, P_GDN, P_RING, P_MOE, P_SH, P_DENSE, P_WRITE,
+    P_HEAD, P_COUNT
+};
+const char* const kPhaseName[P_COUNT] = {"embed",  "prep",   "at.prj", "at.app", "at.key", "at.idx",
+                                         "at.sel", "at.core", "gdn",   "ring",   "moe",    "shared",
+                                         "dense",  "write",  "head"};
 
 struct RProf {
     bool on = false;
@@ -257,6 +262,12 @@ struct RowsBuf {
     float* dsa_kraw = nullptr;     // [T][128] the indexer's key projections, before their norm
     float* dsa_q = nullptr;        // [T][512] the selected rows' indexer queries
     float* dsa_w = nullptr;        // [T][4] the selected rows' Wproj weights
+    float* dsa_score = nullptr;    // [dsa_sel_rows][dsa_sel_stride] the DSA rows' indexer scores (chonk_attn_pre.cuh)
+    int* dsa_tws = nullptr;        // [dsa_sel_rows][dsa_sel_tws] the batched fast top-k's workspace rows
+    int dsa_sel_rows = 0;          // rows the two hold (one selection group)
+    int dsa_sel_maxpos = 0;        // the max_pos they were sized for
+    int dsa_sel_stride = 0;        // a score row's stride in floats (a multiple of four, for float4 reads)
+    int dsa_sel_tws = 0;           // a workspace row's stride in ints
 };
 
 void rows_free(RowsBuf& b) {
@@ -270,7 +281,7 @@ void rows_free(RowsBuf& b) {
                     (void**) &b.sel,      (void**) &b.att_ws, (void**) &b.ring_tag, (void**) &b.ring_cnt,
                     (void**) &b.moe_u_gu, (void**) &b.moe_u_y, (void**) &b.moe_u_hist,
                     (void**) &b.dsa_ids_chunk, (void**) &b.dsa_kraw, (void**) &b.dsa_q,
-                    (void**) &b.dsa_w};
+                    (void**) &b.dsa_w, (void**) &b.dsa_score, (void**) &b.dsa_tws};
     for (void** p : all) {
         if (*p != nullptr) cudaFree(*p);
         *p = nullptr;
@@ -280,6 +291,10 @@ void rows_free(RowsBuf& b) {
     b.ld = 0;
     b.nff = 0;
     b.npair = 0;
+    b.dsa_sel_rows = 0;
+    b.dsa_sel_maxpos = 0;
+    b.dsa_sel_stride = 0;
+    b.dsa_sel_tws = 0;
 }
 
 // T rows of every buffer; false (after as much of it as the device gave) if one allocation was refused.
@@ -643,6 +658,40 @@ void spec_replay(CardState& b, const LayerW& w, int l, int n, int T, int n_group
     rows_gdp_step(b, ra, n, st);
 }
 
+// The DSA rows' batched selection scratch (chonk_attn_pre.cuh): one score slice and one fast-top-k workspace per
+// row of a group, allocated for the widest context a call has needed and kept with the rest of the row scratch. A
+// device that refuses it leaves dsa_score null and rows_attn runs the per-row loop instead.
+void rows_dsa_sel(RowsBuf& b, int max_pos) {
+    if (b.dsa_score != nullptr && b.dsa_sel_maxpos >= max_pos) return;
+    if (b.dsa_score != nullptr) cudaFree(b.dsa_score);
+    if (b.dsa_tws != nullptr) cudaFree(b.dsa_tws);
+    b.dsa_score = nullptr;
+    b.dsa_tws = nullptr;
+    b.dsa_sel_rows = 0;
+    b.dsa_sel_maxpos = 0;
+    const int stride = (max_pos + 3) & ~3;
+    const int rows = chonk_dsa_sel_rows(max_pos, stride);
+    const size_t ws = chonk_dsa_topk_fast_workspace_ints(max_pos);
+    float* sc = nullptr;
+    int* tw = nullptr;
+    if (cudaMalloc(&sc, (size_t) rows * stride * sizeof(float)) != cudaSuccess) {
+        cudaGetLastError();
+        sc = nullptr;
+    } else if (cudaMalloc(&tw, (size_t) rows * ws * sizeof(int)) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(sc);
+        sc = nullptr;
+        tw = nullptr;
+    }
+    if (sc == nullptr) return;
+    b.dsa_score = sc;
+    b.dsa_tws = tw;
+    b.dsa_sel_rows = rows;
+    b.dsa_sel_stride = stride;
+    b.dsa_sel_tws = (int) ws;
+    b.dsa_sel_maxpos = max_pos;
+}
+
 // One attention layer's q/k/v projections over T rows, one append per row, one batched attend, then attn_output. The
 // attend is a single chonk_attn_chunk over the whole chunk (n_tok = T): the kernel is gridded (split, token) and
 // gives token tt the causal range 0..pos0+tt, and its splits are absolute 128-position windows, so a chunk that hands a
@@ -655,9 +704,12 @@ void spec_replay(CardState& b, const LayerW& w, int l, int n, int T, int n_group
 // row at a time: a row's scores read every key before it. No row reads a position after its own either way.
 void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, int T, int max_pos, bool dsa,
                cudaStream_t st) {
+    RProf& prof = rows_prof();
+    prof.begin(b.dev, P_APROJ, st);
     rows_mm(w.wq, rb.xq_n, rb.q + (int64_t) b.head0 * kHd, T, kAttRow, st);
     rows_mm(w.wk, rb.xq_n, rb.k, T, kHd, st);
     rows_mm(w.wv, rb.xq_n, rb.v, T, kHd, st);
+    prof.end(b.dev, P_APROJ, st);
     const size_t ce = chonk_attn_cache_elems(max_pos);
     __half* kc = b.kc + (size_t) slot * ce;
     __half* vc = b.vc + (size_t) slot * ce;
@@ -676,11 +728,12 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
     // min(pos + 1, TOPK) is TOPK and the ids list is full.
     static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
     // The rows' K/V first: a row's attention reads only positions up to its own, so the appends have no order that
-    // matters and the cache is complete before anything reads it.
-    for (int t = 0; t < T; ++t) {
-        ++rows_launches;
-        chonk_attn_append(kc, vc, rb.k + (int64_t) t * kHd, rb.v + (int64_t) t * kHd, pos0 + t, max_pos, st);
-    }
+    // matters and the cache is complete before anything reads it. One launch for the chunk's T rows (chonk_attn_pre.cuh
+    // transposes a 32-position tile through shared memory so both the read and the write are coalesced).
+    prof.begin(b.dev, P_AAPP, st);
+    ++rows_launches;
+    chonk_attn_append_rows(kc, vc, rb.k, rb.v, pos0, T, max_pos, st);
+    prof.end(b.dev, P_AAPP, st);
     // Where the chunk's attention boundary is: rows [0, nd) attend the dense causal cache, rows [nd, T) the
     // indexer's kept columns. A row's range ends at its own position, so every append above precedes anything that
     // reads it and the order of the stages below is free.
@@ -692,9 +745,11 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
     // weight read for the chunk's rows instead of one a row, and each row's key is that row's own matvec and norm bit
     // for bit (src/chonk_rows_dsa.cuh, tools/chonk_dsa_rows_test.cu).
     if (dsa && nd > 0) {
+        prof.begin(b.dev, P_AKEY, st);
         rows_launches += 2;
         rows_dsa_key(rb.cur, N, iw, w.idx_kc + (size_t) pos0 * CHONK_DSA_KEYDIM, CHONK_DSA_KEYDIM, nd, rb.dsa_kraw,
                      st);
+        prof.end(b.dev, P_AKEY, st);
     }
     // ...and the DSA rows' kept sets: their key rows, queries and four Wproj weights are one rows_dsa_index for the
     // stretch (2 launches) -- after it every indexer key before a row is in the cache whatever row is asked, so each
@@ -702,22 +757,43 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
     // that row's ids. The ids land in the row's slice of the chunk buffer; the attention downstream is batched.
     if (nd < T) {
         const int nsel = T - nd;
+        prof.begin(b.dev, P_AIDX, st);
         rows_launches += 2;
         rows_dsa_index(rb.cur + (int64_t) nd * N, N, iw, w.idx_kc + (size_t) (pos0 + nd) * CHONK_DSA_KEYDIM,
                        CHONK_DSA_KEYDIM, rb.dsa_q, rb.dsa_w, nsel, rb.dsa_kraw, st);
+        prof.end(b.dev, P_AIDX, st);
         // the one-token workspace's layout (chonk_dsa_step_fused): kraw, qn, q, w4, then score[max_pos] with the fast
         // top-k's words after it
         float* score = b.dsa_work + CHONK_DSA_KEYDIM + CHONK_DSA_NEMBD + CHONK_DSA_QDIM + CHONK_DSA_QHEADS;
         int* tws = (int*) (score + max_pos);
-        for (int t = nd; t < T; ++t) {
-            const int pos = pos0 + t, e = t - nd;
-            ++rows_launches;
-            chonk_dsa_scores(rb.dsa_q + (int64_t) e * CHONK_DSA_QDIM, rb.dsa_w + (int64_t) e * CHONK_DSA_QHEADS,
-                             w.idx_kc, pos + 1, score, st);
-            ++rows_launches;
-            chonk_dsa_topk_fast(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, tws, b.dsa_mask,
-                                rb.dsa_ids_chunk + (size_t) t * CHONK_DSA_TOPK, b.dsa_n, st);
+        // The scores and the top-k over a group of rows at a time (chonk_attn_pre.cuh): no row's scores read another
+        // row's, and every key the stretch writes is already in the cache, so each row's ranking and kept ids are its
+        // per-row call's bit for bit. One launch for the scores and the four top-k passes for the group, in place of
+        // five launches a row.
+        rows_dsa_sel(rb, max_pos);
+        const int nbase = pos0 + nd + 1;   // row e scores positions 0..nbase+e-1
+        prof.begin(b.dev, P_ASEL, st);
+        if (rb.dsa_score != nullptr) {
+            for (int e0 = 0; e0 < nsel; e0 += rb.dsa_sel_rows) {
+                const int gn = std::min(rb.dsa_sel_rows, nsel - e0);
+                rows_launches += 5;
+                chonk_dsa_scores_rows(rb.dsa_q + (int64_t) e0 * CHONK_DSA_QDIM, CHONK_DSA_QDIM,
+                                      rb.dsa_w + (int64_t) e0 * CHONK_DSA_QHEADS, CHONK_DSA_QHEADS, w.idx_kc,
+                                      nbase + e0, gn, rb.dsa_score, rb.dsa_sel_stride, st);
+                chonk_dsa_topk_rows(rb.dsa_score, rb.dsa_sel_stride, nbase + e0, gn, rb.dsa_tws, rb.dsa_sel_tws,
+                                    rb.dsa_ids_chunk + (size_t) (nd + e0) * CHONK_DSA_TOPK, CHONK_DSA_TOPK, st);
+            }
+        } else {
+            for (int t = nd; t < T; ++t) {
+                const int pos = pos0 + t, e = t - nd;
+                rows_launches += 5;
+                chonk_dsa_scores(rb.dsa_q + (int64_t) e * CHONK_DSA_QDIM, rb.dsa_w + (int64_t) e * CHONK_DSA_QHEADS,
+                                 w.idx_kc, pos + 1, score, st);
+                chonk_dsa_topk_fast(score, pos + 1, pos + 1 < CHONK_DSA_TOPK ? pos + 1 : CHONK_DSA_TOPK, tws,
+                                    b.dsa_mask, rb.dsa_ids_chunk + (size_t) t * CHONK_DSA_TOPK, b.dsa_n, st);
+            }
         }
+        prof.end(b.dev, P_ASEL, st);
     }
     // One batched attention for the chunk: the dense rows' causal ranges and the DSA rows' kept columns in one grid
     // (blockIdx.y over tokens, splits as the widest row needs), then one split fold -- two launches where the
@@ -728,6 +804,7 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
     // 4096-row chunk of a 2048-position context wants 1.1 GB of them). A group's split count is its widest row's, and
     // the rows of a group are the same rows, in the same order, as one call would give them, so the values are too.
     const bool dsa_rows = dsa && nd < T;
+    prof.begin(b.dev, P_ACORE, st);
     for (int g0 = 0; g0 < T; g0 += kAttnGroup) {
         const int gT = std::min(kAttnGroup, T - g0);
         const int gd = std::min(std::max(nd - g0, 0), gT);
@@ -738,8 +815,11 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
                          gdsa ? rb.dsa_ids_chunk + (size_t) g0 * CHONK_DSA_TOPK : nullptr,
                          gdsa ? CHONK_DSA_TOPK : 0, rb.att + (int64_t) g0 * kAttRow, rb.att_ws, st);
     }
+    prof.end(b.dev, P_ACORE, st);
+    prof.begin(b.dev, P_APROJ, st);
     rows_q8_quant(rb.att + (int64_t) b.head0 * kHd, kAttRow, rb.xq_att, (int) w.wo.n_in, T, st);
     rows_mm(w.wo, rb.xq_att, rb.upd, T, N, st);
+    prof.end(b.dev, P_APROJ, st);
 }
 
 }  // namespace
@@ -955,9 +1035,7 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 rows_q8_quant(rb.cur, N, rb.xq_n, N, T, b.stream);
                 prof.end(b.dev, P_PREP, b.stream);
                 if (attn) {
-                    prof.begin(b.dev, P_ATTN, b.stream);
                     rows_attn(b, w, rb, attn_slot, pos0 + c0, T, max_pos_, dsa, b.stream);
-                    prof.end(b.dev, P_ATTN, b.stream);
                 } else {
                     prof.begin(b.dev, P_GDN, b.stream);
                     rows_gdp(b, w, rb, l, T, geo_.eps, spec, geo_.n_ssm_groups, b.stream);
