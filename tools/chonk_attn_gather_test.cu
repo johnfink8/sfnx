@@ -327,6 +327,9 @@ void run_case(const char * name, int max_pos, int nvalid, unsigned seed) {
     const double fused_read = 2.0 * (double) nrow * groups * 32.0;      // one sector per kept group
     const double two_kernel_bytes = gather_read + compact + compact;
 
+    std::printf("      two-kernel %8.2f us (gather %7.2f + compact attn %7.2f) | fused %8.2f us | %.2fx\n",
+                best_two * 1000.0, best_gather * 1000.0, best_compact * 1000.0, best_fused * 1000.0,
+                (double) best_two / (double) best_fused);
     std::printf("      bytes/layer: useful %.2f MB | gather reads %.2f MB (one 32 B sector per 2 B element), "
                 "fused reads %.2f MB\n",
                 useful / 1048576.0, gather_read / 1048576.0, fused_read / 1048576.0);

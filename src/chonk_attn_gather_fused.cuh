@@ -12,13 +12,18 @@
 // is chonk_attn_mma.cuh's own code on the same shared-memory tile, so the answer is bit-identical to
 // gather + chonk_attn_mma_compact, not merely close.
 //
-// What the kernel does not remove is the sector granularity of the first touch: a kept column still
-// arrives as a 32-byte sector while this kernel uses 2 bytes of it.  It reads each selected element
-// exactly once, though, and the staging order makes the sector serve every kept id that falls in it
-// (lanes walk ascending ids of one dim row, so a sector's 16 halves are picked up by neighbouring lanes
-// and L1 hits).  Against the two-kernel path that drops the compact cache's write and its read: at 2050
-// positions the ids are nearly all of the cache, so the sector traffic is the cache itself and the fused
-// kernel touches it once instead of three times.
+// The tile is the split's own ATTN_MMA_CH kept columns -- the same 128-column slice, warps and dim
+// stages the dense path multiplies -- because that is what makes the folds identical; only where the
+// halves come from changed.  So the staging is one round of the dense path's, reading the cache by the
+// split's ids instead of a contiguous range of the compact cache.
+//
+// What that does not remove is the sector granularity of the first touch: a kept column still arrives as
+// a 32-byte sector while this kernel uses 2 bytes of it, and a sector holds 16 consecutive cache
+// positions, i.e. 16 different columns of the compact cache.  Each selected element is read exactly once
+// here, though, and the row walk over ascending ids lets one sector serve every kept id in it, where
+// chonk_attn_gather's one-block-per-id layout cannot share at all.  Measured with 2048 kept positions out
+// of 2050 and out of 8192 (tools/chonk_attn_gather_test.cu): the layer's first touch is 2.0 MB and
+// 8.0 MB against the gather's 32 MB, and the compact cache's write and re-read are gone.
 
 #pragma once
 
@@ -31,10 +36,6 @@
 
 namespace fnx {
 
-// Kept positions per block.  The dense path's split, so chonk_attn_mma_fold_kernel folds the same slices
-// of the softmax in the same order.
-constexpr int ATTN_GATHER_CH = ATTN_MMA_CH;
-
 // The block's shared memory: the dense path's tile plus the kept positions it is about to stage.
 struct AttnGatherSmem {
     AttnMmaSmem mma;
@@ -44,14 +45,15 @@ constexpr size_t ATTN_GATHER_SMEM = sizeof(AttnGatherSmem);
 
 static_assert(ATTN_MMA_THREADS % ATTN_MMA_OCT == 0, "a thread keeps one 8-column group for all its rows");
 
-// The eight kept columns one thread's tile rows cover.  Every thread stages ATTN_MMA_NPT rows of 8 halves
-// and, because ATTN_MMA_THREADS is a multiple of ATTN_MMA_OCT, the column group (tid & (ATTN_MMA_OCT - 1))
-// is the same for all of them -- so the ids are loaded once per block and kept in registers, while the
-// 16-byte rows they build are stored exactly like the dense path's.
-constexpr int ATTN_GATHER_GRP = ATTN_MMA_OCT;
-
 // Stage a tile's rows from the cache by id: dims [dchunk, dchunk + ATTN_MMA_DK) x the block's np kept
 // columns, s.kv[d][col], where tile column po + k is the cache column cols[k].
+//
+// cols is a thread's own eight columns: it stages ATTN_MMA_NPT rows of 8 halves, and because
+// ATTN_MMA_THREADS is a multiple of ATTN_MMA_OCT the column group (tid & (ATTN_MMA_OCT - 1)) is the same
+// for every one of them, so those ids are staged once per block (in AttnGatherSmem::ids) and kept in
+// registers here.  Sixteen threads a row walk the split's ascending ids, so a 32-byte sector is picked up
+// by every kept column inside it and the row costs that many sectors, not one per column.
+//
 // zero_pad clears the columns past np (the V tile: their probability is 0 and 0 * garbage is not 0).
 __device__ __forceinline__ void attn_gather_tile_load(AttnTile & t, const __half * __restrict__ src, int dchunk,
                                                       int max_pos, const int (&cols)[8], int np, bool zero_pad,
@@ -64,7 +66,7 @@ __device__ __forceinline__ void attn_gather_tile_load(AttnTile & t, const __half
         unsigned pair[4];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const int p = (tid & (ATTN_GATHER_GRP - 1)) * 8 + 2 * k;   // column inside the tile
+            const int p = (tid & (ATTN_MMA_OCT - 1)) * 8 + 2 * k;   // column inside the tile
             const __half lo = zero_pad && p >= np ? __ushort_as_half(0) : row[cols[2 * k]];
             const __half hi = zero_pad && p + 1 >= np ? __ushort_as_half(0) : row[cols[2 * k + 1]];
             pair[k] = attn_pack2(lo, hi);
@@ -143,7 +145,7 @@ __device__ __forceinline__ void chonk_attn_gather_body(
     int cols[8];
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        cols[k] = gs.ids[(tid & (ATTN_GATHER_GRP - 1)) * 8 + k];
+        cols[k] = gs.ids[(tid & (ATTN_MMA_OCT - 1)) * 8 + k];
     }
 
     // Score pass: this warp's 16 positions x all 16 heads, over two dim stages.  A is q (head x 4 dims),
@@ -303,8 +305,9 @@ __device__ __forceinline__ void chonk_attn_gather_body(
     }
 }
 
-// blockIdx.x = split, blockIdx.y = token.  Every token attends all n_pos kept positions; the ids and their
-// count are device-resident, so the launch is the same at every decode step.
+// blockIdx.x = split, blockIdx.y = token.  Every token attends all n_pos kept positions, so there is no
+// causal range to pass: the ids are device-resident and n_pos is the constant the DSA top-k keeps, which
+// makes the launch identical at every decode step (a graph can hold it).
 __global__ void __launch_bounds__(ATTN_MMA_THREADS) chonk_attn_gather_mma_kernel(
         const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc, int max_pos,
         const int * __restrict__ ids, int n_pos, int nsplit, float * __restrict__ part, float * __restrict__ pm,
