@@ -159,6 +159,9 @@ static int run_logits(fnx::Model& m, fnx::Engine& e, const char* prompt_path, co
         e.prefill(std::vector<int>(feed.begin(), feed.end() - 1));
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "prefill: %zu tokens in %.2f s (%.0f tok/s)\n", feed.size() - 1, s, (feed.size() - 1) / s);
+#if FNX_NANO
+        if (fnx::env_int("FNX_NANO_STAGES", 0) == 1) fnx::nano_stage_report();   // the prompt's last chunk
+#endif
         e.window({feed.back()});
         put_rows(e.last_logits(1), vocab, 0, 1);
     } else
