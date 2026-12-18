@@ -43,6 +43,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -963,6 +964,17 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         const char* e = std::getenv("CHONK_RING_CHUNK_PROF");
         ring_prof.on = e != nullptr && e[0] != '\0' && e[0] != '0';
     }
+    // CHONK_RING_PUSH=1 makes the exchange push-direction (the publisher stores into the peer's slot and the
+    // receiver reads its own slot); default is the pull direction.
+    bool ring_push_dir = false;
+    if (const char* e = std::getenv("CHONK_RING_PUSH")) ring_push_dir = e[0] != '\0' && e[0] != '0';
+    // CHONK_RING_F16_ERR accumulates the compressed partials' rounding error on the real activations.
+    bool ring_diag = false;
+    {
+        const char* e = std::getenv("CHONK_RING_F16_ERR");
+        ring_diag = e != nullptr && e[0] != '\0' && e[0] != '0';
+    }
+    static ring_chunk::RingDiag* ring_diag_buf[16] = {};
     auto sum_rows = [&](int width, int T) {
         if (nc <= 1 || std::getenv("CHONK_NOSUM")) return;
         if ((width % 4) != 0) rbad("cross-card sum of " + std::to_string(width) + " values is not a float4 width");
@@ -981,8 +993,19 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 if (ring_prof.on && ring_prof.d[b.dev] == nullptr) ring_prof.init(b.dev, ring_blocks, 8192);
                 unsigned long long* rp = ring_prof.rec(b.dev);
                 const int rx = rp != nullptr ? ring_prof.next(b.dev) : 0;
-                ring_chunk::push(rb.upd, rb.ring_send, pb.ring_send, pb.ring_flag, rb.ring_flag, rb.ring_cnt,
-                                 rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream, rp, rx);
+                ring_chunk::RingDiag* dg = nullptr;
+                if (ring_diag) {
+                    if (ring_diag_buf[b.dev] == nullptr) {
+                        rck(cudaMalloc((void**) &ring_diag_buf[b.dev], sizeof(ring_chunk::RingDiag)),
+                            "rows ring diag");
+                        rck(cudaMemset(ring_diag_buf[b.dev], 0, sizeof(ring_chunk::RingDiag)), "rows ring diag");
+                    }
+                    dg = ring_diag_buf[b.dev];
+                }
+                float* rsend = ring_push_dir ? pb.ring_send : rb.ring_send;
+                float* rrecv = ring_push_dir ? rb.ring_send : pb.ring_send;
+                ring_chunk::push(rb.upd, rsend, rrecv, pb.ring_flag, rb.ring_flag, rb.ring_cnt,
+                                 rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream, rp, rx, dg);
             }
             return;
         }
@@ -1357,6 +1380,22 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
     }
     if (prof.on) prof.report();
     if (ring_prof.on) ring_prof.finish("chunk");
+    if (ring_diag) {
+        for (int c = 0; c < nc; ++c) {
+            CardState& b = cards_[(size_t) c];
+            if (ring_diag_buf[b.dev] == nullptr) continue;
+            cudaSetDevice(b.dev);
+            rck(cudaStreamSynchronize(b.stream), "rows ring diag sync");
+            ring_chunk::RingDiag h;
+            rck(cudaMemcpy(&h, ring_diag_buf[b.dev], sizeof(h), cudaMemcpyDeviceToHost), "rows ring diag");
+            const double rmsrel = h.sqval > 0.0 ? std::sqrt(h.sqdiff / h.sqval) : 0.0;
+            std::printf("ring diag dev %d: %llu values, max|partial| %.4g, max|err| %.4g, max rel %.4g, "
+                        "rms rel %.4g\n",
+                        b.dev, h.count, (double) h.maxval, (double) h.maxdiff, (double) h.maxrel, rmsrel);
+            std::fflush(stdout);
+            rck(cudaMemset(ring_diag_buf[b.dev], 0, sizeof(ring_chunk::RingDiag)), "rows ring diag reset");
+        }
+    }
 }
 
 // ---- the speculative window ---------------------------------------------------------------------------------

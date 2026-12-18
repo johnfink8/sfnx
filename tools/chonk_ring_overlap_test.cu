@@ -612,9 +612,119 @@ static double scan_alone(int passes) {
     return best;
 }
 
+// ---- part 4 ------------------------------------------------------------------------------------------
+//
+// The compressed exchange (CHONK_RING_F16): accuracy of the rounded partials against the f32 sum on the same
+// start (synthetic uniform partials here; CHONK_RING_F16_ERR on the chunk path measures the real activations),
+// then us an exchange and both the f32-byte and the wire-byte rate.  Pull and push directions are both measured;
+// the push direction publishes the peer's slot (SM stores across the link) and reads its own slot locally.
+
+static void part_f16(const char * mode, bool push_dir) {
+    const bool f32 = std::strcmp(mode, "0") == 0 || mode[0] == '\0';
+    const double wire_elem = f32 ? 4.0 : (std::strcmp(mode, "lo8") == 0 ? 3.0 : 2.0);
+    std::printf("\npart 4  compressed partials: mode %s, %s direction\n", mode, push_dir ? "push" : "pull");
+    std::printf("    %5s %6s | %6s %9s %9s %9s | %10s %10s\n", "rows", "width", "shape", "us", "f32 GB/s",
+                "wire GB/s", "max|err|", "max rel");
+    auto run_one = [&](int rows, int width, int iters) -> double {
+        cudaEvent_t e[2][2];
+        for (int k = 0; k < 2; ++k) {
+            CK(cudaSetDevice(g_c[k].dev));
+            CK(cudaEventCreate(&e[k][0]));
+            CK(cudaEventCreate(&e[k][1]));
+            CK(cudaEventRecord(e[k][0], g_c[k].st));
+        }
+        for (int i = 0; i < iters; ++i)
+            for (int k = 0; k < 2; ++k) {
+                Card & cd = g_c[k];
+                Card & pe = g_c[1 - k];
+                CK(cudaSetDevice(cd.dev));
+                float * snd = push_dir ? pe.send : cd.send;
+                float * rcv = push_dir ? cd.send : pe.send;
+                ring_chunk::push(cd.upd, snd, rcv, pe.flags, cd.flags, cd.cnt, cd.tag, rows, width, N, 8, 512, cd.st);
+            }
+        double best = 0;
+        for (int k = 0; k < 2; ++k) {
+            CK(cudaSetDevice(g_c[k].dev));
+            CK(cudaEventRecord(e[k][1], g_c[k].st));
+            CK(cudaEventSynchronize(e[k][1]));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e[k][0], e[k][1]));
+            best = std::max(best, (double) ms * 1000.0 / (double) iters);
+            CK(cudaEventDestroy(e[k][0]));
+            CK(cudaEventDestroy(e[k][1]));
+        }
+        return best;
+    };
+    for (auto sh : {std::pair<int, int>{1024, N}, {1024, LAT}, {2418, N}}) {
+        const int rows = sh.first, width = sh.second;
+        const int iters = rows >= 2418 ? 12 : 40;
+        // f32 reference (the env off)
+        setenv("CHONK_RING_F16", "0", 1);
+        for (int k = 0; k < 2; ++k) reset(g_c[k], 3u + (unsigned) k, rows);
+        for (int k = 0; k < 2; ++k) {
+            Card & cd = g_c[k];
+            Card & pe = g_c[1 - k];
+            CK(cudaSetDevice(cd.dev));
+            ring_chunk::push(cd.upd, cd.send, pe.send, pe.flags, cd.flags, cd.cnt, cd.tag, rows, width, N, 8, 512,
+                             cd.st);
+        }
+        for (int k = 0; k < 2; ++k)
+            CK(cudaMemcpyAsync(g_c[k].upd2, g_c[k].upd, (size_t) rows * N * sizeof(float), cudaMemcpyDefault,
+                               g_c[k].st));
+        for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+        // compressed from the same start, in the chosen direction: reset the exchange state and the partial, but
+        // keep upd2 (the saved f32 sum)
+        setenv("CHONK_RING_F16", mode, 1);
+        for (int k = 0; k < 2; ++k) {
+            Card & c = g_c[k];
+            CK(cudaSetDevice(c.dev));
+            CK(cudaMemsetAsync(c.send, 0, 2 * (size_t) rows * N * sizeof(float), c.st));
+            CK(cudaMemsetAsync(c.slots, 0, 2 * (size_t) rows * N * sizeof(float), c.st));
+            CK(cudaMemsetAsync(c.flags, 0, 2 * sizeof(unsigned), c.st));
+            CK(cudaMemsetAsync(c.tag, 0, sizeof(unsigned), c.st));
+            CK(cudaMemsetAsync(c.cnt, 0, 2 * sizeof(unsigned), c.st));
+            k_fill<<<(rows * N + 255) / 256, 256, 0, c.st>>>(c.upd, rows * N, 3u + (unsigned) k);
+            CK(cudaStreamSynchronize(c.st));
+        }
+        for (int k = 0; k < 2; ++k) {
+            Card & cd = g_c[k];
+            Card & pe = g_c[1 - k];
+            CK(cudaSetDevice(cd.dev));
+            float * snd = push_dir ? pe.send : cd.send;
+            float * rcv = push_dir ? cd.send : pe.send;
+            ring_chunk::push(cd.upd, snd, rcv, pe.flags, cd.flags, cd.cnt, cd.tag, rows, width, N, 8, 512, cd.st);
+        }
+        for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(g_c[k].st));
+        double mx = 0, mr = 0;
+        for (int k = 0; k < 2; ++k) {
+            std::vector<float> hr((size_t) rows * N), hc((size_t) rows * N);
+            CK(cudaSetDevice(g_c[k].dev));
+            CK(cudaMemcpy(hr.data(), g_c[k].upd2, (size_t) rows * N * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(hc.data(), g_c[k].upd, (size_t) rows * N * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int r = 0; r < rows; ++r)
+                for (int i = 0; i < width; ++i) {
+                    const size_t o = (size_t) r * N + i;
+                    const double d = std::fabs((double) hr[o] - (double) hc[o]);
+                    mx = std::max(mx, d);
+                    const double a = std::fabs((double) hr[o]);
+                    if (a > 1e-6) mr = std::max(mr, d / a);
+                }
+        }
+        // timing
+        for (int k = 0; k < 2; ++k) reset(g_c[k], 7u + (unsigned) k, rows);
+        const double us = run_one(rows, width, iters);
+        const double bytes_f32 = (double) rows * width * 4.0 / 1e9;
+        const double bytes_wire = (double) rows * width * wire_elem / 1e9;
+        std::printf("    %5d %6d | %6s %9.1f %9.2f %9.2f | %10.3g %10.3g\n", rows, width,
+                    push_dir ? "push" : "pull", us, bytes_f32 / us * 1e6, bytes_wire / us * 1e6, mx, mr);
+        std::fflush(stdout);
+    }
+    unsetenv("CHONK_RING_F16");
+}
+
 // ---- main --------------------------------------------------------------------------------------------
 
-int main() {
+int main(int argc, char ** argv) {
     int ncards = 0;
     CK(cudaGetDeviceCount(&ncards));
     if (ncards < 2) {
@@ -659,6 +769,14 @@ int main() {
         CK(cudaGetDeviceProperties(&pr, k));
         std::printf("dev %d: %s\n", k, pr.name);
         CK(cudaDeviceSynchronize());
+    }
+
+    if (argc > 1 && std::strcmp(argv[1], "compress") == 0) {
+        for (const char * mode : {"0", "f16", "bf16", "scaled", "lo8"}) {
+            part_f16(mode, false);
+            part_f16(mode, true);
+        }
+        return 0;
     }
 
     part_floor();

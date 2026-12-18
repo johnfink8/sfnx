@@ -39,6 +39,7 @@
 #include <cstring>
 #include <vector>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include "chonk_ring.cuh"
@@ -55,13 +56,150 @@ __device__ __forceinline__ unsigned long long rc_now() {
     return t;
 }
 
-template <int BLOCKS, int THREADS, bool PROF>
+// ---- compressed partials (CHONK_RING_F16): the exchange carries f16 / bf16 instead of f32 ----
+//
+// The link carries one partial a card; today f32 is 4 bytes an element and the peer read is bandwidth-bound at
+// 4.6 GB/s in situ.  A half-width payload halves the link bytes; the publisher rounds its own partial (a local store
+// either way) and the receiver widens the peer's rows and adds them to its own f32 partial, so the add stays f32.
+// MODE 0 f32 (default), 1 f16 (round-to-nearest), 2 bf16, 3 per-row max-scaled f16.  The scaled form puts one
+// reciprocal into the round and one float a row after the payload; scaling never changes f16's relative precision
+// (it only moves the exponent), it exists to rule out range/clipping on the activations.
+//
+// The slot geometry is unchanged: the slot base is the same float* pointer and the compressed payload occupies the
+// first 2 bytes an element of the same slot, so the alternating-width / alternating-slot protection is untouched.
+//
+// Measured on the 2418-token prompt: f16 halves the ring (355 -> 190 ms at chunk 4096) and prefill goes 2144 -> 2543
+// tok/s at chunk 1024 and 2410 -> 2891 at 4096 (+19-20%), but it is not token-identical across widths: at current
+// HEAD gen64 chunk 1024 matches llama tokens 2..65 (64/64, offset 1) and gen32 chunk 4096 matches 2..32 with the
+// leading near-tie (31/32), while gen32 chunk 128 and chunk 370 diverge at token 25 (24/32). On the base the agent
+// measured 40/64 at gen64 chunk 1024 and the same 24/32 at chunk 370. bf16 is coarser still; per-row f16 scaling
+// leaves the relative precision unchanged and measured slower than f32 (2074 vs 1903 us an exchange). lo8 (3
+// bytes: f16 high + int8 residual in ULP units) cuts the ring 355 -> 290 ms and holds gen64 chunk 1024 / chunk 128 /
+// chunk 370, but breaks gen32 chunk 4096 at token 25. Push direction is far worse (18.6 ms vs 1.9 ms lockstep).
+// All of them are opt-in; the default stays RING_F32 (bit-identical, strict recipe 1024/1024 at 0).
+
+enum { RING_F32 = 0, RING_F16 = 1, RING_BF16 = 2, RING_F16S = 3, RING_F16LO8 = 4 };
+
+inline int mode_from_env() {
+    const char * e = std::getenv("CHONK_RING_F16");
+    if (e == nullptr || e[0] == '\0' || e[0] == '0') return RING_F32;
+    if (std::strcmp(e, "bf16") == 0) return RING_BF16;
+    if (std::strcmp(e, "scaled") == 0) return RING_F16S;
+    if (std::strcmp(e, "lo8") == 0) return RING_F16LO8;
+    return RING_F16;
+}
+
+union H2U { __half2 h; unsigned u; };
+
+__device__ __forceinline__ uint2 f4_to_half4(float4 v) {
+    H2U a, b;
+    a.h = __floats2half2_rn(v.x, v.y);
+    b.h = __floats2half2_rn(v.z, v.w);
+    return make_uint2(a.u, b.u);
+}
+
+__device__ __forceinline__ float4 half4_to_f4(uint2 h) {
+    H2U a, b;
+    a.u = h.x;
+    b.u = h.y;
+    const float2 p = __half22float2(a.h), q = __half22float2(b.h);
+    return make_float4(p.x, p.y, q.x, q.y);
+}
+
+__device__ __forceinline__ unsigned f_to_bf16(float f) {
+    unsigned u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);   // round-to-nearest-even at the 16-bit boundary
+    return u >> 16;
+}
+
+__device__ __forceinline__ uint2 f4_to_bf16x4(float4 v) {
+    return make_uint2(f_to_bf16(v.x) | (f_to_bf16(v.y) << 16), f_to_bf16(v.z) | (f_to_bf16(v.w) << 16));
+}
+
+__device__ __forceinline__ float4 bf16x4_to_f4(uint2 h) {
+    return make_float4(__uint_as_float((h.x & 0xffffu) << 16), __uint_as_float(h.x & 0xffff0000u),
+                       __uint_as_float((h.y & 0xffffu) << 16), __uint_as_float(h.y & 0xffff0000u));
+}
+
+// f16 hi + int8 lo (3 bytes a value): the f16 high half is the round-to-nearest half, the low byte is the residual
+// in units of the half's ULP, scaled to +-127 over +-0.5 ULP (q = rn((v - hf) / ulp * 254)).  The decoder derives
+// the ULP from the half's exponent, so no scale is transmitted and the residual error is <= ulp / 508
+// (~2^-20 relative to v): 64x finer than plain f16, at 3/4 the f32 bytes.  The low bytes live in a second array
+// right after the half payload in the same slot (2*n + 1*n bytes <= the 4*n a float slot already holds).
+__device__ __forceinline__ float half_ulp_f16(unsigned bits) {
+    unsigned e = (bits >> 10) & 31u;
+    if (e < 1u) e = 1u;   // zero / subnormal: half's smallest step 2^-24
+    if (e > 30u) e = 30u;
+    return __uint_as_float((e + 102u) << 23);
+}
+
+union H1U { __half h; unsigned short u; };
+
+__device__ __forceinline__ unsigned lo8_quant(float v, unsigned & hbits, float & rk) {
+    H1U h;
+    h.h = __float2half_rn(v);
+    hbits = (unsigned) h.u;
+    const float hf = __half2float(h.h);
+    const float ulp = half_ulp_f16(hbits);
+    float r = (v - hf) / ulp;
+    int q = __float2int_rn(r * 254.0f);
+    q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    rk = hf + (float) q * (1.0f / 254.0f) * ulp;
+    return (unsigned) (q & 0xff);
+}
+
+__device__ __forceinline__ float lo8_dequant(unsigned bits, int q) {
+    H1U h;
+    h.u = (unsigned short) bits;
+    return __half2float(h.h) + (float) q * (1.0f / 254.0f) * half_ulp_f16(bits);
+}
+
+__device__ __forceinline__ int lo8_s8(unsigned q) {
+    return q >= 128u ? (int) q - 256 : (int) q;
+}
+
+// Optional error statistics of the compressed partials on the real activations (CHONK_RING_F16_ERR): the publisher
+// sees its own f32 partial and its rounding, which is the whole error a sum acquires since the receiver's own add
+// stays f32.  Only allocated / passed under the env var; nullptr leaves the untimed kernel's loop without atomics.
+struct RingDiag {
+    double sqdiff = 0.0, sqval = 0.0;
+    unsigned long long count = 0;
+    float maxdiff = 0.0f, maxrel = 0.0f, maxval = 0.0f;
+};
+
+struct DLocal {
+    float md = 0.0f, mr = 0.0f, mv = 0.0f;
+    double sd = 0.0, sv = 0.0;
+    unsigned long long n = 0;
+};
+
+__device__ __forceinline__ void dlocal_add(DLocal & l, float v, float rk) {
+    const float d = fabsf(rk - v);
+    const float av = fabsf(v);
+    l.md = fmaxf(l.md, d);
+    l.mr = fmaxf(l.mr, av > 1e-12f ? d / av : 0.0f);
+    l.mv = fmaxf(l.mv, av);
+    l.sd += (double) d * (double) d;
+    l.sv += (double) v * (double) v;
+    l.n += 1;
+}
+
+__device__ __forceinline__ void dlocal_flush(const DLocal & l, RingDiag * __restrict__ dg) {
+    if (l.md > 0.0f) atomicMax(reinterpret_cast<unsigned *>(&dg->maxdiff), __float_as_uint(l.md));
+    if (l.mr > 0.0f) atomicMax(reinterpret_cast<unsigned *>(&dg->maxrel), __float_as_uint(l.mr));
+    if (l.mv > 0.0f) atomicMax(reinterpret_cast<unsigned *>(&dg->maxval), __float_as_uint(l.mv));
+    atomicAdd(&dg->sqdiff, l.sd);
+    atomicAdd(&dg->sqval, l.sv);
+    atomicAdd(&dg->count, l.n);
+}
+
+template <int BLOCKS, int THREADS, bool PROF, int MODE>
 __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, float * __restrict__ send_base,
                                                   float * __restrict__ recv_base, unsigned * __restrict__ sig_out,
                                                   const volatile unsigned * sig_in, unsigned * __restrict__ cnt_base,
                                                   unsigned * __restrict__ tagw, int n_rows, int n, int stride,
                                                   unsigned long long * __restrict__ rec,
-                                                  int ex) {
+                                                  int ex, RingDiag * __restrict__ diag) {
     constexpr int RECSTRIDE = BLOCKS * kPhases + 2;
     unsigned long long * mine = PROF ? rec + (size_t) ex * RECSTRIDE + (size_t) blockIdx.x * kPhases : nullptr;
     unsigned long long t2 = 0;
@@ -84,13 +222,91 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
     // read 196 KB in 101 us that way, one serialized peer read a row, against 12 KB a thread's worth of independent
     // loads this way.
     const int tot = n_rows * n4;
-    for (int i = gid; i < tot; i += STR) {
-        const int r = i / n4;
-        const int c = i - r * n4;
-        const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
-        float4 * s4 = reinterpret_cast<float4 *>(send + (size_t) r * n);
-        s4[c] = u4[c];
+    DLocal dl;
+    if constexpr (MODE == 0) {
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
+            float4 * s4 = reinterpret_cast<float4 *>(send + (size_t) r * n);
+            s4[c] = u4[c];
+        }
+    } else if constexpr (MODE == 1 || MODE == 2) {
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            const float4 v = reinterpret_cast<const float4 *>(upd + (size_t) r * stride)[c];
+            const uint2 h = MODE == 1 ? f4_to_half4(v) : f4_to_bf16x4(v);
+            reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(send) + (size_t) r * n + (size_t) c * 4)[0] = h;
+            if (diag != nullptr) {
+                const float4 rk = MODE == 1 ? half4_to_f4(h) : bf16x4_to_f4(h);
+                dlocal_add(dl, v.x, rk.x);
+                dlocal_add(dl, v.y, rk.y);
+                dlocal_add(dl, v.z, rk.z);
+                dlocal_add(dl, v.w, rk.w);
+            }
+        }
+    } else if constexpr (MODE == 4) {
+        uint2 * harr = reinterpret_cast<uint2 *>(send);
+        unsigned * larr = reinterpret_cast<unsigned *>(reinterpret_cast<unsigned char *>(send) +
+                                                       (size_t) 2 * n_rows * n);
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            const float4 v = reinterpret_cast<const float4 *>(upd + (size_t) r * stride)[c];
+            unsigned h0, h1, h2, h3;
+            float k0, k1, k2, k3;
+            const unsigned q0 = lo8_quant(v.x, h0, k0);
+            const unsigned q1 = lo8_quant(v.y, h1, k1);
+            const unsigned q2 = lo8_quant(v.z, h2, k2);
+            const unsigned q3 = lo8_quant(v.w, h3, k3);
+            harr[i] = make_uint2(h0 | (h1 << 16), h2 | (h3 << 16));
+            larr[i] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if (diag != nullptr) {
+                dlocal_add(dl, v.x, k0);
+                dlocal_add(dl, v.y, k1);
+                dlocal_add(dl, v.z, k2);
+                dlocal_add(dl, v.w, k3);
+            }
+        }
+    } else {
+        // per-row scaled f16: one warp a row (widths the ring sums are multiples of 32 float4; a warp's lanes walk
+        // the row coalesced and the row max reduces with shuffles)
+        const int nwarps = (BLOCKS * THREADS) / 32;
+        const int wid = gid / 32;
+        const int lane = (int) threadIdx.x & 31;
+        float * scales = reinterpret_cast<float *>(reinterpret_cast<__half *>(send) + (size_t) n_rows * n);
+        for (int r = wid; r < n_rows; r += nwarps) {
+            const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
+            float m = 0.0f;
+            for (int c = lane; c < n4; c += 32) {
+                const float4 v = u4[c];
+                m = fmaxf(m, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+            }
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float scale = m > 0.0f ? m / 32767.0f : 0.0f;
+            const float inv = m > 0.0f ? 32767.0f / m : 0.0f;
+            if (lane == 0) scales[r] = scale;
+            uint2 * dst = reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(send) + (size_t) r * n);
+            for (int c = lane; c < n4; c += 32) {
+                float4 v = u4[c];
+                v.x *= inv;
+                v.y *= inv;
+                v.z *= inv;
+                v.w *= inv;
+                const uint2 h = f4_to_half4(v);
+                dst[c] = h;
+                if (diag != nullptr) {
+                    const float4 rk = half4_to_f4(h);
+                    dlocal_add(dl, u4[c].x, rk.x * scale);
+                    dlocal_add(dl, u4[c].y, rk.y * scale);
+                    dlocal_add(dl, u4[c].z, rk.z * scale);
+                    dlocal_add(dl, u4[c].w, rk.w * scale);
+                }
+            }
+        }
     }
+    if (diag != nullptr) dlocal_flush(dl, diag);
     __syncthreads();
     if (PROF && threadIdx.x == 0) mine[RC_T1] = rc_now();
     if (threadIdx.x == 0) {
@@ -125,18 +341,86 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
         if (PROF) mine[RC_T3] = rc_now();
     }
     __syncthreads();
-    for (int i = gid; i < tot; i += STR) {
-        const int r = i / n4;
-        const int c = i - r * n4;
-        float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
-        const float4 * r4 = reinterpret_cast<const float4 *>(recv + (size_t) r * n);
-        const float4 b = __ldcg(r4 + c);
-        float4 a = u4[c];
-        a.x += b.x;
-        a.y += b.y;
-        a.z += b.z;
-        a.w += b.w;
-        u4[c] = a;
+    if constexpr (MODE == 0) {
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
+            const float4 * r4 = reinterpret_cast<const float4 *>(recv + (size_t) r * n);
+            const float4 b = __ldcg(r4 + c);
+            float4 a = u4[c];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+            u4[c] = a;
+        }
+    } else if constexpr (MODE == 1 || MODE == 2) {
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
+            const uint2 * r2 = reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(recv) +
+                                                               (size_t) r * n) + c;
+            const uint2 h = __ldcg(r2);
+            const float4 b = MODE == 1 ? half4_to_f4(h) : bf16x4_to_f4(h);
+            float4 a = u4[c];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+            u4[c] = a;
+        }
+    } else if constexpr (MODE == 4) {
+        const uint2 * harr = reinterpret_cast<const uint2 *>(recv);
+        const unsigned * larr = reinterpret_cast<const unsigned *>(reinterpret_cast<const unsigned char *>(recv) +
+                                                                   (size_t) 2 * n_rows * n);
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / n4;
+            const int c = i - r * n4;
+            float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
+            const uint2 hh = __ldcg(harr + i);
+            const unsigned qw = __ldcg(larr + i);
+            float4 b;
+            b.x = lo8_dequant(hh.x & 0xffffu, lo8_s8(qw & 0xffu));
+            b.y = lo8_dequant(hh.x >> 16, lo8_s8((qw >> 8) & 0xffu));
+            b.z = lo8_dequant(hh.y & 0xffffu, lo8_s8((qw >> 16) & 0xffu));
+            b.w = lo8_dequant(hh.y >> 16, lo8_s8(qw >> 24));
+            float4 a = u4[c];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+            u4[c] = a;
+        }
+    } else {
+        const int nwarps = (BLOCKS * THREADS) / 32;
+        const int wid = gid / 32;
+        const int lane = (int) threadIdx.x & 31;
+        const float * scales = reinterpret_cast<const float *>(reinterpret_cast<const __half *>(recv) +
+                                                               (size_t) n_rows * n);
+        for (int r = wid; r < n_rows; r += nwarps) {
+            float sc = lane == 0 ? __ldcg(scales + r) : 0.0f;
+            sc = __shfl_sync(0xffffffffu, sc, 0);
+            float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
+            const uint2 * src = reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(recv) +
+                                                                (size_t) r * n);
+            for (int c = lane; c < n4; c += 32) {
+                const unsigned * p = reinterpret_cast<const unsigned *>(src + c);
+                const uint2 h = make_uint2(__ldcg(p), __ldcg(p + 1));
+                float4 b = half4_to_f4(h);
+                b.x *= sc;
+                b.y *= sc;
+                b.z *= sc;
+                b.w *= sc;
+                float4 a = u4[c];
+                a.x += b.x;
+                a.y += b.y;
+                a.z += b.z;
+                a.w += b.w;
+                u4[c] = a;
+            }
+        }
     }
     if (PROF) {
         __syncthreads();
@@ -148,18 +432,47 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
 }
 
 // rows_ring_push's shape and signature, plus an optional per-exchange record buffer (nullptr: no timing at all, and
-// the kernel is the untimed instantiation).
+// the kernel is the untimed instantiation) and optional compressed-partial diagnostics.  CHONK_RING_F16 selects the
+// payload width/format (see mode_from_env above), read on the host per call.
 inline void push(float * upd, float * send, float * recv, unsigned * sig_out, const volatile unsigned * sig_in,
                  unsigned * cnt, unsigned * tagw, int n_rows, int n, int stride, int blocks, int threads,
-                 cudaStream_t st, unsigned long long * rec = nullptr, int ex = 0) {
+                 cudaStream_t st, unsigned long long * rec = nullptr, int ex = 0, RingDiag * diag = nullptr) {
+    const int mode = mode_from_env();
 #define RING_CHUNK_BT(B, T)                                                                                         \
     if (blocks == (B) && threads == (T)) {                                                                          \
-        if (rec != nullptr)                                                                                         \
-            k_push<B, T, true><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n, stride, rec, \
-                                                ex);                                                               \
-        else                                                                                                        \
-            k_push<B, T, false><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n, stride,     \
-                                                 nullptr, 0);                                                      \
+        if (rec != nullptr) {                                                                                       \
+            if (mode == RING_F16)                                                                                   \
+                k_push<B, T, true, RING_F16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
+                                                              n, stride, rec, ex, diag);                            \
+            else if (mode == RING_BF16)                                                                             \
+                k_push<B, T, true, RING_BF16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
+                                                               n, stride, rec, ex, diag);                           \
+            else if (mode == RING_F16S)                                                                             \
+                k_push<B, T, true, RING_F16S><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
+                                                               n, stride, rec, ex, diag);                           \
+            else if (mode == RING_F16LO8)                                                                           \
+                k_push<B, T, true, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,       \
+                                                                 n_rows, n, stride, rec, ex, diag);                 \
+            else                                                                                                    \
+                k_push<B, T, true, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
+                                                              n, stride, rec, ex, diag);                            \
+        } else {                                                                                                    \
+            if (mode == RING_F16)                                                                                   \
+                k_push<B, T, false, RING_F16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
+                                                               n, stride, nullptr, 0, diag);                        \
+            else if (mode == RING_BF16)                                                                             \
+                k_push<B, T, false, RING_BF16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,\
+                                                                n, stride, nullptr, 0, diag);                       \
+            else if (mode == RING_F16S)                                                                             \
+                k_push<B, T, false, RING_F16S><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,\
+                                                                n, stride, nullptr, 0, diag);                       \
+            else if (mode == RING_F16LO8)                                                                           \
+                k_push<B, T, false, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,      \
+                                                                  n_rows, n, stride, nullptr, 0, diag);             \
+            else                                                                                                    \
+                k_push<B, T, false, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
+                                                               n, stride, nullptr, 0, diag);                        \
+        }                                                                                                           \
         return;                                                                                                     \
     }
     RING_CHUNK_BT(1, 512)
@@ -173,7 +486,21 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
     RING_CHUNK_BT(12, 256)
     RING_CHUNK_BT(16, 256)
 #undef RING_CHUNK_BT
-    k_push<1, 512, false><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n, stride, nullptr, 0);
+    if (mode == RING_F16)
+        k_push<1, 512, false, RING_F16><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
+                                                           stride, nullptr, 0, diag);
+    else if (mode == RING_BF16)
+        k_push<1, 512, false, RING_BF16><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
+                                                             n, stride, nullptr, 0, diag);
+    else if (mode == RING_F16S)
+        k_push<1, 512, false, RING_F16S><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
+                                                             n, stride, nullptr, 0, diag);
+    else if (mode == RING_F16LO8)
+        k_push<1, 512, false, RING_F16LO8><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
+                                                               n, stride, nullptr, 0, diag);
+    else
+        k_push<1, 512, false, RING_F32><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
+                                                            stride, nullptr, 0, diag);
 }
 
 // The exchange's launch shape, CHONK_RING_CHUNK="<blocks>x<threads>".  Eight blocks of 512, and the shape is no longer
