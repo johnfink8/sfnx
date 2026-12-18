@@ -761,10 +761,14 @@ inline cudaError_t gdp_groups_rows(const GdpRowsArgs& a, int ngroups, cudaStream
 // over 32 layers x 4 positions). It removes the per-row prologue -- the largest single phase of the per-row kernel's
 // 19156 cycles (ld 1308, prologue 9976, updates 4996, store 1015, epilogue 1288) -- from the serial row path, which
 // is what a bit-identical chunk form can do; the 128-deep dot stays 128 deep.
+// The default since the wide chunk: at 1024 rows the pipe is 848 tok/s against the per-row loop's 624, and at 4096
+// the per-row loop regresses (4096 launches a layer, 1.36 s of a 5.2 s pass) while the pipe holds 834. Bit-identical
+// (chonk_gdp_chunk_test: 0 differing bits over 32 layers x 4 positions; --check 1024/1024 and 2418/2418 at 0.000e+00;
+// --ref 8/8). CHONK_GDP_PIPE=0 keeps the per-row loop for an A/B.
 inline bool gdp_pipe_on() {
     static const bool on = [] {
         const char* v = std::getenv("CHONK_GDP_PIPE");
-        return v != nullptr && *v != '\0' && *v != '0';
+        return v == nullptr || *v == '\0' || *v != '0';
     }();
     return on;
 }

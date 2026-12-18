@@ -24,9 +24,20 @@
 // per-row arithmetic is moe_fused's bit for bit. It is what the chunk runs by default (CHONK_MOE_CHUNK=0 keeps the
 // fused loop, and so does a shape outside the union's path).
 //
-// The chunk width is kRowsMax (64) rows, or the widest this device's scratch could hold (16 when the 64-row set does
-// not fit), and CHONK_ROWS_T caps it for an A/B. CHONK_ROWS_PROF=1 times the stages of a chunk on each card's stream
-// and prints them; CHONK_ROWS_LOGITS=path writes every row's logits for the per-row exactness check.
+// The chunk width is kRowsChunk (1024) rows by default and up to kRowsMax (4096) with CHONK_ROWS_T (64 is the old
+// width, kept for an A/B and for short prompts), never wider than the scratch a card holds: the rows scratch is
+// sized for kRowsMax rows and falls back by halves (4096, 2048, ..., 16) to the widest set a card accepts, and
+// CHONK_ROWS_ALLOC overrides the first attempt. A pass holds kRowsChunk rows' residual streams and runs a layer on
+// every chunk of the pass before the next layer (layer-outer, chunk-inner; CHONK_ROWS_PASS sets the pass's width,
+// pass == chunk being the chunk-outer order this pass had at 64 rows). CHONK_ROWS_PROF=1 times the stages of a
+// chunk on each card's stream and prints them; CHONK_ROWS_LOGITS=path writes every row's logits for the per-row
+// exactness check; CHONK_ROWS_VERBOSE=1 reports the scratch width each device took.
+//
+// Raising the chunk from 64 to 1024 and 4096 is bit-identical by construction (every row's kernels, summation order
+// and cross-card sum are unchanged; only how many rows share a weight read is), and tools/chonk_long_chunk_test --
+// check holds every row to the one-token path at each width, including a chunk that straddles CHONK_ATTN_MAXPOS and
+// a 2418-row call that runs three chunks of one pass. What the width does to the rate is measured in that tool's
+// --chunks runs.
 
 #include "chonk_forward.hpp"
 
@@ -70,6 +81,7 @@ namespace {
 constexpr int N = ELEM_N;
 constexpr int LAT = 768;
 constexpr int kRowsMax = 4096;    // rows per chunk the scratch is sized for
+constexpr int kRowsChunk = 1024;  // the chunk width a pass asks for by default (see the note in rows_run)
 constexpr int kRowsLite = 16;     // what a device gets when the wide scratch does not fit
 constexpr int kEmbRows = 64;      // rows of embedding staging in one pinned bucket
 constexpr int kEmbSlots = 2;      // buckets the embedding staging cycles through (a slot is reused after its copy)
@@ -327,14 +339,24 @@ RowsBuf* rows_buf(int dev, int ld) {
         // The wide set first: a card that refuses it (one already holding its share of a 95B model's weights) gets
         // the widest half of that which fits, and the 16-row scratch the chunk was capped at before as the last
         // resort. CHONK_ROWS_ALLOC overrides the first attempt's row count.
-        int cap = kRowsMax;
-        if (const char* e = std::getenv("CHONK_ROWS_ALLOC")) {
-            const int v = std::atoi(e);
-            if (v > 0) cap = v;
-        }
+        const int want_cap = [&] {
+            const char* e = std::getenv("CHONK_ROWS_ALLOC");
+            const int v = e != nullptr ? std::atoi(e) : 0;
+            return v > 0 ? v : kRowsMax;
+        }();
+        int cap = want_cap;
         while (cap > kRowsLite && !rows_try_alloc(b, cap)) {
             rows_free(b);
             cap /= 2;
+        }
+        // CHONK_ROWS_VERBOSE=1 reports the width this device actually holds (and the bytes it took): the ladder
+        // halves the request on a card that refuses it, so the chunk is as wide as this number, not the request.
+        if (const char* v = std::getenv("CHONK_ROWS_VERBOSE"); v != nullptr && v[0] != '\0' && v[0] != '0') {
+            size_t fr = 0, tot = 0;
+            cudaMemGetInfo(&fr, &tot);
+            std::fprintf(stderr, "rows scratch: device %d holds %d rows (asked %d, free %.0f MiB)\n", dev, cap,
+                         want_cap, (double) fr / (1024.0 * 1024.0));
+            std::fflush(stderr);
         }
         if (b.x == nullptr) {
             cap = std::min(cap, kRowsLite);
@@ -549,7 +571,7 @@ void rows_gdp_step(CardState& b, gdpchunk::GdpRowsArgs& ra, int T, cudaStream_t 
         // chain alone -- two launches a layer instead of T. Bit-identical to the loop below (the prep kernel runs
         // prologue_par itself and the chain the same updates/epilogue expressions; tools/chonk_gdp_chunk_test.cu
         // memcmps state/y/hist/mixed over 32 layers x 4 positions, 0 differing bits), 4.6x on the gdn stage and
-        // +21% prefill at 2418 tokens. Off by default: CHONK_GDP_PIPE=1 (or drop this test to make it the default).
+        // +21% prefill at 2418 tokens, and the default since the wide chunk (CHONK_GDP_PIPE=0 keeps the loop).
         ++rows_launches;
         rck(gdpchunk::gdp_groups_rows_pipe(ra, b.ngroup, st), "gdp_groups_rows_pipe");
     } else if (gdpchunk::gdp_rows_on()) {
@@ -756,13 +778,19 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         rck(cudaHostAlloc((void**) &hemb, (size_t) kEmbSlots * kEmbRows * N * sizeof(float), cudaHostAllocDefault),
             "rows embedding staging");
 
-    // The chunk is as wide as the scratch allows: kRowsMax rows unless the cards gave us the 16-row set, and
-    // CHONK_ROWS_T caps it for an A/B of the widths.
-    int cap = kRowsMax;
+    // The chunk width: kRowsChunk (1024) rows by default, up to kRowsMax (4096) with CHONK_ROWS_T, and no wider than
+    // the scratch each card gave us (kRowsLite = 16 on a card that could not hold the wide set). 1024 is where the
+    // measured rate peaks at both configurations of the GDN step: 2418 tokens, GPUs 1,2, chunk 64 / 1024 / 2048 / 4096
+    // is 587 / 624 / 561 / 532 tok/s with the per-row recurrence, and 711 / 848 / 839 / 834 with the pipelined one
+    // (CHONK_GDP_PIPE=1). The width stops paying past 1024 because the routed experts' union re-reads each expert's
+    // weights once per tile of MOE_CHUNK_MT (4) pairs and its tail mix grows with the pairs per expert
+    // (chonk_moe_chunk.cuh's job_n), so the expert stage's cost per token rises with the width while the projection
+    // weights it was meant to amortize are already paid once per 16 rows by the tiled matmuls (kTileT).
+    int cap = kRowsChunk;
     {
         const char* e = std::getenv("CHONK_ROWS_T");
         const int want = e != nullptr ? std::atoi(e) : 0;
-        if (want > 0 && want < cap) cap = want;
+        if (want > 0) cap = std::min(kRowsMax, want);
         for (CardState& b : cards_) cap = std::min(cap, rows_buf(b.dev, (int) b.ld)->cap);
     }
     // The pass is as wide as the residual streams that are resident: the scratch's own width, or CHONK_ROWS_PASS for
