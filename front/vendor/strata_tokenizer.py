@@ -61,10 +61,31 @@ QWEN35_PATTERN = (
     r"|\s+"
 )
 
-# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> ignore_merges.  `qwen4` (the 35B) is
-# `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token that is itself a
-# vocabulary entry is that one token, whatever the merges would make of it.
-PRE = {"qwen35": False, "qwen4": True}
+# Mistral's `tekken-num3` (Nano): the `tekken` pattern of the model's tokenizer.json, which llama.cpp quotes in a comment
+# above its adapted version (src/llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_TEKKEN), with numbers split into right-aligned
+# groups of three digits (LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3).  The original's letter classes, not llama.cpp's adaptation:
+# its `(?=[\p{L}\p{M}])[^a-z]` stands for the upper-case class and counts a non-ASCII lower-case letter as upper case,
+# a limit of its regex engine; the model was trained on the original.
+TEKKEN_NUM3_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
+# The pre-tokenizers this module implements (a pack's tokenizer.json "pre") -> (pattern, ignore_merges).  `qwen4` (the
+# 35B) is `qwen35`'s pattern with llama.cpp's ignore_merges (src/llama-vocab.cpp, a274a3948): a pre-token that is
+# itself a vocabulary entry is that one token, whatever the merges would make of it.  llama.cpp sets ignore_merges for
+# `tekken-num3` too.
+PRE = {
+    "qwen35": (QWEN35_PATTERN, False),
+    "qwen4": (QWEN35_PATTERN, True),
+    "tekken-num3": (TEKKEN_NUM3_PATTERN, True),
+}
 
 
 class Tokenizer:
@@ -72,7 +93,7 @@ class Tokenizer:
         if pre not in PRE:
             raise ValueError("pre-tokenizer %r is not implemented here (%s)" % (pre, ", ".join(sorted(PRE))))
         self.pre = pre
-        self.ignore_merges = PRE[pre]
+        self.pattern, self.ignore_merges = PRE[pre]
         self.tokens = tokens
         self.token_types = token_types
         self.ids = {t: i for i, t in enumerate(tokens)}
@@ -90,7 +111,7 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        self._re = regex.compile(QWEN35_PATTERN)
+        self._re = regex.compile(self.pattern)
 
         # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
         # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:

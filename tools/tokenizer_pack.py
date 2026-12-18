@@ -16,6 +16,8 @@ from pathlib import Path
 PRE_SOURCE = {
     "qwen35": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     "qwen4": "llama.cpp a274a3948 src/llama-vocab.cpp (\"qwen4\": LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges)",
+    "tekken-num3": "the model's tokenizer.json tekken pattern (quoted at llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN) "
+                   "with LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3's three-digit groups",
 }
 
 
@@ -69,7 +71,7 @@ def main() -> int:
         "n_merges": len(merges),
         "special_ids": special,
         "add_bos_token": bool(add_bos),
-        "pre_pattern": ST.QWEN35_PATTERN,
+        "pre_pattern": ST.PRE[pre][0],
         "pre_pattern_source": PRE_SOURCE[pre],
     }
     out = Path(sys.argv[3])
