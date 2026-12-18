@@ -17,8 +17,8 @@ namespace fnx {
 constexpr int NANO_NS = nano::NSTREAM;   // residual streams
 constexpr int NANO_ROW = NANO_NS * N;     // a window row: the streams side by side
 constexpr int NANO_BO = N + LAT;          // the mixer's sum row: its partial, then the routed latent's
-constexpr int NANO_PFR = 512;             // rows of a prompt chunk: the layers' row buffers hold this many (windows: MAXT)
-static_assert(NANO_PFR % MAXT == 0, "a prompt chunk is whole groups of a window's rows");
+constexpr int NANO_PFR = 2048;            // rows of a prompt chunk: the layers' row buffers hold this many (windows: MAXT)
+static_assert(NANO_PFR % 128 == 0 && 128 % MAXT == 0, "a prompt chunk is whole 128-row runs, each whole windows' rows");
 
 // the GDP input projection of a card's g heads: q [g][128] | k [3][g][128] | v [3][g][64] | gate [g][64] | alpha [g] | beta [3][g]
 constexpr int gdp_k_off(int g) { return g * GK_; }

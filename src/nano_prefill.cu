@@ -106,11 +106,11 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft block needs the token after the last row");
     const int base = pos_;
-    // chunks of NANO_PFR rows, the tail in whole windows' rows and then what is left: at most NANO_PFR / MAXT + MAXT - 2
-    // chunk sizes, a graph each
+    // chunks of NANO_PFR rows, the tail in whole 128-row runs, then whole windows' rows, then what is left: at most
+    // NANO_PFR / 128 + 128 / MAXT + MAXT - 3 chunk sizes, a graph each
     for (size_t i = 0, e = 0; i < nt; i = e) {
         const size_t left = nt - i;
-        e = i + (left >= (size_t) NANO_PFR ? NANO_PFR : left >= (size_t) MAXT ? left / MAXT * MAXT : left);
+        e = i + (left >= (size_t) NANO_PFR ? NANO_PFR : left >= 128 ? left / 128 * 128 : left >= (size_t) MAXT ? left / MAXT * MAXT : left);
         nano_prompt_chunk(std::vector<int>(tokens.begin() + (long) i, tokens.begin() + (long) e));
         if (mtp_)   // the draft block reads the chunk's rows (b.hfin), each with the token after it, a window's rows at a time
             for (size_t g = i; g < e; g += MAXT) {
