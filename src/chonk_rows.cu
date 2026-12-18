@@ -812,15 +812,16 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
         prof.end(b.dev, P_AKEY, st);
     }
     // ...and the DSA rows' kept sets: their key rows, queries and four Wproj weights are one rows_dsa_index for the
-    // stretch (2 launches) -- after it every indexer key before a row is in the cache whatever row is asked, so each
-    // row's own scores and its own top-k follow one row at a time as token() does; those two are dependent launches on
-    // that row's ids. The ids land in the row's slice of the chunk buffer; the attention downstream is batched.
+    // stretch (3 launches: the tiled Wk matvec, the per-token prep -- key norm, query norm into qn and Wproj -- and
+    // the tiled Wq_b matvec) -- after it every indexer key before a row is in the cache whatever row is asked, so
+    // every row's scores and top-k read only what is in the cache. The ids land in the row's slice of the chunk
+    // buffer; the attention downstream is batched. qn is the attention output scratch (rb.att), dead until at.core.
     if (nd < T) {
         const int nsel = T - nd;
         prof.begin(b.dev, P_AIDX, st);
-        rows_launches += 2;
+        rows_launches += 3;
         rows_dsa_index(rb.cur + (int64_t) nd * N, N, iw, w.idx_kc + (size_t) (pos0 + nd) * CHONK_DSA_KEYDIM,
-                       CHONK_DSA_KEYDIM, rb.dsa_q, rb.dsa_w, nsel, rb.dsa_kraw, st);
+                       CHONK_DSA_KEYDIM, rb.dsa_q, rb.dsa_w, nsel, rb.dsa_kraw, rb.att, kAttRow, st);
         prof.end(b.dev, P_AIDX, st);
         // the one-token workspace's layout (chonk_dsa_step_fused): kraw, qn, q, w4, then score[max_pos] with the fast
         // top-k's words after it
@@ -828,15 +829,16 @@ void rows_attn(CardState& b, const LayerW& w, RowsBuf& rb, int slot, int pos0, i
         int* tws = (int*) (score + max_pos);
         // The scores and the top-k over a group of rows at a time (chonk_attn_pre.cuh): no row's scores read another
         // row's, and every key the stretch writes is already in the cache, so each row's ranking and kept ids are its
-        // per-row call's bit for bit. One launch for the scores and the four top-k passes for the group, in place of
-        // five launches a row.
+        // per-row call's bit for bit. One launch for the scores (a block two rows at a time, each key read once for
+        // the two) and one for the top-k (a block a row, the four passes in shared memory), in place of five
+        // launches a row.
         rows_dsa_sel(rb, max_pos);
         const int nbase = pos0 + nd + 1;   // row e scores positions 0..nbase+e-1
         prof.begin(b.dev, P_ASEL, st);
         if (rb.dsa_score != nullptr) {
             for (int e0 = 0; e0 < nsel; e0 += rb.dsa_sel_rows) {
                 const int gn = std::min(rb.dsa_sel_rows, nsel - e0);
-                rows_launches += 5;
+                rows_launches += 2;
                 chonk_dsa_scores_rows(rb.dsa_q + (int64_t) e0 * CHONK_DSA_QDIM, CHONK_DSA_QDIM,
                                       rb.dsa_w + (int64_t) e0 * CHONK_DSA_QHEADS, CHONK_DSA_QHEADS, w.idx_kc,
                                       nbase + e0, gn, rb.dsa_score, rb.dsa_sel_stride, st);

@@ -16,16 +16,16 @@
 //     shared memory and writes it column-major into the cache (consecutive threads writing consecutive positions,
 //     coalesced along the cache's contiguous axis) -- where the per-row kernel wrote 256 single half-words at a
 //     4 KiB stride, one cache-line sector per element.
-//   - chonk_dsa_scores_rows_kernel is dsa_detail::score_kernel with the row as blockIdx.y: the same shared staging of
-//     q and w, the same lane-strided fmaf chain and warp shuffle tree, the same single write by lane 0.
-//   - chonk_dsa_topk_rows_kernel's four passes are chonk_dsa_topk_fast.cuh's tf_hist1/tf_hist2/tf_final/tf_resolve
-//     with blockIdx.y as the row and that row's score slice, workspace slice and ids slice; the helper device
-//     functions (tf_block_hist, tf_select_rows, tf_prefix_select, tf_block_scan) are the same ones. Each row's
-//     ranking, tie rule and ascending compaction are therefore its own call's, bit for bit. The row's mask output
-//     is not read by the rows path (the attention reads the ids and a fixed CHONK_DSA_TOPK count), so it is not
-//     given a buffer of its own: it aliases the row's score slice -- every pass reads a score element before writing
-//     that element's mask, and the resolve pass reads only the gathered candidates -- and the kept count lands in
-//     the row's workspace header. The DSA rows of a chunk start at CHONK_ATTN_MAXPOS or above, so every row's
+//   - chonk_dsa_scores_rows_kernel stages the queries and weights of a small row tile (two rows) and walks each
+//     position once for both (the key read once, query in the lane's registers), with dsa_detail::score_kernel's
+//     lane-strided fmaf chain, warp shuffle tree and lane-0 relu-weight sum per (row, position).
+//   - chonk_dsa_topk_rows's kernel is one block per row running chonk_dsa_topk_fast.cuh's four radix passes over
+//     that row's score slice in shared memory (keys staged when n fits), then the tie quota and the ascending
+//     compaction, through the same tf_sort_key and tf_prefix_select decisions. Each row's ranking, tie rule and
+//     ascending compaction are its own call's, bit for bit. The row's mask output is not read by the rows path (the
+//     attention reads the ids and a fixed CHONK_DSA_TOPK count), so it is not given a buffer of its own: it aliases
+//     the row's score slice and is written only after that element's last read, and the kept count lands in the
+//     row's workspace header. The DSA rows of a chunk start at CHONK_ATTN_MAXPOS or above, so every row's
 //     n = pos + 1 is strictly greater than CHONK_DSA_TOPK and the k == n all-kept path never applies; a call whose
 //     first row is inside that range falls back to one chonk_dsa_topk_fast per row.
 //
@@ -95,59 +95,89 @@ inline void chonk_attn_append_rows(__half * kc, __half * vc, const float * k, co
 
 // ---- the DSA rows' scores -----------------------------------------------------------------------------
 
-// Row e (blockIdx.y) has n = n_base + e cached positions; its query is q + e * qstride and its four weights
-// w + e * wstride; its scores land in score + e * score_stride. dsa_detail::score_kernel's arithmetic.
+// Row e (blockIdx.y / kRows) has n = n_base + e cached positions; its query is q + e * qstride and its four weights
+// w + e * wstride; its scores land in score + e * score_stride. The block stages the queries and weights of kRows
+// rows, puts one row's query in registers per lane (4 heads x 4 dimension slots) and walks the positions of its tile
+// (kPos per warp, warps strided): each cached key is read once for all kRows rows instead of once per row, and every
+// (row, position) still runs dsa_detail::score_kernel's lane-strided fmaf chain, 16..1 shuffle tree and lane-0
+// relu-weight sum on the same values.
+constexpr int CHONK_AP_SCORE_ROWS = 2;
+constexpr int CHONK_AP_SCORE_POSW = 8;
+constexpr int CHONK_AP_SCORE_TILE = dsa_detail::SCORE_WARPS * CHONK_AP_SCORE_POSW;
+static_assert(CHONK_DSA_KEYDIM == 4 * 32, "one lane holds four key dimension slots");
+
 __global__ __launch_bounds__(CHONK_DSA_SCORE_THREADS) void chonk_dsa_scores_rows_kernel(
         const float * __restrict__ q, int qstride, const float * __restrict__ w, int wstride,
-        const float * __restrict__ kc, int n_base, float * __restrict__ score, int score_stride) {
-    __shared__ float sq[CHONK_DSA_QDIM];
-    __shared__ float sw[CHONK_DSA_QHEADS];
+        const float * __restrict__ kc, int n_base, int nrows, float * __restrict__ score, int score_stride) {
+    __shared__ float sq[CHONK_AP_SCORE_ROWS * CHONK_DSA_QDIM];
+    __shared__ float sw[CHONK_AP_SCORE_ROWS * CHONK_DSA_QHEADS];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int e = (int) blockIdx.y;
-    const float * qr = q + (size_t) e * qstride;
-    const float * wr = w + (size_t) e * wstride;
-    for (int i = tid; i < CHONK_DSA_QDIM; i += CHONK_DSA_SCORE_THREADS) {
-        sq[i] = qr[i];
+    const int e0 = (int) blockIdx.y * CHONK_AP_SCORE_ROWS;
+    const int gv = nrows - e0 < CHONK_AP_SCORE_ROWS ? nrows - e0 : CHONK_AP_SCORE_ROWS;
+    if (gv <= 0) {
+        return;
     }
-    if (tid < CHONK_DSA_QHEADS) {
-        sw[tid] = wr[tid];
+    for (int i = tid; i < CHONK_AP_SCORE_ROWS * CHONK_DSA_QDIM; i += CHONK_DSA_SCORE_THREADS) {
+        const int r = i / CHONK_DSA_QDIM, d = i % CHONK_DSA_QDIM;
+        sq[i] = r < gv ? q[(size_t) (e0 + r) * qstride + d] : 0.0f;
+    }
+    if (tid < CHONK_AP_SCORE_ROWS * CHONK_DSA_QHEADS) {
+        const int r = tid / CHONK_DSA_QHEADS, h = tid % CHONK_DSA_QHEADS;
+        sw[tid] = r < gv ? w[(size_t) (e0 + r) * wstride + h] : 0.0f;
     }
     __syncthreads();
 
-    const int n_pos = n_base + e;
-    const int pos = (int) blockIdx.x * dsa_detail::SCORE_WARPS + warp;
-    if (pos >= n_pos) {
-        return;
-    }
-    const float * k = kc + (size_t) pos * CHONK_DSA_KEYDIM;
+    float qr[CHONK_AP_SCORE_ROWS][CHONK_DSA_QHEADS][4];
+#pragma unroll
+    for (int r = 0; r < CHONK_AP_SCORE_ROWS; ++r)
+#pragma unroll
+        for (int h = 0; h < CHONK_DSA_QHEADS; ++h)
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk)
+                qr[r][h][kk] = sq[r * CHONK_DSA_QDIM + h * CHONK_DSA_KEYDIM + lane + 32 * kk];
 
-    float dot[CHONK_DSA_QHEADS] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int d = lane; d < CHONK_DSA_KEYDIM; d += 32) {
-        const float kv = k[d];
+    const int base = (int) blockIdx.x * CHONK_AP_SCORE_TILE;
+    const int n_lim = n_base + e0 + gv - 1;   // this tile's widest row: positions < n_lim are valid for it
 #pragma unroll
-        for (int h = 0; h < CHONK_DSA_QHEADS; ++h) {
-            dot[h] = fmaf(sq[h * CHONK_DSA_KEYDIM + d], kv, dot[h]);
+    for (int j = 0; j < CHONK_AP_SCORE_POSW; ++j) {
+        const int pos = base + j * dsa_detail::SCORE_WARPS + warp;
+        if (pos >= n_lim) {
+            break;
         }
-    }
+        const float * k = kc + (size_t) pos * CHONK_DSA_KEYDIM;
+        float kv[4];
 #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
+        for (int kk = 0; kk < 4; ++kk) kv[kk] = k[kk * 32 + lane];
+
 #pragma unroll
-        for (int h = 0; h < CHONK_DSA_QHEADS; ++h) {
-            dot[h] += __shfl_down_sync(0xffffffffu, dot[h], off);
+        for (int r = 0; r < CHONK_AP_SCORE_ROWS; ++r) {
+            float dot[CHONK_DSA_QHEADS];
+#pragma unroll
+            for (int h = 0; h < CHONK_DSA_QHEADS; ++h) dot[h] = 0.0f;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk)
+#pragma unroll
+                for (int h = 0; h < CHONK_DSA_QHEADS; ++h)
+                    dot[h] = fmaf(qr[r][h][kk], kv[kk], dot[h]);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+#pragma unroll
+                for (int h = 0; h < CHONK_DSA_QHEADS; ++h)
+                    dot[h] += __shfl_down_sync(0xffffffffu, dot[h], off);
+            if (lane == 0) {
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < CHONK_DSA_QHEADS; ++h)
+                    s = fmaf(fmaxf(dot[h], 0.0f), sw[r * CHONK_DSA_QHEADS + h], s);
+                if (r < gv && pos < n_base + e0 + r) {
+                    score[(size_t) (e0 + r) * score_stride + pos] = s;
+                }
+            }
         }
-    }
-    if (lane == 0) {
-        float s = 0.0f;
-#pragma unroll
-        for (int h = 0; h < CHONK_DSA_QHEADS; ++h) {
-            s = fmaf(fmaxf(dot[h], 0.0f), sw[h], s);
-        }
-        score[(size_t) e * score_stride + pos] = s;
     }
 }
 
-// Scores for nrows rows, row e at positions 0..n_base + e - 1; one launch. score needs 16-byte aligned rows:
-// score_stride is a multiple of four floats.
+// Scores for nrows rows, row e at positions 0..n_base + e - 1; one launch. score_stride is a multiple of four floats.
 inline void chonk_dsa_scores_rows(const float * q, int qstride, const float * w, int wstride, const float * kc,
                                   int n_base, int nrows, float * score, int score_stride,
                                   cudaStream_t stream = nullptr) {
@@ -155,347 +185,145 @@ inline void chonk_dsa_scores_rows(const float * q, int qstride, const float * w,
         return;
     }
     const int n_max = n_base + nrows - 1;
-    const int blocks = (n_max + dsa_detail::SCORE_WARPS - 1) / dsa_detail::SCORE_WARPS;
-    chonk_dsa_scores_rows_kernel<<<dim3(blocks, nrows), CHONK_DSA_SCORE_THREADS, 0, stream>>>(
-            q, qstride, w, wstride, kc, n_base, score, score_stride);
+    const int blocks = (n_max + CHONK_AP_SCORE_TILE - 1) / CHONK_AP_SCORE_TILE;
+    const int rows = (nrows + CHONK_AP_SCORE_ROWS - 1) / CHONK_AP_SCORE_ROWS;
+    chonk_dsa_scores_rows_kernel<<<dim3(blocks, rows), CHONK_DSA_SCORE_THREADS, 0, stream>>>(
+            q, qstride, w, wstride, kc, n_base, nrows, score, score_stride);
 }
 
 // ---- the DSA rows' top-k ------------------------------------------------------------------------------
 
-// chonk_dsa_topk_fast.cuh's four passes with blockIdx.y as the row: each block works on row e's own slices.
-// n = n_base + e and k = CHONK_DSA_TOPK (the caller guarantees n_base > CHONK_DSA_TOPK, so k < n for every row).
+// One block per row (blockIdx.x): the four fast-topk passes' radix work over the row's n = n_base + row score
+// values, then the tie quota and the ascending compaction. Every decision is the same integer comparison on
+// tf_sort_key(score) searched from the largest bin down through tf_detail::tf_prefix_select; the k-th key and its
+// tie quota select the same kept set (the first ids holding the k-th key), the mask is 0.0f / -inf and the ids come
+// out ascending, as chonk_dsa_topk_fast's four launches produce. Row e's keys are staged in shared when n <=
+// TK_CACHE (the common chunks) and read from the score slice otherwise; the mask aliases the score slice and is
+// written only after that element's last read. The kept count lands in ws[tf_detail::TF_S_BASE - 1].
 namespace ap_detail {
 
-__global__ __launch_bounds__(tf_detail::TF_THREADS) void tf_hist1_rows_kernel(
-        const float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride) {
-    __shared__ unsigned sh[tf_detail::TF_BINS + 1];
-    const int row = (int) blockIdx.y;
-    const int n = n_base + row;
-    const float * score = score0 + (size_t) row * score_stride;
-    int * gh = ws0 + (size_t) row * ws_stride + tf_detail::TF_S_BASE;
-    const int tid = threadIdx.x;
-    for (int i = tid; i <= tf_detail::TF_BINS; i += tf_detail::TF_THREADS) {
-        sh[i] = 0u;
-    }
-    __syncthreads();
-    const int chunk = (int) tf_detail::tf_chunk((size_t) n);
-    const int lo = blockIdx.x * chunk;
-    const int hi = lo < n ? (lo + chunk < n ? lo + chunk : n) : lo;
-    tf_detail::tf_block_hist<false, 24>(score, lo, hi, 0u, sh, tid & 31, tid >> 5);
-    __syncthreads();
-    for (int i = tid; i < tf_detail::TF_BINS; i += tf_detail::TF_THREADS) {
-        gh[blockIdx.x * tf_detail::TF_BINS + i] = (int) sh[i];
-    }
-}
+constexpr int TK_CACHE = 4096;
 
-__global__ __launch_bounds__(tf_detail::TF_THREADS) void tf_hist2_rows_kernel(
-        const float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride) {
-    __shared__ unsigned sh[tf_detail::TF_BINS + 1];
-    __shared__ int sscan[tf_detail::TF_WARPS + 1];
-    __shared__ int out[4];
-    const int tid = threadIdx.x;
-    const int row = (int) blockIdx.y;
-    const int n = n_base + row;
-    const float * score = score0 + (size_t) row * score_stride;
-    int * ws = ws0 + (size_t) row * ws_stride;
-    int * gh1 = ws + tf_detail::TF_S_BASE;
-    int * gh2 = gh1 + tf_detail::TF_GRID * tf_detail::TF_BINS;
-
-    tf_detail::tf_select_rows(gh1, CHONK_DSA_TOPK, (int *) sh, out, sscan);
-    const unsigned pfx1 = (unsigned) out[0] << 24;
-    const int rank1 = CHONK_DSA_TOPK - out[1];
-    if (blockIdx.x == 0 && tid == 0) {
-        ws[tf_detail::TF_S_PFX1] = (int) pfx1;
-        ws[tf_detail::TF_S_RANK1] = rank1;
-        ws[tf_detail::TF_S_NCAND] = 0;
-    }
-
-    for (int i = tid; i <= tf_detail::TF_BINS; i += tf_detail::TF_THREADS) {
-        sh[i] = 0u;
-    }
-    __syncthreads();
-    const int chunk = (int) tf_detail::tf_chunk((size_t) n);
-    const int lo = blockIdx.x * chunk;
-    const int hi = lo < n ? (lo + chunk < n ? lo + chunk : n) : lo;
-    tf_detail::tf_block_hist<true, 16>(score, lo, hi, pfx1 >> 24, sh, tid & 31, tid >> 5);
-    __syncthreads();
-    for (int i = tid; i < tf_detail::TF_BINS; i += tf_detail::TF_THREADS) {
-        gh2[blockIdx.x * tf_detail::TF_BINS + i] = (int) sh[i];
-    }
-}
-
-// The mask output aliases the row's score slice (see the file note): it is written after the element is read.
-__global__ __launch_bounds__(tf_detail::TF_THREADS) void tf_final_rows_kernel(
-        const float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride) {
-    __shared__ int sh[tf_detail::TF_BINS];
-    __shared__ int sscan[tf_detail::TF_WARPS + 1];
-    __shared__ int out[4];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const float drop = __int_as_float(0xFF800000u);
-    const int row = (int) blockIdx.y;
-    const int n = n_base + row;
-    const float * score = score0 + (size_t) row * score_stride;
-    float * mask = (float *) score;   // aliases the row's scores; only written here and in resolve
-    int * ws = ws0 + (size_t) row * ws_stride;
-    int * gh1 = ws + tf_detail::TF_S_BASE;
-    int * gh2 = gh1 + tf_detail::TF_GRID * tf_detail::TF_BINS;
-    unsigned * ck = (unsigned *) (gh2 + tf_detail::TF_GRID * tf_detail::TF_BINS);
-    int * cid = (int *) (ck + (size_t) n);
-    unsigned * kept_bits = (unsigned *) (cid + (size_t) n);
-
-    const unsigned pfx1 = (unsigned) ws[tf_detail::TF_S_PFX1];
-    const int rank1 = ws[tf_detail::TF_S_RANK1];
-    tf_detail::tf_select_rows(gh2, rank1, sh, out, sscan);
-    const unsigned pfx2 = pfx1 | ((unsigned) out[0] << 16);
-    const int rank2 = rank1 - out[1];
-    if (blockIdx.x == 0 && tid == 0) {
-        ws[tf_detail::TF_S_PFX2] = (int) pfx2;
-        ws[tf_detail::TF_S_RANK2] = rank2;
-        ws[tf_detail::TF_S_CNT2] = out[2];
-    }
-    const unsigned p16 = pfx2 >> 16;
-
-    const int chunk = (int) tf_detail::tf_chunk((size_t) n);
-    const int lo = blockIdx.x * chunk;
-    const int hi = lo < n ? (lo + chunk < n ? lo + chunk : n) : lo;
-    const int hi_pad = lo + (((hi - lo) + 31) & ~31);
-    const int step = tf_detail::TF_WARPS * 32;
-
-    auto one = [&](int base, unsigned key) {
-        const int idx = base + lane;
-        const bool valid = idx < hi;
-        const bool keep = valid && (key >> 16) > p16;
-        const unsigned kept = __ballot_sync(0xffffffffu, keep);
-        if (lane == 0) {
-            kept_bits[base >> 5] = kept;
-        }
-        const bool cand = valid && (key >> 16) == p16;
-        const unsigned bcand = __ballot_sync(0xffffffffu, cand);
-        if (bcand) {
-            const int first = __ffs((int) bcand) - 1;
-            int slot = 0;
-            if (lane == first) {
-                slot = atomicAdd(&ws[tf_detail::TF_S_NCAND], __popc(bcand));
-            }
-            slot = __shfl_sync(0xffffffffu, slot, first);
-            if (cand) {
-                slot += __popc(bcand & ((1u << lane) - 1u));
-                ck[slot] = key;
-                cid[slot] = idx;
-            }
-        }
-        if (valid) {
-            mask[idx] = keep ? 0.0f : drop;
-        }
-    };
-
-    int base = lo + warp * 32;
-    for (; base + 3 * step + 32 <= hi; base += 4 * step) {
-        const int i0 = base + lane;
-        const unsigned k0 = tf_sort_key(score[i0]);
-        const unsigned k1 = tf_sort_key(score[i0 + step]);
-        const unsigned k2 = tf_sort_key(score[i0 + 2 * step]);
-        const unsigned k3 = tf_sort_key(score[i0 + 3 * step]);
-        one(base, k0);
-        one(base + step, k1);
-        one(base + 2 * step, k2);
-        one(base + 3 * step, k3);
-    }
-    for (; base < hi_pad; base += step) {
-        const int idx = base + lane;
-        one(base, idx < hi ? tf_sort_key(score[idx]) : 0u);
-    }
-}
-
-__global__ __launch_bounds__(tf_detail::TF_THREADS) void tf_resolve_rows_kernel(
-        const float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride,
+__global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_kernel(
+        float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride,
         int * __restrict__ ids0, int ids_stride) {
-    __shared__ int sh[tf_detail::TF_IDBINS];
+    __shared__ int sh[tf_detail::TF_BINS + 1];
     __shared__ int sscan[tf_detail::TF_WARPS + 1];
     __shared__ int out[4];
-    __shared__ int s_min;
-    __shared__ unsigned scache[tf_detail::TF_CACHE];
+    __shared__ int s_chunk, s_rank;
+    __shared__ unsigned s_limit;
+    __shared__ unsigned skey[TK_CACHE];
     const int tid = threadIdx.x;
-    const int row = (int) blockIdx.y;
+    const int row = (int) blockIdx.x;
     const int n = n_base + row;
-    float * mask = (float *) (score0 + (size_t) row * score_stride);
+    float * score = score0 + (size_t) row * score_stride;
+    float * mask = score;   // aliases the row's scores; written only in the last pass
     int * ws = ws0 + (size_t) row * ws_stride;
     int * ids = ids0 + (size_t) row * ids_stride;
-    int * gh1 = ws + tf_detail::TF_S_BASE;
-    int * gh2 = gh1 + tf_detail::TF_GRID * tf_detail::TF_BINS;
-    const unsigned * ck = (const unsigned *) (gh2 + tf_detail::TF_GRID * tf_detail::TF_BINS);
-    const int * cid = (const int *) (ck + (size_t) n);
-    unsigned * kept_bits = (unsigned *) (cid + (size_t) n);
-    int * n_kept = ws + (tf_detail::TF_S_BASE - 1);   // a header word no pass reads
-
-    unsigned pfx = (unsigned) ws[tf_detail::TF_S_PFX2];
-    int rank = ws[tf_detail::TF_S_RANK2];
-    const int ncand = ws[tf_detail::TF_S_NCAND];
-    const bool cached = ncand <= tf_detail::TF_CACHE;
+    const float drop = __int_as_float(0xFF800000u);
+    const bool cached = n <= TK_CACHE;
     if (cached) {
-#pragma unroll 4
-        for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-            scache[i] = ck[i];
-        }
+        for (int i = tid; i < n; i += tf_detail::TF_THREADS) skey[i] = tf_sort_key(score[i]);
     }
     __syncthreads();
-    const unsigned * keys = cached ? scache : ck;
+    auto key_at = [&](int i) -> unsigned { return cached ? skey[i] : tf_sort_key(score[i]); };
 
-    for (int shift = 8; shift >= 0; shift -= 8) {
-        for (int i = tid; i < tf_detail::TF_BINS; i += tf_detail::TF_THREADS) {
-            sh[i] = 0;
-        }
+    // One 8-bit digit of the rank-th key inside the current prefix bucket (strictly larger keys are counted before
+    // it), through the same 256-bin prefix select the fast-topk passes use.
+    auto select_digit = [&](int shift, bool filter, unsigned pfx_hi, int rank) {
+        __syncthreads();   // the caller reads out[0..1] of the previous level before this zeroes them
         if (tid == 0) {
             out[0] = 0;
             out[1] = 0;
         }
+        for (int i = tid; i <= tf_detail::TF_BINS; i += tf_detail::TF_THREADS) sh[i] = 0;
         __syncthreads();
-        const int hi_shift = shift + 8;
-        const unsigned pfx_hi = pfx >> hi_shift;
-#pragma unroll 4
-        for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-            const unsigned key = keys[i];
-            if ((key >> hi_shift) == pfx_hi) {
-                atomicAdd(&sh[(key >> shift) & 0xFFu], 1);
+        for (int b = 0; b < n; b += tf_detail::TF_THREADS) {
+            const int i = b + tid;
+            unsigned bin = (unsigned) tf_detail::TF_BINS;
+            if (i < n) {
+                const unsigned key = key_at(i);
+                if (!filter || (key >> (shift + 8)) == pfx_hi) bin = (key >> shift) & 0xFFu;
             }
+            tf_detail::tf_hist_add((unsigned *) sh, bin);
         }
         __syncthreads();
         tf_detail::tf_prefix_select(sh, tf_detail::TF_BINS, rank, true, sscan, out);
-        pfx |= (unsigned) out[0] << shift;
-        rank -= out[1];
-        __syncthreads();
-    }
-    const unsigned thr = pfx;
-    const int quota = rank;
+    };
 
+    select_digit(24, false, 0u, CHONK_DSA_TOPK);
+    unsigned pfx = (unsigned) out[0] << 24;
+    int rank = CHONK_DSA_TOPK - out[1];
+    select_digit(16, true, pfx >> 24, rank);
+    pfx |= (unsigned) out[0] << 16;
+    rank -= out[1];
+    select_digit(8, true, pfx >> 16, rank);
+    pfx |= (unsigned) out[0] << 8;
+    rank -= out[1];
+    select_digit(0, true, pfx >> 8, rank);
+    const unsigned thr = pfx | (unsigned) out[0];
+    const int quota = rank - out[1];
+
+    // Contiguous chunks in thread order: the tie quota is the quota-th smallest id holding thr, and the kept ids
+    // compact in ascending order.
+    const int chunk = (n + tf_detail::TF_THREADS - 1) / tf_detail::TF_THREADS;
+    const int lo = tid * chunk;
+    const int hi = lo + chunk < n ? lo + chunk : n;
+    int ties = 0;
+    for (int i = lo; i < hi; ++i) ties += key_at(i) == thr;
+    const int tie_base = tf_detail::tf_block_scan(ties, sscan);
+    const int tie_total = sscan[tf_detail::TF_WARPS];
     if (tid == 0) {
-        out[2] = 0;
+        s_chunk = -1;
+        s_rank = 0;
+        s_limit = 0xFFFFFFFFu;
     }
     __syncthreads();
+    if (tie_base < quota && quota <= tie_base + ties) {
+        s_chunk = tid;
+        s_rank = quota - tie_base;
+    }
+    __syncthreads();
+    if (tie_total > quota && tid == s_chunk) {
+        int want = s_rank;
+        unsigned lim = 0;
+        for (int i = lo; i < hi; ++i) {
+            if (key_at(i) == thr && --want == 0) {
+                lim = (unsigned) i;
+                break;
+            }
+        }
+        s_limit = lim;
+    }
+    __syncthreads();
+    const unsigned id_limit = s_limit;
+
+    int kept = 0;
+    for (int i = lo; i < hi; ++i) {
+        const unsigned key = key_at(i);
+        if (key > thr || (key == thr && (unsigned) i <= id_limit)) ++kept;
+    }
+    const int kept_base = tf_detail::tf_block_scan(kept, sscan);
+    const int kept_total = sscan[tf_detail::TF_WARPS];
     {
-        int n_tie = 0;
-#pragma unroll 4
-        for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-            n_tie += keys[i] == thr ? 1 : 0;
-        }
-        atomicAdd(&out[2], n_tie);
-    }
-    __syncthreads();
-    unsigned id_limit = 0xFFFFFFFFu;
-    if (out[2] > quota) {
-        if (quota == 1) {
-            if (tid == 0) {
-                s_min = 0x7FFFFFFF;
-            }
-            __syncthreads();
-            for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-                if (keys[i] == thr) {
-                    atomicMin(&s_min, cid[i]);
-                }
-            }
-            __syncthreads();
-            id_limit = (unsigned) s_min;
-        } else {
-            int bits = 0;
-            for (int v = n - 1; v > 0; v >>= 1) {
-                ++bits;
-            }
-            int irank = quota;
-            unsigned ipfx = 0;
-            for (int shift = ((bits + 10) / 11 - 1) * 11; shift >= 0; shift -= 11) {
-                for (int i = tid; i < tf_detail::TF_IDBINS; i += tf_detail::TF_THREADS) {
-                    sh[i] = 0;
-                }
-                if (tid == 0) {
-                    out[0] = 0;
-                    out[1] = 0;
-                }
-                __syncthreads();
-                const unsigned ipfx_hi = ipfx >> (shift + 11);
-                const bool top = shift + 11 >= 32;
-                for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-                    if (keys[i] != thr) {
-                        continue;
-                    }
-                    const unsigned id = (unsigned) cid[i];
-                    if (!top && (id >> (shift + 11)) != ipfx_hi) {
-                        continue;
-                    }
-                    atomicAdd(&sh[(id >> shift) & 0x7FFu], 1);
-                }
-                __syncthreads();
-                tf_detail::tf_prefix_select(sh, tf_detail::TF_IDBINS, irank, false, sscan, out);
-                ipfx |= (unsigned) out[0] << shift;
-                irank -= out[1];
-                __syncthreads();
-            }
-            id_limit = ipfx;
+        int wr = kept_base;
+        for (int i = lo; i < hi; ++i) {
+            const unsigned key = key_at(i);
+            const bool keep = key > thr || (key == thr && (unsigned) i <= id_limit);
+            mask[i] = keep ? 0.0f : drop;
+            if (keep) ids[wr++] = i;
         }
     }
-
-#pragma unroll 4
-    for (int i = tid; i < ncand; i += tf_detail::TF_THREADS) {
-        const unsigned key = keys[i];
-        bool keep = key > thr;
-        if (!keep && key == thr) {
-            keep = (unsigned) cid[i] <= id_limit;
-        }
-        if (keep) {
-            const int id = cid[i];
-            mask[id] = 0.0f;
-            atomicOr(&kept_bits[id >> 5], 1u << (id & 31));
-        }
-    }
-    __syncthreads();
-
-    const int nwords = (n + 31) / 32;
-    const int wpt = (nwords + tf_detail::TF_THREADS - 1) / tf_detail::TF_THREADS;
-    const int wlo = tid * wpt;
-    const int whi = wlo + wpt < nwords ? wlo + wpt : nwords;
-    int cnt = 0;
-    int w = wlo;
-    for (; w + 3 < whi; w += 4) {
-        cnt += __popc(__ldcg(&kept_bits[w])) + __popc(__ldcg(&kept_bits[w + 1])) +
-               __popc(__ldcg(&kept_bits[w + 2])) + __popc(__ldcg(&kept_bits[w + 3]));
-    }
-    for (; w < whi; ++w) {
-        cnt += __popc(__ldcg(&kept_bits[w]));
-    }
-    const int base = tf_detail::tf_block_scan(cnt, sscan);
-    int wr = base;
-    for (w = wlo; w + 3 < whi; w += 4) {
-        unsigned quad[4] = {__ldcg(&kept_bits[w]), __ldcg(&kept_bits[w + 1]),
-                            __ldcg(&kept_bits[w + 2]), __ldcg(&kept_bits[w + 3])};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            unsigned b = quad[j];
-            while (b) {
-                const int l = __ffs((int) b) - 1;
-                ids[wr++] = ((w + j) << 5) + l;
-                b &= b - 1;
-            }
-        }
-    }
-    for (; w < whi; ++w) {
-        unsigned b = __ldcg(&kept_bits[w]);
-        while (b) {
-            const int l = __ffs((int) b) - 1;
-            ids[wr++] = (w << 5) + l;
-            b &= b - 1;
-        }
-    }
-    if (tid == 0) {
-        *n_kept = sscan[tf_detail::TF_WARPS];
-    }
+    if (tid == 0) ws[tf_detail::TF_S_BASE - 1] = kept_total;
 }
 
 }  // namespace ap_detail
 
 // Top-k for nrows rows: row e's scores are score + e * score_stride over n_base + e elements, its compacted kept
 // ids land in ids + e * ids_stride (capacity CHONK_DSA_TOPK); ws holds one
-// chonk_dsa_topk_fast_workspace_ints(max_pos) slice of ws_stride ints per row. Four launches for the whole group.
-// n_base <= CHONK_DSA_TOPK (a row still inside the dense range) falls back to chonk_dsa_topk_fast a row, as the
-// one-token path does; the rows_attn caller never takes it.
+// chonk_dsa_topk_fast_workspace_ints(max_pos) slice of ws_stride ints per row (only the kept count word is used).
+// One launch for the whole group (one block a row). n_base <= CHONK_DSA_TOPK (a row still inside the dense range)
+// falls back to chonk_dsa_topk_fast a row, as the one-token path does; the rows_attn caller never takes it.
 inline void chonk_dsa_topk_rows(const float * score, int score_stride, int n_base, int nrows, int * ws, int ws_stride,
                                 int * ids, int ids_stride, cudaStream_t stream = nullptr) {
     if (nrows <= 0 || n_base <= 0) {
@@ -516,14 +344,8 @@ inline void chonk_dsa_topk_rows(const float * score, int score_stride, int n_bas
     if (ws_stride < 0 || (size_t) ws_stride < need) {
         return;   // the caller's slice is too narrow for its widest row's n
     }
-    ap_detail::tf_hist1_rows_kernel<<<dim3(tf_detail::TF_GRID, nrows), tf_detail::TF_THREADS, 0, stream>>>(
-            score, score_stride, n_base, ws, ws_stride);
-    ap_detail::tf_hist2_rows_kernel<<<dim3(tf_detail::TF_GRID, nrows), tf_detail::TF_THREADS, 0, stream>>>(
-            score, score_stride, n_base, ws, ws_stride);
-    ap_detail::tf_final_rows_kernel<<<dim3(tf_detail::TF_GRID, nrows), tf_detail::TF_THREADS, 0, stream>>>(
-            score, score_stride, n_base, ws, ws_stride);
-    ap_detail::tf_resolve_rows_kernel<<<dim3(1, nrows), tf_detail::TF_THREADS, 0, stream>>>(
-            score, score_stride, n_base, ws, ws_stride, ids, ids_stride);
+    ap_detail::tk_rows_kernel<<<nrows, tf_detail::TF_THREADS, 0, stream>>>(
+            const_cast<float *>(score), score_stride, n_base, ws, ws_stride, ids, ids_stride);
 }
 
 // The number of rows' score slices and workspaces that fit in about 48 MiB together: a group is widened to

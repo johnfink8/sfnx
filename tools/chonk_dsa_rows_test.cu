@@ -42,6 +42,7 @@ constexpr int TOPK = fnx::CHONK_DSA_TOPK;
 constexpr int MAXP = 4096;           // the indexer cache this test fills (positions 0..MAXP-1)
 constexpr int POS0 = 2100;           // the first scored position: at or above CHONK_ATTN_MAXPOS, +64 still inside MAXP
 constexpr int WIDTH = 64;            // the widest chunk this test holds activation rows for
+constexpr int QNSTRIDE = 4096;       // the production qn scratch row stride (rb.att's kAttRow)
 
 int g_fail = 0;
 
@@ -164,6 +165,7 @@ int main(int argc, char** argv) {
     Dev<float> d_q_b((size_t) WIDTH * QD), d_q_m((size_t) WIDTH * QD);
     Dev<float> d_w_b((size_t) WIDTH * QH), d_w_m((size_t) WIDTH * QH);
     Dev<float> d_kraw((size_t) WIDTH * KD);
+    Dev<float> d_qn((size_t) WIDTH * QNSTRIDE);
     // the fast top-k's int scratch rides after the score array, as it does in the forward's workspace
     const size_t tws_ints = fnx::chonk_dsa_topk_fast_workspace_ints(MAXP);
     Dev<float> d_score_b((size_t) MAXP), d_score_m((size_t) MAXP + (tws_ints * sizeof(int) + sizeof(float) - 1) / sizeof(float));
@@ -225,7 +227,8 @@ int main(int argc, char** argv) {
             fnx::chonk_dsa_query(d_x.p + (size_t) t * N, wt, d_q_b.p + (size_t) t * QD,
                                  d_w_b.p + (size_t) t * QH, d_work.p + KD, nullptr);
         }
-        rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p);
+        rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p, d_qn.p,
+                       QNSTRIDE);
         ck(cudaDeviceSynchronize(), "index check");
         ck(cudaMemcpy(h_qb.data(), d_q_b.p, (size_t) T * QD * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
         ck(cudaMemcpy(h_qm.data(), d_q_m.p, (size_t) T * QD * sizeof(float), cudaMemcpyDeviceToHost), "D2H");
@@ -247,7 +250,8 @@ int main(int argc, char** argv) {
                 fnx::chonk_dsa_step_fused(d_x.p + (size_t) t * N, d_kc_b.p, MAXP, POS0 + t, wt, d_mask_b.p,
                                           d_ids_b.p, d_nk_b.p, d_work.p, nullptr);
             }
-            rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p);
+            rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p, d_qn.p,
+                           QNSTRIDE);
             int* tws_m = (int*) (d_score_m.p + MAXP);
             for (int t = 0; t < T; ++t) {
                 const int pos = POS0 + t;
@@ -305,13 +309,15 @@ int main(int argc, char** argv) {
                                              d_w_b.p + (size_t) t * QH, d_work.p + KD, nullptr);
                     }
                 } else if (which == 3) {   // index, one call
-                    rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p);
+                    rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p,
+                                   d_qn.p, QNSTRIDE);
                 } else if (which == 4) {   // step, per row
                     for (int t = 0; t < T; ++t)
                         fnx::chonk_dsa_step_fused(d_x.p + (size_t) t * N, d_kc_b.p, MAXP, POS0 + t, wt, d_mask_b.p,
                                                   d_ids_b.p, d_nk_b.p, d_work.p, nullptr);
                 } else {   // step, batched index + per-row scores/topk
-                    rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p);
+                    rows_dsa_index(d_x.p, N, wt, d_kc_m.p + (size_t) POS0 * KD, KD, d_q_m.p, d_w_m.p, T, d_kraw.p,
+                                   d_qn.p, QNSTRIDE);
                     int* tws = (int*) (d_score_m.p + MAXP);
                     for (int t = 0; t < T; ++t) {
                         const int pos = POS0 + t;
