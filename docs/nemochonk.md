@@ -111,7 +111,8 @@ MoE's routing/normalization.
 - `AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF`, `MXFP4_MOE`: 31.3 GB + 22.1 GB.
 - `DevQuasar/mistralai.NemoChonk-Nano-95B-A7B-Preview-GGUF`: `mtp-*.f16.gguf` 5.1 GB,
   `mmproj-*.f16.gguf` 3.3 GB.
-- All in `/home/joe/models/nemochonk/`; the tokenizer pack in `data/tokenizer-chonk`.
+- All in `/home/joe/models/nemochonk/`; the tokenizer pack in `data/tokenizer-chonk`. The four
+  sha256s match the Hub's LFS oids.
 - llama.cpp `80ca635` in `/home/joe/llama-nemochonk`, building for sm_70. CUDA 12.9 rejects the box's
   default GCC; configure with `CC=gcc-14 CXX=g++-14 -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-14`.
 - `src/gguf.hpp` now parses MXFP4 (39, 32 values / 17 bytes). Checked against the shards: 1048
