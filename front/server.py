@@ -58,13 +58,13 @@ import psutil
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "front" / "vendor"))
 sys.path.insert(0, str(ROOT))   # run as a script as well as a module
-from front.frontend import (LATE_NOTE, THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
+from front.frontend import (LATE_NOTE, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+                            images_of, literal_tags, mark_think_literals, openai_to_messages,
                             template_profile, tool_choice_of, unmark_think_literals)
 
 
 from front.bounded_text import BoundedText  # noqa: E402
-from front.engine_limits import (CTX_SLACK, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
+from front.engine_limits import (CTX_SLACK, ENGINE_IDS, EOS_IDS, PARALLEL_MAX, PENALTY_LAST_N_DEFAULT,  # noqa: E402
                                  PENALTY_LAST_N_MAX, SEED_MAX, TOP_K_MAX)
 
 
@@ -226,9 +226,9 @@ class MockEngine:
     scripts, each request gets the next one and the last one repeats (a tool call, then the answer after it)."""
 
     def __init__(self, tokenizer, script: str | list[str], max_context: int = 32768, delay_s: float = 0.0,
-                 cycle: bool = False):
+                 cycle: bool = False, end_token: str = IM_END):
         self.tok, self.max_context, self.delay = tokenizer, max_context, delay_s
-        end = tokenizer.encode(IM_END, parse_special=True)
+        end = tokenizer.encode(end_token, parse_special=True)
         self.scripts = [tokenizer.encode(x, parse_special=True) + end for x in ([script] if isinstance(script, str)
                                                                                  else script)]
         self.script, self.turns = self.scripts[0], 0
@@ -1312,7 +1312,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids):
                             return
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -1485,7 +1485,7 @@ class StrataEngine:
                         # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
                         if (going_solo and bd.finish == "cancel" and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
+                                and not (out and out[-1] in self.eos_ids)):
                             # the solo path continues it: the engine copies the slot's sessions back (all but the
                             # last token are in them) and decodes with MTP drafts again
                             carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
@@ -1521,7 +1521,7 @@ class StrataEngine:
             except EngineDied:
                 pass
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
+            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
                 try:
                     bd = self._bdone_after_eos(slot, sq)    # (#1869) the slot's figures, not the admission's
                     if bd is not None:
@@ -1569,7 +1569,12 @@ class StrataEngine:
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
-    TURN_ID = 248045        # <|im_start|>: the engine's default --turn-token (its turn checkpoint sits at the last one)
+    TURN_ID = 248045        # <|im_start|>: the engine's turn token (its turn checkpoint sits at the last one)
+    eos: set[int] | None = None   # the engine's EOS when the format's is not Qwen's (main sets both from the profile)
+
+    @property
+    def eos_ids(self) -> set[int]:
+        return self.eos if self.eos is not None else EOS_IDS
 
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
@@ -2404,11 +2409,10 @@ class Service:
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
 
-        self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
-                            tokenizer.encode("<|endoftext|>", parse_special=True))
+        self.stop_ids = {t for m in self.profile.stop_tokens for t in tokenizer.encode(m, parse_special=True)}
         # a stop token's own spelling, encoded as plain text (see LITERAL_STOPS_PER_REPLY)
         self.stop_text = {tokenizer.encode(m, parse_special=True)[0]: tokenizer.encode(m, parse_special=False)
-                          for m in (IM_END, "<|endoftext|>")}
+                          for m in self.profile.stop_tokens}
         # #567: a prompt re-encodes only what follows the last special token it shares with a recent prompt (the
         # same ids as a full encode: tools/strata_tokenizer.py PromptEncoder).  Tokenizers without resume points
         # encode in full.
@@ -2785,7 +2789,7 @@ class Service:
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                             self.profile.tool_response_wrap)
-        prompt = self.template.render(marked, tools=marked_tools, **self.profile.kwargs(kwargs))
+        prompt = self.template.render(marked, tools=self.profile.tools(marked_tools), **self.profile.kwargs(kwargs))
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -2949,6 +2953,8 @@ class Service:
             notes += 1
         if not notes:
             return None
+        if self.profile.output == "mistral":   # its notes join the user turn before them: no turn of their own
+            return None
         im_start = self.tok.encode(IM_START, parse_special=True)[0]
         starts = [i for i, t in enumerate(ids) if t == im_start]
         # each note opens one turn, and the reply's header opens the last
@@ -3032,8 +3038,7 @@ class Service:
                 print(f"[sfnx] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True,
-                              declared_only=declared_only, quoted_think_end=self.profile.quoted_think_end)
+        parser = self.profile.parser(thinking, tools, stream_tools=True, declared_only=declared_only)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -3173,13 +3178,13 @@ class Service:
                                     with self.status_lock:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
-                                    if force and parser.state == "reasoning" and parser.buf == THINK_END:
+                                    if force and parser.state == "reasoning" and parser.buf == parser.think_end:
                                         opens = True    # #537: the held </think> was the end: the call opens there
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
                                     quoting = (parser._in_code() if parser.state == "reasoning" else
-                                               parser.state == "content" and in_open_code(written.rsplit("</think>", 1)[-1]))
+                                               parser.state == "content" and in_open_code(written.rsplit(parser.think_end, 1)[-1]))
                                     if literal_left and quoting and not parser.buf and not detok.pending() \
                                             and not parser.pending:
                                         literal = self.stop_text[t]
@@ -3269,7 +3274,7 @@ class Service:
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and parser.buf != parser.think_end         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
                             # an empty answer.  Close the thinking once and let it answer.
@@ -4318,7 +4323,7 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
+            force = svc.profile.forced_call(req.get("tool_choice"), tools)      # a bad value is a 400 before anything is sent
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and tools:
                 raise ValueError("structured response_format with tools is not supported")
@@ -4524,7 +4529,7 @@ def make_handler(svc: Service):
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
+            force = svc.profile.forced_call(req.get("tool_choice"), tools)        # "any" / {"type": "tool", "name": N}
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
             stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
@@ -4916,8 +4921,9 @@ def check_config(path) -> None:
         if arg(flag) is not None:
             files[flag] = Path(cwd) / arg(flag)
     missing = [f"{what} {p}" for what, p in files.items() if not p.is_file()]
-    # "nextn": the draft layer the GGUF carries (the 27B's, the 35B's), not a directory
-    if arg("--mtp") not in (None, "nextn") and not (Path(cwd) / arg("--mtp")).is_dir():
+    # "nextn": the draft layer the GGUF carries (the 27B's, the 35B's), not a directory; Nano's: a draft GGUF
+    mtp = Path(cwd) / arg("--mtp") if arg("--mtp") not in (None, "nextn") else None
+    if mtp is not None and not (mtp.is_dir() or (mtp.suffix == ".gguf" and mtp.is_file())):
         missing.append(f"--mtp {Path(cwd) / arg('--mtp')}")
     if missing:
         raise SystemExit(f"[sfnx] {path}: missing {'; '.join(missing)}")
@@ -5061,14 +5067,16 @@ def model_card_sampling(arch, thinking) -> dict:
     return dict(sets["thinking" if thinking else "instruct"]) if sets else {}
 
 
-def check_pack_ids(ids: dict[str, int]) -> None:
-    """ValueError unless the pack numbers its turn tokens as the engine and this server hold them: EOS_IDS (the
-    engine's EOS) and StrataEngine.TURN_ID (its default --turn-token)."""
-    eos = {ids.get("<|endoftext|>"), ids.get(IM_END)}
-    if eos != EOS_IDS or ids.get(IM_START) != StrataEngine.TURN_ID:
-        raise ValueError(f"its <|endoftext|>, <|im_end|> and <|im_start|> are ids {ids.get('<|endoftext|>')}, "
-                         f"{ids.get(IM_END)} and {ids.get(IM_START)}; the engine and this server stop on "
-                         f"{sorted(EOS_IDS)} and open turns at {StrataEngine.TURN_ID}")
+def check_pack_ids(ids: dict[str, int], profile=None) -> None:
+    """ValueError unless the pack numbers the format's stop and turn tokens as the engine built for it holds them
+    (engine_limits.ENGINE_IDS; tools/sfnx.cpp EOS and TURN).  No profile: Qwen's."""
+    stops = profile.stop_tokens if profile else ("<|endoftext|>", IM_END)
+    turn = profile.turn_token if profile else IM_START
+    eos_ids, turn_id = ENGINE_IDS[profile.output if profile else "qwen"]
+    eos = {ids.get(t) for t in stops}
+    if eos != eos_ids or ids.get(turn) != turn_id:
+        raise ValueError(f"its {', '.join(stops)} and {turn} are ids {sorted(eos, key=str)} and {ids.get(turn)}; the engine "
+                         f"built for this format stops on {sorted(eos_ids)} and opens turns at {turn_id}")
 
 
 def load_tokenizer(tpath: Path):
@@ -5087,7 +5095,6 @@ def load_tokenizer(tpath: Path):
                          "writes it)")
     try:
         tok = ST.Tokenizer(tokens, merges, types, pre=json.loads(summary.read_text(encoding="utf-8"))["pre"])
-        check_pack_ids(tok.ids)
     except (KeyError, ValueError) as e:
         raise ValueError(f"the tokenizer's {summary}: {e}") from None
     return tok
@@ -5204,9 +5211,15 @@ def main(argv=None) -> int:
         ap.error(f"the tokenizer's chat template {tpl} is missing (tools/tokenizer_pack.py writes it)")
     template = ChatTemplate(tpl)
     try:
-        print(f"[sfnx] chat template: {template_profile(template).name} ({tpl})", flush=True)
+        profile = template_profile(template)
+        print(f"[sfnx] chat template: {profile.name} ({tpl})", flush=True)
     except ValueError as e:
         ap.error(f"{tpl}: {e}")
+    if a.tokenizer or cfg.get("tokenizer"):
+        try:
+            check_pack_ids(tok.ids, profile)
+        except ValueError as e:
+            ap.error(f"the tokenizer's {tpath}: {e}")
 
     if a.engine == "sfnx":
         if not cfg:
@@ -5232,12 +5245,14 @@ def main(argv=None) -> int:
         except ValueError as e:
             raise SystemExit(f"[sfnx] config {e}")
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
+        engine.eos, engine.TURN_ID = ENGINE_IDS[profile.output]
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
+            "[THINK]Thinking about it.[/THINK]Hello from the mock engine." if profile.output == "mistral" else
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
-            delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
+            delay_s=getattr(a, "script_delay", 0.0) or 0.0, end_token=profile.stop_tokens[-1]), None, {}
     svc = Service(engine, tok, template, model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))

@@ -52,7 +52,14 @@ namespace {
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
+// the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
+#if FNX_NANO
+const std::vector<int> EOS{2};   // </s>
+constexpr int TURN = 3;          // [INST]
+#else
 const std::vector<int> EOS{248044, 248046};
+constexpr int TURN = 248045;
+#endif
 
 std::mutex out_mu;
 void say(const std::string& line) {
@@ -451,7 +458,7 @@ struct Server {
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
-        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
@@ -465,7 +472,7 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
-            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, sl.lane);
         }
         return *sl.sess;
     }
@@ -1072,9 +1079,7 @@ int main(int argc, char** argv) {
     try {
         a = parse_args(argc, argv);
 #if FNX_NANO
-        // the stop and turn ids below are Qwen's (valid ids of another token in Nano's vocabulary), pictures have no
-        // image-pad token, and a slot's window is the batched one
-        throw std::runtime_error("a Nano build serves nothing yet: its stop and turn tokens, pictures and batched windows are not wired");
+        if (a.vision) throw std::runtime_error("--vision: a Nano build reads no pictures yet (its [IMG] grid is not wired)");
 #endif
         check_route_env();
         check_test_prompt();
