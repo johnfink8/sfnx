@@ -1265,6 +1265,11 @@ void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, 
                                                                                                       pt, scores, smax, T);
     ck("nano_idx_score_pf");
     if (mark) mark();
+    nano_idx_top(scores, smax, pos0, sel, T, st);
+}
+
+void nano_idx_top(const float* scores, int smax, const int* pos0, int* sel, int T, cudaStream_t st) {
+    need(T >= 1 && T <= NANO_PFR && smax > nano::IDX_TOP, "nano_idx_top: rows or width out of range");
     k_nano_idx_top<<<T, 1024, 0, st>>>(scores, smax, pos0, LaneRows{}, sel);
     ck("nano_idx_top");
 }
