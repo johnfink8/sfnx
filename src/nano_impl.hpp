@@ -46,6 +46,12 @@ struct CardBuf {
     float* std_ = nullptr;
     float* gin = nullptr;     // [MAXT][gdp_gin(ngh)]
     float *aq = nullptr, *akv = nullptr, *att = nullptr, *apart = nullptr;   // MQA: q, K | V | indexer key, output, splits
+    // the indexer (contexts past IDX_TOP): the LayerNorm of the read and its q8_1 rows, the query heads, the head weights,
+    // every position's score a row (iscore_w wide), the picks [MAXT][IDX_TOP]
+    float *iln = nullptr, *iq = nullptr, *iw = nullptr, *iscore = nullptr;
+    void* ilq = nullptr;
+    int* isel = nullptr;
+    int iscore_w = 0;
     float* lg = nullptr;      // [MAXT][NEXP] router logits
     int* topi = nullptr;      // [MAXT][TOPK]
     float* topw = nullptr;

@@ -47,11 +47,6 @@ void ffn_slice(CardBuf& b, const DW& up, const DW& dn, int T) {
 }  // namespace
 
 Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
-    // the indexer (each MQA block's top 2048 positions past 2048) is not wired: a longer context would attend over every
-    // position, which is not the model
-    if (max_ctx > nano::IDX_TOP)
-        throw std::runtime_error("nano: context " + std::to_string(max_ctx) + " is past " + std::to_string(nano::IDX_TOP) +
-                                 ", where the MQA blocks' indexer starts choosing positions (not wired yet)");
     if (max_ctx > m.ctx_train)
         throw std::runtime_error("nano: context " + std::to_string(max_ctx) + " is past the model's trained " + std::to_string(m.ctx_train));
     // settings of Qwen's engines that Nano's has nothing for: one given is a mistake, not a run of the default
@@ -101,6 +96,15 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         b->akv = dalloc<float>((size_t) MAXT * NANO_KV_ROWS);
         b->att = dalloc<float>((size_t) MAXT * w.nq * HD);
         b->apart = dalloc<float>(nano_attn_part_floats());
+        if (max_ctx > nano::IDX_TOP) {   // a row can see more positions than the MQA keeps: the indexer picks them
+            b->iln = dalloc<float>((size_t) MAXT * N);
+            b->ilq = dalloc<uint8_t>((size_t) MAXT * q8_1_bytes(N));
+            b->iq = dalloc<float>((size_t) MAXT * nano::IDX_H * nano::IDX_D);
+            b->iw = dalloc<float>((size_t) MAXT * nano::IDX_H);
+            b->iscore_w = max_ctx;
+            b->iscore = dalloc<float>((size_t) MAXT * max_ctx);
+            b->isel = dalloc<int>((size_t) MAXT * nano::IDX_TOP);
+        }
         b->lg = dalloc<float>((size_t) MAXT * NEXP);
         b->topi = dalloc<int>((size_t) MAXT * TOPK);
         b->topw = dalloc<float>((size_t) MAXT * TOPK);
@@ -422,7 +426,14 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) {
                 mv(b, L.a_q, b.xq, b.aq, w.nq * HD, T);
                 mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
                 nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, b.ctl, b.pt, lr, L.idx_kn_w, L.idx_kn_b, m_.eps_ln, T, b.st);
-                nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, b.ctl, b.pt, lr, b.apart, b.att, T, b.st);
+                if (b.iscore) {
+                    nano_ln(b.x, L.idx_qn_w, L.idx_qn_b, b.iln, N, T, m_.eps_ln, b.st);
+                    quantize_q8_1(b.iln, b.ilq, N, T, b.st);
+                    mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, T);
+                    gemv_f32(L.idx_proj, b.x, b.iw, nano::IDX_H, N, T, b.st);
+                    nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, b.ctl, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st);
+                }
+                nano_attn(b.aq, w.nq * HD, w.nq, (const uint16_t*) b.pool, slot, b.ctl, b.pt, lr, b.isel, b.apart, b.att, T, b.st);
                 quantize_q8_1(b.att, b.xq, w.nq * HD, T, b.st);
                 mv(b, L.a_out, b.xq, b.bo, NANO_BO, T);
             } else {
