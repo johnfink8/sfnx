@@ -49,8 +49,9 @@
 // the contraction ran at before this change was instruction issue and lane occupancy, not DRAM. A lane's instructions
 // per weight byte are the decode (10 PRMT + 5 integer ops an 8-value group, 80 instructions for a block), the 16
 // __hfma2, the f32 close of the four chains (8 conversions + 7 adds), the staged activation's 16 shared loads a block
-// per pair, and the loads and addressing -- 1064 warp instructions per 816 weight bytes for a 4-pair tile at mt4
-// rpw2 w8. So the levers are the ones that remove instructions, and lanes spent on them, rather than bytes:
+// per pair, and the loads and addressing -- 48 instructions a pair per block, so ~700 warp instructions per 1.6 KB of
+// weights for a 4-pair tile of the up pass's shape. So the levers are the instructions per byte and the lanes spent
+// on them, not the bytes:
 //
 //   * the block's 16 code words are decoded once per lane and reused by every pair of the tile (a block-at-a-time
 //     loop decodes them again for each pair: 80 PRMT a pair where 80 a tile does);
