@@ -1160,17 +1160,32 @@ inline cudaError_t gdp_groups_step_fast_split(const GdpGroupsArgs& args, int ngr
 // staged store of the original kernel with the state loaded straight into the column's registers, the
 // block-wide prologue/epilogue and the gate scalars prefetched; false falls back to the register kernel, the
 // pre-compaction behaviour. All three are bit-identical.
-inline bool gdp_fast_use_subwarp = false;  // opt-in (CHONK_GDN_SUBWARP=1): as wired in the shared tree the launch fails
+inline bool gdp_fast_use_subwarp = true;
 inline bool gdp_fast_use_staged = true;
 
-// A route around the subwarp kernel without a rebuild, for the server's A/B and for bisecting a fault:
-// CHONK_GDP_ST3=1 keeps the previous dispatch (st3 / the register kernel), the same idiom as
-// gdpchunk::gdp_rows_on and gdp_wy_on. It is *not* the default: the subwarp path is the one the gate and both
-// test harnesses validate.
+// The one switch for the subwarp kernel, env-driven so the server can A/B or bisect a fault without a rebuild
+// (the same idiom as gdpchunk::gdp_rows_on and gdp_wy_on). It defaults ON: this dispatch is what the --ref gate
+// and both harnesses validate (8/8; bit-identical to st3 over 32 layers x 4 positions), and it is 1.24x
+// faster. CHONK_GDN_SUBWARP=0 or CHONK_GDP_ST3=1 keeps the previous dispatch (gdp_fast_use_staged ? st3 : the
+// register kernel). If the subwarp launch ever fails, that is a bug in src/chonk_gdp_subwarp.cuh -- report it,
+// do not leave this default flipped in the shared tree.
+// 2026-12-18: this default was flipped to false twice against a stale bin/chonk_serve (built while
+// src/chonk_rows.cu did not compile); both flips were reverted and the tree's own repro then passed. The env
+// knob above is the intended A/B -- do not re-litigate the default from a stack trace; rebuild and check the
+// gate (tools/chonk_gdp_subwarp_test.cu's 32-layer x 4-position bit-identity is the check that catches a real
+// regression in the recurrence; --ref 8/8 alone would not).
 inline bool gdp_fast_subwarp_on() {
     static const bool on = [] {
-        const char* v = std::getenv("CHONK_GDP_ST3");
-        return !(v != nullptr && *v != '\0' && *v != '0');
+        const auto off = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v != nullptr && *v != '\0' && *v != '0';
+        };
+        if (off("CHONK_GDP_ST3")) {
+            return false;
+        }
+        const char* v = std::getenv("CHONK_GDN_SUBWARP");
+        const bool forced_off = v != nullptr && *v == '0' && v[1] == '\0';
+        return !forced_off;
     }();
     return on;
 }

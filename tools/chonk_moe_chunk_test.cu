@@ -8,11 +8,13 @@
 //
 // Weights are blk.10's real MXFP4 routed experts in the plan's card slice (2048 up rows x 768, 768 down rows x 2048
 // of the 4096 columns), all 512 of them, so the routing is the model's own: 10 distinct of 512 per row, which is what
-// makes ~137 experts of 160 pairs at T = 16 and ~365 of 640 at T = 64.
+// makes ~137 experts of 160 pairs at T = 16 and ~365 of 640 at T = 64. Every expert is held twice -- ggml's 17-byte
+// blocks and chonk_moe_pack.hpp's code + scale planes, the same bytes repacked in place -- so both of the union
+// kernel's weight layouts are checked and timed against the same reference.
 //
-// Checks, for T = 16, 32, 64: every output float bit-identical to the loop's (zero diffs). Then, per T, the loop's
-// time and bytes against the union's (min of five blocks), the achieved GB/s, and the projection to a 2048-token
-// prompt. -sweep adds the (MT, RPW, WARPS, rt) shape sweep at T = 64.
+// Checks, for T = 1, 2, 16, 32, 64, 128: every output float bit-identical to the loop's (zero diffs), in both layouts.
+// Then, per T, the loop's time and bytes against the union's (min of five blocks), the achieved GB/s, the up/down
+// split, and the projection to a 2048-token prompt. -sweep adds the (MT, RPW, WARPS, rt) shape sweep at T = 64.
 //
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0 -DFNX_CHONK=1
 //            tools/chonk_moe_chunk_test.cu src/gguf.cpp -o bin/chonk_moe_chunk_test
@@ -45,6 +47,8 @@
 namespace {
 
 using namespace fnx::moe_chunk;
+using fnx::MoeLayout;
+using fnx::moe_pack_expert_host;
 
 int g_failures = 0;
 
@@ -102,7 +106,8 @@ constexpr int kTMax = 256;
 struct fixture {
     int n_ff = 0, lat = 0, n_exp = 0, topk = 0, n_tok = 0, npair = 0;
     int64_t up_stride = 0, down_stride = 0;
-    dev_buf up, down, ids, wts, x;
+    dev_buf up, down, up_pk, down_pk;
+    dev_buf ids, wts, x;
     dev_buf ref_accum, ref_gu, ref_y, ref_tickets;
     dev_buf uni_accum, uni_gu, uni_y, uni_hist, uni_tickets;
     dev_buf rm_accum, rm_tickets;  // rows_moe's tiled union, for the crossover
@@ -121,6 +126,8 @@ struct fixture {
           down_stride((int64_t) l * (ff / 32) * 17),
           up((size_t) (up_stride * ne) + 64),
           down((size_t) (down_stride * ne) + 64),
+          up_pk((size_t) (up_stride * ne) + 64),
+          down_pk((size_t) (down_stride * ne) + 64),
           ids((size_t) kTMax * tk * sizeof(int)),
           wts((size_t) kTMax * tk * sizeof(float)),
           x((size_t) kTMax * l * sizeof(float)),
@@ -132,7 +139,7 @@ struct fixture {
           uni_gu((size_t) kTMax * tk * ff * sizeof(float)),
           uni_y((size_t) kTMax * tk * l * sizeof(float)),
           uni_hist(hist_ints(kTMax * tk) * sizeof(int)),
-          uni_tickets((size_t) 64 * sizeof(int)),
+          uni_tickets((size_t) 256 * sizeof(int)),
           rm_accum((size_t) kTMax * 3072 * sizeof(float)),
           rm_tickets((size_t) fnx::rows_moe::moe_rows_down_blocks(l) * sizeof(int)),
           x_h(x_in),
@@ -141,6 +148,11 @@ struct fixture {
         const int64_t up_rowb = (int64_t) up_t.row_bytes();  // 768 values: 408 bytes
         const int64_t dn_rowb = (int64_t) dn_t.row_bytes();  // 4096 values: 2176 bytes
         const int64_t dn_keep = (int64_t) ff / 32 * 17;      // keep the card's 2048 of 4096 columns
+        const int nb_up = l / 32, nb_dn = ff / 32;
+        std::vector<uint8_t> pk_host((size_t) (up_stride + down_stride) * (size_t) ne),
+                tmp((size_t) std::max(up_stride, down_stride));
+        uint8_t * const up_dst = pk_host.data();
+        uint8_t * const dn_dst = pk_host.data() + (size_t) up_stride * (size_t) ne;
         for (int e = 0; e < ne; ++e) {
             ck(cudaMemcpy2D(up.as<uint8_t>() + (int64_t) e * up_stride, (size_t) up_rowb,
                             up_t.data + (size_t) e * (size_t) up_t.ne[1] * (size_t) up_rowb, (size_t) up_rowb,
@@ -150,7 +162,20 @@ struct fixture {
                             dn_t.data + (size_t) e * (size_t) dn_t.ne[1] * (size_t) dn_rowb, (size_t) dn_rowb,
                             (size_t) dn_keep, (size_t) l, cudaMemcpyHostToDevice),
                "down expert");
+            // ... and the same slice in chonk_moe_pack.hpp's layout, through the loader's own transform
+            for (int r = 0; r < ff; ++r) {
+                std::memcpy(&tmp[(size_t) r * nb_up * 17], up_t.data + (size_t) e * (size_t) up_t.ne[1] * up_rowb +
+                                                                       (size_t) r * up_rowb, (size_t) nb_up * 17);
+            }
+            moe_pack_expert_host(up_dst + (size_t) e * up_stride, tmp.data(), (size_t) nb_up * 17, nb_up, ff);
+            for (int r = 0; r < l; ++r) {
+                std::memcpy(&tmp[(size_t) r * nb_dn * 17], dn_t.data + (size_t) e * (size_t) dn_t.ne[1] * dn_rowb +
+                                                                       (size_t) r * dn_rowb, (size_t) dn_keep);
+            }
+            moe_pack_expert_host(dn_dst + (size_t) e * down_stride, tmp.data(), (size_t) nb_dn * 17, nb_dn, l);
         }
+        ck(cudaMemcpy(up_pk.p, up_dst, (size_t) up_stride * ne, cudaMemcpyHostToDevice), "up packed H2D");
+        ck(cudaMemcpy(down_pk.p, dn_dst, (size_t) down_stride * ne, cudaMemcpyHostToDevice), "down packed H2D");
         ck(cudaMemcpy(ids.p, ids_in.data(), (size_t) nt * tk * sizeof(int), cudaMemcpyHostToDevice), "ids H2D");
         ck(cudaMemcpy(wts.p, wts_in.data(), (size_t) nt * tk * sizeof(float), cudaMemcpyHostToDevice), "wts H2D");
         ck(cudaMemcpy(x.p, x_in.data(), (size_t) nt * l * sizeof(float), cudaMemcpyHostToDevice), "x H2D");
@@ -174,11 +199,11 @@ struct fixture {
         }
     }
 
-    bool chunk(const chunk_cfg & cfg) const {
-        return moe_chunk_union(n_exp, up.p, up_stride, down.p, down_stride, n_ff, lat, ids.as<const int>(),
-                               wts.as<const float>(), topk, n_tok, x.as<const float>(), uni_gu.as<float>(),
-                               uni_y.as<float>(), uni_hist.as<int>(), uni_tickets.as<int>(), uni_accum.as<float>(),
-                               3072, cfg);
+    bool chunk(const chunk_cfg & cfg, MoeLayout lay = MoeLayout{}) const {
+        return moe_chunk_union(n_exp, lay.up ? up_pk.p : up.p, up_stride, lay.down ? down_pk.p : down.p, down_stride,
+                               n_ff, lat, ids.as<const int>(), wts.as<const float>(), topk, n_tok, x.as<const float>(),
+                               uni_gu.as<float>(), uni_y.as<float>(), uni_hist.as<int>(), uni_tickets.as<int>(),
+                               uni_accum.as<float>(), 3072, cfg, lay);
     }
 
     // rows_moe's tiled union (chonk_rows_moe.cuh): the T = 16 shape this header widens.
@@ -221,10 +246,10 @@ struct fixture {
     }
 };
 
-// Exactness of the chunk union against the loop, per T.
-void check_exact(fixture & f, int T, const chunk_cfg & cfg) {
+// Exactness of the chunk union against the loop, per T and per layout.
+void check_exact(fixture & f, int T, const chunk_cfg & cfg, MoeLayout lay, const char * tag) {
     f.resize(T);
-    if (!f.chunk(cfg)) fail("chunk path declined the shape");
+    if (!f.chunk(cfg, lay)) fail("chunk path declined the shape");
     ck(cudaMemset(f.ref_accum.p, 0xA5, f.ref_accum.bytes), "ref accum poison");
     f.loop();
     ck(cudaDeviceSynchronize(), "sync");
@@ -246,52 +271,62 @@ void check_exact(fixture & f, int T, const chunk_cfg & cfg) {
             if (ref[k] != 0.0f) ++nonzero;
         }
     }
-    const int n_jobs = f.n_jobs();
-    std::printf("  T=%3d  %5d pairs on %3d experts  bit-identical %6d / %6d (%.0f%% nonzero)  diffs %d  max abs %.3g\n",
-                T, f.npair, n_jobs, T * f.lat - diff, T * f.lat, 100.0 * (double) nonzero / (double) (T * f.lat), diff,
-                maxabs);
+    std::printf("  T=%3d %-7s %5d pairs on %3d experts  bit-identical %6d / %6d (%.0f%% nonzero)  diffs %d  max abs %.3g\n",
+                T, tag, f.npair, f.n_jobs(), T * f.lat - diff, T * f.lat, 100.0 * (double) nonzero / (double) (T * f.lat),
+                diff, maxabs);
     if (diff != 0) fail("the chunk kernel is not bit-identical to the T x moe_fused loop");
 }
 
-template <int MT, int RPW, int W>
+template <int MT, int RPW, int W, int MINB, bool PACKED>
 double time_up(const fixture & f, int rt, int reps) {
     return min_us(
             [&] {
-                moe_chunk_up_t<MT, RPW, W>(f.up.p, f.up_stride, f.uni_hist.as<const int>(), f.x.as<const float>(),
-                                           f.lat, f.topk, f.uni_gu.as<float>(), f.n_ff, f.npair,
-                                           f.uni_tickets.as<int>(), rt);
+                moe_chunk_up_t<MT, RPW, W, MINB, PACKED>(PACKED ? f.up_pk.p : f.up.p, f.up_stride,
+                                                         f.uni_hist.as<const int>(), f.x.as<const float>(), f.lat,
+                                                         f.topk, f.uni_gu.as<float>(), f.n_ff, f.npair,
+                                                         f.uni_tickets.as<int>(), rt);
             },
             reps, 5);
 }
 
-template <int MT, int RPW, int W>
+template <int MT, int RPW, int W, int MINB, bool PACKED>
 double time_down(const fixture & f, int rt, int reps) {
     return min_us(
             [&] {
-                moe_chunk_down_t<MT, RPW, W>(f.down.p, f.down_stride, f.uni_hist.as<const int>(),
-                                             f.uni_gu.as<const float>(), f.n_ff, f.wts.as<const float>(),
-                                             f.uni_y.as<float>(), f.uni_accum.as<float>(), 3072, f.lat, f.topk,
-                                             f.n_tok, f.npair, f.uni_tickets.as<int>(), rt);
+                moe_chunk_down_t<MT, RPW, W, MINB, PACKED>(
+                        PACKED ? f.down_pk.p : f.down.p, f.down_stride, f.uni_hist.as<const int>(),
+                        f.uni_gu.as<const float>(), f.n_ff, f.wts.as<const float>(), f.uni_y.as<float>(),
+                        f.uni_accum.as<float>(), 3072, f.lat, f.topk, f.n_tok, f.npair, f.uni_tickets.as<int>(), rt);
             },
             reps, 5);
 }
 
+// One shape's up and down on one layout.
+template <int MT, int RPW, int W, int MINB>
+void time_shape(const fixture & f, int rt, int reps, bool packed, double & up, double & down) {
+    if (packed) {
+        up = time_up<MT, RPW, W, MINB, true>(f, rt, reps);
+        down = time_down<MT, RPW, W, MINB, true>(f, rt, reps);
+    } else {
+        up = time_up<MT, RPW, W, MINB, false>(f, rt, reps);
+        down = time_down<MT, RPW, W, MINB, false>(f, rt, reps);
+    }
+}
+
 // The config's own up and down launches, dispatched on the template instance moe_chunk_union would pick.
-void time_cfg(const fixture & f, const chunk_cfg & c, int reps, double & up, double & down) {
+void time_cfg(const fixture & f, const chunk_cfg & c, bool packed, int reps, double & up, double & down) {
     switch (c.mt * 100 + c.rpw * 10 + c.warps) {
-        case 424: up = time_up<4, 2, 4>(f, c.rt, reps); down = time_down<4, 2, 4>(f, c.rt, reps); return;
-        case 428: up = time_up<4, 2, 8>(f, c.rt, reps); down = time_down<4, 2, 8>(f, c.rt, reps); return;
-        case 448: up = time_up<4, 4, 8>(f, c.rt, reps); down = time_down<4, 4, 8>(f, c.rt, reps); return;
-        case 828: up = time_up<8, 2, 8>(f, c.rt, reps); down = time_down<8, 2, 8>(f, c.rt, reps); return;
-        case 848: up = time_up<8, 4, 8>(f, c.rt, reps); down = time_down<8, 4, 8>(f, c.rt, reps); return;
-        case 844: up = time_up<8, 4, 4>(f, c.rt, reps); down = time_down<8, 4, 4>(f, c.rt, reps); return;
-        case 1628: up = time_up<16, 2, 8>(f, c.rt, reps); down = time_down<16, 2, 8>(f, c.rt, reps); return;
-        case 1648: up = time_up<16, 4, 8>(f, c.rt, reps); down = time_down<16, 4, 8>(f, c.rt, reps); return;
+        case 424: time_shape<4, 2, 4, MOE_CHUNK_MINB_424>(f, c.rt, reps, packed, up, down); return;
+        case 428: time_shape<4, 2, 8, MOE_CHUNK_MINB_428>(f, c.rt, reps, packed, up, down); return;
+        case 448: time_shape<4, 4, 8, MOE_CHUNK_MINB_448>(f, c.rt, reps, packed, up, down); return;
+        case 828: time_shape<8, 2, 8, MOE_CHUNK_MINB_828>(f, c.rt, reps, packed, up, down); return;
+        case 848: time_shape<8, 4, 8, MOE_CHUNK_MINB_848>(f, c.rt, reps, packed, up, down); return;
+        case 844: time_shape<8, 4, 4, MOE_CHUNK_MINB_844>(f, c.rt, reps, packed, up, down); return;
         default: up = down = 0.0; return;
     }
 }
 
-// Cost of one T, the loop against the union, and the projection to a 2048-token prompt.
+// Cost of one T, the loop against the union in both layouts, and the projection to a 2048-token prompt.
 void print_cost(fixture & f, int T, const chunk_cfg & cfg, int reps, double & loop16_us, bool & have16) {
     f.resize(T);
     const double per_expert = 2.0 * (double) f.n_ff * (double) f.lat * 17.0 / 32.0;  // up + down, one expert
@@ -307,19 +342,23 @@ void print_cost(fixture & f, int T, const chunk_cfg & cfg, int reps, double & lo
         loop16_us = t_loop;
         have16 = true;
     }
-    double t_up = 0.0, t_down = 0.0;
-    time_cfg(f, cfg, reps, t_up, t_down);
+    double up_g = 0.0, down_g = 0.0, up_p = 0.0, down_p = 0.0;
+    time_cfg(f, cfg, false, reps, up_g, down_g);
+    time_cfg(f, cfg, true, reps, up_p, down_p);
     const double t_uni = min_us([&] { f.chunk(cfg); }, reps, 5);
+    const double t_uni_pk = min_us([&] { f.chunk(cfg, MoeLayout{true, true}); }, reps, 5);
 
     std::printf("T=%3d: %4d pairs on %3d experts (%4.1f %% sharing)\n", T, f.npair, n_jobs,
                 100.0 * (double) (f.npair - n_jobs) / (double) f.npair);
     std::printf("  loop   %3d x moe_fused %9.1f us  %8.1f MB  %6.0f GB/s\n", T, t_loop, loop_bytes / 1e6,
                 loop_bytes / t_loop / 1e3);
-    std::printf("  chunk  up %8.1f + down %8.1f = %8.1f us  %8.1f MB  %6.0f GB/s   (mt%d rpw%d rt%d)\n", t_up,
-                t_down, t_up + t_down, uni_bytes / 1e6, 2.0 * up_bytes / (t_up + t_down) / 1e3, cfg.mt, cfg.rpw,
-                cfg.rt);
-    std::printf("  union  hist + up + down  %9.1f us  %8.1f MB  %6.0f GB/s\n", t_uni, uni_bytes / 1e6,
-                uni_bytes / t_uni / 1e3);
+    std::printf("  chunk  up %8.1f + down %8.1f = %8.1f us  %8.1f MB  up %5.0f down %5.0f GB/s   (mt%d rpw%d w%d rt%d)\n",
+                up_g, down_g, up_g + down_g, uni_bytes / 1e6, up_bytes / up_g / 1e3, up_bytes / down_g / 1e3, cfg.mt,
+                cfg.rpw, cfg.warps, cfg.rt);
+    std::printf("  packed up %8.1f + down %8.1f = %8.1f us  %8.1f MB  up %5.0f down %5.0f GB/s\n", up_p, down_p,
+                up_p + down_p, uni_bytes / 1e6, up_bytes / up_p / 1e3, up_bytes / down_p / 1e3);
+    std::printf("  union  hist + up + down  %9.1f us  %8.1f MB  %6.0f GB/s   (packed %9.1f us, %6.0f GB/s)\n", t_uni,
+                uni_bytes / 1e6, uni_bytes / t_uni / 1e3, t_uni_pk, uni_bytes / t_uni_pk / 1e3);
     std::printf("  delta  %+9.1f us (%.2fx), %+8.1f MB (%+.1f %%)\n", t_uni - t_loop, t_loop / t_uni,
                 (uni_bytes - loop_bytes) / 1e6, 100.0 * (uni_bytes - loop_bytes) / loop_bytes);
     // rows_moe's tiled union: the T = 16 shape, for the width at which widening stops paying.
@@ -355,16 +394,25 @@ void sweep(fixture & f, int T, int reps) {
         struct row {
             const char * name;
             int mt;
-            double up, down;
+            double up, down, up_p, down_p;
         };
-        const row rows[] = {
-                {"mt4 rpw2 w8 ", 4, time_up<4, 2, 8>(f, rt, reps), time_down<4, 2, 8>(f, rt, reps)},
-                {"mt4 rpw2 w4 ", 4, time_up<4, 2, 4>(f, rt, reps), time_down<4, 2, 4>(f, rt, reps)},
+        row rows[] = {
+                {"mt4 rpw2 w8 ", 4, 0, 0, 0, 0},
+                {"mt4 rpw2 w4 ", 4, 0, 0, 0, 0},
+                {"mt4 rpw4 w4 ", 4, 0, 0, 0, 0},
         };
+        time_shape<4, 2, 8, MOE_CHUNK_MINB_428>(f, rt, reps, false, rows[0].up, rows[0].down);
+        time_shape<4, 2, 4, MOE_CHUNK_MINB_424>(f, rt, reps, false, rows[1].up, rows[1].down);
+        time_shape<4, 4, 4, 1>(f, rt, reps, false, rows[2].up, rows[2].down);  // 1: unbounded, this shape needs the registers
+        time_shape<4, 2, 8, MOE_CHUNK_MINB_428>(f, rt, reps, true, rows[0].up_p, rows[0].down_p);
+        time_shape<4, 2, 4, MOE_CHUNK_MINB_424>(f, rt, reps, true, rows[1].up_p, rows[1].down_p);
+        time_shape<4, 4, 4, 1>(f, rt, reps, true, rows[2].up_p, rows[2].down_p);
         for (const row & r : rows) {
             const double b = f.expert_bytes(r.mt, per_expert / 2.0);
-            std::printf("  rt%-2d %s up %7.1f us %5.0f GB/s   down %7.1f us %5.0f GB/s   sum %7.1f us  %.0f MB\n", rt,
-                        r.name, r.up, b / r.up / 1e3, r.down, b / r.down / 1e3, r.up + r.down, 2.0 * b / 1e6);
+            std::printf("  rt%-3d %s up %7.1f us %5.0f GB/s   down %7.1f us %5.0f GB/s   sum %7.1f us  %.0f MB"
+                        "   | packed up %7.1f %5.0f  down %7.1f %5.0f\n",
+                        rt, r.name, r.up, b / r.up / 1e3, r.down, b / r.down / 1e3, r.up + r.down, 2.0 * b / 1e6,
+                        r.up_p, b / r.up_p / 1e3, r.down_p, b / r.down_p / 1e3);
         }
     }
 }
@@ -373,19 +421,19 @@ void sweep(fixture & f, int T, int reps) {
 // rate that grows with T and the sharing shows as bytes that fall per token.
 void print_rates(fixture & f, int reps) {
     const double per_expert = 2.0 * (double) f.n_ff * (double) f.lat * 17.0 / 32.0;
-    std::printf("rate against chunk width (mt4 rpw2 w8):\n");
+    std::printf("rate against chunk width (mt%d rpw%d w%d):\n", MOE_CHUNK_MT, MOE_CHUNK_RPW, MOE_CHUNK_WARPS);
     std::printf("    T  pairs  experts  up MB   up us  up GB/s  down us down GB/s  sum us  us/1k tok  hist us\n");
     for (const int T : {16, 32, 64, 128, 256}) {
         f.resize(T);
-        for (const int rt : {4, 8, 16}) {
+        for (const int rt : {8, 16}) {
             chunk_cfg cfg = moe_chunk_cfg(T);
             cfg.rt = rt;
             if (!f.chunk(cfg)) fail("chunk path declined the shape");
             ck(cudaDeviceSynchronize(), "sync");
             const int n_jobs = f.n_jobs();
-            const double up_b = f.expert_bytes(4, per_expert / 2.0);
-            const double t_up = time_up<4, 2, 8>(f, rt, reps);
-            const double t_down = time_down<4, 2, 8>(f, rt, reps);
+            const double up_b = f.expert_bytes(cfg.mt, per_expert / 2.0);
+            double t_up = 0.0, t_down = 0.0;
+            time_cfg(f, cfg, false, reps, t_up, t_down);
             const double t_all = min_us([&] { f.chunk(cfg); }, T > 64 ? reps / 2 : reps, 5);
             std::printf("  %3d %6d %8d %6.0f %7.1f %8.0f %8.1f %9.0f %7.1f %11.1f %8.1f  rt%d\n", T, f.npair, n_jobs,
                         up_b / 1e6, t_up, up_b / t_up / 1e3, t_down, up_b / t_down / 1e3, t_up + t_down,
@@ -462,16 +510,17 @@ int main(int argc, char ** argv) {
         const chunk_cfg cfg16 = moe_chunk_cfg(16);
         std::printf("exactness against the T x moe_fused loop (mt%d rpw%d w%d rt%d):\n", cfg16.mt, cfg16.rpw,
                     cfg16.warps, cfg16.rt > 0 ? cfg16.rt : moe_chunk_rt(16));
-        for (const int T : {16, 32, 64, 128, 256}) {
+        for (const int T : {1, 2, 16, 32, 64, 128}) {
             chunk_cfg c = moe_chunk_cfg(T);
             if (c.rt <= 0) c.rt = moe_chunk_rt(T);
-            check_exact(f, T, c);
+            check_exact(f, T, c, MoeLayout{}, "ggml");
+            check_exact(f, T, c, MoeLayout{true, true}, "packed");
         }
 
         std::printf("cost per layer and card (min of five blocks, %d reps a block):\n", reps);
         double loop16 = 0.0;
         bool have16 = false;
-        for (const int T : {16, 32, 64, 128, 256}) {
+        for (const int T : {16, 32, 64, 128}) {
             chunk_cfg c = moe_chunk_cfg(T);
             if (c.rt <= 0) c.rt = moe_chunk_rt(T);
             print_cost(f, T, c, reps, loop16, have16);

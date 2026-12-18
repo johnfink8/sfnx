@@ -36,26 +36,57 @@
 //   while the T x moe_fused loop reads 1.671 MB x n_pairs and chonk_rows_moe.cuh's tiles read
 //   sum ceil(job_n / RMAX).
 //
-// Measured (GPU1, blk.10's real MXFP4 experts in the plan's card slice, 10 distinct of 512 experts a row as the router
-// picks them, per layer and card, min of five blocks; tools/chonk_moe_chunk_test.cu, mt4 rpw2 w8, rt above):
+// What the pass costs, and what limits it. The two matvecs are not weight-bandwidth bound: reading the same bytes
+// with nothing else in the loop runs at 675 GB/s (up) and 708 GB/s (down) against a 900 GB/s card, so the ~300 GB/s
+// the contraction runs at is instruction issue, not DRAM. A lane's instructions per weight byte are the decode (10
+// PRMT + 5 integer ops an 8-value group, 80 instructions for a block), the 16 __hfma2, the f32 close of the four
+// chains (8 conversions + 7 adds), the staged activation's 16 shared loads a block per pair, and the loads and
+// addressing -- 1064 warp instructions per 816 weight bytes for a 4-pair tile at mt4 rpw2 w8. So the levers are the
+// ones that remove instructions rather than bytes:
 //
-//   T    pairs  experts   loop us   loop MB   chunk us   chunk MB   GB/s   loop/chunk
-//   16     160      137     681.5     267.4      545.5      229.0    420        1.25x
-//   32     320      235    1268.2     534.8     1019.4      392.7    385        1.24x
-//   64     640      362    2496.3    1069.5     1876.1      610.0    325        1.33x
-//   128   1280      471    4979.4    2139.1     3657.0      875.7    239        1.36x
-//   256   2560      511    9963.3    4278.2     6816.6     1397.1    205        1.46x
+//   * the block's 16 code words are decoded once per lane and reused by every pair of the tile (a block-at-a-time
+//     loop decodes them again for each pair: 80 PRMT a pair where 80 a tile does);
+//   * elem_sqrelu_clamp is a double-precision tanh, ~100 instructions, and the tile's RPW * R totals go one to a lane
+//     instead of all of them to lane 0: one clamp a tile rather than one a float with 31 idle lanes;
+//   * the tile's pair loop is MT long with a uniform break at the pairs actually present, so acc's indices stay
+//     compile-time and out of local memory, and the commonest tile at a chunk width -- one pair -- takes a path with
+//     no hoisted state at all;
+//   * a packed arena (chonk_moe_pack.hpp, CHONK_MOE_PACK) reads a block as one 16-byte load and a scale byte at the
+//     warp's 512 contiguous bytes, against five unaligned 32-bit loads and four PRMT gathers.
 //
-//   (the loop holds 430 GB/s at every T; the union's rate falls with T because its passes per expert and its staged
-//   tile both grow, while its bytes fall faster: 66 % fewer bytes at T = 64, 67 % at T = 256.) The split at T = 64 is
-//   up 1122.6 us (272 GB/s), down 670.9 us (455 GB/s), hist 5 us, mix 77 us. The up pass is the weaker of the two and
-//   structurally so: its rows are 24 blocks wide, so 8 of 32 lanes idle in every block iteration and no other lane
-//   assignment keeps moe_row_packed's shuffle tree. The mix used to cost 559 us at T = 64 and ~1.5 ms at T = 256 with
-//   one thread per output row walking 10 T dependent volatile loads; it is now one thread per (row, token).
+// Measured (GPU1 alone, blk.10's real MXFP4 experts in the plan's card slice, 10 distinct of 512 experts a row as the
+// router picks them, per layer and card, min of five blocks; tools/chonk_moe_chunk_test.cu, mt4 rpw2 w8, rt above).
+// "before" is the header this change started from, run from the same test in the same session, interleaved with it:
 //
-// For a 2048-token prompt (28 layers, the cards in parallel) the expert term is 2.44 s today and 1.68 s at T = 64 /
-// 1.64 s at T = 128 / 1.53 s at T = 256; against the measured 12.10 s serve baseline (2418 tokens at 199 tok/s) the
-// T = 64 chunk projects 213 tok/s.
+//   T    pairs  experts   loop us    up us  up GB/s   down us  down GB/s   sum us   loop/chunk
+//   16     160      137     623.0     308.6      371     211.1        542    519.8       1.17x
+//   32     320      235    1243.9     582.7      337     374.2        525    956.9       1.26x
+//   64     640      362    2481.8    1121.5      272     670.1        455   1791.6       1.41x
+//   128   1280      471    4964.1    2170.3      202    1199.5        365   3369.8       1.70x
+//
+//   ... and this change (same bytes; the last column the packed arena, which the old shape has no reader for):
+//
+//   T    pairs  experts   loop us    up us  up GB/s   down us  down GB/s   sum us   packed sum   loop/chunk
+//   16     160      137     622.6     328.5      349     240.4        477    568.9        547.2       1.06x
+//   32     320      235    1243.9     571.6      344     414.7        474    986.3        949.4       1.21x
+//   64     640      362    2481.8     977.3      312     704.3        433    1681.6       1604.0       1.41x
+//   128   1280      471    4964.1    1599.9      274    1067.2        410    2667.1       2550.6       1.71x
+//
+//   The up pass's remaining gap to the down pass is its lane count and nothing else: an up row is 24 blocks wide, so
+//   8 of 32 lanes idle in every block iteration (977.3 x 24/32 = 733 against the down pass's 704), and no other lane
+//   assignment keeps moe_row_packed's shuffle tree. At the shipped chunk width (T = 64) that is 6 % off the pass and
+//   10 % in the packed arena; at T = 128, where a tile is 2.7 pairs deep and the hoist has something to amortize, 21 %
+//   and 24 %. The small-T end is where a tile is one pair deep and there is nothing to hoist: T = 16 gives back 49 us
+//   (20 up, 29 down) -- the branch and the wider register set the hoisted path brings, which the one-pair path does
+//   not need -- so a chunk width of 16 is the one place the previous shape is still the faster one.
+//
+//   The mix used to cost 559 us at T = 64 and ~1.5 ms at T = 256 with one thread per output row walking 10 T
+//   dependent volatile loads; it is now one thread per (row, token), which is the hist + mix ~100 us in the union
+//   total above.
+//
+// For a 2048-token prompt (28 layers, the cards in parallel) the expert term is 2.22 s today (the T = 16 loop) and
+// 1.57 s at T = 64 for this change against 1.67 s before it, 1.29 s at T = 128 against 1.61 s; against the measured
+// 12.10 s serve baseline (2418 tokens at 199 tok/s) the T = 64 chunk projects 211 tok/s against 209 before.
 //
 // Env: CHONK_MOE_CHUNK=1 turns the union on at the call site (the patch on src/chonk_rows.cu in /tmp/patches); the
 // tuning knobs CHONK_MOE_CHUNK_MT / _RPW / _RT / _WARPS select the template instance, all defaulted to the shape the
@@ -89,16 +120,23 @@ constexpr size_t union_y_floats(int lat, int n_pairs) { return (size_t) lat * (s
 
 // ------------------------------------------------------------------ the row
 
-// One block's 32 products against the staged activation in registers, added to acc. Identical to moe_block_dot
-// (chonk_moe_fused.cuh) with the 16 half2 activation words lifted into `xv` by the caller: the same 16 __hfma2 into
-// the same four chains in the same eight steps, the same f32 chain sum, the same fmaf(s, scale, acc).
-__device__ __forceinline__ float chunk_block_dot(const moe_blk17 & b, const __half2 * __restrict__ xv, float acc) {
+// One block's 16 code words in half2: 4 mxfp4p_decode8, the whole of the block's integer work (10 PRMT + 5 ops
+// each). It is the same nibbles whichever activation they are multiplied by, so a tile of MT pairs pays it once a
+// block and reuses the 16 words MT times; decoding per pair instead spends (MT - 1)/MT of the block's arithmetic on
+// PRMTs that produce the same registers again.
+__device__ __forceinline__ void chunk_decode(const moe_blk17 & b, __half2 * __restrict__ w) {
     const uint4 c = b.c;
-    __half2 w[16];
     mxfp4p_decode8(c.x, w[0], w[1], w[2], w[3]);
     mxfp4p_decode8(c.y, w[4], w[5], w[6], w[7]);
     mxfp4p_decode8(c.z, w[8], w[9], w[10], w[11]);
     mxfp4p_decode8(c.w, w[12], w[13], w[14], w[15]);
+}
+
+// A decoded block's 32 products against the staged activation in registers, added to acc. Identical to moe_block_dot
+// (chonk_moe_fused.cuh) with the 16 half2 activation words lifted into `xv` by the caller: the same 16 __hfma2 into
+// the same four chains in the same eight steps, the same f32 chain sum, the same fmaf(s, scale, acc).
+__device__ __forceinline__ float chunk_dot_decoded(const __half2 * __restrict__ w, float sc,
+                                                   const __half2 * __restrict__ xv, float acc) {
     const __half2 zero = __floats2half2_rn(0.0f, 0.0f);
     __half2 h0 = zero, h1 = zero, h2 = zero, h3 = zero;
     h0 = __hfma2(w[0], xv[0], h0);
@@ -119,7 +157,14 @@ __device__ __forceinline__ float chunk_block_dot(const moe_blk17 & b, const __ha
     h3 = __hfma2(w[15], xv[15], h3);
     const float s = ((__low2float(h0) + __high2float(h0)) + (__low2float(h1) + __high2float(h1))) +
                     ((__low2float(h2) + __high2float(h2)) + (__low2float(h3) + __high2float(h3)));
-    return fmaf(s, b.sc, acc);
+    return fmaf(s, sc, acc);
+}
+
+// Decode and dot in one call, for a caller with a single activation per block.
+__device__ __forceinline__ float chunk_block_dot(const moe_blk17 & b, const __half2 * __restrict__ xv, float acc) {
+    __half2 w[16];
+    chunk_decode(b, w);
+    return chunk_dot_decoded(w, b.sc, xv, acc);
 }
 
 // The staged activation's 16 half2 for block kb of one pair's row: xs[p * stride + kb], the layout moe_stage_half2
@@ -128,6 +173,20 @@ __device__ __forceinline__ void chunk_xv(const __half2 * __restrict__ xs, int st
                                         __half2 * __restrict__ xv) {
 #pragma unroll
     for (int p = 0; p < 16; ++p) xv[p] = xs[p * stride + kb];
+}
+
+// One weight block, in whichever layout the plan holds the experts: ggml's 17-byte blocks (moe_load_block's five
+// aligned 32-bit loads and four PRMT gathers, 408 contiguous bytes a row of the up slice) or chonk_moe_pack.hpp's
+// planes (one 16-byte code load and one scale byte a block, 512 contiguous bytes a warp-load). The same bytes decode
+// to the same values, so nothing below depends on the switch.
+template <bool PACKED>
+__device__ __forceinline__ moe_blk17 chunk_load(const uint8_t * __restrict__ ew, int64_t rowb, int nb, int rows,
+                                                int row, int kb) {
+    if constexpr (PACKED) {
+        return moe_load_block_p(ew, nb, rows, row, kb);
+    } else {
+        return moe_load_block(ew + (int64_t) row * rowb + (int64_t) kb * sizeof(mxfp4_block));
+    }
 }
 
 // Stage R rows of n_in floats (row r at x + r * x_row_stride) into xs[r * stage + ...], the moe_stage_half2 layout.
@@ -150,8 +209,8 @@ __device__ __forceinline__ void chunk_stage_rows(__half2 * __restrict__ xs, cons
 
 // gu[slot * n_ff + row] = sqrelu(clamp(W_up[ent[z]] x)), one CTA per (expert, row-tile stride x), the expert's pairs
 // MT at a time (one weight-block read per MT activations) and RPW rows per warp.
-template <int MT, int RPW, int WARPS>
-__global__ __launch_bounds__(32 * WARPS) void moe_chunk_up_kernel(
+template <int MT, int RPW, int WARPS, int MINB, bool PACKED>
+__global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_up_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ hist, int n_pairs,
         const float * __restrict__ x, int lat, int topk, float * __restrict__ gu, int n_ff,
         int * __restrict__ tickets, int n_tickets, int rt) {
@@ -201,31 +260,74 @@ __global__ __launch_bounds__(32 * WARPS) void moe_chunk_up_kernel(
 #pragma unroll
                 for (int a = 0; a < RPW; ++a) {
                     const int row = row0 + a;
-                    if (row < n_ff) {
-                        b[a] = moe_load_block(ew + (int64_t) row * rowb + (int64_t) kb * sizeof(mxfp4_block));
-                    }
+                    if (row < n_ff) b[a] = chunk_load<PACKED>(ew, rowb, nb, n_ff, row, kb);
                 }
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
+                if (R == 1) {
+                    // The commonest tile at a chunk width (the union's pairs are 1.8 an expert at T = 64): one pair,
+                    // so there is nothing to decode ahead for, and the straight decode-and-dot keeps this path the
+                    // shape it had before the tile hoist.
                     __half2 xv[16];
-                    chunk_xv(xs + r * stage, stride, kb, xv);
+                    chunk_xv(xs, stride, kb, xv);
 #pragma unroll
                     for (int a = 0; a < RPW; ++a) {
                         if (row0 + a >= n_ff) continue;
-                        acc[a][r] = chunk_block_dot(b[a], xv, acc[a][r]);
+                        acc[a][0] = chunk_block_dot(b[a], xv, acc[a][0]);
+                    }
+                } else {
+                    __half2 w[RPW][16];  // decoded once a block, then used by every pair of the tile
+#pragma unroll
+                    for (int a = 0; a < RPW; ++a) chunk_decode(b[a], w[a]);
+                    // The pair loop is MT long with a uniform break at R (R is the same in every lane, so the
+                    // shuffle's lanes agree), which keeps acc's indices compile-time: a runtime bound puts the whole
+                    // accumulator in local memory.
+#pragma unroll
+                    for (int r = 0; r < MT; ++r) {
+                        if (r >= R) break;
+                        __half2 xv[16];
+                        chunk_xv(xs + r * stage, stride, kb, xv);
+#pragma unroll
+                        for (int a = 0; a < RPW; ++a) {
+                            if (row0 + a >= n_ff) continue;
+                            acc[a][r] = chunk_dot_decoded(w[a], b[a].sc, xv, acc[a][r]);
+                        }
                     }
                 }
             }
 
+            // The row tree leaves each (row, pair) total on lane 0. elem_sqrelu_clamp is a double-precision tanh, so
+            // running it there is one active lane of a ~100-instruction sequence per output float; the tile's
+            // RPW * R totals, one a lane, run it once for all of them. Same clamp, same input, so the same float.
 #pragma unroll
             for (int a = 0; a < RPW; ++a) {
-                if (row0 + a >= n_ff) continue;
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
+                for (int r = 0; r < MT; ++r) {
+                    if (r >= R) break;
                     float v = acc[a][r];
 #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-                    if (lane == 0) gu[(size_t) (base + p0 + r) * n_ff + row0 + a] = elem_sqrelu_clamp(v);
+                    acc[a][r] = v;
+                }
+            }
+            {
+                static_assert(RPW * MT <= 32, "one result a lane");
+                const int rows = n_ff - row0;
+                float mine = 0.0f;
+                int qa = 0, qr = 0;
+#pragma unroll
+                for (int a = 0; a < RPW; ++a) {
+#pragma unroll
+                    for (int r = 0; r < MT; ++r) {
+                        if (r >= R) break;
+                        const float t = __shfl_sync(0xffffffffu, acc[a][r], 0);
+                        if (a < rows && lane == a * MT + r) {
+                            mine = t;
+                            qa = a;
+                            qr = r;
+                        }
+                    }
+                }
+                if (lane < RPW * MT && lane / MT < rows && lane % MT < R) {
+                    gu[(size_t) (base + p0 + qr) * n_ff + row0 + qa] = elem_sqrelu_clamp(mine);
                 }
             }
         }
@@ -236,8 +338,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_chunk_up_kernel(
 // y[slot * lat + row] = W_down[ent[z]] gu[slot], one CTA per (expert, row-tile stride x), the pairs MT at a time, then
 // the row group's last CTA mixes the chunk's pairs into accum[t * accum_stride + rr] in each token's k order --
 // moe_down_mix_kernel's last-ticket mix with kk mapped through pair_slot.
-template <int MT, int RPW, int WARPS>
-__global__ __launch_bounds__(32 * WARPS) void moe_chunk_down_kernel(
+template <int MT, int RPW, int WARPS, int MINB, bool PACKED>
+__global__ __launch_bounds__(32 * WARPS, MINB) void moe_chunk_down_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ hist, int n_pairs,
         const float * __restrict__ gu, int n_ff, const float * __restrict__ wts, float * __restrict__ y,
         float * __restrict__ accum, int accum_stride, int lat, int topk, int n_tok, int * __restrict__ tickets,
@@ -281,16 +383,30 @@ __global__ __launch_bounds__(32 * WARPS) void moe_chunk_down_kernel(
 #pragma unroll
                 for (int a = 0; a < RPW; ++a) {
                     const int row = row0 + a;
-                    if (row < lat) b[a] = moe_load_block(ew + (int64_t) row * rowb + (int64_t) kb * sizeof(mxfp4_block));
+                    if (row < lat) b[a] = chunk_load<PACKED>(ew, rowb, nb, lat, row, kb);
                 }
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
+                if (R == 1) {  // the commonest tile: one pair, nothing to decode ahead for
                     __half2 xv[16];
-                    chunk_xv(xs + r * stage, stride, kb, xv);
+                    chunk_xv(xs, stride, kb, xv);
 #pragma unroll
                     for (int a = 0; a < RPW; ++a) {
                         if (row0 + a >= lat) continue;
-                        acc[a][r] = chunk_block_dot(b[a], xv, acc[a][r]);
+                        acc[a][0] = chunk_block_dot(b[a], xv, acc[a][0]);
+                    }
+                } else {
+                    __half2 w[RPW][16];  // decoded once a block, then used by every pair of the tile
+#pragma unroll
+                    for (int a = 0; a < RPW; ++a) chunk_decode(b[a], w[a]);
+#pragma unroll
+                    for (int r = 0; r < MT; ++r) {  // uniform break at R keeps acc's indices compile-time
+                        if (r >= R) break;
+                        __half2 xv[16];
+                        chunk_xv(xs + r * stage, stride, kb, xv);
+#pragma unroll
+                        for (int a = 0; a < RPW; ++a) {
+                            if (row0 + a >= lat) continue;
+                            acc[a][r] = chunk_dot_decoded(w[a], b[a].sc, xv, acc[a][r]);
+                        }
                     }
                 }
             }
@@ -299,7 +415,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_chunk_down_kernel(
             for (int a = 0; a < RPW; ++a) {
                 if (row0 + a >= lat) continue;
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
+                for (int r = 0; r < MT; ++r) {
+                    if (r >= R) break;
                     float v = acc[a][r];
 #pragma unroll
                     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
@@ -338,19 +455,19 @@ __global__ __launch_bounds__(32 * WARPS) void moe_chunk_down_kernel(
 
 // ---------------------------------------------------------------- launchers
 
-template <int MT, int RPW, int WARPS>
+template <int MT, int RPW, int WARPS, int MINB, bool PACKED>
 inline void moe_chunk_up_t(const void * up_w, int64_t up_stride, const int * hist, const float * x, int lat,
                            int topk, float * gu, int n_ff, int n_pairs, int * tickets, int rt,
                            cudaStream_t stream = nullptr) {
     if (n_ff <= 0 || lat <= 0 || n_pairs <= 0 || topk <= 0 || rt <= 0) return;
     if ((lat % MXFP4_QK) != 0 || (n_ff % MXFP4_QK) != 0) return;
     if (up_w == nullptr || hist == nullptr || x == nullptr || gu == nullptr || tickets == nullptr) return;
-    moe_chunk_up_kernel<MT, RPW, WARPS><<<dim3(rt, 1, n_pairs), 32 * WARPS,
-                                           (size_t) MT * mxfp4_half2_smem(lat), stream>>>(
+    moe_chunk_up_kernel<MT, RPW, WARPS, MINB, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
+                                                       (size_t) MT * mxfp4_half2_smem(lat), stream>>>(
             static_cast<const uint8_t *>(up_w), up_stride, hist, n_pairs, x, lat, topk, gu, n_ff, tickets, rt, rt);
 }
 
-template <int MT, int RPW, int WARPS>
+template <int MT, int RPW, int WARPS, int MINB, bool PACKED>
 inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int * hist, const float * gu, int n_ff,
                              const float * wts, float * y, float * accum, int accum_stride, int lat, int topk,
                              int n_tok, int n_pairs, int * tickets, int rt, cudaStream_t stream = nullptr) {
@@ -360,8 +477,8 @@ inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int
         tickets == nullptr) {
         return;
     }
-    moe_chunk_down_kernel<MT, RPW, WARPS><<<dim3(rt, 1, n_pairs), 32 * WARPS,
-                                             (size_t) MT * mxfp4_half2_smem(n_ff), stream>>>(
+    moe_chunk_down_kernel<MT, RPW, WARPS, MINB, PACKED><<<dim3(rt, 1, n_pairs), 32 * WARPS,
+                                                         (size_t) MT * mxfp4_half2_smem(n_ff), stream>>>(
             static_cast<const uint8_t *>(down_w), down_stride, hist, n_pairs, gu, n_ff, wts, y, accum, accum_stride,
             lat, topk, n_tok, tickets, rt);
 }
@@ -372,6 +489,17 @@ inline void moe_chunk_down_t(const void * down_w, int64_t down_stride, const int
 constexpr int MOE_CHUNK_MT = 4;
 constexpr int MOE_CHUNK_RPW = 2;
 constexpr int MOE_CHUNK_WARPS = 8;
+
+// CTAs an SM the launch bounds hold each shape to (__launch_bounds__'s second argument). The kernels come out at 75-126
+// registers unbounded, so this is a ceiling that keeps a wide shape from spilling its way to one CTA an SM; the
+// measured rates do not move with it (mt4 rpw2 w8 at minb 1, 2 and 3: 1162.9, 1162.6, 1166.7 us a layer), which is
+// the finding that took the shape search to the instruction stream rather than the warp count.
+constexpr int MOE_CHUNK_MINB_428 = 1;
+constexpr int MOE_CHUNK_MINB_448 = 1;
+constexpr int MOE_CHUNK_MINB_424 = 4;
+constexpr int MOE_CHUNK_MINB_828 = 1;
+constexpr int MOE_CHUNK_MINB_848 = 1;
+constexpr int MOE_CHUNK_MINB_844 = 1;
 
 // CTAs per expert for a chunk of n_tok rows: the union is n_jobs ~= 512 * (1 - (1 - 1/512)^(n_tok * topk)) experts,
 // so pick rt to keep at least ~4 CTAs an SM at T = 16 and 1 (the union alone fills the machine) at T >= 64.
@@ -414,13 +542,35 @@ inline chunk_cfg moe_chunk_cfg(int n_tok) {
     return c;
 }
 
+// One shape's two launches on one weight layout.
+template <int MT, int RPW, int WARPS, int MINB>
+inline void moe_chunk_launch(bool packed, const void * up_w, int64_t up_stride, const void * down_w,
+                             int64_t down_stride, const int * hist, const float * x, int lat, int topk, float * gu,
+                             int n_ff, const float * wts, float * y, float * accum, int accum_stride, int n_tok,
+                             int n_pairs, int * tickets, int rt, cudaStream_t stream) {
+    if (packed) {
+        moe_chunk_up_t<MT, RPW, WARPS, MINB, true>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt,
+                                                   stream);
+        moe_chunk_down_t<MT, RPW, WARPS, MINB, true>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride,
+                                                     lat, topk, n_tok, n_pairs, tickets, rt, stream);
+    } else {
+        moe_chunk_up_t<MT, RPW, WARPS, MINB, false>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets,
+                                                    rt, stream);
+        moe_chunk_down_t<MT, RPW, WARPS, MINB, false>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride,
+                                                      lat, topk, n_tok, n_pairs, tickets, rt, stream);
+    }
+}
+
 // The whole union pass: histogram (rows_moe's kernel), up, down. The caller's buffers are hist_ints(n_pairs) ints,
 // n_pairs * n_ff floats of gu (n_pairs = n_tok * topk), n_pairs * lat floats of y and max(rt) ints of tickets.
-// Returns false when the shape is outside this path (the caller runs its per-row fused loop instead).
+// `lay` names each routed matrix's layout, as moe_fused_ex does: a packed one is chonk_moe_pack.hpp's planes, in
+// place, the same bytes a block. Returns false when the shape is outside this path (the caller runs its per-row fused
+// loop instead), including the mixed layout this kernel cannot serve.
 inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride,
                             int n_ff, int lat, const int * ids, const float * wts, int topk, int n_tok,
                             const float * x, float * gu, float * y, int * hist, int * tickets, float * accum,
-                            int accum_stride, const chunk_cfg & cfg, cudaStream_t stream = nullptr) {
+                            int accum_stride, const chunk_cfg & cfg, MoeLayout lay = MoeLayout{},
+                            cudaStream_t stream = nullptr) {
     const int n_pairs = n_tok * topk;
     if (n_exp <= 0 || n_exp > 1024 || n_tok <= 0 || topk <= 0 || n_pairs > 65535) return false;
     if (n_ff <= 0 || lat <= 0 || (n_ff % MXFP4_QK) != 0 || (lat % MXFP4_QK) != 0) return false;
@@ -433,44 +583,56 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
 
     moe_rows_hist(ids, n_pairs, n_exp, hist, stream);
 
+    if (lay.up != lay.down) return false;  // one kernel body reads both matrices, so it reads them the same way
+    if (lay.up && (!moe_pack_ok(lat / MXFP4_QK, n_ff) || !moe_pack_ok(n_ff / MXFP4_QK, lat))) return false;
+
+    moe_rows_hist(ids, n_pairs, n_exp, hist, stream);
+
     const int rt = cfg.rt;
-    if (cfg.mt == 4 && cfg.rpw == 2 && cfg.warps == 8) {
-        moe_chunk_up_t<4, 2, 8>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<4, 2, 8>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else if (cfg.mt == 8 && cfg.rpw == 2 && cfg.warps == 8) {
-        moe_chunk_up_t<8, 2, 8>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<8, 2, 8>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else if (cfg.mt == 8 && cfg.rpw == 4 && cfg.warps == 8) {
-        moe_chunk_up_t<8, 4, 8>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<8, 4, 8>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else if (cfg.mt == 4 && cfg.rpw == 2 && cfg.warps == 4) {
-        moe_chunk_up_t<4, 2, 4>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<4, 2, 4>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else if (cfg.mt == 4 && cfg.rpw == 4 && cfg.warps == 8) {
-        moe_chunk_up_t<4, 4, 8>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<4, 4, 8>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else if (cfg.mt == 8 && cfg.rpw == 4 && cfg.warps == 4) {
-        moe_chunk_up_t<8, 4, 4>(up_w, up_stride, hist, x, lat, topk, gu, n_ff, n_pairs, tickets, rt, stream);
-        moe_chunk_down_t<8, 4, 4>(down_w, down_stride, hist, gu, n_ff, wts, y, accum, accum_stride, lat, topk, n_tok,
-                                  n_pairs, tickets, rt, stream);
-    } else {
-        return false;
+    const bool pk = lay.up;
+    switch (cfg.mt * 100 + cfg.rpw * 10 + cfg.warps) {
+        case 424:
+            moe_chunk_launch<4, 2, 4, MOE_CHUNK_MINB_424>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        case 428:
+            moe_chunk_launch<4, 2, 8, MOE_CHUNK_MINB_428>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        case 448:
+            moe_chunk_launch<4, 4, 8, MOE_CHUNK_MINB_448>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        case 828:
+            moe_chunk_launch<8, 2, 8, MOE_CHUNK_MINB_828>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        case 848:
+            moe_chunk_launch<8, 4, 8, MOE_CHUNK_MINB_848>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        case 844:
+            moe_chunk_launch<8, 4, 4, MOE_CHUNK_MINB_844>(pk, up_w, up_stride, down_w, down_stride, hist, x, lat,
+                                                          topk, gu, n_ff, wts, y, accum, accum_stride, n_tok,
+                                                          n_pairs, tickets, rt, stream);
+            return true;
+        default:
+            return false;
     }
-    return true;
 }
 
 // The default config's entry point (the call site uses this).
 inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride,
                             int n_ff, int lat, const int * ids, const float * wts, int topk, int n_tok,
                             const float * x, float * gu, float * y, int * hist, int * tickets, float * accum,
-                            int accum_stride, cudaStream_t stream = nullptr) {
+                            int accum_stride, MoeLayout lay = MoeLayout{}, cudaStream_t stream = nullptr) {
     return moe_chunk_union(n_exp, up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, topk, n_tok, x, gu, y,
-                           hist, tickets, accum, accum_stride, moe_chunk_cfg(n_tok), stream);
+                           hist, tickets, accum, accum_stride, moe_chunk_cfg(n_tok), lay, stream);
 }
 
 constexpr int moe_chunk_tickets(int rt) { return rt; }

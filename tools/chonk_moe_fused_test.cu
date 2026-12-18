@@ -11,6 +11,11 @@
 // sets. Then the time of both, CUDA events, interleaved and min of several blocks (this box's GPU0 is shared), with a
 // phase breakdown of the loop so what the fusion removes is visible.
 //
+// The prepacked MXFP4 layout (chonk_moe_pack.hpp, CHONK_MOE_PACK's arena) is checked the same way: the card's ten
+// experts are packed by moe_pack_row_host -- the loader's own function -- and moe_fused_packed's output must be bit for
+// bit the unpacked call's, on gu, y and accum. All 512 of blk.10's experts are compared that way, and one layer's two
+// cards are timed together on two devices, both layouts, interleaved.
+//
 // Build: /usr/local/cuda/bin/nvcc -O3 -std=c++17 -arch=sm_70 -ccbin g++-14 -DFNX_27B=0
 //            tools/chonk_moe_fused_test.cu src/gguf.cpp -o bin/chonk_moe_fused_test
 // Run:   CUDA_VISIBLE_DEVICES=0 bin/chonk_moe_fused_test [first GGUF shard] [-sweep]
@@ -157,10 +162,13 @@ diff_stats compare(const std::vector<float> & ref, const std::vector<float> & te
 struct layer_fixture {
     int n_ff = 0, lat = 0, n_exp = 0;
     int64_t up_stride = 0, down_stride = 0;
+    bool packed = false;             // the stacks are in chonk_moe_pack.hpp's layout
+    cudaStream_t stream = nullptr;   // the launches' stream (nullptr is the default stream)
     dev_buf up, down, ids, wts, x, accum, gu_ref, eout_ref, gu, y, tickets;
     std::vector<int> ids_h;
     layer_fixture(int ff, int l, int ne, const std::vector<uint8_t> & up_bytes, const std::vector<uint8_t> & down_bytes,
-                  const std::vector<int> & ids_in, const std::vector<float> & wts_in, const std::vector<float> & x_in)
+                  const std::vector<int> & ids_in, const std::vector<float> & wts_in, const std::vector<float> & x_in,
+                  bool packed_in = false)
         : n_ff(ff),
           lat(l),
           n_exp(ne),
@@ -177,7 +185,8 @@ struct layer_fixture {
           gu((size_t) ff * (size_t) ne * sizeof(float)),
           y((size_t) l * (size_t) ne * sizeof(float)),
           tickets((size_t) fnx::moe_down_blocks(l) * sizeof(int)),
-          ids_h(ids_in) {
+          ids_h(ids_in),
+          packed(packed_in) {
         ck(cudaMemcpy(up.p, up_bytes.data(), up_bytes.size(), cudaMemcpyHostToDevice), "up H2D");
         ck(cudaMemcpy(down.p, down_bytes.data(), down_bytes.size(), cudaMemcpyHostToDevice), "down H2D");
         ck(cudaMemcpy(ids.p, ids_in.data(), ids_in.size() * sizeof(int), cudaMemcpyHostToDevice), "ids H2D");
@@ -195,8 +204,12 @@ struct layer_fixture {
     void fused() const {
         const float * xr = x.as<const float>();
         float * acc = accum.as<float>();
-        fnx::moe_fused(up.p, up_stride, down.p, down_stride, n_ff, lat, ids.as<const int>(), wts.as<const float>(),
-                       n_exp, xr, acc, scratch());
+        if (packed)
+            fnx::moe_fused_packed(up.p, up_stride, down.p, down_stride, n_ff, lat, ids.as<const int>(),
+                                  wts.as<const float>(), n_exp, xr, acc, scratch(), stream);
+        else
+            fnx::moe_fused(up.p, up_stride, down.p, down_stride, n_ff, lat, ids.as<const int>(), wts.as<const float>(),
+                           n_exp, xr, acc, scratch(), stream);
     }
 };
 
@@ -248,18 +261,19 @@ void check_and_time(layer_fixture & f, const char * label, int reps) {
                 t_copy, 4 * f.n_exp, t_kern);
 }
 
-// One launch of the up kernel at a given block width.
-template <int W>
+// One launch of the up kernel at a given block width, rows a warp to a block, on either layout.
+template <int W, bool PACKED = false, int ROWS = 1>
 void launch_up(layer_fixture & f) {
-    fnx::moe_up_act_kernel<W><<<dim3((f.n_ff + W - 1) / W, 1, f.n_exp), 32 * W, fnx::mxfp4_half2_smem(f.lat)>>>(
-            f.up.as<const uint8_t>(), f.up_stride, f.ids.as<const int>(), f.x.as<const float>(), f.gu.as<float>(),
-            f.n_ff, f.lat, f.tickets.as<int>(), fnx::moe_down_blocks(f.lat));
+    fnx::moe_up_act_kernel<W, ROWS, PACKED>
+            <<<dim3((f.n_ff + W * ROWS - 1) / (W * ROWS), 1, f.n_exp), 32 * W, fnx::mxfp4_half2_smem(f.lat)>>>(
+                    f.up.as<const uint8_t>(), f.up_stride, f.ids.as<const int>(), f.x.as<const float>(),
+                    f.gu.as<float>(), f.n_ff, f.lat, f.tickets.as<int>(), fnx::moe_down_blocks(f.lat));
 }
 
-template <int W>
+template <int W, bool PACKED = false, int ROWS = 1>
 void launch_down(layer_fixture & f) {
-    fnx::moe_down_mix_kernel<W>
-            <<<dim3((f.lat + W - 1) / W, 1, f.n_exp), 32 * W, fnx::mxfp4_half2_smem(f.n_ff)>>>(
+    fnx::moe_down_mix_kernel<W, ROWS, PACKED>
+            <<<dim3((f.lat + W * ROWS - 1) / (W * ROWS), 1, f.n_exp), 32 * W, fnx::mxfp4_half2_smem(f.n_ff)>>>(
                     f.down.as<const uint8_t>(), f.down_stride, f.ids.as<const int>(), f.gu.as<const float>(), f.n_ff,
                     f.wts.as<const float>(), f.y.as<float>(), f.accum.as<float>(), f.lat, f.n_ff, f.n_exp,
                     f.tickets.as<int>());
@@ -278,24 +292,118 @@ void sweep(layer_fixture & f, int reps) {
     }
 }
 
-// A card's slice of the stacked experts: the up matrix's first `keep` rows, and the down matrix's first `keep`
-// columns gathered compactly per row, which is what chonk_load's COLS split writes to the card. The stack holds the
-// first n_pool experts of blk.10 in order, so a router id in [0, n_pool) indexes it as the model's stack would.
-void pool_stack(const fnx::Tensor & t, int n_pool, bool rows_split, int keep, std::vector<uint8_t> & out,
+// The same card slice in the prepacked layout (chonk_moe_pack.hpp), through the loader's own moe_pack_expert_host: an
+// expert's block codes ascending (16 bytes a block) and then its block scales. The bytes are the raw stack's byte
+// count, so this is exactly what chonk_load.cu stages for a slice the plan marks packed.
+void pool_stack_packed(const fnx::Tensor & t, int n_pool, bool rows_split, int begin, int keep,
+                       std::vector<uint8_t> & out, int64_t * stride_out) {
+    const int64_t rowb = (int64_t) t.row_bytes();
+    const int nb = rows_split ? (int) (t.ne[0] / 32) : keep / 32;
+    const int64_t cbyte = rows_split ? 0 : (int64_t) (begin / 32) * 17;
+    const int64_t rows = rows_split ? (int64_t) keep : t.ne[1];
+    const int64_t stride = rows * (int64_t) nb * fnx::MOE_PACK_BLOCK_BYTES;
+    out.assign((size_t) (stride * (int64_t) n_pool), 0);
+    for (int e = 0; e < n_pool; ++e) {
+        const int64_t row0 = rows_split ? (int64_t) begin : 0;
+        const uint8_t * src =
+                t.data + (size_t) (e * t.ne[1] + row0) * (size_t) rowb + (size_t) cbyte;
+        fnx::moe_pack_expert_host(out.data() + (size_t) e * (size_t) stride, src, (size_t) rowb, nb, (int) rows);
+    }
+    if (stride_out) *stride_out = stride;
+}
+
+// A card's slice of the stacked experts: the up matrix's rows [begin, begin + keep), and the down matrix's columns
+// [begin, begin + keep) gathered compactly per row, which is what chonk_load's ROWS and COLS splits write to the card.
+// The stack holds the first n_pool experts of blk.10 in order, so a router id in [0, n_pool) indexes it as the model's
+// stack would.
+void pool_stack(const fnx::Tensor & t, int n_pool, bool rows_split, int begin, int keep, std::vector<uint8_t> & out,
                 int64_t * stride_out) {
     const int64_t rowb = (int64_t) t.row_bytes();
     const int64_t rowb_keep = rows_split ? rowb : (int64_t) keep / 32 * 17;
+    const int64_t cbyte = rows_split ? 0 : (int64_t) (begin / 32) * 17;
     const int64_t nrows_per_expert = rows_split ? (int64_t) keep : t.ne[1];
     const int64_t stride = nrows_per_expert * rowb_keep;
     out.assign((size_t) (stride * (int64_t) n_pool), 0);
     for (int e = 0; e < n_pool; ++e) {
-        const uint8_t * src = t.data + (size_t) e * (size_t) t.ne[1] * (size_t) rowb;
+        const uint8_t * src = t.data + (size_t) e * (size_t) t.ne[1] * (size_t) rowb + (size_t) cbyte;
+        const int64_t row0 = rows_split ? (int64_t) begin : 0;
         for (int64_t r = 0; r < nrows_per_expert; ++r) {
-            std::memcpy(out.data() + (size_t) (e * stride + r * rowb_keep), src + (size_t) r * rowb,
+            std::memcpy(out.data() + (size_t) (e * stride + r * rowb_keep), src + (size_t) (row0 + r) * rowb,
                         (size_t) rowb_keep);
         }
     }
     if (stride_out) *stride_out = stride;
+}
+
+// The two layouts' arrays must be the same floats, byte for byte.
+bool same_float_array(const dev_buf & a, const dev_buf & b, size_t n, const char * what) {
+    std::vector<float> ha(n), hb(n);
+    ck(cudaMemcpy(ha.data(), a.p, n * sizeof(float), cudaMemcpyDeviceToHost), what);
+    ck(cudaMemcpy(hb.data(), b.p, n * sizeof(float), cudaMemcpyDeviceToHost), what);
+    if (std::memcmp(ha.data(), hb.data(), n * sizeof(float)) != 0) {
+        fail(what);
+        return false;
+    }
+    return true;
+}
+
+// moe_fused_packed against moe_fused on the same experts and activation: gu and y pin every expert's every row, accum
+// the ten-expert mix. A difference in one block's decode or one row's chain order shows up here and nowhere else.
+void check_packed(layer_fixture & raw, layer_fixture & pk, const char * label) {
+    ck(cudaMemset(raw.accum.p, 0, (size_t) raw.lat * sizeof(float)), "accum zero");
+    ck(cudaMemset(pk.accum.p, 0, (size_t) pk.lat * sizeof(float)), "accum zero");
+    raw.fused();
+    pk.fused();
+    ck(cudaDeviceSynchronize(), "fused sync");
+    const size_t ngu = (size_t) raw.n_ff * (size_t) raw.n_exp;
+    const size_t ny = (size_t) raw.lat * (size_t) raw.n_exp;
+    bool ok = same_float_array(raw.gu, pk.gu, ngu, "packed gu differs from the 17-byte read");
+    ok = same_float_array(raw.y, pk.y, ny, "packed y differs from the 17-byte read") && ok;
+    ok = same_float_array(raw.accum, pk.accum, (size_t) raw.lat, "packed accum differs from the 17-byte read") && ok;
+    std::printf("%s: %d experts, gu %zu + y %zu + accum %d floats, byte for byte\n", label, raw.n_exp, ngu, ny,
+                raw.lat);
+    if (ok) std::printf("  packed == unpacked: bit-identical on every expert's rows\n");
+}
+
+// One MoE layer on two cards: both cards' two launches outstanding at once, as the forward's are, and the result is the
+// slower card's time over `blocks` blocks of `reps` calls. The caller alternates the layouts, so a neighbour's load on
+// the shared cards moves both alike.
+double time_two_cards(layer_fixture & c0, layer_fixture & c1, int dev0, int dev1, int reps, int blocks) {
+    double best = 1e30;
+    for (int bl = 0; bl < blocks; ++bl) {
+        cudaEvent_t a0, b0, a1, b1;
+        ck(cudaSetDevice(dev0), "cudaSetDevice");
+        ck(cudaEventCreate(&a0), "event");
+        ck(cudaEventCreate(&b0), "event");
+        ck(cudaEventRecord(a0, c0.stream), "record");
+        ck(cudaSetDevice(dev1), "cudaSetDevice");
+        ck(cudaEventCreate(&a1), "event");
+        ck(cudaEventCreate(&b1), "event");
+        ck(cudaEventRecord(a1, c1.stream), "record");
+        for (int r = 0; r < reps; ++r) {
+            ck(cudaSetDevice(dev0), "cudaSetDevice");
+            c0.fused();
+            ck(cudaSetDevice(dev1), "cudaSetDevice");
+            c1.fused();
+        }
+        ck(cudaSetDevice(dev0), "cudaSetDevice");
+        ck(cudaEventRecord(b0, c0.stream), "record");
+        ck(cudaEventSynchronize(b0), "sync");
+        ck(cudaSetDevice(dev1), "cudaSetDevice");
+        ck(cudaEventRecord(b1, c1.stream), "record");
+        ck(cudaEventSynchronize(b1), "sync");
+        float m0 = 0.0f, m1 = 0.0f;
+        ck(cudaSetDevice(dev0), "cudaSetDevice");
+        ck(cudaEventElapsedTime(&m0, a0, b0), "elapsed");
+        ck(cudaEventDestroy(a0), "event");
+        ck(cudaEventDestroy(b0), "event");
+        ck(cudaSetDevice(dev1), "cudaSetDevice");
+        ck(cudaEventElapsedTime(&m1, a1, b1), "elapsed");
+        ck(cudaEventDestroy(a1), "event");
+        ck(cudaEventDestroy(b1), "event");
+        best = std::min(best, (double) std::max(m0, m1) * 1000.0 / (double) reps);
+    }
+    return best;
 }
 
 }  // namespace
@@ -370,24 +478,117 @@ int main(int argc, char ** argv) {
         const int n_ff_card = n_ff_full / 2;
         std::vector<uint8_t> up_card, down_card;
         int64_t up_stride_card = 0, down_stride_card = 0;
-        pool_stack(up_t, n_pool, true, n_ff_card, up_card, &up_stride_card);
-        pool_stack(dn_t, n_pool, false, n_ff_card, down_card, &down_stride_card);
+        pool_stack(up_t, n_pool, true, 0, n_ff_card, up_card, &up_stride_card);
+        pool_stack(dn_t, n_pool, false, 0, n_ff_card, down_card, &down_stride_card);
+
+        // The same slice packed (CHONK_MOE_PACK's arena): the ten experts' output, byte for byte against the 17-byte
+        // read, then both calls' time.
+        std::vector<uint8_t> up_card_p, down_card_p;
+        int64_t up_stride_cp = 0, down_stride_cp = 0;
+        pool_stack_packed(up_t, n_pool, true, 0, n_ff_card, up_card_p, &up_stride_cp);
+        pool_stack_packed(dn_t, n_pool, false, 0, n_ff_card, down_card_p, &down_stride_cp);
+        if (up_card_p.size() != up_card.size() || down_card_p.size() != down_card.size() ||
+            up_stride_cp != up_stride_card || down_stride_cp != down_stride_card) {
+            fail("the packed slice is not the raw slice's size");
+        }
 
         {
             layer_fixture f(n_ff_card, lat, n_exp, up_card, down_card, ids, wts, x);
             check_and_time(f, "card slice (2048 / 2048)", reps);
             if (do_sweep) sweep(f, reps / 2);
+            layer_fixture pk(n_ff_card, lat, n_exp, up_card_p, down_card_p, ids, wts, x, true);
+            check_packed(f, pk, "card slice, packed");
+            const double t17 = min_us([&] { f.fused(); }, reps, 5);
+            const double tp = min_us([&] { pk.fused(); }, reps, 5);
+            const double mb = 2.0 * (double) n_ff_card * (double) lat * 17.0 / 32.0 * (double) n_exp / 1e6;
+            std::printf("  one card, 10 experts, %.1f MB: 17-byte rows %.1f us (%.0f GB/s), packed %.1f us "
+                        "(%.0f GB/s), %.2fx\n",
+                        mb, t17, mb / t17 * 1e3, tp, mb / tp * 1e3, t17 / tp);
+            // Which launch the layout moves: the up matrix's rows are 24 blocks (two LDG.E.64 a block packed, its code
+            // planes only 8-byte aligned) and the down's are 64 (one LDG.E.128), so each is timed apart.
+            const double u17 = min_us([&] { launch_up<fnx::MOE_FUSED_UP_WARPS, false, fnx::MOE_FUSED_UP_ROWS>(f); },
+                                      reps, 5);
+            const double up_ = min_us([&] { launch_up<fnx::MOE_FUSED_UP_WARPS, true, fnx::MOE_FUSED_UP_ROWS>(pk); },
+                                      reps, 5);
+            const double d17 = min_us([&] { launch_down<fnx::MOE_FUSED_DOWN_WARPS, false, fnx::MOE_FUSED_DOWN_ROWS>(f); },
+                                      reps, 5);
+            const double dp_ = min_us([&] { launch_down<fnx::MOE_FUSED_DOWN_WARPS, true, fnx::MOE_FUSED_DOWN_ROWS>(pk); },
+                                      reps, 5);
+            const double half = mb / 2.0;
+            std::printf("  up    %6.1f / %6.1f us (%3.0f / %3.0f GB/s)   down %6.1f / %6.1f us (%3.0f / %3.0f GB/s)\n",
+                        u17, up_, half / u17 * 1e3, half / up_ * 1e3, d17, dp_, half / d17 * 1e3, half / dp_ * 1e3);
         }
 
         // The whole expert's matrices, the shape the target names (768 -> 4096 -> 768).
         std::vector<uint8_t> up_full, down_full;
         int64_t up_stride_full = 0, down_stride_full = 0;
-        pool_stack(up_t, n_pool, true, n_ff_full, up_full, &up_stride_full);
-        pool_stack(dn_t, n_pool, false, n_ff_full, down_full, &down_stride_full);
+        pool_stack(up_t, n_pool, true, 0, n_ff_full, up_full, &up_stride_full);
+        pool_stack(dn_t, n_pool, false, 0, n_ff_full, down_full, &down_stride_full);
         {
             layer_fixture f(n_ff_full, lat, n_exp, up_full, down_full, ids, wts, x);
             check_and_time(f, "whole expert (4096 / 4096)", reps);
             if (do_sweep) sweep(f, reps / 2);
+        }
+
+        // Every routed expert of the layer, this card's slice: all 512, both layouts, gu/y/accum byte for byte. The
+        // ids are the whole stack (the router never picks 512 experts, but the check is then over every block of the
+        // layer's expert tensors, not ten of them).
+        {
+            const int n_all = n_exp_t;
+            std::vector<int> all_ids((size_t) n_all);
+            for (int i = 0; i < n_all; ++i) all_ids[(size_t) i] = i;
+            std::vector<float> all_wts((size_t) n_all, 1.0f / (float) n_all);
+            std::vector<uint8_t> up_all, down_all, up_all_p, down_all_p;
+            int64_t us_a = 0, ds_a = 0, us_b = 0, ds_b = 0;
+            pool_stack(up_t, n_all, true, 0, n_ff_card, up_all, &us_a);
+            pool_stack(dn_t, n_all, false, 0, n_ff_card, down_all, &ds_a);
+            pool_stack_packed(up_t, n_all, true, 0, n_ff_card, up_all_p, &us_b);
+            pool_stack_packed(dn_t, n_all, false, 0, n_ff_card, down_all_p, &ds_b);
+            if (up_all_p.size() != up_all.size() || down_all_p.size() != down_all.size() || us_a != us_b || ds_a != ds_b)
+                fail("the packed 512-expert stack is not the raw stack's size");
+            layer_fixture a(n_ff_card, lat, n_all, up_all, down_all, all_ids, all_wts, x);
+            layer_fixture b(n_ff_card, lat, n_all, up_all_p, down_all_p, all_ids, all_wts, x, true);
+            check_packed(a, b, "all 512 experts, packed");
+        }
+
+        // One MoE layer on two cards, the plan's split: card 0's rows/columns [0, 2048) and card 1's [2048, 4096), both
+        // layouts, interleaved, the slower card's time.
+        int ndev = 0;
+        ck(cudaGetDeviceCount(&ndev), "cudaGetDeviceCount");
+        if (ndev >= 2) {
+            std::vector<uint8_t> up_c0, up_c1, dn_c0, dn_c1, up_c0p, up_c1p, dn_c0p, dn_c1p;
+            int64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0;
+            pool_stack(up_t, n_pool, true, 0, n_ff_card, up_c0, &s0);
+            pool_stack(up_t, n_pool, true, n_ff_card, n_ff_card, up_c1, &s1);
+            pool_stack(dn_t, n_pool, false, 0, n_ff_card, dn_c0, &s2);
+            pool_stack(dn_t, n_pool, false, n_ff_card, n_ff_card, dn_c1, &s3);
+            pool_stack_packed(up_t, n_pool, true, 0, n_ff_card, up_c0p, &s4);
+            pool_stack_packed(up_t, n_pool, true, n_ff_card, n_ff_card, up_c1p, &s5);
+            pool_stack_packed(dn_t, n_pool, false, 0, n_ff_card, dn_c0p, &s6);
+            pool_stack_packed(dn_t, n_pool, false, n_ff_card, n_ff_card, dn_c1p, &s7);
+            ck(cudaSetDevice(0), "cudaSetDevice");
+            layer_fixture c0(n_ff_card, lat, n_exp, up_c0, dn_c0, ids, wts, x);
+            ck(cudaSetDevice(0), "cudaSetDevice");
+            layer_fixture c0p(n_ff_card, lat, n_exp, up_c0p, dn_c0p, ids, wts, x, true);
+            ck(cudaSetDevice(1), "cudaSetDevice");
+            layer_fixture c1(n_ff_card, lat, n_exp, up_c1, dn_c1, ids, wts, x);
+            ck(cudaSetDevice(1), "cudaSetDevice");
+            layer_fixture c1p(n_ff_card, lat, n_exp, up_c1p, dn_c1p, ids, wts, x, true);
+            // the packed and 17-byte pairs must agree on both cards before their times are compared
+            ck(cudaSetDevice(0), "cudaSetDevice");
+            check_packed(c0, c0p, "card 0, packed");
+            ck(cudaSetDevice(1), "cudaSetDevice");
+            check_packed(c1, c1p, "card 1, packed");
+            double t17 = 1e30, tp = 1e30;
+            for (int bl = 0; bl < 5; ++bl) {
+                t17 = std::min(t17, time_two_cards(c0, c1, 0, 1, reps, 1));
+                tp = std::min(tp, time_two_cards(c0p, c1p, 0, 1, reps, 1));
+            }
+            ck(cudaSetDevice(0), "cudaSetDevice");
+            const double mb = (double) n_ff_card * (double) lat * 17.0 / 32.0 * (double) n_exp / 1e6;
+            std::printf("  two cards, 10 experts, %.1f MB a card: 17-byte rows %.1f us, packed %.1f us, %.2fx "
+                        "(%.0f -> %.0f GB/s a card)\n",
+                        mb, t17, tp, t17 / tp, mb / t17 * 1e3, mb / tp * 1e3);
         }
 
         // Another ten ids out of the same pool and another weight set, through the same stacks: the result follows the
@@ -398,6 +599,8 @@ int main(int argc, char ** argv) {
             print_ids("second id set");
             layer_fixture f(n_ff_card, lat, n_exp, up_card, down_card, ids, wts, x);
             check_and_time(f, "card slice, second ids", std::max(1, reps / 5));
+            layer_fixture pk(n_ff_card, lat, n_exp, up_card_p, down_card_p, ids, wts, x, true);
+            check_packed(f, pk, "card slice, second ids, packed");
         }
     } catch (const std::exception & e) {
         std::printf("FAIL: %s\n", e.what());

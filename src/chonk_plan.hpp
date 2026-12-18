@@ -37,9 +37,11 @@ struct TensorPlan {
     std::string name;
     const Tensor* t = nullptr;
     Split split = Split::COPY;
-    // the slices are loaded in the packed 32+4 Q8 layout, not ggml's 34-byte block (Q8_0 only: the tensors a matvec
-    // reads with uint4 loads). The loader writes them packed, so a slice's arena bytes are 36 per block and its start
-    // is 32-byte aligned; CHONK_NOPACK clears it, leaving the 34-byte arena the forward repacks from.
+    // the slices are loaded in a packed layout rather than ggml's block: 32+4 for the Q8_0 tensors a matvec reads with
+    // uint4 loads (a slice's arena bytes are 36 per block), and the MXFP4 experts' code/scale planes for the routed
+    // pair when CHONK_MOE_PACK is set (17 per block, the same bytes as ggml's, repacked in place). The loader writes
+    // them packed and a packed slice's start is 32-byte aligned; CHONK_NOPACK clears it, leaving the ggml blocks the
+    // forward's Q8 repack and the 17-byte expert reads work on.
     bool pack = false;
     int segments = 1;      // GDN k/v: three update matrices in one tensor
     int64_t unit = 0;      // values per head/group/block

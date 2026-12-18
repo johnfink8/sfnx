@@ -238,7 +238,9 @@ int main(int argc, char** argv) {
                 smax);
     std::printf("                 sequential reference: gdpfast::gdp_groups_step_fast, one call a row\n\n");
 
-    std::vector<int> Tset = {16, 32, 48, 64};
+    // T = 1, 10 and 44 are the rows path's shapes (a last chunk is whatever is left): every scratch region must
+    // stay 16-byte aligned for those, which is what scr_up4 and scr_floats' rounding to 8 floats buy
+    std::vector<int> Tset = {1, 10, 16, 32, 44, 64};
     if (argc > 2) Tset.assign(1, std::atoi(argv[2]));
     const int Ns[] = {1, 2, 4, 8};
     const int NT = (int) Tset.size();

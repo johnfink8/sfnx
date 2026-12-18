@@ -1,5 +1,7 @@
 #include "chonk_plan.hpp"
 
+#include "chonk_moe_pack.hpp"
+
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -64,10 +66,44 @@ bool packs_q8(const std::string& name, uint32_t type, const Geometry& geo) {
     return s == "attn_output.weight" || s == "ffn_up.weight" || s == "ffn_down.weight" || s == "ffn_latent_down.weight";
 }
 
-// One packed slice's arena bytes: 36 per 32 values, the qs plane then the scale plane.
+// The routed experts loaded in the prepacked MXFP4 layout (chonk_moe_pack.hpp: a row's 16 code bytes a block then its
+// block scales, 17 bytes a block still, so the slice's bytes are the same as ggml's). The readers that know the layout
+// are chonk_moe_fused.cuh's kernels (moe_fused_packed) and chonk_moe_fused2.cuh's routed half once it is converted;
+// until then this is the A/B switch CHONK_MOE_PACK sets, and CHONK_NOPACK clears it with the Q8 pack. The shared
+// expert's up/down are Q8_0 and keep the 34-byte rows chonk_moe_fused2.cuh reads.
+bool packs_mxfp4(const std::string& name, uint32_t type, const Geometry& geo) {
+    if (type != T_MXFP4) return false;
+    const char* env = std::getenv("CHONK_MOE_PACK");
+    if (env == nullptr || env[0] == '0' || env[0] == '\0') return false;
+    const int l = layer_of(name);
+    if (l < 0 || (geo.kinds[(size_t) l] & MOE) == 0) return false;
+    const std::string s = name.substr(name.find('.', 4) + 1);
+    return s == "ffn_up_exps.weight" || s == "ffn_down_exps.weight";
+}
+
+// Whether every card's slice of a tensor can hold the packed MXFP4 layout: a whole number of 32-value blocks a row,
+// and an expert stride (rows * nb * 17 bytes) that keeps the next expert's code plane 16-byte aligned (moe_pack_ok).
+// A card's rows and columns are whole 32-value units, so every routed expert shape passes.
+bool mxfp4_split_ok(const Tensor& t, const Spec& sp, int ncard) {
+    if (t.ne[0] % 32 != 0) return false;
+    if (sp.split == Split::COPY) return moe_pack_ok((int) (t.ne[0] / 32), (int) t.ne[1]);
+    if (sp.split != Split::ROWS && sp.split != Split::COLS) return false;
+    for (int c = 0; c < ncard; ++c) {
+        const int64_t units = run_lo(sp.units, ncard, c + 1) - run_lo(sp.units, ncard, c);
+        if (units <= 0) return false;
+        const int nb = sp.split == Split::ROWS ? (int) (t.ne[0] / 32) : (int) (units * sp.unit / 32);
+        const int rows = sp.split == Split::ROWS ? (int) (units * sp.unit) : (int) t.ne[1];
+        if (!moe_pack_ok(nb, rows)) return false;
+    }
+    return true;
+}
+
+// One packed slice's arena bytes: 36 per 32 values for the Q8 qs+scale planes, 17 per 32 for the MXFP4 code+scale ones
+// (the same bytes the ggml blocks take).
 size_t packed_bytes(const Tensor& t, const Slice& s, Split split) {
     const int64_t values =
             split == Split::ROWS ? s.nrows * t.ne[2] * t.ne[0] : t.ne[1] * t.ne[2] * s.ncols;
+    if (t.type == T_MXFP4) return (size_t) (values / 32) * (size_t) MOE_PACK_BLOCK_BYTES;
     return (size_t) (values / 32) * (size_t) kQ8PackBlockBytes;
 }
 
@@ -87,7 +123,9 @@ CardPlan plan_cards(const Gguf& g, const Geometry& geo, int ncard) {
         tp.segments = sp.segments;
         tp.unit = sp.unit;
         tp.units = sp.units;
-        tp.pack = !std::getenv("CHONK_NOPACK") && packs_q8(name, t.type, geo);
+        const bool nopack = std::getenv("CHONK_NOPACK") != nullptr;
+        tp.pack = !nopack && (packs_q8(name, t.type, geo) ||
+                              (packs_mxfp4(name, t.type, geo) && mxfp4_split_ok(t, sp, ncard)));
         if (sp.split == Split::COPY) {
             // the whole tensor, one slice a card; a packed one is the 36-byte-per-block image of it, 32-byte aligned
             for (int c = 0; c < ncard; ++c) {

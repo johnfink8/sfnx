@@ -11,6 +11,15 @@
 // serves: the read starts at n), `T <id>` per generated token, and
 // `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> 0 0 <reused>`. `STOP` cancels; `QUIT` exits.
 //
+// Speculation (greedy requests only): the window is the pending token and the n-gram lookup's drafts of it (src/
+// chonk_lookup.hpp), verified together by Forward::verify, and the longest prefix the verify's own greedy tokens
+// agree with is kept, with the verify row's own next token as the correction -- exactly what decoding one token at a
+// time emits, so the token stream does not change.  --lookup-k is the longest draft run offered (0: no speculation);
+// a request's own `lookup_k=` overrides it (an A/B of the widths against one resident engine, no reload).
+// A sampled request (temperature > 0) decodes one token at a time: accepting a draft there needs the engine's
+// min(1, p/q) rule over each row's distribution, which this forward does not expose (Forward::sample reads the head of
+// the last row only), and the stream must not depend on the speculation.
+//
 // --batch 2 adds a second slot: `BGEN <slot> <max_new>[ key=value ...] <ids>` admits a request the way tools/sfnx.cpp
 // does (the first token as `T`, its `DONE`, then `BADM <slot> 1|0` on the control lines; the rest as
 // `BT <slot> <id>` and `BDONE <slot> <produced> <finish> <ms> 0 0 0`), so two requests are in flight.  Two Forwards
@@ -35,6 +44,7 @@
 #include <vector>
 
 #include "../src/chonk_forward.hpp"
+#include "../src/chonk_lookup.hpp"
 #include "../src/chonk_model.hpp"
 #include "../src/chonk_plan.hpp"
 
@@ -145,6 +155,7 @@ struct Request {
     float temp = 0.0f, top_p = 1.0f;
     int top_k = 0;
     int keep = -1;      // the prompt's closing-notes boundary: a checkpoint the next conversation can start from
+    int lookup_k = -1;  // this request's longest draft run (-1: the server's --lookup-k)
     std::vector<int> ids;
 };
 
@@ -173,6 +184,7 @@ bool parse_request(const std::string& line, bool batched, Request& r) {
             else if (k == "top_p") r.top_p = std::stof(v);
             else if (k == "top_k") r.top_k = std::stoi(v);
             else if (k == "keep") r.keep = std::stoi(v);
+            else if (k == "lookup_k") r.lookup_k = std::max(0, std::stoi(v));
         }
         r.ids = parse_ids(f.back());
     } catch (const std::exception&) {
@@ -330,9 +342,96 @@ bool read_prompt(fnx::chonk::Forward& fwd, Seq& s, const Request& r, size_t from
     return true;
 }
 
+// ---- speculation -------------------------------------------------------------------------------------------------
+//
+// A verified window is the pending token (the one the state has not fed yet) and the lookup's drafts after it
+// (src/chonk_lookup.hpp): Forward::verify runs the rows together and returns the greedy next token after each, so the
+// drafts that stand are rows[1..n) with rows[i] == o[i - 1], and o[n - 1] is the row we stop at -- its own next token,
+// which sequential decoding would have produced.  Keeping n rows keeps exactly the tokens o[0..n) as emitted.
+struct Round {
+    std::vector<int> rows, o;   // the window, and the verify's greedy token after each row
+    int n = 1;                  // the rows that stood (rows[1..n) each equal o[i - 1]); o[n - 1] is the correction
+};
+
+struct SpecStats {
+    long rounds = 0, drafts = 0, stood = 0;
+    double verify_ms = 0;
+};
+
+// The rows a window may run: the context left, the next checkpoint boundary (so the ring's positions are still hit
+// exactly), and the request's remaining tokens
+int window_room(int pos, int max_ctx, int produced, int max_new) {
+    return std::min(max_ctx - pos, std::min(CKPT_EVERY - pos % CKPT_EVERY, max_new - produced));
+}
+
+// The window from this request's history (every known token, the pending one last): its drafts, at most room - 1 of
+// them, then the verify and the longest accepted prefix
+Round spec_round(fnx::chonk::Forward& fwd, const std::vector<int>& hist, int lk, int room, SpecStats& st) {
+    Round r;
+    std::vector<int> drafts = fnx::chonk::lookup_drafts(hist, lk);
+    if ((int) drafts.size() > room - 1) drafts.resize((size_t) std::max(0, room - 1));
+    r.rows.reserve(drafts.size() + 1);
+    r.rows.push_back(hist.back());
+    r.rows.insert(r.rows.end(), drafts.begin(), drafts.end());
+    const auto t0 = std::chrono::steady_clock::now();
+    r.o = fwd.verify(r.rows);
+    st.verify_ms += ms_since(t0);
+    r.n = 1;
+    while (r.n < (int) r.rows.size() && r.rows[(size_t) r.n] == r.o[(size_t) r.n - 1]) ++r.n;
+    ++st.rounds;
+    st.drafts += (long) drafts.size();
+    st.stood += r.n - 1;
+    if (std::getenv("CHONK_SPEC_TRACE"))
+        std::fprintf(stderr, "round pos=%d T=%zu n=%d o0=%d\n", (int) hist.size() - 1, r.rows.size(), r.n,
+                     r.o.empty() ? -1 : r.o[0]);
+    return r;
+}
+
+// keep the first `used` rows of the window: the forward's state, the sequence's tokens, and the history the next
+// window drafts from (the fed tokens and the correction last).  Nothing emitted (a STOP between the window and its
+// tokens): abandon the window, which leaves the sequence where it was.
+void commit_round(fnx::chonk::Forward& fwd, Seq& seq, std::vector<int>& hist, const Round& r, int used, int& pos) {
+    fwd.commit(used);
+    if (used == 0) return;
+    seq.ids.insert(seq.ids.end(), r.rows.begin(), r.rows.begin() + used);
+    hist.insert(hist.end(), r.rows.begin() + 1, r.rows.begin() + used);
+    hist.push_back(r.o[(size_t) used - 1]);
+    pos += used;
+    if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
+}
+
+// The sequential path feeds a token before it emits the next one, so it ends with every reply token fed (the last one
+// included, unless it is EOS or the context is full), and that is what the next request's reuse compares seq.ids with.
+// A window leaves its last correction unfed (it is the next window's first row): feed it here, at the request's end.
+void feed_last(fnx::chonk::Forward& fwd, Seq& seq, int last, int& pos, int max_ctx) {
+    if (last < 0 || last == EOS || pos >= max_ctx) return;
+    fwd.token(last, pos++);
+    seq.ids.push_back(last);
+    if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
+}
+
+// temperature > 0 is never speculated over (see the top): said once, so a run that turns it on knows why nothing sped
+// up
+void sampled_note(int lk, float temp) {
+    static bool said = false;
+    if (lk <= 0 || temp <= 0.0f || said) return;
+    said = true;
+    std::fprintf(stderr, "chonk_serve: temperature > 0 decodes one token at a time (no speculation): the acceptance "
+                         "rule needs each row's distribution\n");
+}
+
+// one line of what the speculation did, for a run that measures it
+void spec_line(const SpecStats& st, int produced) {
+    if (st.rounds == 0) return;
+    const double rounds = (double) st.rounds;
+    std::fprintf(stderr, "spec: %ld rounds, %ld tok, %.2f tok/round, %.1f drafts/round, %.1f%% stood, verify %.2f ms\n",
+                 st.rounds, (long) produced, (double) produced / rounds, (double) st.drafts / rounds,
+                 100.0 * (double) st.stood / (double) std::max(1L, st.drafts), st.verify_ms);
+}
+
 // GEN: the prompt and every token on the control lines, then DONE.
 void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
-                   Halt& halt) {
+                   int lk, Halt& halt) {
     int slot = -1;
     const size_t reused = plan_reuse(fwd, seq, r, slot);
     std::printf("RESUME %zu\n", reused);
@@ -344,27 +443,84 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
         return;
     }
     const auto t1 = std::chrono::steady_clock::now();
-    int pos = (int) r.ids.size();
+    int pos = (int) seq.ids.size();
     int produced = 0;
     std::string finish = "length";
-    for (int s = 0; s < r.max_new; ++s) {
-        halt = halt_of(in, -1);
-        if (halt != Halt::none) {
-            finish = "cancel";
-            break;
+    // a draft stands only where the verify's row produces that same greedy token; speculating a sampled request needs
+    // each row's distribution (min(1, p / q)), which this forward does not put on the host (see the top)
+    const bool spec = lk > 0 && r.temp <= 0.0f && !seq.ids.empty();
+    sampled_note(lk, r.temp);
+    if (!spec) {
+        for (int s = 0; s < r.max_new; ++s) {
+            halt = halt_of(in, -1);
+            if (halt != Halt::none) {
+                finish = "cancel";
+                break;
+            }
+            const int id =
+                    r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
+            std::printf("T %d\n", id);
+            std::fflush(stdout);
+            ++produced;
+            if (id == EOS) {
+                finish = "stop";
+                break;
+            }
+            if (pos >= max_ctx) break;
+            fwd.token(id, pos++);
+            seq.ids.push_back(id);
+            if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
         }
-        const int id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
-        std::printf("T %d\n", id);
-        std::fflush(stdout);
-        ++produced;
-        if (id == EOS) {
-            finish = "stop";
-            break;
+    } else {
+        // the reply's first token is the prompt's argmax: it was not fed yet, so it is the window's first row
+        SpecStats st;
+        std::vector<int> hist(seq.ids);
+        int x = fwd.argmax();
+        hist.push_back(x);
+        bool done = false;
+        int last = -1;   // the reply's last token emitted
+        if (produced < r.max_new) {
+            std::printf("T %d\n", x);
+            std::fflush(stdout);
+            ++produced;
+            last = x;
+            if (x == EOS) finish = "stop", done = true;
         }
-        if (pos >= max_ctx) break;
-        fwd.token(id, pos++);
-        seq.ids.push_back(id);
-        if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
+        while (!done) {
+            if (produced >= r.max_new || pos >= max_ctx) break;   // finish stays "length"
+            halt = halt_of(in, -1);
+            if (halt != Halt::none) {
+                finish = "cancel";
+                break;
+            }
+            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st);
+            int used = 0;
+            for (int j = 0; j < rd.n; ++j) {
+                halt = halt_of(in, -1);
+                if (halt != Halt::none) {
+                    finish = "cancel";
+                    done = true;
+                    break;
+                }
+                std::printf("T %d\n", rd.o[(size_t) j]);
+                std::fflush(stdout);
+                last = rd.o[(size_t) j];
+                ++used;
+                ++produced;
+                if (rd.o[(size_t) j] == EOS) {
+                    finish = "stop";
+                    done = true;
+                    break;
+                }
+                if (produced >= r.max_new) {
+                    done = true;
+                    break;
+                }
+            }
+            commit_round(fwd, seq, hist, rd, used, pos);
+        }
+        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx);
+        if (std::getenv("CHONK_SPEC_STATS")) spec_line(st, produced);
     }
     done_line(produced, r.ids.size(), prompt_ms, ms_since(t1), finish.c_str(), reused);
 }
@@ -372,7 +528,7 @@ void generate_solo(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
 // BGEN: the admission (prompt, first token as T, its DONE, BADM), then the rest as BT and BDONE -- tools/sfnx.cpp's
 // shape, which front/server.py's generate_batched reads.
 void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& in, std::mt19937& rng, int max_ctx,
-                   Halt& halt) {
+                   int lk, Halt& halt) {
     int slot = -1;
     const size_t reused = plan_reuse(fwd, seq, r, slot);
     std::printf("RESUME %zu\n", reused);   // the batched control reader ignores it and takes DONE's field
@@ -400,27 +556,73 @@ void generate_slot(fnx::chonk::Forward& fwd, Seq& seq, const Request& r, Lines& 
     std::printf("BADM %d %d\n", r.slot, more ? 1 : 0);
     std::fflush(stdout);
     if (!more) return;
-    int pos = (int) r.ids.size();
+    int pos = (int) seq.ids.size();
     int produced = 1;
     std::string finish = "length";
-    for (int s = 1; s < r.max_new; ++s) {
-        if (pos >= max_ctx) break;
-        fwd.token(id, pos++);
-        seq.ids.push_back(id);
-        if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
-        halt = halt_of(in, r.slot);
-        if (halt != Halt::none) {
-            finish = "cancel";
-            break;
+    const bool spec = lk > 0 && r.temp <= 0.0f && !seq.ids.empty();
+    sampled_note(lk, r.temp);
+    if (!spec) {
+        for (int s = 1; s < r.max_new; ++s) {
+            if (pos >= max_ctx) break;
+            fwd.token(id, pos++);
+            seq.ids.push_back(id);
+            if (pos % CKPT_EVERY == 0) ckpt_here(fwd, seq, pos, false);
+            halt = halt_of(in, r.slot);
+            if (halt != Halt::none) {
+                finish = "cancel";
+                break;
+            }
+            id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
+            std::printf("BT %d %d\n", r.slot, id);
+            std::fflush(stdout);
+            ++produced;
+            if (id == EOS) {
+                finish = "stop";
+                break;
+            }
         }
-        id = r.temp <= 0.0f ? fwd.argmax() : fwd.sample(r.temp, r.top_p, r.top_k, 0.f, draw_u(rng));
-        std::printf("BT %d %d\n", r.slot, id);
-        std::fflush(stdout);
-        ++produced;
-        if (id == EOS) {
-            finish = "stop";
-            break;
+    } else {
+        // the admitted request's first token is the window's first row, as the prompt's argmax is on the solo path
+        SpecStats st;
+        std::vector<int> hist(seq.ids);
+        hist.push_back(id);
+        bool done = false;
+        int last = id;   // the first token is emitted (and its DONE sent) before this point
+        while (!done) {
+            if (produced >= r.max_new || pos >= max_ctx) break;
+            halt = halt_of(in, r.slot);
+            if (halt != Halt::none) {
+                finish = "cancel";
+                break;
+            }
+            const Round rd = spec_round(fwd, hist, lk, window_room(pos, max_ctx, produced, r.max_new), st);
+            int used = 0;
+            for (int j = 0; j < rd.n; ++j) {
+                halt = halt_of(in, r.slot);
+                if (halt != Halt::none) {
+                    finish = "cancel";
+                    done = true;
+                    break;
+                }
+                std::printf("BT %d %d\n", r.slot, rd.o[(size_t) j]);
+                std::fflush(stdout);
+                last = rd.o[(size_t) j];
+                ++used;
+                ++produced;
+                if (rd.o[(size_t) j] == EOS) {
+                    finish = "stop";
+                    done = true;
+                    break;
+                }
+                if (produced >= r.max_new) {
+                    done = true;
+                    break;
+                }
+            }
+            commit_round(fwd, seq, hist, rd, used, pos);
         }
+        if (produced > (int) (seq.ids.size() - r.ids.size())) feed_last(fwd, seq, last, pos, max_ctx);
+        if (std::getenv("CHONK_SPEC_STATS")) spec_line(st, produced);
     }
     std::printf("BDONE %d %d %s %.3f 0 0 0\n", r.slot, produced, finish.c_str(), ms_since(t1));
     std::fflush(stdout);
@@ -433,6 +635,9 @@ int main(int argc, char** argv) {
     std::vector<int> gpus{1, 2};
     int max_ctx = 262144;
     int batch = 0;
+    // the lookup's longest offer: the draft run a window may verify past the pending token (one row more than this,
+    // so the window is kSpecWinMax rows at most)
+    int lk = fnx::chonk::kSpecWinMax - 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--gpus" && i + 1 < argc) {
@@ -444,6 +649,8 @@ int main(int argc, char** argv) {
             max_ctx = std::stoi(argv[++i]);
         } else if (a == "--batch" && i + 1 < argc) {
             batch = std::stoi(argv[++i]);
+        } else if (a == "--lookup-k" && i + 1 < argc) {
+            lk = std::max(0, std::stoi(argv[++i]));   // 0: decode one token at a time
         } else if (a[0] != '-' && model.empty()) {
             model = a;
         } else {
@@ -451,8 +658,14 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (lk > fnx::chonk::kSpecWinMax - 1) {
+        std::fprintf(stderr, "chonk_serve: --lookup-k %d exceeds a window (one pending row plus %d); using %d\n", lk,
+                     fnx::chonk::kSpecWinMax - 1, fnx::chonk::kSpecWinMax - 1);
+        lk = fnx::chonk::kSpecWinMax - 1;
+    }
     if (model.empty()) {
-        std::fprintf(stderr, "usage: chonk_serve MODEL.gguf --gpus 1,2 [--max-context 262144] [--batch 2]\n");
+        std::fprintf(stderr,
+                     "usage: chonk_serve MODEL.gguf --gpus 1,2 [--max-context 262144] [--batch 2] [--lookup-k 15]\n");
         return 2;
     }
     // one KV state: two slots is what the queue can use (a request decoding, one admitted behind it); the front end's
@@ -508,10 +721,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             halt = Halt::none;   // this request's own halt (QUIT stays with the loop's condition below)
+            const int want = r.lookup_k >= 0 ? std::min(r.lookup_k, fnx::chonk::kSpecWinMax - 1) : lk;
             if (batched) {
-                generate_slot(fwd, seq, r, in, rng, max_ctx, halt);
+                generate_slot(fwd, seq, r, in, rng, max_ctx, want, halt);
             } else {
-                generate_solo(fwd, seq, r, in, rng, max_ctx, halt);
+                generate_solo(fwd, seq, r, in, rng, max_ctx, want, halt);
             }
             if (halt == Halt::quit) break;
         }

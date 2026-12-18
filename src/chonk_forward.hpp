@@ -22,6 +22,12 @@
 
 namespace fnx::chonk {
 
+struct SpecCtx;   // chonk_spec.cuh's window context (only Forward::rows_run's signature needs the name)
+
+// The widest window verify() takes: one chunk of the row path (chonk_rows.cu's kRowsMax is 64, and the scratch these
+// cards give back holds 16), and the width of the per-row logits a card keeps.
+constexpr int kSpecWinMax = 16;
+
 // The indexer's weights as chonk_dsa.cuh's chonk_dsa_weights lays them out; named here so this header stays
 // compilable by a host compiler (the kernel header is CUDA code).
 struct DsaW {
@@ -156,6 +162,24 @@ public:
     // cut), temperature, and u in [0, 1) from the caller's seeded stream. temp <= 0 is greedy: the argmax, the lowest
     // id among equals.
     int sample(float temp, float top_p, int top_k, float min_p, double u);
+
+    // The speculative window (src/chonk_spec.cuh, src/chonk_rows.cu). verify() feeds `rows` -- the pending token and
+    // the draft run after it, 1..kSpecWinMax of them -- through the row path at its own width in one pass, keeps what
+    // a rollback needs row by row, and returns each row's greedy next token: o[i] is the token the model emits having
+    // fed rows[0..i], so draft rows[i + 1] stands exactly where it equals o[i]. The sequence state stays at the
+    // window's start until commit(), so an open window changes nothing by itself.
+    std::vector<int> verify(const std::vector<int>& rows, bool want_logits = false);
+    int window() const { return spec_rows_; }                   // rows the open window holds; 0: none
+    int row_best(int row) const;                                // the row's greedy token (verify()'s answer for it)
+    void row_logits(int row, std::vector<float>& out) const;    // the row's [n_vocab], want_logits windows only
+    // the row's best `k` candidates, best first, as a sampler needs them
+    int row_topk(int row, int k, std::vector<int>& ids, std::vector<float>& vals);
+    int row_sample(int row, float temp, float top_p, int top_k, float min_p, double u);   // sample() over one row
+    // Keep the window's first n rows (0: abandon it): the GDN state and the conv windows become the ones those rows
+    // left, cur_pos_ their last position, and the KV/indexer caches are left alone (every reader of them is bounded
+    // by the position in flight, so a rejected row's entry is overwritten before it can be read).
+    void commit(int n);
+
     // clear every cache and recurrent state: a new sequence can start at position 0
     void reset();
 
@@ -178,7 +202,12 @@ public:
     void dump(const std::string& dir, int pos);
 
 private:
+    void rows_run(const int* toks, int n, SpecCtx* spec);
     void use(int c);
+    // The sampler's tail over one card set's logits: lg[c] is card c's slice, nullptr the sequence's own. The merged
+    // list lands in h_top_v_/h_top_i_ (CHONK_TOPK_N best, the engine's rule applied by chonk_sample).
+    int merged_topk(float* const* lg);
+    int sample_lists(float* const* lg, float temp, float top_p, int top_k, float min_p, double u);
     void sync();
     void sum_across(int n);
     void attn_mix(CardState& b, const LayerW& w, int pos, int l);
@@ -207,6 +236,10 @@ private:
     std::string dump_dir_;
     int dump_pos_ = -1;   // the position to dump; -2 dumps every position
     int cur_pos_ = -1;    // the token in flight
+    int spec_rows_ = 0;   // the open window's rows (0: none), and the position its first row takes
+    int spec_pos0_ = 0;
+    std::vector<int> spec_best_;      // [spec_rows_]: each row's greedy token
+    std::vector<float> spec_logits_;  // [spec_rows_][n_vocab] when verify() was asked for them
     std::vector<std::vector<char*>> ckpt_;   // [slot][card]: that card's state array, then its win array
     bool dump_now_ = false;
 

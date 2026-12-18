@@ -32,6 +32,13 @@
 // last-block ticket is a per-row-group counter the up kernel zeroes, so a call needs no memset, no D2H and no second
 // round of launches.
 //
+// The loader can also hold the experts in the prepacked MXFP4 layout (chonk_moe_pack.hpp: an expert's 16 code bytes a
+// block ascending, then its block scales, 17 bytes a block still, repacked in place while the arena is staged). It is
+// the ninfer-volta load-time prepack ported to these shapes, and like the Q8 32+4 arena it is a switch: with
+// CHONK_NOPACK or without CHONK_MOE_PACK the arena is ggml's 17-byte blocks and this header's default path is the one
+// below, bit for bit. With it, a block is one LDG.E.128 and one scale byte instead of five 32-bit loads and four PRMT,
+// and the nibbles are the same bytes in the same order, so moe_block_dot and the result are unchanged.
+//
 // The splits the forward uses are the plan's: a card holds a row range of every expert's up matrix (n_ff rows of 768)
 // and a compacted column range of every expert's down matrix (n_ff of 4096 columns, rows contiguous), i.e. the up
 // rows and the down columns both number n_ff and an expert's block is w + ids[k] * stride.
@@ -43,6 +50,7 @@
 #include <cuda_runtime.h>
 
 #include "chonk_elem.cuh"
+#include "chonk_moe_pack.hpp"
 #include "chonk_mxfp4.cuh"
 #include "chonk_mxfp4_pack.cuh"
 
@@ -146,6 +154,17 @@ __device__ __forceinline__ moe_blk17 moe_load_block(const uint8_t * __restrict__
     return b;
 }
 
+// A block from the prepacked layout (chonk_moe_pack.hpp): off an expert's slice base `ew`, block kb of row r has its
+// 16 code bytes at ew + (r * nb + kb) * 16 -- one 16-byte-aligned LDG.E.128 -- and its scale at ew + rows * nb * 16,
+// which a warp reads as 32 consecutive bytes.
+__device__ __forceinline__ moe_blk17 moe_load_block_p(const uint8_t * __restrict__ ew, int nb, int rows, int r,
+                                                      int kb) {
+    moe_blk17 b;
+    b.c = __ldcs(reinterpret_cast<const uint4 *>(ew + ((size_t) r * nb + kb) * MOE_PACK_CODE_BYTES));
+    b.sc = mxfp4_scale(__ldg(ew + (size_t) rows * (size_t) nb * MOE_PACK_CODE_BYTES + (size_t) r * nb + kb));
+    return b;
+}
+
 // One block's 32 products against the staged activation, added to acc: 16 __hfma2, the four f16 chains fed in the
 // mxfp4_matvec_half2_kernel/step order (steps i = 0..7: the low nibbles of code word i for i < 4, the high nibbles of
 // word i - 4 above that, half2 pairs 2i and 2i + 1), and the block scale multiplying the chain sum in f32.
@@ -210,12 +229,52 @@ __device__ __forceinline__ float moe_row_packed(const uint8_t * __restrict__ row
     return acc;
 }
 
+// moe_row_packed on the prepacked layout: row r of the expert at `ew` (rows * nb blocks a plane), the same lane
+// schedule, the same chain order and the same two-block prefetch, so a row's result is the unpacked read's bit for bit.
+__device__ __forceinline__ float moe_row_packed_p(const uint8_t * __restrict__ ew, const __half2 * __restrict__ xs,
+                                                  int nb, int rows, int r, int lane) {
+    const int stride = nb + 1;
+    float acc = 0.0f;
+    int kb = lane;
+    moe_blk17 b;
+    if (kb < nb) {
+        b = moe_load_block_p(ew, nb, rows, r, kb);
+    }
+    while (kb < nb) {
+        const int kb_next = kb + 32;
+        moe_blk17 bn;
+        if (kb_next < nb) {
+            bn = moe_load_block_p(ew, nb, rows, r, kb_next);
+        }
+        acc = moe_block_dot(b, xs, stride, kb, acc);
+        b = bn;
+        kb = kb_next;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    return acc;
+}
+
+// The layout switch: PACKED reads chonk_moe_pack.hpp's planes off the expert's base (w + ids[k] * w_stride), false
+// ggml's 17-byte blocks off the row's base.
+template <bool PACKED>
+__device__ __forceinline__ float moe_row_any(const uint8_t * __restrict__ ew, const __half2 * __restrict__ xs,
+                                             int nb, int rows, int r, int lane) {
+    if constexpr (PACKED) {
+        return moe_row_packed_p(ew, xs, nb, rows, r, lane);
+    } else {
+        return moe_row_packed(ew + (size_t) r * nb * sizeof(mxfp4_block), xs, nb, lane);
+    }
+}
+
 // gu[k * n_out + row] = sqrelu(clamp(W_up[ids[k]] x)) for every up row of every selected expert. Activations are the
 // shared latent, staged once per block. Block (0, 0, 0) also zeroes the down launch's tickets, which run after.
 //
 // ROWS rows a warp, the warp's rows WARPS apart, so a block takes WARPS * ROWS rows and stages the activation over
 // more of them.
-template <int WARPS, int ROWS = 1>
+template <int WARPS, int ROWS = 1, bool PACKED = false>
 __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
         const float * __restrict__ x, float * __restrict__ gu, int n_out, int n_in,
@@ -235,9 +294,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
         if (row >= n_out) {
             break;  // uniform across the warp, so moe_row_packed's shuffle still sees every lane
         }
-        const uint8_t * row_w =
-                w + (size_t) ids[blockIdx.z] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
-        const float acc = moe_row_packed(row_w, xs, nb, lane);
+        const uint8_t * ew = w + (size_t) ids[blockIdx.z] * (size_t) w_stride;
+        const float acc = moe_row_any<PACKED>(ew, xs, nb, n_out, row, lane);
         if (lane == 0) {
             gu[(size_t) blockIdx.z * n_out + row] = elem_sqrelu_clamp(acc);
         }
@@ -246,7 +304,7 @@ __global__ __launch_bounds__(32 * WARPS) void moe_up_act_kernel(
 
 // y[k * n_out + row] = W_down[ids[k]] gu[k]; the block that finishes an output row group last adds the ten experts'
 // rows with their weights, in id order, into accum. ROWS rows a warp, the warp's rows WARPS apart.
-template <int WARPS, int ROWS = 1>
+template <int WARPS, int ROWS = 1, bool PACKED = false>
 __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
         const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
         const float * __restrict__ gu, int gu_n, const float * __restrict__ wts,
@@ -265,9 +323,8 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
         if (row >= n_out) {
             break;  // uniform across the warp
         }
-        const uint8_t * row_w =
-                w + (size_t) ids[k] * (size_t) w_stride + (size_t) row * nb * sizeof(mxfp4_block);
-        const float acc = moe_row_packed(row_w, xs, nb, lane);
+        const uint8_t * ew = w + (size_t) ids[k] * (size_t) w_stride;
+        const float acc = moe_row_any<PACKED>(ew, xs, nb, n_out, row, lane);
         if (lane == 0) {
             y[(size_t) k * n_out + row] = acc;
         }
@@ -333,27 +390,78 @@ constexpr size_t moe_fused_gu_floats(int n_ff, int n_exp) { return (size_t) n_ff
 
 constexpr size_t moe_fused_y_floats(int lat, int n_exp) { return (size_t) lat * (size_t) n_exp; }
 
-// accum[lat] = sum_k wts[k] * W_down[ids[k]] sqrelu(clamp(W_up[ids[k]] x)), two launches. x is the latent, n_ff the
-// card's expert width (up rows = down columns), lat the latent width (up columns = down rows). ids and wts are device
-// arrays of n_exp; nothing is copied to the host. A no-op on a shape this path cannot take (n_ff or lat not a
-// multiple of 32, or a null buffer), as the single-expert kernels are.
-inline void moe_fused(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride,
-                      int n_ff, int lat, const int * ids, const float * wts, int n_exp, const float * x,
-                      float * accum, const MoeFusedScratch & s, cudaStream_t stream = nullptr) {
-    if (n_ff <= 0 || lat <= 0 || n_exp <= 0 || (n_ff % MXFP4_QK) != 0 || (lat % MXFP4_QK) != 0) {
-        return;
-    }
-    if (up_w == nullptr || down_w == nullptr || ids == nullptr || wts == nullptr || x == nullptr ||
-        accum == nullptr || s.gu == nullptr || s.y == nullptr || s.tickets == nullptr) {
-        return;
-    }
-    moe_up_act_kernel<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS>
+// Which layout each routed expert matrix is in: false is ggml's 17-byte blocks, true chonk_moe_pack.hpp's planes.
+// The loader packs them together (CHONK_MOE_PACK), so the two differ only while a caller converts one at a time.
+struct MoeLayout {
+    bool up = false;
+    bool down = false;
+};
+
+// The two launches, on one layout pair.
+template <bool UP_PACKED, bool DOWN_PACKED>
+inline void moe_fused_launch(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride,
+                             int n_ff, int lat, const int * ids, const float * wts, int n_exp, const float * x,
+                             float * accum, const MoeFusedScratch & s, cudaStream_t stream) {
+    moe_up_act_kernel<MOE_FUSED_UP_WARPS, MOE_FUSED_UP_ROWS, UP_PACKED>
             <<<dim3(moe_up_row_blocks(n_ff), 1, n_exp), 32 * MOE_FUSED_UP_WARPS, mxfp4_half2_smem(lat), stream>>>(
                     (const uint8_t *) up_w, up_stride, ids, x, s.gu, n_ff, lat, s.tickets, moe_down_blocks(lat));
-    moe_down_mix_kernel<MOE_FUSED_DOWN_WARPS, MOE_FUSED_DOWN_ROWS>
+    moe_down_mix_kernel<MOE_FUSED_DOWN_WARPS, MOE_FUSED_DOWN_ROWS, DOWN_PACKED>
             <<<dim3(moe_down_row_blocks(lat), 1, n_exp), 32 * MOE_FUSED_DOWN_WARPS, mxfp4_half2_smem(n_ff), stream>>>(
                     (const uint8_t *) down_w, down_stride, ids, s.gu, n_ff, wts, s.y, accum, lat, n_ff, n_exp,
                     s.tickets);
+}
+
+inline bool moe_fused_shape_ok(int n_ff, int lat, int n_exp, const void * up_w, const void * down_w,
+                               const int * ids, const float * wts, const float * x, const float * accum,
+                               const MoeFusedScratch & s) {
+    if (n_ff <= 0 || lat <= 0 || n_exp <= 0 || (n_ff % MXFP4_QK) != 0 || (lat % MXFP4_QK) != 0) {
+        return false;
+    }
+    return up_w != nullptr && down_w != nullptr && ids != nullptr && wts != nullptr && x != nullptr &&
+           accum != nullptr && s.gu != nullptr && s.y != nullptr && s.tickets != nullptr;
+}
+
+// The same with each matrix's layout named: a packed one is the loader's planes (up_w and down_w point at the packed
+// slices; the strides and every byte count are unchanged). A no-op on a shape the layout cannot hold (moe_pack_ok), so
+// a caller that passes a packed tag for a shape the loader never packs cannot read past a plane.
+inline void moe_fused_ex(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride, int n_ff,
+                         int lat, const int * ids, const float * wts, int n_exp, const float * x, float * accum,
+                         const MoeFusedScratch & s, MoeLayout lay, cudaStream_t stream = nullptr) {
+    if (!moe_fused_shape_ok(n_ff, lat, n_exp, up_w, down_w, ids, wts, x, accum, s)) {
+        return;
+    }
+    if (lay.up && !moe_pack_ok(lat / MXFP4_QK, n_ff)) return;
+    if (lay.down && !moe_pack_ok(n_ff / MXFP4_QK, lat)) return;
+    if (lay.up) {
+        if (lay.down) moe_fused_launch<true, true>(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x,
+                                                   accum, s, stream);
+        else moe_fused_launch<true, false>(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x, accum,
+                                           s, stream);
+    } else if (lay.down) {
+        moe_fused_launch<false, true>(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x, accum, s,
+                                      stream);
+    } else {
+        moe_fused_launch<false, false>(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x, accum, s,
+                                       stream);
+    }
+}
+
+// accum[lat] = sum_k wts[k] * W_down[ids[k]] sqrelu(clamp(W_up[ids[k]] x)), two launches, ggml's 17-byte blocks. x is
+// the latent, n_ff the card's expert width (up rows = down columns), lat the latent width (up columns = down rows). ids
+// and wts are device arrays of n_exp; nothing is copied to the host. A no-op on a shape this path cannot take (n_ff or
+// lat not a multiple of 32, or a null buffer), as the single-expert kernels are.
+inline void moe_fused(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride, int n_ff,
+                      int lat, const int * ids, const float * wts, int n_exp, const float * x, float * accum,
+                      const MoeFusedScratch & s, cudaStream_t stream = nullptr) {
+    moe_fused_ex(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x, accum, s, MoeLayout{}, stream);
+}
+
+// Both matrices in the prepacked layout: the loader's pair, when CHONK_MOE_PACK stages them.
+inline void moe_fused_packed(const void * up_w, int64_t up_stride, const void * down_w, int64_t down_stride,
+                             int n_ff, int lat, const int * ids, const float * wts, int n_exp, const float * x,
+                             float * accum, const MoeFusedScratch & s, cudaStream_t stream = nullptr) {
+    moe_fused_ex(up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, n_exp, x, accum, s, MoeLayout{true, true},
+                 stream);
 }
 
 }  // namespace fnx

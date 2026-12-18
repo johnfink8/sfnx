@@ -71,6 +71,7 @@ constexpr int kV = kGdpV;   // 64 live value dims (the state's columns)
 constexpr int kR = kGdpR;   // 3 delta updates per row
 constexpr int kSub = 16;    // rows a triangular solve
 constexpr int kChunkMax = 64;
+constexpr int kChunkMin = 3;   // below this many rows the chunk's four launches lose to the per-row step
 constexpr int kPrepThr = kS;
 constexpr int kRecThr = 256;
 constexpr int kRPB = 4;     // rows a prep/epilogue block
@@ -95,12 +96,15 @@ constexpr int kPPairs = kSub * (kSub + 1) / 2;   // output pairs (s <= t) inside
 //   pq [nsc][kPPairs][3]       (G_t/G_s) K_s^T q_t for s <= t, t-major
 __host__ __device__ inline int scr_nsc(int T) { return (T + kSub - 1) / kSub; }
 __host__ __device__ inline int scr_off_kh(int T) { return T * kS; }
+// every region starts on a 4-float boundary, so a 16-byte access to any of them is aligned (the group stride is
+// rounded to 8 floats below); the small arrays are padded to it
+__host__ __device__ inline int scr_up4(int n) { return (n + 3) / 4 * 4; }
 __host__ __device__ inline int scr_off_vv(int T) { return scr_off_kh(T) + T * kR * kS; }
 __host__ __device__ inline int scr_off_ff(int T) { return scr_off_vv(T) + T * kR * kV; }
-__host__ __device__ inline int scr_off_lg(int T) { return scr_off_ff(T) + 9 * T; }
-__host__ __device__ inline int scr_off_gg(int T) { return scr_off_lg(T) + T; }
-__host__ __device__ inline int scr_off_dl(int T) { return scr_off_gg(T) + scr_nsc(T) * kSub; }
-__host__ __device__ inline int scr_off_mm(int T) { return scr_off_dl(T) + scr_nsc(T) * kSub; }
+__host__ __device__ inline int scr_off_lg(int T) { return scr_off_ff(T) + scr_up4(9 * T); }
+__host__ __device__ inline int scr_off_gg(int T) { return scr_off_lg(T) + scr_up4(T); }
+__host__ __device__ inline int scr_off_dl(int T) { return scr_off_gg(T) + scr_up4(scr_nsc(T) * kSub); }
+__host__ __device__ inline int scr_off_mm(int T) { return scr_off_dl(T) + scr_up4(scr_nsc(T) * kSub); }
 __host__ __device__ inline int scr_off_pq(int T) { return scr_off_mm(T) + scr_nsc(T) * kMPairs * 9; }
 __host__ __device__ inline int scr_floats(int T) { return scr_off_pq(T) + scr_nsc(T) * kPPairs * 3; }
 
@@ -232,7 +236,9 @@ __global__ void __launch_bounds__(kPrepBThr) gdp_chunk_prep_b_kernel(GdpChunkArg
     __shared__ float gsub[kSub];            // g_t inside the sub-chunk
 
 
-    for (int e = tid; e < n * kR * kS / 4; e += kPrepBThr) {   // float4: a row of the tile is 128 floats of the row
+    // vector reads: scr_off_* keep every region of a group's block on a 4-float boundary and scr_floats rounds the
+    // group stride to 8 floats, so these 16-byte loads are aligned for every T (a 9T-wide region is not)
+    for (int e = tid; e < n * kR * kS / 4; e += kPrepBThr) {
         const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
         const float4 v4 = *reinterpret_cast<const float4*>(kh + (size_t) (t0 * kR + row) * kS + i4);
         float* d = kt[row] + i4;
@@ -245,7 +251,7 @@ __global__ void __launch_bounds__(kPrepBThr) gdp_chunk_prep_b_kernel(GdpChunkArg
         d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
     }
     if (tid == 0) {
-        for (int i = 0; i < n; ++i) gsub[i] = (float) exp((double) lg[t0 + i]);
+        for (int i = 0; i < n; ++i) gsub[i] = expf(lg[t0 + i]);   // the reference's own g: expf of the float log
         for (int i = 0; i < n; ++i) {   // ratio[t][s] = g_{s+1} ... g_t, the reference's own products
             ratio[i][i] = 1.0f;
             for (int s = i - 1; s >= 0; --s) ratio[i][s] = ratio[i][s + 1] * gsub[s + 1];
@@ -386,15 +392,15 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
         const int npair = n * (n - 1) / 2;
         // the sub-chunk's inputs: the k/q tiles, and this sub-chunk's M and output pairs
         for (int e = tid; e < n * kR * kS / 4; e += kRecThr) {
-            const int row = e / (kS / 4), i4 = e % (kS / 4);
-            const float4 v4 = *reinterpret_cast<const float4*>(kh + (size_t) (t0 * kR + row) * kS + 4 * i4);
-            float* d = kt + row * kPad + 4 * i4;
+            const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+            const float4 v4 = *reinterpret_cast<const float4*>(kh + (size_t) (t0 * kR + row) * kS + i4);
+            float* d = kt + row * kPad + i4;
             d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
         }
         for (int e = tid; e < n * kS / 4; e += kRecThr) {
-            const int row = e / (kS / 4), i4 = e % (kS / 4);
-            const float4 v4 = *reinterpret_cast<const float4*>(qh + (size_t) (t0 + row) * kS + 4 * i4);
-            float* d = qt + row * kPad + 4 * i4;
+            const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+            const float4 v4 = *reinterpret_cast<const float4*>(qh + (size_t) (t0 + row) * kS + i4);
+            float* d = qt + row * kPad + i4;
             d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
         }
         for (int e = tid; e < 9 * npair; e += kRecThr) mt[e] = mm[(size_t) sc * kMPairs * 9 + e];
@@ -663,17 +669,11 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
     const float* state_in = a.row.state + (std::size_t) gl * kGdpState;
     float* state_out = a.row.state_out + (std::size_t) gl * kGdpState;
 
+    // The state lives in shared memory between rows (row j at s_state + j * (kS + 1), a column a lane) and a row's
+    // working copy of it in registers: holding the whole column in registers across the chunk instead measured slower
+    // and faulted (see the header note), which is the same trade st2/st3 make for one row.
     gdpfast::stair_load_f4<kV, kS>(state_in, 0, lane, s_state);
-    // this lane's state column, in registers for the whole chunk: the per-row call loaded and stored it every row,
-    // and a shared-memory round trip a row measured no better than the launch it replaced
-    float m[kS];
     float* col = s_state + (std::size_t) (lane < kV ? lane : 0) * (kS + 1);
-    if (lane < kV) {
-#pragma unroll
-        for (int i = 0; i < kS; ++i) {
-            m[i] = col[i];
-        }
-    }
     for (int t = 0; t < a.T; ++t) {
         GdpGroupsArgs r = a.row;
         r.conv_win = a.row.conv_win + (std::size_t) t * a.conv_row;
@@ -685,15 +685,18 @@ __global__ __launch_bounds__(kS) void gdp_groups_rows_kernel(GdpRowsArgs a) {
         __syncthreads();
         gdpfast::prologue_par<kS, true>(r, gl, ch, lane, s_q, s_k, s_v, s_z, s_nw, &s_g, s_beta, s_scale);
         if (lane < kV) {
+            float m[kS];
+#pragma unroll
+            for (int i = 0; i < kS; ++i) {
+                m[i] = col[i];
+            }
             gdpfast::updates<1>(s_q, s_k, s_v, s_beta, expf(s_g), lane, m, s_u);
+#pragma unroll
+            for (int i = 0; i < kS; ++i) {
+                col[i] = m[i];
+            }
         }
         gdpfast::epilogue_par<true>(r, gl, lane, s_u, s_z, s_nw, s_scale);
-    }
-    if (lane < kV) {
-#pragma unroll
-        for (int i = 0; i < kS; ++i) {
-            col[i] = m[i];
-        }
     }
     __syncthreads();
     gdpfast::stair_store_f4<kV, kS>(state_out, 0, lane, s_state);
@@ -770,6 +773,21 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
         return cudaErrorMemoryAllocation;
     }
     const GdpGroupsArgs& r = ra.row;
+    if (ra.T < kChunkMin) {   // one or two rows: four launches do not pay for themselves (30 us against 15 a row)
+        for (int t = 0; t < ra.T; ++t) {
+            GdpGroupsArgs rr = r;
+            rr.conv_win = r.conv_win + (std::size_t) t * ra.conv_row;
+            rr.alpha = r.alpha + (std::size_t) t * ra.alpha_row;
+            rr.beta = r.beta + (std::size_t) t * ra.beta_row;
+            rr.z = r.z + (std::size_t) t * ra.z_row;
+            rr.y = r.y + (std::size_t) t * ra.y_row;
+            const cudaError_t e = gdpfast::gdp_groups_step_fast(rr, ngroups, stream);
+            if (e != cudaSuccess) {
+                return e;
+            }
+        }
+        return cudaSuccess;
+    }
     GdpChunkArgs a{};
     a.conv_win = r.conv_win;
     a.conv_w = r.conv_w;
@@ -851,7 +869,14 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     cudaMemcpy(h_yr.data(), y_ref[dev], h_yr.size() * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_s.data(), r.state_out, h_s.size() * sizeof(float), cudaMemcpyDeviceToHost);
     cudaMemcpy(h_sr.data(), st_cpy[dev], h_sr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    static int printed[16] = {};
+    if (printed[dev] >= 64) {   // the first two layers say whether the wiring feeds the same data
+        return err;
+    }
+    ++printed[dev];
     std::fprintf(stderr, "gdp wy check: T=%d ngroups=%d\n", ra.T, ngroups);
+    float all_worst = 0.0f;
+    int all_row = -1, all_grp = -1;
     for (int t = 0; t < ra.T; ++t) {
         float worst = 0.0f;
         int wg = -1;
@@ -867,7 +892,10 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
                 worst = e, wg = gl;
             }
         }
-        if (t < 4 || worst > 1e-4f) {
+        if (worst > all_worst) {
+            all_worst = worst, all_row = t, all_grp = wg;
+        }
+        if (t < 4) {
             std::fprintf(stderr, "  row %2d: y max abs %.3e (group %d)", t, worst, wg);
             for (int gl = 0; gl < ngroups && gl < 8; ++gl) std::fprintf(stderr, " %d:%.1e", gl, per[gl]);
             std::fprintf(stderr, "\n");
@@ -875,7 +903,8 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     }
     float es = 0.0f;
     for (size_t i = 0; i < h_s.size(); ++i) es = std::max(es, std::fabs(h_s[i] - h_sr[i]));
-    std::fprintf(stderr, "  state max abs %.3e\n", es);
+    std::fprintf(stderr, "  y max abs over all %d rows %.3e (row %d, group %d);  state max abs %.3e\n", ra.T, all_worst,
+                 all_row, all_grp, es);
     return err;
 }
 

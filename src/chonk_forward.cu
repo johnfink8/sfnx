@@ -950,6 +950,7 @@ void Forward::reset() {
         ck(cudaMemset(b.state, 0, (size_t) geo_.n_layer * b.ngroup * GS * sizeof(float)), "reset state");
     }
     cur_pos_ = -1;
+    spec_rows_ = 0;
 }
 
 // One checkpoint is the two buffers a position's continuation needs and nothing else: the GDN states (`state`) and the
@@ -1005,6 +1006,7 @@ void Forward::ckpt_load(int slot, int pos) {
         ck(cudaMemcpyAsync(b.win, p + st, win, cudaMemcpyDeviceToDevice, b.stream), "ckpt win");
     }
     cur_pos_ = pos - 1;
+    spec_rows_ = 0;
     sync();
 }
 
@@ -1173,6 +1175,7 @@ void Forward::where(const char* stage, int l, int pos) {
 }
 
 void Forward::token(int id, int pos) {
+    spec_rows_ = 0;   // a one-token pass consumes the window (its state is the pre-window state)
     cur_pos_ = pos;
     dump_now_ = (dump_pos_ == pos || dump_pos_ == -2) && !dump_dir_.empty();
     const Tensor& te = g_.t("token_embd.weight");
@@ -1287,16 +1290,22 @@ int Forward::argmax() const {
 }
 
 int Forward::sample(float temp, float top_p, int top_k, float min_p, double u) {
-    // Each card's slice selects its own lists (blocks of 16 KB of logits, so every candidate the global top 64 can hold
-    // is in one of them); card 0's go straight into the merge's input, the other cards' follow it there.
+    return sample_lists(nullptr, temp, top_p, top_k, min_p, u);
+}
+
+// The candidates of one card set's logits: each card's slice selects its own lists (blocks of 16 KB of logits, so every
+// candidate the global top 64 can hold is in one of them); card 0's go straight into the merge's input, the other
+// cards' follow it there. `lg[c]` null means card c's sequence logits, so a window's row is the same machinery.
+int Forward::merged_topk(float* const* lg) {
     const int nc = (int) cards_.size();
     CardState& b0 = cards_[0];
     int nlists = 0;
     for (CardState& b : cards_) {
         cudaSetDevice(b.dev);
         const size_t c = (size_t) b.card;
+        float* base = lg != nullptr ? lg[c] : b.logits;
         const int chunks = chonk_topk_chunks((int) vn_[c], nc);
-        ck(chonk_topk_card(b.logits, (int) vn_[c], (int) v0_[c], chunks, c == 0 ? b0.mgv : b.tkv,
+        ck(chonk_topk_card(base, (int) vn_[c], (int) v0_[c], chunks, c == 0 ? b0.mgv : b.tkv,
                            c == 0 ? b0.mgi : b.tki, b.tkerr, b.stream),
            "sample topk");
         if (c > 0) {   // this card's lists beside card 0's; the merge is on card 0, so one of the two must wait
@@ -1334,10 +1343,21 @@ int Forward::sample(float temp, float top_p, int top_k, float min_p, double u) {
            "sample err");
     }
     sync();
+    if (lg != nullptr) {
+        for (CardState& b : cards_) {
+            if (b.card < 0 || b.card >= MAX_DEVS || lg[(size_t) b.card] == nullptr)
+                bad("sample: no logits for card " + std::to_string(b.card));
+        }
+    }
     for (CardState& b : cards_) {
         if (h_top_err_[b.card] & CHONK_TOPK_ERR_NONFINITE)
             bad("sample: card " + std::to_string(b.card) + " has a non-finite logit");
     }
+    return CHONK_TOPK_N;
+}
+
+int Forward::sample_lists(float* const* lg, float temp, float top_p, int top_k, float min_p, double u) {
+    merged_topk(lg);
     return chonk_sample(h_top_v_, h_top_i_, CHONK_TOPK_N, temp, top_p, top_k, min_p, u);
 }
 
