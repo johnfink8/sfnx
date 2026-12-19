@@ -1045,6 +1045,9 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto it = std::find(toks.begin(), toks.end(), "[IMG]");
         if (it == toks.end()) throw std::runtime_error("nano: the tokenizer has no [IMG] token");
         ple_image = it - toks.begin();
+        // tools/sfnx.cpp stops on 2 and ends a turn at 3, as the front's pack (front/engine_limits.py ENGINE_IDS) does
+        if (toks.size() < 4 || toks[2] != "</s>" || toks[3] != "[INST]")
+            throw std::runtime_error("nano: the tokenizer's ids 2 and 3 are not </s> and [INST] (the engine's stop and turn ids)");
     }
     if (g.t("output.weight").ne[1] != vocab || g.t("output.weight").ne[0] != N)
         throw std::runtime_error("nano: output.weight is not [" + std::to_string(N) + "][" + std::to_string(vocab) + "] (token_embd's vocabulary)");
