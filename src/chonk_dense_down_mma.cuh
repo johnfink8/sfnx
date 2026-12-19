@@ -11,7 +11,8 @@
 //
 // The kernel is chonk_rows_mm.cuh's rows_q8p_f32_mm_kernel with the same staged tile, register accumulator and
 // per-block fmaf order; only blockIdx -> (output tile, token tile) moved. Every CTA computes the same output as
-// before, so the result is bit-identical to rows_q8p_f32_mm (and to q8_pack_matvec_f32, the decode path).
+// before, so the result is bit-identical to rows_q8p_f32_mm (and to q8_pack_matvec_f32, the decode path). The
+// chunk-width f16 hi+lo tensor-core tile below replaces the re-read schedule for dense FFN layers.
 #pragma once
 
 #include <cstddef>
@@ -215,122 +216,143 @@ inline void rows_q8p_f32_mm_blocked(const q8_pack_view & w, const float * x, int
 
 // ---- f16 tensor-core tile, hi+lo f32 activation ------------------------------------------------
 //
-// The f32 tile above is limited by shared-memory traffic (each staged activation float feeds 2 output rows) and by
-// the instruction mix around a 32-term f32 chain; the measure here is ~6.8 TFLOPS of the card's ~12.4 TFLOPS at
-// 1380 MHz, and super-tiling only takes it from 16.2 -> 13.5 ms a layer. The dense down is a 3072 x 6144 GEMM per
-// card, so the tensor cores are the lever (gdp_proj_mma's HMMA.884 tile reaches ~33 TFLOPS one pass).
-//
-// The arithmetic class is the f32 path's, not a quantisation: the dense down's token() path takes
-// q8_pack_matvec_f32 whenever n_in > N (n_in = 6144 > 3072, so it is not the Q8-proj double-scale q8_1 path that
-// rows_mm_q8_mma uses for n_in <= N). A single f16 activation would lose ~2^-11 a value (~6e-6 of the row's L1,
-// three orders past the f32 chain's ~8e-9), so the activation is split into f16 hi + f16 lo:
+// The dense down is a 3072 x 6144 GEMM per card. The f32 tile above is limited by shared-memory traffic (each
+// staged activation float feeds 2 output rows) and by the instruction mix around a 32-term f32 chain. A single f16
+// activation would lose ~2^-11 a value (~6e-6 of the row's L1, three orders past the f32 chain's ~8e-9), so the
+// activation is split into f16 hi + f16 lo:
 //     hi = f16(x),  lo = f16(x - float(hi)),  x = hi + lo  to ~2^-22 relative
 // (four f32 ulps). Both halves are exact f16 inputs; the Q8 weight int8 is exact in f16; HMMA.884 takes the
 // f16*f16 -> f32 products and accumulates a 32-value block in f32; after each block the block's fp32 weight scale
 // is applied with the same fmaf in ascending block order:
 //     acc = fmaf(tmp_hi + tmp_lo, wd, acc)
-// Against a host fp64 dot the error is the f32 rounding class (~1e-8 of the row's L1): the hi+lo split adds
-// ~3e-9 of L1 rms and the tensor-core sum ~1e-8, versus ~8e-9 for the f32 chain (tools/chonk_dense_down_test.cu).
+// Against a host fp64 dot the error is the f32 rounding class (~1e-8 of the row's L1).
 //
 // One CTA computes a 128-row x 64-token tile with 8 warps (kPjRG x kPjTG corners), k staged 2 Q8 blocks (64 values)
-// a step: weights unpacked int8->f16 and the activation split hi/lo into shared memory. The grid orders CTAs into
-// kDdMmaSR x kDdMmaST super-tiles. Shapes below kDdMmaMinT or not 64-value/16-byte aligned take the exact f32
-// fallback (rows_q8p_f32_mm).
+// a step in the pipelined one-block tile below. Shapes below kDdMmaMinT or not
+// 64-value/16-byte aligned take the exact f32 fallback (rows_q8p_f32_mm).
 
 constexpr int kDdMmaMinT = 256;   // 4 token tiles: below it the 24 row tiles leave the SMs underfilled
 constexpr int kDdMmaSR = 8;
 constexpr int kDdMmaST = 8;
 
-struct DdMmaSmem {
-    __half w[gdpproj::kPjRows * gdpproj::kPjLD];
-    __half xh[gdpproj::kPjTok * gdpproj::kPjLD];
-    __half xl[gdpproj::kPjTok * gdpproj::kPjLD];
-    float wd[gdpproj::kPjRows * gdpproj::kPjNB];
-};
-static_assert(gdpproj::kPjRG * gdpproj::kPjTG == gdpproj::kPjWarps, "one warp a corner");
-static_assert(sizeof(DdMmaSmem) <= 48u * 1024u, "the tile fits the static shared limit");
+// ---- pipelined one-block dense down tile ------------------------------------------------------
+//
+// The staging of a Q8 block's int8 weights and f32 activation (hi/lo split) is as large as the tensor-core
+// compute: the staging-free tile measured 2267 us vs 3653 us at T=2418. This form stages one 32-k block a step into
+// two alternating buffers: the next block's raw weight/activation regs are loaded before the current block's HMMA
+// (hiding the global-load latency), converted and stored after it; one barrier per block. The arithmetic is
+// unchanged: per-output HMMA order, hi then lo into the block's tmp, the same fmaf block-scale flush in ascending k.
+// Measured (dense ffn_down card slice, tools/chonk_dense_down_test.cu): T=1024 1.871 -> 1.443 ms, T=2418
+// 3.884 -> 3.031-3.149 ms (23.5 -> 29-30 TFLOPS); 0 differing floats against the previous hi+lo tile at T=1024.
+constexpr int kDdPipeKC = 32;
+constexpr int kDdPipeLD = kDdPipeKC + 8;   // 40 halves = 80 B, 16-byte aligned, 20 banks a row
 
-// 128 weight rows' two Q8 blocks: 4 uint4 of int8 (64 bytes) a row -> 64 halves in sm.w, scales in sm.wd.
-__device__ __forceinline__ void dd_mma_stage_w(DdMmaSmem & sm, const int8_t * __restrict__ wq,
-                                               const float * __restrict__ wd, int nb, int row0, int n_out, int kb0,
-                                               int tid) {
-    const int chunks = gdpproj::kPjRows * 4;   // 16-int8 chunks (64 values a row)
-    for (int idx = tid; idx < chunks; idx += gdpproj::kPjThreads) {
-        const int r = idx >> 2, piece = idx & 3;
-        const int gr = row0 + r < n_out ? row0 + r : n_out - 1;
-        const uint4 v = *reinterpret_cast<const uint4 *>(wq + (size_t) gr * nb * Q8P_QK +
-                                                           (size_t) kb0 * Q8P_QK + (size_t) piece * 16);
-        const uint32_t * vw = reinterpret_cast<const uint32_t *>(&v);
+struct DdPipeSmem {
+    __half w[2][gdpproj::kPjRows * kDdPipeLD];
+    __half xh[2][gdpproj::kPjTok * kDdPipeLD];
+    __half xl[2][gdpproj::kPjTok * kDdPipeLD];
+    float wd[2][gdpproj::kPjRows];
+};
+static_assert(sizeof(DdPipeSmem) <= 48u * 1024u, "the pipelined dense down tile fits the static shared limit");
+
+struct DdStageRegs {
+    uint4 w;
+    float4 x0, x1;
+    float wds;
+};
+
+__device__ __forceinline__ DdStageRegs dd_pipe_load(const int8_t * __restrict__ wq, const float * __restrict__ wd,
+                                                    const float * __restrict__ x, int xstride, int nb, int row0,
+                                                    int n_out, int t0, int nt, int kb, int tid) {
+    DdStageRegs r{};
+    {
+        const int rr = tid >> 1, piece = tid & 1;
+        const int gr = row0 + rr;
+        const int grow = gr < n_out ? gr : n_out - 1;
+        r.w = *reinterpret_cast<const uint4 *>(wq + (size_t) grow * (size_t) nb * Q8P_QK + (size_t) kb * Q8P_QK +
+                                                (size_t) piece * 16);
+        if (tid < gdpproj::kPjRows) {
+            const int grs = row0 + tid;
+            const int grows = grs < n_out ? grs : n_out - 1;
+            r.wds = wd[(size_t) grows * (size_t) nb + kb];
+        }
+    }
+    const int idx0 = tid, idx1 = tid + gdpproj::kPjThreads;
+    const int t_0 = idx0 >> 3, p_0 = idx0 & 7;
+    const int t_1 = idx1 >> 3, p_1 = idx1 & 7;
+    const float * const xr = x + (size_t) kb * Q8P_QK;
+    r.x0 = t_0 < nt ? *reinterpret_cast<const float4 *>(xr + (size_t) (t0 + t_0) * xstride + p_0 * 4)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    r.x1 = t_1 < nt ? *reinterpret_cast<const float4 *>(xr + (size_t) (t0 + t_1) * xstride + p_1 * 4)
+                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    return r;
+}
+
+template <int B>
+__device__ __forceinline__ void dd_pipe_store(DdPipeSmem & sm, const DdStageRegs & r, int tid) {
+    {
+        const int rr = tid >> 1, piece = tid & 1;
+        const uint32_t * const vw = reinterpret_cast<const uint32_t *>(&r.w);
         uint32_t h[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             h[2 * i] = gdpproj::pj_u32(gdpproj::pj_h2(vw[i] & 0xffffu));
             h[2 * i + 1] = gdpproj::pj_u32(gdpproj::pj_h2(vw[i] >> 16));
         }
-        __half * dst = sm.w + (size_t) r * gdpproj::kPjLD + (size_t) piece * 16;
+        __half * const dst = sm.w[B] + rr * kDdPipeLD + piece * 16;
         *reinterpret_cast<uint4 *>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
         *reinterpret_cast<uint4 *>(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+        if (tid < gdpproj::kPjRows) sm.wd[B][tid] = r.wds;
     }
-    for (int idx = tid; idx < gdpproj::kPjRows * gdpproj::kPjNB; idx += gdpproj::kPjThreads) {
-        const int r = idx >> 1, blk = idx & 1;
-        const int gr = row0 + r < n_out ? row0 + r : n_out - 1;
-        sm.wd[r * gdpproj::kPjNB + blk] = wd[(size_t) gr * nb + kb0 + blk];
-    }
-}
-
-// 64 tokens' 64 f32 values: hi = f16(x), lo = f16(x - float(hi)), 16 bytes a token piece.
-__device__ __forceinline__ void dd_mma_stage_x(DdMmaSmem & sm, const float * __restrict__ x, int xstride, int t0,
-                                               int nt, int kb0, int tid) {
-    const int chunks = gdpproj::kPjTok * 16;   // float4 pieces (64 values a token)
-    for (int idx = tid; idx < chunks; idx += gdpproj::kPjThreads) {
-        const int t = idx >> 4, piece = idx & 15;
-        const float4 v = t < nt ? *reinterpret_cast<const float4 *>(x + (size_t) (t0 + t) * xstride +
-                                                                   (size_t) kb0 * Q8P_QK + (size_t) piece * 4)
-                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int idx0 = tid, idx1 = tid + gdpproj::kPjThreads;
+    const int t_0 = idx0 >> 3, p_0 = idx0 & 7;
+    const int t_1 = idx1 >> 3, p_1 = idx1 & 7;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float4 v = k == 0 ? r.x0 : r.x1;
+        const int t = k == 0 ? t_0 : t_1;
+        const int piece = k == 0 ? p_0 : p_1;
         const __half2 h0 = __floats2half2_rn(v.x, v.y);
         const __half2 h1 = __floats2half2_rn(v.z, v.w);
         const float2 b0 = __half22float2(h0);
         const float2 b1 = __half22float2(h1);
         const __half2 l0 = __floats2half2_rn(v.x - b0.x, v.y - b0.y);
         const __half2 l1 = __floats2half2_rn(v.z - b1.x, v.w - b1.y);
-        __half * dh = sm.xh + (size_t) t * gdpproj::kPjLD + (size_t) piece * 4;
-        __half * dl = sm.xl + (size_t) t * gdpproj::kPjLD + (size_t) piece * 4;
+        __half * const dh = sm.xh[B] + (size_t) t * kDdPipeLD + (size_t) piece * 4;
+        __half * const dl = sm.xl[B] + (size_t) t * kDdPipeLD + (size_t) piece * 4;
         *reinterpret_cast<uint2 *>(dh) = make_uint2(gdpproj::pj_u32(h0), gdpproj::pj_u32(h1));
         *reinterpret_cast<uint2 *>(dl) = make_uint2(gdpproj::pj_u32(l0), gdpproj::pj_u32(l1));
     }
 }
 
-// One Q8 block (32 k) of a warp's 32-row x 32-token corner: hi and lo HMMA.884 products accumulate into the
-// block's tmp, then its fp32 weight scale enters the running sum in ascending k.
-__device__ __forceinline__ void dd_mma_block(DdMmaSmem & sm, int blk, int warp_row0, int warp_tok0,
-                                             const __half * arow, const __half * bcolh, const __half * bcoll,
-                                             float (&acc)[2][2][8], float (&tmp)[2][2][8], int q, int r0) {
+template <int B>
+__device__ __forceinline__ void dd_pipe_block(DdPipeSmem & sm, int warp_row0, int warp_tok0, int arow_row, int bcol_row,
+                                              float (&acc)[2][2][8], float (&tmp)[2][2][8], int q, int r0) {
+    const __half * const arow = sm.w[B] + arow_row * kDdPipeLD;
+    const __half * const bcolh = sm.xh[B] + bcol_row * kDdPipeLD;
+    const __half * const bcoll = sm.xl[B] + bcol_row * kDdPipeLD;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int kk = blk * 32 + i * 8;
-        uint4 a[2], bh[2], bl[2];
+        const int kk = i * 8;
+        uint4 a[2];
 #pragma unroll
-        for (int r = 0; r < 2; ++r) a[r] = *reinterpret_cast<const uint4 *>(arow + r * 8 * gdpproj::kPjLD + kk);
+        for (int r = 0; r < 2; ++r) a[r] = *reinterpret_cast<const uint4 *>(arow + r * 8 * kDdPipeLD + kk);
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
-            bh[t] = *reinterpret_cast<const uint4 *>(bcolh + t * 8 * gdpproj::kPjLD + kk);
-            bl[t] = *reinterpret_cast<const uint4 *>(bcoll + t * 8 * gdpproj::kPjLD + kk);
-        }
+            const uint4 bh = *reinterpret_cast<const uint4 *>(bcolh + t * 8 * kDdPipeLD + kk);
+            const uint4 bl = *reinterpret_cast<const uint4 *>(bcoll + t * 8 * kDdPipeLD + kk);
 #pragma unroll
-        for (int kh = 0; kh < 2; ++kh) {
-            const bool first = i == 0 && kh == 0;
+            for (int kh = 0; kh < 2; ++kh) {
+                const bool first = i == 0 && kh == 0;
 #pragma unroll
-            for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    const uint4 & A = a[r], & BH = bh[t], & BL = bl[t];
-                    const uint32_t a0 = kh ? A.z : A.x, a1 = kh ? A.w : A.y;
+                for (int r = 0; r < 2; ++r) {
+                    const uint32_t a0 = kh ? a[r].z : a[r].x, a1 = kh ? a[r].w : a[r].y;
                     if (first) {
-                        gdpproj::pj_hmma0(tmp[r][t], a0, a1, kh ? BH.z : BH.x, kh ? BH.w : BH.y);
+                        gdpproj::pj_hmma0(tmp[r][t], a0, a1, kh ? bh.z : bh.x, kh ? bh.w : bh.y);
                     } else {
-                        gdpproj::pj_hmma(tmp[r][t], a0, a1, kh ? BH.z : BH.x, kh ? BH.w : BH.y);
+                        gdpproj::pj_hmma(tmp[r][t], a0, a1, kh ? bh.z : bh.x, kh ? bh.w : bh.y);
                     }
-                    gdpproj::pj_hmma(tmp[r][t], a0, a1, kh ? BL.z : BL.x, kh ? BL.w : BL.y);
+                    gdpproj::pj_hmma(tmp[r][t], a0, a1, kh ? bl.z : bl.x, kh ? bl.w : bl.y);
                 }
             }
         }
@@ -338,8 +360,8 @@ __device__ __forceinline__ void dd_mma_block(DdMmaSmem & sm, int blk, int warp_r
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
         const int rbase = (q >> 1) * 16 + r * 8 + r0;
-        const float w0 = sm.wd[(warp_row0 + rbase) * gdpproj::kPjNB + blk];
-        const float w2 = sm.wd[(warp_row0 + rbase + 2) * gdpproj::kPjNB + blk];
+        const float w0 = sm.wd[B][warp_row0 + rbase];
+        const float w2 = sm.wd[B][warp_row0 + rbase + 2];
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
 #pragma unroll
@@ -353,7 +375,7 @@ __device__ __forceinline__ void dd_mma_block(DdMmaSmem & sm, int blk, int warp_r
 __global__ __launch_bounds__(gdpproj::kPjThreads, 2) void rows_q8p_f32_mma_kernel(
         const int8_t * __restrict__ wq, const float * __restrict__ wd, const float * __restrict__ x, int xstride,
         float * __restrict__ y, int n_out, int n_in, int ystride, int n_rows, int sr, int st, int n_rt, int n_tt) {
-    __shared__ DdMmaSmem sm;
+    __shared__ DdPipeSmem sm;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int rg = warp % gdpproj::kPjRG, tg = warp / gdpproj::kPjRG;
     const int slot = (int) blockIdx.x, sup = (int) blockIdx.y;
@@ -372,10 +394,8 @@ __global__ __launch_bounds__(gdpproj::kPjThreads, 2) void rows_q8p_f32_mma_kerne
     const int cb = lane & 2;
     const int sw4 = (q & 1) << 2;
     const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
-    const __half * const arow = sm.w + (warp_row0 + (q >> 1) * 16 + rl) * gdpproj::kPjLD;
+    const int arow_row = warp_row0 + (q >> 1) * 16 + rl;
     const int bcol_row = warp_tok0 + (q & 1) * 16 + (rl ^ sw4);
-    const __half * const bcolh = sm.xh + bcol_row * gdpproj::kPjLD;
-    const __half * const bcoll = sm.xl + bcol_row * gdpproj::kPjLD;
 
     float acc[2][2][8], tmp[2][2][8];
 #pragma unroll
@@ -388,14 +408,22 @@ __global__ __launch_bounds__(gdpproj::kPjThreads, 2) void rows_q8p_f32_mma_kerne
                 tmp[r][t][j] = 0.0f;
             }
 
-    for (int kb0 = 0; kb0 < nb; kb0 += gdpproj::kPjNB) {
+    DdStageRegs stg = dd_pipe_load(wq, wd, x, xstride, nb, row0, n_out, t0, nt, 0, tid);
+    dd_pipe_store<0>(sm, stg, tid);
+    __syncthreads();
+    for (int kb = 0; kb < nb; kb += 2) {
+        stg = dd_pipe_load(wq, wd, x, xstride, nb, row0, n_out, t0, nt, kb + 1, tid);
+        dd_pipe_block<0>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, tmp, q, r0);
+        dd_pipe_store<1>(sm, stg, tid);
         __syncthreads();
-        dd_mma_stage_w(sm, wq, wd, nb, row0, n_out, kb0, tid);
-        dd_mma_stage_x(sm, x, xstride, t0, nt, kb0, tid);
-        __syncthreads();
-#pragma unroll
-        for (int b = 0; b < gdpproj::kPjNB; ++b)
-            dd_mma_block(sm, b, warp_row0, warp_tok0, arow, bcolh, bcoll, acc, tmp, q, r0);
+        if (kb + 2 < nb) {
+            stg = dd_pipe_load(wq, wd, x, xstride, nb, row0, n_out, t0, nt, kb + 2, tid);
+            dd_pipe_block<1>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, tmp, q, r0);
+            dd_pipe_store<0>(sm, stg, tid);
+            __syncthreads();
+        } else {
+            dd_pipe_block<1>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, tmp, q, r0);
+        }
     }
 
     const int yrow = row0 + warp_row0 + (q >> 1) * 16 + r0;
@@ -430,8 +458,8 @@ inline void rows_q8p_f32_mm_mma(const q8_pack_view & w, const float * x, int xst
     const int nsx = (n_rt + sr - 1) / sr, nsy = (n_tt + st - 1) / st;
     const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
     ++chonk::rows_launches;
-    rows_q8p_f32_mma_kernel<<<grid, gdpproj::kPjThreads, 0, stream>>>(w.qs, w.d, x, xstride, y, n_out, n_in, ystride,
-                                                                     n_rows, sr, st, n_rt, n_tt);
+    rows_q8p_f32_mma_kernel<<<grid, gdpproj::kPjThreads, 0, stream>>>(w.qs, w.d, x, xstride, y, n_out, n_in,
+                                                                          ystride, n_rows, sr, st, n_rt, n_tt);
 }
 
 // CHONK_DENSE_DOWN_MMA=0 keeps the f32 tile schedule.

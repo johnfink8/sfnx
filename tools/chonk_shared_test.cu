@@ -215,20 +215,43 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("\ntiming (min of 8 interleaved windows):\n  %-9s %6s %12s %9s %12s %9s\n", "shape", "T",
-                "dp4a (us)", "TFLOPS", "tile (us)", "TFLOPS");
-    for (Proj& q : projs) {
+    // f16 weight planes (production's pre-converted arena, keyed by the source slice pointer)
+    std::vector<__half*> f16w(projs.size(), nullptr);
+    std::vector<float*> f16d(projs.size(), nullptr);
+    std::vector<fnx::projf16::SliceJob> jobs(projs.size());
+    for (size_t i = 0; i < projs.size(); ++i) {
+        Proj& q = projs[i];
+        CUDA_TRY(cudaMalloc((void**) &f16w[i], fnx::projf16::value_bytes(q.n_out, q.n_in)));
+        CUDA_TRY(cudaMalloc((void**) &f16d[i], fnx::projf16::scale_bytes(q.n_out, q.n_in)));
+        jobs[i] = {(const void*) q.w34, f16w[i], f16d[i], q.n_out, q.n_in, false};
+        fnx::projf16::convert_slices(&jobs[i], 1, nullptr);
+    }
+    auto enable_one = [&](int idx, bool on) {
+        fnx::projf16::clear();
+        if (!on) return;
+        const Proj& q = projs[(size_t) idx];
+        fnx::projf16::add((const void*) q.w34, f16w[(size_t) idx], f16d[(size_t) idx], q.n_out, q.n_in);
+    };
+    std::printf("\ntiming (min of 8 interleaved windows):\n  %-9s %6s %12s %9s %12s %9s %12s %9s\n", "shape", "T",
+                "dp4a (us)", "TFLOPS", "tile (us)", "TFLOPS", "f16 (us)", "TFLOPS");
+    for (size_t qi = 0; qi < projs.size(); ++qi) {
+        Proj& q = projs[qi];
         for (int T : Ts) {
             const int iters = std::max(1, (reps_scale * 1024) / T);
             run_tile(q, T); run_ref(q, T); CUDA_TRY(cudaDeviceSynchronize());
-            double br = 1e30, bt = 1e30;
+            double br = 1e30, bt = 1e30, bf = 1e30;
             for (int w = 0; w < 8; ++w) {
-                br = std::min(br, tm.us([&] { run_ref(q, T); }, std::max(1, iters / 4)));
+                enable_one((int) qi, false);
                 bt = std::min(bt, tm.us([&] { run_tile(q, T); }, iters));
+                enable_one((int) qi, true);
+                bf = std::min(bf, tm.us([&] { run_tile(q, T); }, iters));
+                enable_one((int) qi, false);
+                br = std::min(br, tm.us([&] { run_ref(q, T); }, std::max(1, iters / 4)));
             }
+            enable_one((int) qi, false);
             const double flop = 2.0 * (double) T * (double) q.n_out * (double) q.n_in;
-            std::printf("  %-9s %6d %12.1f %9.1f %12.1f %9.1f\n", q.name.c_str(), T, br, flop / (br * 1e6), bt,
-                        flop / (bt * 1e6));
+            std::printf("  %-9s %6d %12.1f %9.1f %12.1f %9.1f %12.1f %9.1f\n", q.name.c_str(), T, br,
+                        flop / (br * 1e6), bt, flop / (bt * 1e6), bf, flop / (bf * 1e6));
         }
     }
 

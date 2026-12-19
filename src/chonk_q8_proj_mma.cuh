@@ -23,9 +23,12 @@
 // HMMA block sum times the two f32 scales, summed in double and rounded once to f32): the host fp64 dot's arithmetic.
 // rows_mm_q8_mma dispatches the dense FFN's two packed projections there, because their router-sensitive chunk path
 // measured a top-1 flip in a 32-token generation under the f32 tile's 1e-8-of-L1 rounding (shared 34-byte and
-// attention packed stay on the f32 tile and match). One CTA an SM at 255 registers, it measures 1.24x the dp4a chain
-// at T = 1024 on ffn_up; the f32 packed tile is 2.0x, and the double form's error against the host fp64 dot is
-// 1.1e-9 of L1 (vs dp4a 5.1e-9).
+// attention packed stay on the f32 tile and match). One CTA an SM (195 registers), its one-block-at-a-time pipeline
+// stages a 32-k block into two alternating shared buffers and loads the next block's raw weight/activation data into
+// registers before the current block's HMMA, so the global-load latency overlaps the compute; the conversion and
+// store follow. At T = 2418 on ffn_up it goes 3753 -> 3655 us a layer (24.3 -> 25.0 TFLOPS; T = 1024 1638 -> 1593),
+// 0 differing floats against the 32+4 tile, and is 1.24x the dp4a chain at T = 1024; the f32 packed tile is 2.0x,
+// and the double form's error against the host fp64 dot is 1.1e-9 of L1 (vs dp4a 5.1e-9).
 //
 // What runs it: src/chonk_rows.cu's rows_mm_q8_mma calls this for a chunk width (T >= kProjMinT = 512) on the shared
 // expert's projections, the dense FFN's up/down, and the attention Q/K/V/output projections; the f32 fallback branches
@@ -102,39 +105,157 @@ __device__ __forceinline__ void qp_put_w(PjSmem & sm, const uint32_t (&v)[8], co
     sm.wd[rs * kPjNB + hf] = __ldg(w.d + (size_t) grow * (size_t) nb + kb0 + hf);
 }
 
-// One Q8 block of a warp's 32-row x 32-token corner with a double running sum: the exact integer block sum through
-// HMMA.884, then the block's scale products accumulated in double (the host fp64 dot's arithmetic). Used by the dense
-// FFN projections, whose router-sensitive chunk path measured a top-1 flip under the f32 tile's rounding.
-__device__ __forceinline__ void qp_block_d(PjSmem & sm, int blk, int warp_row0, int warp_tok0, const __half * arow,
-                                           const __half * bcol, double (&acc)[2][2][8], int q, int r0, int cb,
-                                           int sw4) {
+// ---------------------------------------------------------------- pipelined dense double-scale tile
+//
+// The dense FFN's packed projections accumulate each Q8 block's exact HMMA sum times the two block scales in
+// double. Its one-block-at-a-time pipeline stages a Q8 block (32 k) into two alternating 40-half-row buffers and
+// loads the next block's raw weight/activation data into registers before the current block's HMMA, so the
+// global-load latency overlaps the compute; the conversion and shared store follow it, with one barrier a block.
+// The arithmetic is unchanged: every output sums its blocks in ascending k with the same double expression.
+// Measured (T = 2418, ffn_up on a card): 3753 -> 3655 us (24.3 -> 25.0 TFLOPS); T = 1024 1638 -> 1593 us; 0
+// differing floats against the 32+4 tile's per-block order (tools/chonk_q8_proj_test.cu dbl shapes).
+constexpr int kQKC = 32;                     // one Q8 block a step
+constexpr int kQLD = kQKC + 8;               // 40 halves = 80 B, 16-byte aligned, 20 banks a row
+constexpr int kQNBuf = 2;
+
+struct QPipeSmem {
+    __half w[kQNBuf][kPjRows * kQLD];
+    __half x[kQNBuf][kPjTok * kQLD];
+    float wd[kQNBuf][kPjRows];
+    float xd[kQNBuf][kPjTok];
+};
+static_assert(sizeof(QPipeSmem) <= 48u * 1024u, "the pipelined tile fits the static shared limit");
+
+template <bool F16W>
+struct QStageRegs {
+    uint4 w0, w1;
+    uint32_t xa, xc;
+    float wds, xds;
+};
+
+template <bool F16W>
+__device__ __forceinline__ QStageRegs<F16W> qpipe_load(const q8_pack_view & w, const __half * __restrict__ w16,
+                                                      const float * __restrict__ d, const q8_1_block * __restrict__ xq,
+                                                      int n_in, int nb, int row0, int n_out, int t0, int nt,
+                                                      int kb, int tid) {
+    QStageRegs<F16W> r{};
+    if constexpr (F16W) {
+        const int k0 = kb * Q8_0_QK;
 #pragma unroll
-    for (int r = 0; r < 2; ++r) {
-        float tmp[2][8];
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + i * kPjThreads;
+            const int rr = idx >> 2, kg = idx & 3;
+            const int gr = row0 + rr;
+            const int grow = gr < n_out ? gr : n_out - 1;
+            const uint4 v = __ldg(reinterpret_cast<const uint4 *>(w16 + (size_t) grow * (size_t) n_in + k0 + kg * 8));
+            if (i == 0) r.w0 = v;
+            else r.w1 = v;
+        }
+        if (tid < kPjRows) {
+            const int gr = row0 + tid;
+            const int grow = gr < n_out ? gr : n_out - 1;
+            r.wds = __ldg(d + (size_t) grow * (size_t) nb + kb);
+        }
+    } else {
+        const int rr = tid >> 1, piece = tid & 1;
+        const int gr = row0 + rr;
+        const int grow = gr < n_out ? gr : n_out - 1;
+        r.w0 = __ldg(reinterpret_cast<const uint4 *>(w.qs + (size_t) grow * (size_t) nb * Q8P_QK +
+                                                      (size_t) kb * Q8P_QK + (size_t) piece * 16));
+        if (tid < kPjRows) {
+            const int grs = row0 + tid;
+            const int grows = grs < n_out ? grs : n_out - 1;
+            r.wds = __ldg(w.d + (size_t) grows * (size_t) nb + kb);
+        }
+    }
+    const int warp = tid >> 5, lane = tid & 31;
+    const int t = warp * 8 + (lane >> 2);
+    const int wsub = lane & 3;
+    if (t < nt) {
+        const q8_1_block * const b = xq + (size_t) (t0 + t) * (size_t) nb + kb;
+        const uint32_t * const q32 = reinterpret_cast<const uint32_t *>(b->qs);
+        r.xa = __ldg(q32 + wsub * 2);
+        r.xc = __ldg(q32 + wsub * 2 + 1);
+    } else {
+        r.xa = 0u;
+        r.xc = 0u;
+    }
+    if (tid < kPjTok) r.xds = tid < nt ? __ldg(&(xq + (size_t) (t0 + tid) * (size_t) nb + kb)->d) : 0.0f;
+    return r;
+}
+
+template <int B, bool F16W>
+__device__ __forceinline__ void qpipe_store(QPipeSmem & sm, const QStageRegs<F16W> & r, int tid) {
+    if constexpr (F16W) {
+        const int idx0 = tid;
+        const int rr0 = idx0 >> 2, kg0 = idx0 & 3;
+        *reinterpret_cast<uint4 *>(sm.w[B] + rr0 * kQLD + kg0 * 8) = r.w0;
+        const int idx1 = tid + kPjThreads;
+        const int rr1 = idx1 >> 2, kg1 = idx1 & 3;
+        *reinterpret_cast<uint4 *>(sm.w[B] + rr1 * kQLD + kg1 * 8) = r.w1;
+    } else {
+        const int rr = tid >> 1, piece = tid & 1;
+        const uint32_t * const vw = reinterpret_cast<const uint32_t *>(&r.w0);
+        uint32_t h[8];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int kk = blk * 32 + i * 8;
-            const uint4 A = *reinterpret_cast<const uint4 *>(arow + r * 8 * kPjLD + kk);
-            uint4 B[2];
+            h[2 * i] = gdpproj::pj_u32(gdpproj::pj_h2(vw[i] & 0xffffu));
+            h[2 * i + 1] = gdpproj::pj_u32(gdpproj::pj_h2(vw[i] >> 16));
+        }
+        __half * const dst = sm.w[B] + rr * kQLD + piece * 16;
+        *reinterpret_cast<uint4 *>(dst) = make_uint4(h[0], h[1], h[2], h[3]);
+        *reinterpret_cast<uint4 *>(dst + 8) = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+    if (tid < kPjRows) sm.wd[B][tid] = r.wds;
+    const int warp = tid >> 5, lane = tid & 31;
+    const int t = warp * 8 + (lane >> 2);
+    const int wsub = lane & 3;
+    uint4 o;
+    o.x = gdpproj::pj_u32(gdpproj::pj_h2(r.xa & 0xffffu));
+    o.y = gdpproj::pj_u32(gdpproj::pj_h2(r.xa >> 16));
+    o.z = gdpproj::pj_u32(gdpproj::pj_h2(r.xc & 0xffffu));
+    o.w = gdpproj::pj_u32(gdpproj::pj_h2(r.xc >> 16));
+    *reinterpret_cast<uint4 *>(sm.x[B] + t * kQLD + wsub * 8) = o;
+    if (tid < kPjTok) sm.xd[B][tid] = r.xds;
+}
+
+template <int B>
+__device__ __forceinline__ void qpipe_block_d(QPipeSmem & sm, int warp_row0, int warp_tok0, int arow_row,
+                                              int bcol_row, double (&acc)[2][2][8], int q, int r0, int cb,
+                                              int sw4) {
+    const __half * const arow = sm.w[B] + arow_row * kQLD;
+    const __half * const bcol = sm.x[B] + bcol_row * kQLD;
+    float tmp[2][2][8];
 #pragma unroll
-            for (int t = 0; t < 2; ++t) B[t] = *reinterpret_cast<const uint4 *>(bcol + t * 8 * kPjLD + kk);
+    for (int i = 0; i < 4; ++i) {
+        const int kk = i * 8;
+        uint4 A[2], Bb[2];
 #pragma unroll
-            for (int kh = 0; kh < 2; ++kh) {
-                const bool first = i == 0 && kh == 0;
+        for (int r = 0; r < 2; ++r) A[r] = *reinterpret_cast<const uint4 *>(arow + r * 8 * kQLD + kk);
+#pragma unroll
+        for (int t = 0; t < 2; ++t) Bb[t] = *reinterpret_cast<const uint4 *>(bcol + t * 8 * kQLD + kk);
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const bool first = i == 0 && kh == 0;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const uint32_t a0 = kh ? A[r].z : A[r].x, a1 = kh ? A[r].w : A[r].y;
 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
+                    const uint32_t b0 = kh ? Bb[t].z : Bb[t].x, b1 = kh ? Bb[t].w : Bb[t].y;
                     if (first)
-                        gdpproj::pj_hmma0(tmp[t], kh ? A.z : A.x, kh ? A.w : A.y, kh ? B[t].z : B[t].x,
-                                           kh ? B[t].w : B[t].y);
+                        gdpproj::pj_hmma0(tmp[r][t], a0, a1, b0, b1);
                     else
-                        gdpproj::pj_hmma(tmp[t], kh ? A.z : A.x, kh ? A.w : A.y, kh ? B[t].z : B[t].x,
-                                          kh ? B[t].w : B[t].y);
+                        gdpproj::pj_hmma(tmp[r][t], a0, a1, b0, b1);
                 }
             }
         }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
         const int rbase = (q >> 1) * 16 + r * 8 + r0;
-        const double w0 = (double) sm.wd[(warp_row0 + rbase) * kPjNB + blk];
-        const double w2 = (double) sm.wd[(warp_row0 + rbase + 2) * kPjNB + blk];
+        const double w0 = (double) sm.wd[B][warp_row0 + rbase];
+        const double w2 = (double) sm.wd[B][warp_row0 + rbase + 2];
 #pragma unroll
         for (int t = 0; t < 2; ++t) {
             const int cbase = (q & 1) * 16 + t * 8;
@@ -142,8 +263,8 @@ __device__ __forceinline__ void qp_block_d(PjSmem & sm, int blk, int warp_row0, 
             for (int j = 0; j < 8; ++j) {
                 const int x = cb + (j & 1) + ((j >> 2) & 1) * 4;
                 const double wd = ((j >> 1) & 1) ? w2 : w0;
-                const double dx = (double) sm.xd[(warp_tok0 + cbase + (x ^ sw4)) * kPjNB + blk];
-                acc[r][t][j] += (double) tmp[t][j] * (wd * dx);
+                const double dx = (double) sm.xd[B][warp_tok0 + cbase + (x ^ sw4)];
+                acc[r][t][j] += (double) tmp[r][t][j] * (wd * dx);
             }
         }
     }
@@ -243,14 +364,20 @@ __global__ __launch_bounds__(kPjThreads, 2) void k_q8p_proj_mma(q8_pack_view w, 
     }
 }
 
-// The same tile with the per-block scale accumulate in double (one CTA an SM at 255 registers): the host fp64 dot's
-// arithmetic, for the dense FFN projections where the router-sensitive row path wants that rounding class.
+// The chunk width from which the projections dispatch here: the tile is 8 token tiles wide at T = 512 (and a row
+// band at the larger widths has enough CTAs to fill the card's SMs); below it the dp4a tile is both the faster of
+// the two (measured at T = 64) and keeps a prompt's short tail chunk on the decode path's own row arithmetic.
+constexpr int kProjMinT = 512;
+
+// ---------------------------------------------------------------- pipelined kernels
+
+// Packed 32+4 double-scale projection with the pipelined one-block tile (f16 arena or source qs plane).
 template <bool F16W>
 __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w, const __half * __restrict__ w16,
-                                                               const q8_1_block * __restrict__ xq,
-                                                               float * __restrict__ y, int n_out, int n_in,
-                                                               int n_rows, int ystride) {
-    __shared__ PjSmem sm;
+                                                                  const q8_1_block * __restrict__ xq,
+                                                                  float * __restrict__ y, int n_out, int n_in,
+                                                                  int n_rows, int ystride) {
+    __shared__ QPipeSmem sm;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int rg = warp % gdpproj::kPjRG, tg = warp / gdpproj::kPjRG;
     const int nb = n_in / Q8_0_QK;
@@ -262,28 +389,16 @@ __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w
     const int rt = (sup % nsx) * sr + slot % sr;
     const int tt = (sup / nsx) * st + slot / sr;
     if (rt >= n_rt || tt >= n_tt) return;
-
-    const int t0 = tt * kPjTok;
-    const int row0 = rt * kPjRows;
+    const int t0 = tt * kPjTok, row0 = rt * kPjRows;
     const int nt = min(kPjTok, n_rows - t0);
-
     const int q = (lane >> 2) & 3;
     const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
     const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4;
     const int cb = lane & 2;
     const int sw4 = (q & 1) << 2;
     const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
-    const __half * const arow = sm.w + (warp_row0 + (q >> 1) * 16 + rl) * kPjLD;
-    const __half * const bcol = sm.x + (warp_tok0 + (q & 1) * 16 + (rl ^ sw4)) * kPjLD;
-
-    for (int e = tid; e < (kPjTok - nt) * (kPjLD / 8); e += kPjThreads) {
-        const int t = nt + e / (kPjLD / 8), o = (e % (kPjLD / 8)) * 8;
-        *reinterpret_cast<uint4 *>(sm.x + t * kPjLD + o) = make_uint4(0u, 0u, 0u, 0u);
-    }
-    for (int t = nt + tid; t < kPjTok; t += kPjThreads) {
-        sm.xd[t * kPjNB + 0] = 0.0f;
-        sm.xd[t * kPjNB + 1] = 0.0f;
-    }
+    const int arow_row = warp_row0 + (q >> 1) * 16 + rl;
+    const int bcol_row = warp_tok0 + (q & 1) * 16 + (rl ^ sw4);
 
     double acc[2][2][8];
 #pragma unroll
@@ -293,24 +408,22 @@ __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w
 #pragma unroll
             for (int j = 0; j < 8; ++j) acc[r][t][j] = 0.0;
 
-    for (int kb0 = 0; kb0 < nb; kb0 += kPjNB) {
+    QStageRegs<F16W> stg = qpipe_load<F16W>(w, w16, w.d, xq, n_in, nb, row0, n_out, t0, nt, 0, tid);
+    qpipe_store<0, F16W>(sm, stg, tid);
+    __syncthreads();
+    for (int kb = 0; kb < nb; kb += 2) {
+        stg = qpipe_load<F16W>(w, w16, w.d, xq, n_in, nb, row0, n_out, t0, nt, kb + 1, tid);
+        qpipe_block_d<0>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, q, r0, cb, sw4);
+        qpipe_store<1, F16W>(sm, stg, tid);
         __syncthreads();
-        PjWords tx;
-        if constexpr (F16W) {
-            gdpproj::pj_stage_w16(sm, w16, w.d, n_in, nb, row0, n_out, kb0, tid);
-            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
-            gdpproj::pj_put_x(sm, tx, tid);
+        if (kb + 2 < nb) {
+            stg = qpipe_load<F16W>(w, w16, w.d, xq, n_in, nb, row0, n_out, t0, nt, kb + 2, tid);
+            qpipe_block_d<1>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, q, r0, cb, sw4);
+            qpipe_store<0, F16W>(sm, stg, tid);
+            __syncthreads();
         } else {
-            uint32_t wv[8];
-            qp_load_w(wv, w, nb, row0, n_out, kb0, tid);
-            gdpproj::pj_load_x(tx, xq, nb, t0, nt, kb0, tid);
-            qp_put_w(sm, wv, w, nb, row0, n_out, kb0, tid);
-            gdpproj::pj_put_x(sm, tx, tid);
+            qpipe_block_d<1>(sm, warp_row0, warp_tok0, arow_row, bcol_row, acc, q, r0, cb, sw4);
         }
-        __syncthreads();
-#pragma unroll
-        for (int b = 0; b < kPjNB; ++b)
-            qp_block_d(sm, b, warp_row0, warp_tok0, arow, bcol, acc, q, r0, cb, sw4);
     }
 
     const int yrow = row0 + warp_row0 + (q >> 1) * 16 + r0;
@@ -328,12 +441,6 @@ __global__ __launch_bounds__(kPjThreads, 1) void k_q8p_proj_mma_d(q8_pack_view w
         }
     }
 }
-
-
-// The chunk width from which the projections dispatch here: the tile is 8 token tiles wide at T = 512 (and a row
-// band at the larger widths has enough CTAs to fill the card's SMs); below it the dp4a tile is both the faster of
-// the two (measured at T = 64) and keeps a prompt's short tail chunk on the decode path's own row arithmetic.
-constexpr int kProjMinT = 512;
 
 // ---------------------------------------------------------------- fused epilogues
 
@@ -868,7 +975,7 @@ inline void q8_proj_mma(const q8_0_block * w, const q8_1_block * xq, float * y, 
         const dim3 grid((unsigned) (sr * st), (unsigned) (nsx * nsy));
         if (v != nullptr)
             k_q8_proj_mma_34a<0, true><<<grid, kPjThreads, 0, stream>>>(w, v->w, v->d, xq, y, n_out, n_in, n_rows,
-                                                                       ystride, 0, 0);
+                                                                        ystride, 0, 0);
         else
             k_q8_proj_mma_34a<0, false><<<grid, kPjThreads, 0, stream>>>(w, nullptr, nullptr, xq, y, n_out, n_in,
                                                                          n_rows, ystride, 0, 0);
