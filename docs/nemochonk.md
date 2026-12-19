@@ -314,7 +314,7 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
-**Current (2026-12-18):** decode **126.7 tok/s** (7.89 ms/token, 86% of the 147 tok/s stream roofline at the cards'
+**Current (2026-12-18):** decode **128.2 tok/s** (7.80 ms/token, 87% of the 147 tok/s stream roofline at the cards'
 measured 815 GB/s) and prefill **2423 tok/s** on a 2418-token prompt at chunk 1024 (**2833 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
@@ -387,7 +387,10 @@ Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** thro
 q8_1 quant in one launch, `attn_mix`/`gdp_mix`/`dense_ffn`/`moe_part1`/head take pre-quantized inputs, gdp_hist and
 the history copies gone, launches 655 → 478), and **wo's q8_1 quantize fused into the GDN step epilogue plus
 step kernel tuning** (`chonk_gdp_subwarp.cuh` `y_q8`, conv preload, warp-parallel gate, spread rescale; the
-separate gdp_yq launch gone) → **7.89–7.90 ms (126.6–126.7 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
+separate gdp_yq launch gone) → 7.89–7.90 ms (126.6–126.7 tok/s), and **decode attention: KV append fused into the
+attention launch, fast 8-head gather and single-launch DSA decode index+top-k** (`chonk_attn_mma.cuh`,
+`chonk_attn_gather_fused.cuh`, `chonk_attn_pre.cuh`: append 8 launches -> 0, DSA 7 -> 4 launches a layer, gather
+20.7 -> 15.7 us at 2048 columns; prompt-2418 decode 8.99 -> 8.59 ms) → **7.80–7.81 ms (128.1–128.2 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
 before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the DSA gather kernels'
 8-head range path (`chonk_attn_gather_fused.cuh`, bit-identical owned heads: 30.0 → 21.5 µs at cache 2048, 34.4 →
 24.9 at 4096; 2418-context decode 106.1 → 106.4-106.7 tok/s), the router's prefetch/stream form
