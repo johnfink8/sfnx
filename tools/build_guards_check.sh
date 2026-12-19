@@ -39,11 +39,12 @@ refused "FNX_MODEL=27b: two, three or four cards" FNX_MODEL=27b FNX_NCARD=6
 refused "make FNX_MODEL=27b" FNX_MODEL=fnx bin/s27_bw_probe
 refused "Flash-Next's and the 35B's, not FNX_MODEL=27b's" FNX_MODEL=27b lab
 refused "make FNX_MODEL=27b" FNX_MODEL=35b bin/s27_run
-# Nano builds its loader contract and nothing of the engine yet; its programs are refused in the other builds
-refused "FNX_MODEL=nano builds" FNX_MODEL=nano bin/sfnx
+# a Nano build refuses the Qwen layers' programs by name, and its own programs are refused in the other builds
+refused "FNX_MODEL=nano builds" FNX_MODEL=nano bin/batch_test
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
+refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
 # the same settings padded with spaces, from the command line and from the environment
 make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"

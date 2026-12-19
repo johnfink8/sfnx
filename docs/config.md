@@ -176,7 +176,8 @@ its contract's programs and tests, and refuses every other program by name.
   one way at a time.
 - Its references come from llama.cpp 3ea58b12 or later (Nano's support and its draft block in the GGUF): the
   reference tools link `llama.cpp-nano/`. Its tokenizer is llama.cpp's, so a prompt is `llama-tokenize -m MODEL
-  --ids -p TEXT` through `tools/ids_prompt.py`. The checks: [docs/verification.md](verification.md#mistral-5-nano).
+  --ids -p TEXT` through `tools/ids_prompt.py`: `ref/nano1.bin` (21 tokens of plain text, no chat template),
+  `ref/nano_edit1.bin` (a code edit in its chat template, 641 tokens) and `ref/nano_long6k.bin` (5,999 tokens). The checks: [docs/verification.md](verification.md#mistral-5-nano).
 
 ## Engine settings
 
