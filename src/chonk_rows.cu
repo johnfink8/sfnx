@@ -1381,8 +1381,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     chonk_router_scores_chunk((const float*) w.router.w, rb.sc, w.router_bias, T, geo_.n_exp, N,
                                               rb.prob, rb.sel, b.stream);
                     ++rows_launches;
-                    chonk_router_select_kernel<<<T, CHONK_ROUTER_MAX, 0, b.stream>>>(
-                        rb.prob, rb.sel, geo_.n_exp, geo_.n_topk, CHONK_ROUTER_SCALE, rb.ids, rb.wts);
+                    chonk_router_select(rb.prob, rb.sel, geo_.n_exp, geo_.n_topk, CHONK_ROUTER_SCALE, rb.ids,
+                                        rb.wts, T, b.stream);
                     rows_mm_q8_mma(w.latent_down, rb.xq_s, rb.latent, T, LAT, b.stream, false);
                     // The chunk's pairs on the union of their experts (chonk_moe_chunk.cuh): one histogram CTA over
                     // the router's device ids, then one up and one down launch over the T * 10 selections' distinct

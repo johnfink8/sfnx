@@ -171,6 +171,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
@@ -191,11 +192,18 @@ using rows_moe::kHistHead;
 using rows_moe::hist_smem;
 using rows_moe::moe_rows_hist;
 
+// The fast fill's per-tile pair counts / offsets: one row of TL_MAXEXP ints per 256-pair tile (worst-case expert
+// stride, so the buffer size does not depend on n_exp).
+constexpr size_t tiled_tile_ints(int n_pairs) {
+    return ((size_t) n_pairs + 255) / 256 * moe_tiled::TL_MAXEXP;
+}
+
 // The caller's hist buffer holds the scalar union's 5 * n_pairs + 8 ints, or the tiled path's job tables and h16
-// scratch (chonk_moe_tiled.cuh) when the second is larger. Both paths run one at a time, so the space is shared.
+// scratch (chonk_moe_tiled.cuh) plus the fast fill's tile offsets. Both paths run one at a time, so the space is
+// shared.
 constexpr size_t hist_ints(int n_pairs) {
     const size_t base = rows_moe::hist_ints(n_pairs);
-    const size_t tiled = moe_tiled::tiled_hist_ints(n_pairs);
+    const size_t tiled = moe_tiled::tiled_hist_ints(n_pairs) + tiled_tile_ints(n_pairs);
     return base > tiled ? base : tiled;
 }
 
@@ -995,6 +1003,186 @@ inline void moe_chunk_launch(bool packed, const void * up_w, int64_t up_stride, 
     }
 }
 
+// The tiled union's job table and mix, shared by the fast path (the gemm bodies themselves stay moe_tiled's, so the
+// expert tile is untouched). The shipped job table histograms with one atomic kernel, then scans job counts, then
+// fills with a block of eight warps per expert scanning every pair with two barriers a 256-pair round (64 us a
+// layer a card at chunk 4096). Here the pair order is kept exactly -- so the slot assignment, and with it the
+// split/non-split tile rounding, is the shipped fill's bit for bit -- but the scan is cut into 256-pair tiles:
+//   * one block a tile histograms its pairs into a row of per-expert counts;
+//   * a warp an expert warp-scans its tile counts into offsets (three 32-tile shuffle rounds at chunk 4096);
+//   * the shipped jobbase prefix sums the totals into jbase/njobs;
+//   * one block a tile scatters its pairs using a shared per-warp expert count for the in-tile rank (match.any and
+//     popc), so no pair scans all the pairs of its expert.
+// The mix vectorizes four latent rows a thread and loads the ten pair rows before chaining the fmaf in k order
+// (same chain per output).
+__global__ __launch_bounds__(256) void moe_tiled_tile_hist_kernel(const int * __restrict__ ids, int n_pairs,
+                                                                  int n_exp, int * __restrict__ tile) {
+    __shared__ int h[moe_tiled::TL_MAXEXP];
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    for (int e = tid; e < n_exp; e += 256) h[e] = 0;
+    __syncthreads();
+    const int p0 = t * 256;
+    const int p = p0 + tid;
+    if (p < n_pairs) atomicAdd(&h[ids[p]], 1);
+    __syncthreads();
+    for (int e = tid; e < n_exp; e += 256) tile[(size_t) t * n_exp + e] = h[e];
+}
+
+__global__ __launch_bounds__(256) void moe_tiled_tile_scan_kernel(int n_tiles, int n_exp, int * __restrict__ tile,
+                                                                  int * __restrict__ cnt_out) {
+    const int lane = (int) threadIdx.x & 31;
+    const int e = (int) blockIdx.x * 8 + (int) (threadIdx.x >> 5);
+    if (e >= n_exp) return;
+    int total = 0;
+    for (int t0 = 0; t0 < n_tiles; t0 += 32) {
+        const int t = t0 + lane;
+        const int v = t < n_tiles ? tile[(size_t) t * n_exp + e] : 0;
+        int x = v;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, x, off);
+            if (lane >= off) x += y;
+        }
+        if (t < n_tiles) tile[(size_t) t * n_exp + e] = total + (x - v);
+        total += __shfl_sync(0xffffffffu, x, 31);
+    }
+    if (lane == 0) cnt_out[e] = total;
+}
+
+__global__ __launch_bounds__(256) void moe_tiled_fill_tile_kernel(
+        const int * __restrict__ ids, int n_pairs, int n_exp, int topk, const int * __restrict__ cnt,
+        const int * __restrict__ jbase, const int * __restrict__ tile, moe_tiled::TiledJob * __restrict__ jobs_gu,
+        moe_tiled::TiledJob * __restrict__ jobs_dn) {
+    extern __shared__ int wcnt[];
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int t = (int) blockIdx.x;
+    const int nsh = 8 * n_exp;
+    for (int i = tid; i < nsh; i += 256) wcnt[i] = 0;
+    __syncthreads();
+    const int p = t * 256 + tid;
+    const bool valid = p < n_pairs;
+    const int e = valid ? ids[p] : -1;
+    const unsigned m = __match_any_sync(0xffffffffu, e);
+    if (valid && lane == (__ffs(m) - 1)) wcnt[warp * n_exp + e] = __popc(m);
+    __syncthreads();
+    if (valid) {
+        int prior = 0;
+        for (int w = 0; w < warp; ++w) prior += wcnt[w * n_exp + e];
+        const int intra = __popc(m & ((1u << lane) - 1u));
+        const int rank = tile[(size_t) t * n_exp + e] + prior + intra;
+        const int q = rank >> 6, k = rank & 63;
+        const int j = jbase[e] + q;
+        jobs_gu[j].y[k] = p / topk;
+        jobs_gu[j].out[k] = p;
+        jobs_dn[j].y[k] = p;
+        jobs_dn[j].out[k] = p;
+        if (k == 0) {
+            const int rem = cnt[e] - (q << 6);
+            const int n = rem < moe_tiled::TL_JOB ? rem : moe_tiled::TL_JOB;
+            jobs_gu[j].w = e;
+            jobs_gu[j].n = n;
+            jobs_dn[j].w = e;
+            jobs_dn[j].n = n;
+        }
+    }
+}
+
+__global__ void moe_tiled_mix_fast_kernel(const float * __restrict__ y, const float * __restrict__ wts, int topk,
+                                          int n_tok, int lat, float * __restrict__ accum, int stride) {
+    const int lv = lat >> 2;
+    const size_t n4 = (size_t) n_tok * (size_t) lv;
+    const size_t gs = (size_t) gridDim.x * blockDim.x;
+    const float4 * const y4 = reinterpret_cast<const float4 *>(y);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + (size_t) threadIdx.x; i < n4; i += gs) {
+        const int t = (int) (i / (size_t) lv), r4 = (int) (i - (size_t) t * (size_t) lv);
+        const size_t base = (size_t) t * (size_t) topk;
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (topk == 10) {
+            float4 v[10];
+#pragma unroll
+            for (int k = 0; k < 10; ++k) v[k] = y4[(base + k) * (size_t) lv + r4];
+#pragma unroll
+            for (int k = 0; k < 10; ++k) {
+                const float w = wts[base + k];
+                a.x = fmaf(v[k].x, w, a.x);
+                a.y = fmaf(v[k].y, w, a.y);
+                a.z = fmaf(v[k].z, w, a.z);
+                a.w = fmaf(v[k].w, w, a.w);
+            }
+        } else {
+            for (int k = 0; k < topk; ++k) {
+                const float4 v = y4[(base + k) * (size_t) lv + r4];
+                const float w = wts[base + k];
+                a.x = fmaf(v.x, w, a.x);
+                a.y = fmaf(v.y, w, a.y);
+                a.z = fmaf(v.z, w, a.z);
+                a.w = fmaf(v.w, w, a.w);
+            }
+        }
+        reinterpret_cast<float4 *>(accum + (size_t) t * (size_t) stride)[r4] = a;
+    }
+}
+
+inline bool moe_tiled_union_fast(int n_exp, const void * up_w, int64_t up_stride, const void * down_w,
+                                 int64_t down_stride, int n_ff, int lat, const int * ids, const float * wts, int topk,
+                                 int n_tok, const float * x, float * gu, float * y, int * hist, float * accum,
+                                 int accum_stride, MoeLayout lay = MoeLayout{}, cudaStream_t stream = nullptr) {
+    const int n_pairs = n_tok * topk;
+    if (n_exp <= 0 || n_exp > moe_tiled::TL_MAXEXP || n_tok <= 0 || topk <= 0) return false;
+    if (n_ff <= 0 || lat <= 0 || (n_ff % moe_tiled::TL_BM) != 0 || (lat % moe_tiled::TL_BM) != 0) return false;
+    if (n_ff > moe_tiled::TL_NFF_CAP) return false;
+    if (up_w == nullptr || down_w == nullptr || ids == nullptr || wts == nullptr || x == nullptr || gu == nullptr ||
+        y == nullptr || hist == nullptr || accum == nullptr) {
+        return false;
+    }
+    if (lay.up && (!moe_pack_ok(lat / MXFP4_QK, n_ff) || !moe_pack_ok(n_ff / MXFP4_QK, lat))) return false;
+    if ((int64_t) n_tok * lat > (int64_t) n_pairs * n_ff) return false;
+
+    const size_t jobs_alloc = moe_tiled::tiled_jobs_alloc(n_pairs);
+    int * const njobs = hist;
+    int * const cnt = hist + moe_tiled::TL_CNT_OFF;
+    int * const jbase = hist + moe_tiled::TL_JBASE_OFF;
+    moe_tiled::TiledJob * const jobs_gu = reinterpret_cast<moe_tiled::TiledJob *>(hist + moe_tiled::TL_JOBS_OFF);
+    moe_tiled::TiledJob * const jobs_dn = jobs_gu + jobs_alloc;
+    __half * const h16 = reinterpret_cast<__half *>(hist + moe_tiled::tiled_h16_off_ints(n_pairs));
+    __half * const x16 = reinterpret_cast<__half *>(gu);
+    int * const tile = hist + moe_tiled::tiled_hist_ints(n_pairs);
+    const int grid_jobs =
+            (int) ((size_t) std::min(n_exp, n_pairs) + ((size_t) n_pairs + moe_tiled::TL_JOB - 1) / moe_tiled::TL_JOB);
+    const int n_tiles = (n_pairs + 255) / 256;
+
+    moe_tiled_tile_hist_kernel<<<n_tiles, 256, 0, stream>>>(ids, n_pairs, n_exp, tile);
+    moe_tiled_tile_scan_kernel<<<(n_exp + 7) / 8, 256, 0, stream>>>(n_tiles, n_exp, tile, cnt);
+    moe_tiled::k_tiled_jobbase<<<1, ((n_exp + 31) / 32) * 32, 0, stream>>>(cnt, n_exp, jbase, njobs);
+    moe_tiled_fill_tile_kernel<<<n_tiles, 256, (size_t) 8 * n_exp * sizeof(int), stream>>>(
+            ids, n_pairs, n_exp, topk, cnt, jbase, tile, jobs_gu, jobs_dn);
+    moe_tiled::k_tiled_f16<<<moe_tiled::tl_blocks(((size_t) n_tok * (size_t) lat + 7) / 8), 256, 0, stream>>>(
+            x, x16, (size_t) n_tok * (size_t) lat);
+    if (lay.up) {
+        moe_tiled::tiled_gemm_launch<true, true, true>(up_w, up_stride, jobs_gu, njobs, x16, lat, h16, n_ff, lat,
+                                                       grid_jobs, stream);
+    } else {
+        moe_tiled::tiled_gemm_launch<false, true, true>(up_w, up_stride, jobs_gu, njobs, x16, lat, h16, n_ff, lat,
+                                                        grid_jobs, stream);
+    }
+    if (lay.down) {
+        moe_tiled::tiled_gemm_launch<true, false, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat,
+                                                         n_ff, grid_jobs, stream);
+    } else {
+        moe_tiled::tiled_gemm_launch<false, false, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat,
+                                                          n_ff, grid_jobs, stream);
+    }
+    if ((accum_stride % 4) == 0) {
+        const size_t n4 = (size_t) n_tok * (size_t) (lat >> 2);
+        moe_tiled_mix_fast_kernel<<<moe_tiled::tl_blocks(n4), 256, 0, stream>>>(y, wts, topk, n_tok, lat, accum,
+                                                                                accum_stride);
+    } else {
+        moe_tiled::k_tiled_mix<<<moe_tiled::tl_blocks((size_t) n_tok * (size_t) lat), 256, 0, stream>>>(
+                y, wts, topk, n_tok, lat, accum, accum_stride);
+    }
+    return true;
+}
+
 // The whole union pass: histogram (rows_moe's kernel), up, down. The caller's buffers are hist_ints(n_pairs) ints,
 // n_pairs * n_ff floats of gu (n_pairs = n_tok * topk), n_pairs * lat floats of y and max(rt) ints of tickets.
 // `lay` names each routed matrix's layout, as moe_fused_ex does: a packed one is chonk_moe_pack.hpp's planes, in
@@ -1015,8 +1203,8 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
     // The tensor-core tiled path (chonk_moe_tiled.cuh), default on behind CHONK_MOE_TILED and the measured width
     // threshold (CHONK_MOE_TILED_MIN lets an A/B force either path).
     if (n_tok >= moe_tiled_min_tok() && moe_tiled_enabled()) {
-        if (moe_tiled::moe_tiled_union(n_exp, up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, topk,
-                                       n_tok, x, gu, y, hist, accum, accum_stride, lay, stream)) {
+        if (moe_tiled_union_fast(n_exp, up_w, up_stride, down_w, down_stride, n_ff, lat, ids, wts, topk, n_tok, x,
+                                 gu, y, hist, accum, accum_stride, lay, stream)) {
             return true;
         }
     }
@@ -1024,8 +1212,6 @@ inline bool moe_chunk_union(int n_exp, const void * up_w, int64_t up_stride, con
     // The down tile is mt * 4160 B at n_ff = 2048 (mt8 33 KB, mt16 65 KB): 48 KB is the ceiling the shape search
     // settled on, and a wider tile than 8 reads fewer bytes and runs no faster (measured at T = 256 below).
     if ((size_t) cfg.mt * mxfp4_half2_smem(n_ff) > 48u * 1024u) return false;
-
-    moe_rows_hist(ids, n_pairs, n_exp, hist, stream);
 
     if (lay.up != lay.down) return false;  // one kernel body reads both matrices, so it reads them the same way
     if (lay.up && (!moe_pack_ok(lat / MXFP4_QK, n_ff) || !moe_pack_ok(n_ff / MXFP4_QK, lat))) return false;

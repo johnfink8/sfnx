@@ -233,38 +233,54 @@ __global__ __launch_bounds__(CHONK_ROUTER_MAX) void select_rank_oracle_kernel(
 bool select_identical(int n_tok, int n_exp, int topk, const std::vector<float> & prob,
                       const std::vector<float> & sel, const char * name, bool quiet = false) {
     float * dp = nullptr, * ds = nullptr;
-    int *   ia = nullptr, * ib = nullptr;
-    float * wa = nullptr, * wb = nullptr;
+    int *   ia = nullptr, * ib = nullptr, * ic = nullptr;
+    float * wa = nullptr, * wb = nullptr, * wc = nullptr;
     const size_t nw = (size_t) n_tok * (size_t) topk;
     ck(cudaMalloc(&dp, prob.size() * sizeof(float)), "malloc");
     ck(cudaMalloc(&ds, sel.size() * sizeof(float)), "malloc");
     ck(cudaMalloc(&ia, nw * sizeof(int)), "malloc");
     ck(cudaMalloc(&ib, nw * sizeof(int)), "malloc");
+    ck(cudaMalloc(&ic, nw * sizeof(int)), "malloc");
     ck(cudaMalloc(&wa, nw * sizeof(float)), "malloc");
     ck(cudaMalloc(&wb, nw * sizeof(float)), "malloc");
+    ck(cudaMalloc(&wc, nw * sizeof(float)), "malloc");
     ck(cudaMemcpy(dp, prob.data(), prob.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
     ck(cudaMemcpy(ds, sel.data(), sel.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
     ck(cudaMemset(ia, 0xff, nw * sizeof(int)), "memset");
     ck(cudaMemset(ib, 0xff, nw * sizeof(int)), "memset");
+    ck(cudaMemset(ic, 0xff, nw * sizeof(int)), "memset");
     ck(cudaMemset(wa, 0xff, nw * sizeof(float)), "memset");
     ck(cudaMemset(wb, 0xff, nw * sizeof(float)), "memset");
+    ck(cudaMemset(wc, 0xff, nw * sizeof(float)), "memset");
     select_rank_oracle_kernel<<<n_tok, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ia, wa);
     chonk_router_select_kernel<<<n_tok, CHONK_ROUTER_MAX>>>(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ib, wb);
+    chonk_router_select(dp, ds, n_exp, topk, CHONK_ROUTER_SCALE, ic, wc, n_tok);
     ck(cudaDeviceSynchronize(), "select");
-    std::vector<int>   ha(nw), hb(nw);
-    std::vector<float> fa(nw), fb(nw);
+    std::vector<int>   ha(nw), hb(nw), hc(nw);
+    std::vector<float> fa(nw), fb(nw), fc(nw);
     ck(cudaMemcpy(ha.data(), ia, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(hb.data(), ib, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
+    ck(cudaMemcpy(hc.data(), ic, nw * sizeof(int), cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(fa.data(), wa, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(fb.data(), wb, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
-    const bool ok = std::memcmp(ha.data(), hb.data(), nw * sizeof(int)) == 0 &&
-                    std::memcmp(fa.data(), fb.data(), nw * sizeof(float)) == 0;
+    ck(cudaMemcpy(fc.data(), wc, nw * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    const bool ok_masked = std::memcmp(ha.data(), hb.data(), nw * sizeof(int)) == 0 &&
+                           std::memcmp(fa.data(), fb.data(), nw * sizeof(float)) == 0;
+    const bool ok_fast = std::memcmp(ha.data(), hc.data(), nw * sizeof(int)) == 0 &&
+                         std::memcmp(fa.data(), fc.data(), nw * sizeof(float)) == 0;
+    const bool ok = ok_masked && ok_fast;
     if (!ok) {
         for (size_t i = 0; i < nw; ++i) {
             if (ha[i] != hb[i] || std::memcmp(&fa[i], &fb[i], sizeof(float)) != 0) {
                 std::printf("%s: row %zu slot %zu: rank id %d w %.9g (0x%08x) | masked id %d w %.9g "
                             "(0x%08x)\n", name, i / (size_t) topk, i % (size_t) topk, ha[i], fa[i],
                             *(const unsigned *) &fa[i], hb[i], fb[i], *(const unsigned *) &fb[i]);
+                break;
+            }
+            if (ha[i] != hc[i] || std::memcmp(&fa[i], &fc[i], sizeof(float)) != 0) {
+                std::printf("%s: row %zu slot %zu: rank id %d w %.9g (0x%08x) | fast id %d w %.9g "
+                            "(0x%08x)\n", name, i / (size_t) topk, i % (size_t) topk, ha[i], fa[i],
+                            *(const unsigned *) &fa[i], hc[i], fc[i], *(const unsigned *) &fc[i]);
                 break;
             }
         }
@@ -277,8 +293,10 @@ bool select_identical(int n_tok, int n_exp, int topk, const std::vector<float> &
     cudaFree(ds);
     cudaFree(ia);
     cudaFree(ib);
+    cudaFree(ic);
     cudaFree(wa);
     cudaFree(wb);
+    cudaFree(wc);
     return ok;
 }
 

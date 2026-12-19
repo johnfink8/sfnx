@@ -281,12 +281,53 @@ double time_mma_scores(const float * w, const float * x, const float * b, int T,
     return (double) ms / (double) reps;
 }
 
+template <int RW, int TW>
+double time_mma_shape(const float * w, const float * x, const float * b, int T, Buffers & p, int reps) {
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event");
+    ck(cudaEventCreate(&t1), "event");
+    auto one = [&] {
+        chonk_router_scores_chunk_mma_launch_t<RW, TW>(w, x, b, T, NE, p.prob, p.sel, nullptr);
+    };
+    for (int i = 0; i < 5; ++i) one();
+    ck(cudaStreamSynchronize(nullptr), "warm");
+    ck(cudaEventRecord(t0), "event");
+    for (int i = 0; i < reps; ++i) one();
+    ck(cudaEventRecord(t1), "event");
+    ck(cudaEventSynchronize(t1), "event");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, t0, t1), "event");
+    ck(cudaEventDestroy(t0), "event");
+    ck(cudaEventDestroy(t1), "event");
+    return (double) ms / (double) reps;
+}
+
 double time_select(const float * prob, const float * sel, int T, Buffers & p, int reps) {
     cudaEvent_t t0, t1;
     ck(cudaEventCreate(&t0), "event");
     ck(cudaEventCreate(&t1), "event");
     auto one = [&] {
         chonk_router_select_kernel<<<T, CHONK_ROUTER_MAX>>>(prob, sel, NE, KT, CHONK_ROUTER_SCALE, p.ids, p.wts);
+    };
+    for (int i = 0; i < 5; ++i) one();
+    ck(cudaStreamSynchronize(nullptr), "warm");
+    ck(cudaEventRecord(t0), "event");
+    for (int i = 0; i < reps; ++i) one();
+    ck(cudaEventRecord(t1), "event");
+    ck(cudaEventSynchronize(t1), "event");
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, t0, t1), "event");
+    ck(cudaEventDestroy(t0), "event");
+    ck(cudaEventDestroy(t1), "event");
+    return (double) ms / (double) reps;
+}
+
+double time_select_fast(const float * prob, const float * sel, int T, Buffers & p, int reps) {
+    cudaEvent_t t0, t1;
+    ck(cudaEventCreate(&t0), "event");
+    ck(cudaEventCreate(&t1), "event");
+    auto one = [&] {
+        chonk_router_select(prob, sel, NE, KT, CHONK_ROUTER_SCALE, p.ids, p.wts, T);
     };
     for (int i = 0; i < 5; ++i) one();
     ck(cudaStreamSynchronize(nullptr), "warm");
@@ -651,8 +692,9 @@ int main(int argc, char ** argv) {
     const double mb_w = (double) NE * (double) N * 4.0 / 1e6;
     std::printf("\nscores: %.2f MB of router matrix a layer; the row kernel reads it once a row, the chunk kernel "
                 "once a chunk (x the row splits)\n", mb_w);
-    std::printf("%6s %10s %10s %10s %10s %10s %10s %7s %9s %7s %7s %6s\n", "T", "old pair", "new pair",
-                "old sc", "exact sc", "mma sc", "select", "speedup", "new GB/s", "Wread", "Xread", "CTAs");
+    std::printf("%6s %10s %10s %10s %10s %10s %10s %10s %7s %9s %7s %7s %6s\n", "T", "old pair", "new pair",
+                "old sc", "exact sc", "mma sc", "select", "fast sel", "speedup", "new GB/s", "Wread", "Xread",
+                "CTAs");
     for (int T : {64, 256, 1024, 2418, 4096}) {
         const double ms_old0 = time_scores(false, ship, d_w, a.x, d_b, T, a, 2);
         const int reps = reps_for(ms_old0 * 2.5, 400.0);   // pair: row scores + select vs chunk scores + select
@@ -662,15 +704,78 @@ int main(int argc, char ** argv) {
         const double ms_news = time_scores(true, ship, d_w, a.x, d_b, T, g, reps);
         const double ms_mma = time_mma_scores(d_w, a.x, d_b, T, g, reps);
         const double ms_sel = time_select(g.prob, g.sel, T, g, reps);
+        const double ms_selfast = time_select_fast(g.prob, g.sel, T, g, reps);
         const int exb = (NE + ship.warps * ship.m - 1) / (ship.warps * ship.m);
         const int splits = std::max(1, (ship.ctas + exb - 1) / exb);
         const int rpc = std::max(1, (T + splits - 1) / splits);
         const int ncta = exb * (int) ((T + rpc - 1) / rpc);
         const double r_w = (double) ((T + rpc - 1) / rpc);
         const double gb_x = (double) exb * (double) T * (double) N * 4.0 / 1e9;
-        std::printf("%6d %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %6.2fx %8.1f %6.2fGB %6.3fGB %6d\n",
-                    T, ms_oldp, ms_newp, ms_olds, ms_news, ms_mma, ms_sel, ms_oldp / ms_newp,
+        std::printf("%6d %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %9.3fms %6.2fx %8.1f %6.2fGB %6.3fGB "
+                    "%6d\n",
+                    T, ms_oldp, ms_newp, ms_olds, ms_news, ms_mma, ms_sel, ms_selfast, ms_oldp / ms_newp,
                     mb_w * r_w / ms_news, mb_w * r_w, gb_x, ncta);
+    }
+
+    // the MMA tile shapes: wider tiles trade CTAs for fewer repeated weight/activation reads; the per-output
+    // arithmetic is the same kb0 / i / kh / product order, so every shape is bit-identical to the 64 x 64 tile.
+    {
+        std::printf("\nmma shapes (scores kernel only, ms): bitwise identity against 64x64\n");
+        for (int T : {512, 1024, 1536, 2418, 4096}) {
+            const double base = time_mma_shape<2, 2>(d_w, a.x, d_b, T, g, 2);
+            const int reps = reps_for(base, 300.0);
+            std::vector<float> rp((size_t) T * NE), rs((size_t) T * NE);
+            chonk_router_scores_chunk_mma_launch_t<2, 2>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            ck(cudaDeviceSynchronize(), "shape ref");
+            ck(cudaMemcpy(rp.data(), g.prob, rp.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+            ck(cudaMemcpy(rs.data(), g.sel, rs.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+            auto check = [&](bool & same) {
+                std::vector<float> hp((size_t) T * NE), hs((size_t) T * NE);
+                ck(cudaDeviceSynchronize(), "shape run");
+                ck(cudaMemcpy(hp.data(), g.prob, hp.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+                ck(cudaMemcpy(hs.data(), g.sel, hs.size() * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+                same = std::memcmp(hp.data(), rp.data(), hp.size() * sizeof(float)) == 0 &&
+                       std::memcmp(hs.data(), rs.data(), hs.size() * sizeof(float)) == 0;
+                if (!same) ok = false;
+            };
+            bool s24 = true, s42 = true, s44 = true;
+            chonk_router_scores_chunk_mma_launch_t<2, 4>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            check(s24);
+            chonk_router_scores_chunk_mma_launch_t<4, 2>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            check(s42);
+            chonk_router_scores_chunk_mma_launch_t<4, 4>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            check(s44);
+            std::printf("%6d  64x64 %7.3f  64x128 %7.3f (%s)  128x64 %7.3f (%s)  128x128 %7.3f (%s)\n", T, base,
+                        time_mma_shape<2, 4>(d_w, a.x, d_b, T, g, reps), s24 ? "same" : "DIFF",
+                        time_mma_shape<4, 2>(d_w, a.x, d_b, T, g, reps), s42 ? "same" : "DIFF",
+                        time_mma_shape<4, 4>(d_w, a.x, d_b, T, g, reps), s44 ? "same" : "DIFF");
+            bool s16 = true;
+            auto time16 = [&](auto launch) {
+                cudaEvent_t e0, e1;
+                cudaEventCreate(&e0);
+                cudaEventCreate(&e1);
+                for (int i = 0; i < 5; ++i) launch();
+                cudaStreamSynchronize(nullptr);
+                cudaEventRecord(e0);
+                for (int i = 0; i < reps; ++i) launch();
+                cudaEventRecord(e1);
+                cudaEventSynchronize(e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, e0, e1);
+                cudaEventDestroy(e0);
+                cudaEventDestroy(e1);
+                return (double) ms / (double) reps;
+            };
+            auto l3 = [&]() {
+                chonk_router_scores_chunk_mma16_launch<3>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            };
+            auto l4 = [&]() {
+                chonk_router_scores_chunk_mma16_launch<4>(d_w, a.x, d_b, T, NE, g.prob, g.sel, nullptr);
+            };
+            l4();
+            check(s16);
+            std::printf("%6d  mma16 minb4 %7.3f minb3 %7.3f (%s)\n", T, time16(l4), time16(l3), s16 ? "same" : "DIFF");
+        }
     }
 
     // the knobs, at the two widths the engine runs (2418 = a whole prompt, 1024 = its chunk)

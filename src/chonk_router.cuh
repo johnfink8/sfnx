@@ -378,28 +378,27 @@ inline void chonk_router_scores_chunk_launch(const float * w, const float * x, c
 
 // Tensor-core chunk scores: the f32 matrix and activation are split into f16 hi+lo halves (power-of-two scaled so
 // the lo half stays out of f16 subnormals), and the three leading hi*hi + hi*lo + lo*hi products accumulate in f32
-// through HMMA.884. One CTA is a 64-expert x 64-token tile, four warps as 2 x 2 corners of 32 x 32, k staged 32
-// values a step (hi and lo for both operands, 20 KB shared, four CTAs an SM). The rounding class is ~2^-22 of the
-// row's L1; the exact f32 row kernel remains the fallback (tools/chonk_router_chunk_test measures the difference and
-// the continuation gate holds the token identity).
-constexpr int kRouterMmaRows = 64;
-constexpr int kRouterMmaTok = 64;
+// through HMMA.884. One CTA is an RW x TW grid of 32 x 32 warp corners (64 x 64 with 4 warps, 128 x 64 with 8, or
+// 64 x 64 with eight 16 x 32 corners for narrow chunks), k staged 32 values a step (hi and lo for both operands,
+// 20-30 KB shared). Every output runs the same k order, so all tile shapes are bit-identical
+// (tools/chonk_router_chunk_test sweeps them); the rounding class is ~2^-22 of the row's L1, and the exact f32 row
+// kernel remains the fallback. The continuation gate holds the token identity.
 constexpr int kRouterMmaKC = 32;
 constexpr int kRouterMmaLD = kRouterMmaKC + 8;   // halves a row, 80 B: 16-byte aligned and 4 banks a row
-constexpr int kRouterMmaWarps = 4;
 constexpr int kRouterMmaWScale = 256;
 constexpr int kRouterMmaXScale = 256;
 constexpr float kRouterMmaInvScale = 1.0f / ((float) kRouterMmaWScale * (float) kRouterMmaXScale);
 constexpr int kRouterMmaMinT = 512;
 
+template <int RW, int TW>
 struct RouterMmaSmem {
-    __half wh[kRouterMmaRows * kRouterMmaLD];
-    __half wl[kRouterMmaRows * kRouterMmaLD];
-    __half xh[kRouterMmaTok * kRouterMmaLD];
-    __half xl[kRouterMmaTok * kRouterMmaLD];
+    static constexpr int NR = RW * 32;
+    static constexpr int NT = TW * 32;
+    __half wh[NR * kRouterMmaLD];
+    __half wl[NR * kRouterMmaLD];
+    __half xh[NT * kRouterMmaLD];
+    __half xl[NT * kRouterMmaLD];
 };
-static_assert(sizeof(RouterMmaSmem) <= 48u * 1024u, "router mma tile fits static shared");
-
 // One HMMA.884: d (a lane's eight values of a 16 x 16 tile) += a (16 rows x 4 k) * b (4 k x 16 cols), f16 products
 // into f32 accumulators.
 __device__ __forceinline__ void chonk_router_hmma(float (&d)[8], uint32_t a0, uint32_t a1, uint32_t b0,
@@ -421,16 +420,23 @@ __device__ __forceinline__ void chonk_router_split4(float4 v, uint2 &hi, uint2 &
     lo = make_uint2(*reinterpret_cast<const uint32_t *>(&l0), *reinterpret_cast<const uint32_t *>(&l1));
 }
 
-__global__ __launch_bounds__(32 * kRouterMmaWarps) void chonk_router_scores_chunk_mma_kernel(
+// RW warp rows (32 experts each) by TW warp columns (32 tokens each). Every output belongs to one warp's 32 x 32
+// corner and runs the same kb0 / i / kh / product order, so the score of any output is bit-identical whichever
+// (RW, TW) tile computes it.
+template <int RW, int TW>
+__global__ __launch_bounds__(32 * RW * TW) void chonk_router_scores_chunk_mma_kernel(
         const float * __restrict__ w, const float * __restrict__ x, const float * __restrict__ bias, int n_exp,
         int n_tok, float * __restrict__ prob, float * __restrict__ sel) {
-    __shared__ RouterMmaSmem sm;
+    static_assert(RW * TW <= 16, "at most 16 warps a CTA");
+    static_assert(sizeof(RouterMmaSmem<RW, TW>) <= 48u * 1024u, "router mma tile fits static shared");
+    __shared__ RouterMmaSmem<RW, TW> sm;
+    constexpr int NR = RW * 32, NT = TW * 32, NW = RW * TW;
     const int tid = (int) threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int row0 = (int) blockIdx.x * kRouterMmaRows;
-    const int t0 = (int) blockIdx.y * kRouterMmaTok;
-    const int rg = warp & 1, tg = warp >> 1;
+    const int row0 = (int) blockIdx.x * NR;
+    const int t0 = (int) blockIdx.y * NT;
+    const int rg = warp / TW, tg = warp % TW;
     const int warp_row0 = rg * 32, warp_tok0 = tg * 32;
     const int q = (lane >> 2) & 3;
     const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
@@ -449,7 +455,7 @@ __global__ __launch_bounds__(32 * kRouterMmaWarps) void chonk_router_scores_chun
 
     for (int kb0 = 0; kb0 < CHONK_ROUTER_EMBD; kb0 += kRouterMmaKC) {
         __syncthreads();
-        for (int idx = tid; idx < kRouterMmaRows * (kRouterMmaKC / 4); idx += 32 * kRouterMmaWarps) {
+        for (int idx = tid; idx < NR * (kRouterMmaKC / 4); idx += 32 * NW) {
             const int r = idx / (kRouterMmaKC / 4), piece = idx % (kRouterMmaKC / 4);
             const int gr = row0 + r;
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -467,7 +473,7 @@ __global__ __launch_bounds__(32 * kRouterMmaWarps) void chonk_router_scores_chun
             *reinterpret_cast<uint2 *>(sm.wh + off) = hi;
             *reinterpret_cast<uint2 *>(sm.wl + off) = lo;
         }
-        for (int idx = tid; idx < kRouterMmaTok * (kRouterMmaKC / 4); idx += 32 * kRouterMmaWarps) {
+        for (int idx = tid; idx < NT * (kRouterMmaKC / 4); idx += 32 * NW) {
             const int t = idx / (kRouterMmaKC / 4), piece = idx % (kRouterMmaKC / 4);
             const int gt = t0 + t;
             float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -502,19 +508,39 @@ __global__ __launch_bounds__(32 * kRouterMmaWarps) void chonk_router_scores_chun
             }
 #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
+                uint32_t ah0[2], ah1[2], al0[2], al1[2], bh0[2], bh1[2], bl0[2], bl1[2];
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                    for (int t = 0; t < 2; ++t) {
-                        const uint32_t ah0 = kh ? ah[r].z : ah[r].x, ah1 = kh ? ah[r].w : ah[r].y;
-                        const uint32_t al0 = kh ? al[r].z : al[r].x, al1 = kh ? al[r].w : al[r].y;
-                        const uint32_t bh0 = kh ? bh[t].z : bh[t].x, bh1 = kh ? bh[t].w : bh[t].y;
-                        const uint32_t bl0 = kh ? bl[t].z : bl[t].x, bl1 = kh ? bl[t].w : bl[t].y;
-                        chonk_router_hmma(acc[r][t], ah0, ah1, bh0, bh1);
-                        chonk_router_hmma(acc[r][t], ah0, ah1, bl0, bl1);
-                        chonk_router_hmma(acc[r][t], al0, al1, bh0, bh1);
-                    }
+                    ah0[r] = kh ? ah[r].z : ah[r].x;
+                    ah1[r] = kh ? ah[r].w : ah[r].y;
+                    al0[r] = kh ? al[r].z : al[r].x;
+                    al1[r] = kh ? al[r].w : al[r].y;
                 }
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    bh0[t] = kh ? bh[t].z : bh[t].x;
+                    bh1[t] = kh ? bh[t].w : bh[t].y;
+                    bl0[t] = kh ? bl[t].z : bl[t].x;
+                    bl1[t] = kh ? bl[t].w : bl[t].y;
+                }
+                // One product across the four independent accumulators before the next: the same three products
+                // into each acc[r][t] in the same hi*hi, hi*lo, lo*hi order, with the WARPS's other accs hiding the
+                // previous HMMA's latency instead of three dependent ones back to back.
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                        chonk_router_hmma(acc[r][t], ah0[r], ah1[r], bh0[t], bh1[t]);
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                        chonk_router_hmma(acc[r][t], ah0[r], ah1[r], bl0[t], bl1[t]);
+#pragma unroll
+                for (int r = 0; r < 2; ++r)
+#pragma unroll
+                    for (int t = 0; t < 2; ++t)
+                        chonk_router_hmma(acc[r][t], al0[r], al1[r], bh0[t], bh1[t]);
             }
         }
     }
@@ -539,14 +565,155 @@ __global__ __launch_bounds__(32 * kRouterMmaWarps) void chonk_router_scores_chun
     }
 }
 
+// A 16 x 32 warp corner, 8 warps a CTA (4 warp rows x 2 warp columns = 64 x 64 experts x tokens), so a thread's
+// accumulator halves to 16 floats and four CTAs hold 32 warps an SM instead of 16. The row map is the 32 x 32
+// corner's with the two 16-row bands packed into one 16-row band (q>>1 * 8 instead of *16, no r*8); the k order is
+// the same, so every output is the 32 x 32 kernel's bit for bit.
+template <int MINB>
+__global__ __launch_bounds__(256, MINB) void chonk_router_scores_chunk_mma16_kernel(
+        const float * __restrict__ w, const float * __restrict__ x, const float * __restrict__ bias, int n_exp,
+        int n_tok, float * __restrict__ prob, float * __restrict__ sel) {
+    __shared__ RouterMmaSmem<2, 2> sm;
+    constexpr int NR = 64, NT = 64, NW = 8;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int row0 = (int) blockIdx.x * NR;
+    const int t0 = (int) blockIdx.y * NT;
+    const int rg = warp >> 1, tg = warp & 1;
+    const int warp_row0 = rg * 16, warp_tok0 = tg * 32;
+    const int q = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4;
+    const int cb = lane & 2;
+    const int sw4 = (q & 1) << 2;
+    const int arow_row = warp_row0 + (q >> 1) * 8 + rl;
+    const int bcol_row = warp_tok0 + (q & 1) * 16 + (rl ^ sw4);
+    float acc[2][8];
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t][j] = 0.0f;
+
+    for (int kb0 = 0; kb0 < CHONK_ROUTER_EMBD; kb0 += kRouterMmaKC) {
+        __syncthreads();
+        for (int idx = tid; idx < NR * (kRouterMmaKC / 4); idx += 32 * NW) {
+            const int r = idx / (kRouterMmaKC / 4), piece = idx % (kRouterMmaKC / 4);
+            const int gr = row0 + r;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (gr < n_exp) {
+                const float * src = w + (size_t) gr * CHONK_ROUTER_EMBD + (size_t) kb0 + piece * 4;
+                v = *reinterpret_cast<const float4 *>(src);
+                v.x *= (float) kRouterMmaWScale;
+                v.y *= (float) kRouterMmaWScale;
+                v.z *= (float) kRouterMmaWScale;
+                v.w *= (float) kRouterMmaWScale;
+            }
+            uint2 hi, lo;
+            chonk_router_split4(v, hi, lo);
+            const size_t off = (size_t) r * kRouterMmaLD + piece * 4;
+            *reinterpret_cast<uint2 *>(sm.wh + off) = hi;
+            *reinterpret_cast<uint2 *>(sm.wl + off) = lo;
+        }
+        for (int idx = tid; idx < NT * (kRouterMmaKC / 4); idx += 32 * NW) {
+            const int t = idx / (kRouterMmaKC / 4), piece = idx % (kRouterMmaKC / 4);
+            const int gt = t0 + t;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (gt < n_tok) {
+                const float * src = x + (size_t) gt * CHONK_ROUTER_EMBD + (size_t) kb0 + piece * 4;
+                v = *reinterpret_cast<const float4 *>(src);
+                v.x *= (float) kRouterMmaXScale;
+                v.y *= (float) kRouterMmaXScale;
+                v.z *= (float) kRouterMmaXScale;
+                v.w *= (float) kRouterMmaXScale;
+            }
+            uint2 hi, lo;
+            chonk_router_split4(v, hi, lo);
+            const size_t off = (size_t) t * kRouterMmaLD + piece * 4;
+            *reinterpret_cast<uint2 *>(sm.xh + off) = hi;
+            *reinterpret_cast<uint2 *>(sm.xl + off) = lo;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int kk = i * 8;
+            const uint4 ah = *reinterpret_cast<const uint4 *>(sm.wh + (size_t) arow_row * kRouterMmaLD + kk);
+            const uint4 al = *reinterpret_cast<const uint4 *>(sm.wl + (size_t) arow_row * kRouterMmaLD + kk);
+            uint4 bh[2], bl[2];
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                bh[t] = *reinterpret_cast<const uint4 *>(sm.xh + (size_t) (bcol_row + t * 8) * kRouterMmaLD + kk);
+                bl[t] = *reinterpret_cast<const uint4 *>(sm.xl + (size_t) (bcol_row + t * 8) * kRouterMmaLD + kk);
+            }
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                const uint32_t ah0 = kh ? ah.z : ah.x, ah1 = kh ? ah.w : ah.y;
+                const uint32_t al0 = kh ? al.z : al.x, al1 = kh ? al.w : al.y;
+                uint32_t bh0[2], bh1[2], bl0[2], bl1[2];
+#pragma unroll
+                for (int t = 0; t < 2; ++t) {
+                    bh0[t] = kh ? bh[t].z : bh[t].x;
+                    bh1[t] = kh ? bh[t].w : bh[t].y;
+                    bl0[t] = kh ? bl[t].z : bl[t].x;
+                    bl1[t] = kh ? bl[t].w : bl[t].y;
+                }
+#pragma unroll
+                for (int t = 0; t < 2; ++t) chonk_router_hmma(acc[t], ah0, ah1, bh0[t], bh1[t]);
+#pragma unroll
+                for (int t = 0; t < 2; ++t) chonk_router_hmma(acc[t], ah0, ah1, bl0[t], bl1[t]);
+#pragma unroll
+                for (int t = 0; t < 2; ++t) chonk_router_hmma(acc[t], al0, al1, bh0[t], bh1[t]);
+            }
+        }
+    }
+    const int yrow = row0 + warp_row0 + (q >> 1) * 8 + r0;
+    const int ycol = t0 + warp_tok0 + (q & 1) * 16 + cb;
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int row = yrow + ((j >> 1) & 1) * 2;
+            const int col = ycol + t * 8 + (((j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+            if (row < n_exp && col < n_tok) {
+                const float p = chonk_router_sigmoid(acc[t][j] * kRouterMmaInvScale);
+                const size_t o = (size_t) col * n_exp + row;
+                prob[o] = p;
+                sel[o] = p + bias[row];
+            }
+        }
+    }
+}
+
+template <int MINB>
+inline void chonk_router_scores_chunk_mma16_launch(const float * w, const float * x, const float * bias, int n_tok,
+                                                   int n_exp, float * prob, float * sel, cudaStream_t stream) {
+    const dim3 grid((unsigned) ((n_exp + 63) / 64), (unsigned) ((n_tok + 63) / 64));
+    chonk_router_scores_chunk_mma16_kernel<MINB><<<grid, 256, 0, stream>>>(w, x, bias, n_exp, n_tok, prob, sel);
+    chonk_router_launches += 1;
+}
+
+template <int RW, int TW>
+inline void chonk_router_scores_chunk_mma_launch_t(const float * w, const float * x, const float * bias, int n_tok,
+                                                   int n_exp, float * prob, float * sel, cudaStream_t stream) {
+    constexpr int NR = RW * 32, NT = TW * 32;
+    const dim3 grid((unsigned) ((n_exp + NR - 1) / NR), (unsigned) ((n_tok + NT - 1) / NT));
+    chonk_router_scores_chunk_mma_kernel<RW, TW><<<grid, 32 * RW * TW, 0, stream>>>(w, x, bias, n_exp, n_tok, prob,
+                                                                                     sel);
+    chonk_router_launches += 1;
+}
+
 inline void chonk_router_scores_chunk_mma_launch(const float * w, const float * x, const float * bias, int n_tok,
                                                  int n_exp, float * prob, float * sel, cudaStream_t stream) {
-    const int n_rt = (n_exp + kRouterMmaRows - 1) / kRouterMmaRows;
-    const int n_tt = (n_tok + kRouterMmaTok - 1) / kRouterMmaTok;
-    const dim3 grid((unsigned) n_rt, (unsigned) n_tt);
-    chonk_router_scores_chunk_mma_kernel<<<grid, 32 * kRouterMmaWarps, 0, stream>>>(w, x, bias, n_exp, n_tok, prob,
-                                                                                    sel);
-    chonk_router_launches += 1;
+    // The 16 x 32 warp corner (eight warps a CTA, four CTAs an SM) wins while the chunk's token tiles are few enough
+    // that the wider tile's 1.5x shared reads do not saturate the card (T <= 1280: 14-21% faster at 512-1024); the
+    // 128-expert x 64-token tile halves the activation conversion at wide chunks (3-4% at 2418+); above 3072 rows
+    // the 64 x 64 tile's four CTAs an SM are the fastest.
+    if (n_tok <= 1280)
+        chonk_router_scores_chunk_mma16_launch<3>(w, x, bias, n_tok, n_exp, prob, sel, stream);
+    else if (n_tok <= 3072)
+        chonk_router_scores_chunk_mma_launch_t<4, 2>(w, x, bias, n_tok, n_exp, prob, sel, stream);
+    else
+        chonk_router_scores_chunk_mma_launch_t<2, 2>(w, x, bias, n_tok, n_exp, prob, sel, stream);
 }
 
 inline bool chonk_router_mma_on() {
@@ -690,6 +857,103 @@ __device__ __forceinline__ void chonk_router_weights(const float * __restrict__ 
     for (int k = 0; k < topk; ++k) {
         out_w[k] = pr[out_id[k]] / den * scale;
     }
+}
+
+// Prefill's selection, one warp a token: the field is 16 experts a lane in registers (NPER = ceil(n_exp / 32)), so a
+// top-k pass is a local max over those plus the same five-step warp max, and a token needs no shared memory and no
+// block barrier. The winner's owner lane (win & 31) clears its slot; the rank rule is the masked max's, so ids and
+// weights are bit-identical to chonk_router_select_kernel. 4 warps a block (a token a warp) keeps the blocks wide
+// enough to schedule while filling the card at chunk width.
+template <int NPER>
+__device__ __forceinline__ void chonk_router_select_warp_body(const float * __restrict__ prob,
+                                                              const float * __restrict__ sel, int n_exp, int topk,
+                                                              float scale, int * __restrict__ ids,
+                                                              float * __restrict__ wts, int tok) {
+    const int lane = (int) (threadIdx.x & 31);
+    const float * se = sel + (size_t) tok * n_exp;
+    float v[NPER];
+#pragma unroll
+    for (int i = 0; i < NPER; ++i) {
+        const int j = lane + 32 * i;
+        v[i] = j < n_exp ? se[j] : -INFINITY;
+    }
+    unsigned taken = 0u;
+    int * out_id = ids + (size_t) tok * topk;
+    float * out_w = wts + (size_t) tok * topk;
+    for (int k = 0; k < topk; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < NPER; ++i) {
+            const int j = lane + 32 * i;
+            if (j < n_exp && ((taken >> i) & 1u) == 0u) {
+                const float x = v[i];
+                if (x > bv || (x == bv && j < bi)) {
+                    bv = x;
+                    bi = j;
+                }
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        const int g = __shfl_sync(0xffffffffu, bi, 0);
+        if (lane == 0) out_id[k] = g;
+        if (lane == (g & 31)) taken |= 1u << (g >> 5);
+    }
+    if (lane == 0) {
+        const float * pr = prob + (size_t) tok * n_exp;
+        float sum = 0.0f;
+        for (int k = 0; k < topk; ++k) {
+            sum += pr[out_id[k]];
+        }
+        const float den = fmaxf(sum, CHONK_ROUTER_SUM_MIN);
+        for (int k = 0; k < topk; ++k) {
+            out_w[k] = pr[out_id[k]] / den * scale;
+        }
+    }
+}
+
+template <int NPER, int WARPS>
+__global__ __launch_bounds__(32 * WARPS) void chonk_router_select_fast_kernel(
+        const float * __restrict__ prob, const float * __restrict__ sel, int n_exp, int topk, float scale,
+        int * __restrict__ ids, float * __restrict__ wts, int n_tok) {
+    const int tok = (int) blockIdx.x * WARPS + (int) (threadIdx.x >> 5);
+    if (tok >= n_tok) return;
+    chonk_router_select_warp_body<NPER>(prob, sel, n_exp, topk, scale, ids, wts, tok);
+}
+
+// The fast select's launcher: a warp a token, 4 warps a block, the lane's expert count dispatched as the wide
+// kernel's.
+constexpr int CHONK_ROUTER_SELECT_WARPS = 4;
+
+inline void chonk_router_select(const float * prob, const float * sel, int n_exp, int topk, float scale, int * ids,
+                                float * wts, int n_tok, cudaStream_t stream = nullptr) {
+    if (n_tok <= 0 || n_exp <= 0) return;
+    const dim3 grid((unsigned) ((n_tok + CHONK_ROUTER_SELECT_WARPS - 1) / CHONK_ROUTER_SELECT_WARPS));
+#define CHONK_ROUTER_SELECT_CASE(N)                                                                        \
+    chonk_router_select_fast_kernel<(N), CHONK_ROUTER_SELECT_WARPS>                                        \
+            <<<grid, 32 * CHONK_ROUTER_SELECT_WARPS, 0, stream>>>(prob, sel, n_exp, topk, scale, ids, wts, \
+                                                                  n_tok);                              \
+    return
+    if (n_exp <= 32) {
+        CHONK_ROUTER_SELECT_CASE(1);
+    } else if (n_exp <= 64) {
+        CHONK_ROUTER_SELECT_CASE(2);
+    } else if (n_exp <= 128) {
+        CHONK_ROUTER_SELECT_CASE(4);
+    } else if (n_exp <= 256) {
+        CHONK_ROUTER_SELECT_CASE(8);
+    } else {
+        CHONK_ROUTER_SELECT_CASE(16);
+    }
+#undef CHONK_ROUTER_SELECT_CASE
 }
 
 // The selection one block a token, as it shipped: the prefill path (chonk_rows.cu) launches it over a chunk's
