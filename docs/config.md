@@ -38,6 +38,17 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 `--draft-vocab`, `--max-context`, `--spec` (draft tokens a round), `--lookup` (the longest n-gram draft), `--batch`
 (lanes), `--conversation-cache-mib`, `--vision`.
 
+With `--batch` a request may send `priority` (vLLM's field: an integer from -2^31 to 2^31-1, or a string or number
+holding one, lower goes first, 0 when absent; any other value is a 400). A request with a lower one takes the control lines (one prompt read or admission
+at a time) before the others waiting, gets the next free slot before them, and a prompt being read gives way to it at
+the next chunk boundary when a slot is free for it (as to a much shorter prompt, but not bounded by the two times a
+request gives way to shorter ones; a read gives way to a shorter prompt only of a priority no higher than its own).
+Requests of equal priority are scheduled as before; decoding slots are never stopped for it, and image encodes and
+the one-at-a-time path without `--batch` ignore it.
+On two PCIe V100s (UD-Q4_K_XL, `--batch 6`), four 128k-token prompts read at once while a short request came every 5 s:
+the short one took a median 15.6 s (42 s at worst) with no priority, 3.0 s (3.5 s at worst) with `priority` -10;
+the four long ones took 126 s and 131 s.
+
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
