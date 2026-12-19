@@ -1445,9 +1445,15 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 for (int c = 0; c < fnx::NCARD; ++c) card[c].push_back(e.last_card_ms[c]);
             }
         }
+        std::string cards;
+        for (int c = 0; c < fnx::NCARD; ++c) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", median(card[c]));
+            cards += b;
+        }
         std::printf("%d windows of %d rows: median wall %.2f ms, gpu %.2f ms (p90 wall %.2f), graph launches %.3f ms; "
-                    "each card's gpu %.2f / %.2f / %.2f ms\n",
-                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), median(card[0]), median(card[1]), median(card[2]));
+                    "each card's gpu %s ms\n",
+                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), cards.c_str());
 #if FNX_NANO
         if (fnx::env_int("FNX_NANO_STAGES", 0) == 1) fnx::nano_stage_report();
 #endif
