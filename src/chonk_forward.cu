@@ -950,7 +950,10 @@ Forward::RingTag Forward::ring_tag() {
 
 void Forward::hc_write_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t) {
     CardState& p = cards_[(size_t) (1 - b.card)];
-    const size_t off = (size_t) t.slot * (size_t) n;
+    // Every exchange sharing ring_send indexes its parity slots on the fixed N stride: the N-wide hc write/read and
+    // the LAT-wide routed norm (moe_part2) must not use their own widths, or LAT slot 1 [LAT, 2*LAT) falls inside
+    // N slot 0 [0, N) and an adjacent exchange can overwrite rows its peer is still reading.
+    const size_t off = (size_t) t.slot * (size_t) N;
     // data push and flag push, RING_SUM_CFG's directions: this card writes the peer's slot and the peer's flag word,
     // and reads (and polls) its own -- what has to be local is the read after the wake.
     elem_hc_write_ring(b.x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
@@ -962,7 +965,7 @@ bool Forward::hc_write_read_ring(CardState& b, int n, const float* mix, const fl
                                  float* ystreams, const float* r0, const float* w0, float* y0, q8_1_block* xq0,
                                  const float* r1, const float* w1, float* y1, q8_1_block* xq1) {
     CardState& p = cards_[(size_t) (1 - b.card)];
-    const size_t off = (size_t) t.slot * (size_t) n;
+    const size_t off = (size_t) t.slot * (size_t) N;
     bool ok = r1 != nullptr
                   ? hcn::write_read_ring<HC_STREAMS, true>(x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
                                                            p.ring_flag + RING_FUSED_FLAG + t.slot,
@@ -1229,7 +1232,9 @@ void Forward::moe_part2(CardState& b, const LayerW& w, int l, const RingTag& t) 
     // add are inside it)
     if (t.on) {
         CardState& p = cards_[(size_t) (1 - b.card)];
-        const size_t off = (size_t) t.slot * (size_t) LAT;
+        // ring_send's parity slots use the fixed N stride of hc_write_read_ring (slot * N); slot * LAT would overlap
+        // N slot 0 [0, N) whenever t.slot is 1.
+        const size_t off = (size_t) t.slot * (size_t) N;
         elem_rms_norm_ring(b.upd, p.ring_send + off, b.ring_send + off, w.routed_norm, b.ln,
                            p.ring_flag + RING_FUSED_FLAG + t.slot, b.ring_flag + RING_FUSED_FLAG + t.slot,
                            b.ring_flag + RING_FUSED_TAGW, t.off, LAT, geo_.eps, b.stream);
