@@ -105,18 +105,18 @@ S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's and the 35B's, not FNX_MODEL=27b's))
-# what a Nano build makes: its contract's programs, the engine process and fnx_run, the model-free CPU tests and the
-# reference tools; every other goal (the lab, the Qwen layers' tests) is refused by name, and the bare make makes the
-# contract's programs and the engine
+# what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
+# model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
+# name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_BIN := bin/nano_probe bin/nano_contract_test
-NANO_GOALS := nano $(NANO_BIN) bin/nano_top_test bin/sfnx bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+NANO_GOALS := nano $(NANO_BIN) bin/nano_top_test bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
 .DEFAULT_GOAL := nano
 endif
 .PHONY: nano
-nano: $(NANO_BIN) bin/sfnx bin/fnx_run
+nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
