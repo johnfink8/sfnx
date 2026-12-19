@@ -306,6 +306,334 @@ __device__ __forceinline__ void chonk_attn_gather_body(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Decode fast gather: the 8-head by-id kernel with a smaller position split (64 positions, 32 splits at the 2048
+// kept columns), compact 8-head split workspace, the decode fold_f64, and the V tile's loads issued before the
+// score pass so they overlap it.  The split width halves the per-CTA tile (128 dims x 72) so 32 splits x 2 dim
+// groups run 64 CTAs on 80 SMs instead of 32; the arithmetic differs from the exact gather only in where the
+// softmax split boundaries fall, so it is the decode fast path (CHONK_ATTN_MMA_FAST, default on) and the exact
+// gather8 kernel above stays for CHONK_ATTN_MMA_FAST=0.
+template <int CH> struct AttnGatherFastSmemT {
+    static_assert(CH == 32 || CH == 64, "fast gather split width: 32 or 64 positions");
+    static constexpr int SV_LD = CH + 8;
+    __half qh[ATTN_MMA8_HEADS * ATTN_MMA_SQ_LD];
+    __half ql[ATTN_MMA8_HEADS * ATTN_MMA_SQ_LD];
+    __half ph[ATTN_MMA8_HEADS * SV_LD];
+    __half pl[ATTN_MMA8_HEADS * SV_LD];
+    float score[ATTN_MMA8_HEADS * SV_LD];
+    float m[ATTN_MMA8_HEADS], l[ATTN_MMA8_HEADS];
+    union {
+        __half kv[ATTN_MMA_DK * SV_LD];          // one 128-dim K stage, then this CTA's 128-dim V half
+        float so[ATTN_MMA8_HEADS * ATTN_MMA8_SLD];
+    };
+};
+
+template <int CH> struct AttnGatherTileFT {
+    static constexpr int OCT = CH / 8;
+    static constexpr int NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+    uint4 v[NPT];
+};
+
+template <int CH>
+__device__ __forceinline__ void attn_gather_tilef_load(AttnGatherTileFT<CH> & t, const __half * __restrict__ src,
+                                                       int dchunk, int max_pos, const int (&cols)[8], int np,
+                                                       bool zero_pad, int tid, const float * __restrict__ nsrc,
+                                                       int append_pos, bool any_new) {
+    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int e = tid + i * ATTN_MMA8_THREADS;
+        const int d = e / OCT;
+        const __half * row = src + (size_t) (dchunk + d) * max_pos;
+        const __half nh = any_new ? __float2half_rn(nsrc[dchunk + d]) : __ushort_as_half(0);
+        unsigned pair[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = (tid & (OCT - 1)) * 8 + 2 * k;
+            const int c0 = cols[2 * k], c1 = cols[2 * k + 1];
+            const __half lo = zero_pad && p >= np ? __ushort_as_half(0)
+                                                  : (any_new && c0 == append_pos ? nh : row[c0]);
+            const __half hi = zero_pad && p + 1 >= np ? __ushort_as_half(0)
+                                                      : (any_new && c1 == append_pos ? nh : row[c1]);
+            pair[k] = attn_pack2(lo, hi);
+        }
+        t.v[i] = make_uint4(pair[0], pair[1], pair[2], pair[3]);
+    }
+}
+
+template <int CH>
+__device__ __forceinline__ void attn_gather_tilef_store(AttnGatherFastSmemT<CH> & s, const AttnGatherTileFT<CH> & t,
+                                                        int tid) {
+    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS, SV_LD = CH + 8;
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int e = tid + i * ATTN_MMA8_THREADS;
+        const int d = e / OCT, po = (e % OCT) * 8;
+        *reinterpret_cast<uint4 *>(s.kv + d * SV_LD + po) = t.v[i];
+    }
+}
+
+template <int CH>
+__device__ __forceinline__ void chonk_attn_gather_fast_body(
+        const float * __restrict__ q, __half * kc, __half * vc, int max_pos,
+        const int * __restrict__ ids, int n_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
+        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out, AttnGatherFastSmemT<CH> & s,
+        const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
+    constexpr int SV_LD = CH + 8;
+    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int spl = blockIdx.x, tok = blockIdx.y, dg = blockIdx.z;
+    const int p0 = spl * CH;
+    const int np = min(CH, n_pos - p0);
+    const size_t slot = (size_t) tok * nsplit + spl;
+
+    if (np <= 0) {
+        if (nsplit > 1 && dg == 0 && tid < hvalid) {
+            pm[slot * ATTN_MMA8_HEADS + tid] = -INFINITY;
+            pl[slot * ATTN_MMA8_HEADS + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int quad = (lane >> 2) & 3;
+    const int rl = (lane & 3) + ((lane >> 4) & 1) * 4;
+    const int r0 = (lane & 1) + ((lane >> 4) & 1) * 4, cb = lane & 2;
+    const int hd_a = rl;
+    const int bc = quad * 8 + rl;
+    const int wpos = warp * 32;
+
+    // The decode call's KV append: the cache is written once (block 0,0,0) for the next token, and any kept
+    // column naming this position is read from k_new/v_new directly here, so no block waits on another's write.
+    if (k_new != nullptr && spl == 0 && tok == 0 && dg == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int d = tid + j * ATTN_MMA8_THREADS;
+            kc[(size_t) d * max_pos + append_pos] = __float2half_rn(k_new[d]);
+            vc[(size_t) d * max_pos + append_pos] = __float2half_rn(v_new[d]);
+        }
+    }
+    // This thread's eight kept columns, read straight from ids (no shared staging or barrier in front of K).
+    int cols[8];
+    bool any_new = false;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int p = p0 + (tid & (OCT - 1)) * 8 + k;
+        cols[k] = ids[p < n_pos ? p : n_pos - 1];
+        any_new = any_new || (cols[k] == append_pos);
+    }
+    any_new = any_new && k_new != nullptr;
+
+    // K stage 0's global reads issue first; q staging runs inside their latency.
+    AttnGatherTileFT<CH> tk;
+    attn_gather_tilef_load<CH>(tk, kc, 0, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
+    {
+        const float * qg = q + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
+        constexpr int QV = ATTN_MMA8_HEADS * CHONK_ATTN_HDIM / (ATTN_MMA8_THREADS * 4);
+        float4 qv[QV];
+#pragma unroll
+        for (int i = 0; i < QV; ++i) {
+            const int e = tid * 4 + i * ATTN_MMA8_THREADS * 4;
+            const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
+            qv[i] = h < hvalid ? *reinterpret_cast<const float4 *>(
+                                         qg + (size_t) (head0 + h) * CHONK_ATTN_HDIM + d)
+                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int i = 0; i < QV; ++i) {
+            const int e = tid * 4 + i * ATTN_MMA8_THREADS * 4;
+            const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
+            const float xv[4] = {qv[i].x, qv[i].y, qv[i].z, qv[i].w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const __half hi = __float2half_rn(xv[j]);
+                s.qh[h * ATTN_MMA_SQ_LD + d + j] = hi;
+                s.ql[h * ATTN_MMA_SQ_LD + d + j] = __float2half_rn(xv[j] - __half2float(hi));
+            }
+        }
+    }
+    attn_gather_tilef_store<CH>(s, tk, tid);
+    __syncthreads();
+
+    // Stage 1 and this CTA's V half both issue into registers before the score multiplies, so their reads overlap
+    // the score pass and the softmax; their stores wait for the K tile to be done with shared memory.
+    AttnGatherTileFT<CH> tv;
+    attn_gather_tilef_load<CH>(tk, kc, ATTN_MMA_DK, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
+    attn_gather_tilef_load<CH>(tv, vc, dg * ATTN_MMA_DK, max_pos, cols, np, true, tid, v_new, append_pos, any_new);
+
+    float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const bool active = wpos < np;
+    {
+        const __half * qh = s.qh + hd_a * ATTN_MMA_SQ_LD;
+        const __half * ql = s.ql + hd_a * ATTN_MMA_SQ_LD;
+        const __half * bp = s.kv + (wpos + bc);
+        for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
+            const int kl = 4 * k4;
+            unsigned a0, a1, a0l, a1l;
+            attn_ld4(qh + kl, a0, a1);
+            attn_ld4(ql + kl, a0l, a1l);
+            const unsigned b0 = attn_pack2(bp[kl * SV_LD], bp[(kl + 1) * SV_LD]);
+            const unsigned b1 = attn_pack2(bp[(kl + 2) * SV_LD], bp[(kl + 3) * SV_LD]);
+            attn_mma884(sc, a0, a1, b0, b1);
+            attn_mma884(sc, a0l, a1l, b0, b1);
+        }
+    }
+    __syncthreads();
+    attn_gather_tilef_store<CH>(s, tk, tid);
+    __syncthreads();
+    {
+        const __half * qh = s.qh + hd_a * ATTN_MMA_SQ_LD + ATTN_MMA_DK;
+        const __half * ql = s.ql + hd_a * ATTN_MMA_SQ_LD + ATTN_MMA_DK;
+        const __half * bp = s.kv + (wpos + bc);
+        for (int k4 = 0; k4 < ATTN_MMA_DK / 4; ++k4) {
+            const int kl = 4 * k4;
+            unsigned a0, a1, a0l, a1l;
+            attn_ld4(qh + kl, a0, a1);
+            attn_ld4(ql + kl, a0l, a1l);
+            const unsigned b0 = attn_pack2(bp[kl * SV_LD], bp[(kl + 1) * SV_LD]);
+            const unsigned b1 = attn_pack2(bp[(kl + 2) * SV_LD], bp[(kl + 3) * SV_LD]);
+            attn_mma884(sc, a0, a1, b0, b1);
+            attn_mma884(sc, a0l, a1l, b0, b1);
+        }
+    }
+    __syncthreads();
+    // The K tile is no longer read: V's store shares it and overlaps the score scatter's barrier.
+    attn_gather_tilef_store<CH>(s, tv, tid);
+
+    if (active) {
+        const int hd0 = r0;
+        const int po0 = wpos + quad * 8 + cb;
+        float * s0 = s.score + hd0 * SV_LD;
+        float * s1 = s.score + (hd0 + 2) * SV_LD;
+        const int off[4] = {0, 1, 4, 5};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int po = po0 + off[j];
+            const float v0 = po < np ? sc[off[j]] * CHONK_ATTN_SCALE : -INFINITY;
+            const float v1 = po < np ? sc[off[j] + 2] * CHONK_ATTN_SCALE : -INFINITY;
+            s0[po] = v0;
+            s1[po] = v1;
+        }
+    }
+    __syncthreads();
+
+    // Softmax: 16 threads a head, CH/16 positions each.
+    {
+        const int h = tid >> 4, slot16 = tid & 15;
+        if (np == CH) {
+            constexpr int NP = CH / 16;
+            float sv[NP];
+#pragma unroll
+            for (int j = 0; j < NP; ++j) sv[j] = s.score[h * SV_LD + slot16 + j * 16];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int j = 0; j < NP; ++j) mx = fmaxf(mx, sv[j]);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+            float ev[NP];
+#pragma unroll
+            for (int j = 0; j < NP; ++j) ev[j] = expf(sv[j] - mx);
+            float sum = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NP; ++j) sum += ev[j];
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+#pragma unroll
+            for (int j = 0; j < NP; ++j) {
+                const __half hi = __float2half_rn(ev[j]);
+                s.ph[h * SV_LD + slot16 + j * 16] = hi;
+                s.pl[h * SV_LD + slot16 + j * 16] = __float2half_rn(ev[j] - __half2float(hi));
+            }
+            if (slot16 == 0) {
+                s.m[h] = mx;
+                s.l[h] = sum;
+            }
+        } else {
+            float mx = -INFINITY;
+            for (int i = slot16; i < np; i += 16) mx = fmaxf(mx, s.score[h * SV_LD + i]);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 16));
+            float sum = 0.0f;
+            for (int i = slot16; i < np; i += 16) {
+                const float e = expf(s.score[h * SV_LD + i] - mx);
+                s.score[h * SV_LD + i] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off, 16);
+            for (int i = slot16; i < np; i += 16) {
+                const float e = s.score[h * SV_LD + i];
+                const __half hi = __float2half_rn(e);
+                s.ph[h * SV_LD + i] = hi;
+                s.pl[h * SV_LD + i] = __float2half_rn(e - __half2float(hi));
+            }
+            const int npad = (np + 3) & ~3;
+            for (int i = np + slot16; i < npad; i += 16) {
+                s.ph[h * SV_LD + i] = __ushort_as_half(0);
+                s.pl[h * SV_LD + i] = __ushort_as_half(0);
+            }
+            if (slot16 == 0) {
+                s.m[h] = mx;
+                s.l[h] = sum;
+            }
+        }
+    }
+    __syncthreads();
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    {
+        const __half * aph = s.ph + hd_a * SV_LD;
+        const __half * apl = s.pl + hd_a * SV_LD;
+        const __half * bv = s.kv + (warp * 32 + bc) * SV_LD;
+        for (int k4 = 0; k4 < (np + 3) / 4; ++k4) {
+            unsigned a0, a1, a0l, a1l, b0, b1;
+            attn_ld4(aph + 4 * k4, a0, a1);
+            attn_ld4(apl + 4 * k4, a0l, a1l);
+            attn_ld4(bv + 4 * k4, b0, b1);
+            attn_mma884(acc, a0, a1, b0, b1);
+            attn_mma884(acc, a0l, a1l, b0, b1);
+        }
+    }
+    __syncthreads();
+
+    {
+        float * so = s.so;
+        const int hd0 = r0;
+        const int dm0 = warp * 32 + quad * 8 + cb;
+        const int off[4] = {0, 1, 4, 5};
+        const float inv0 = nsplit == 1 ? 1.0f / s.l[hd0] : 1.0f;
+        const float inv1 = nsplit == 1 ? 1.0f / s.l[hd0 + 2] : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            so[hd0 * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j]] * inv0;
+            so[(hd0 + 2) * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j] + 2] * inv1;
+        }
+        __syncthreads();
+        const int dim0 = dg * ATTN_MMA_DK;
+        float * dst = nsplit == 1 ? out + ((size_t) tok * CHONK_ATTN_HEADS + head0) * CHONK_ATTN_HDIM + dim0
+                                 : part + ((slot * ATTN_MMA8_HEADS + 0) * CHONK_ATTN_HDIM) + dim0;
+        for (int e = tid; e < hvalid * ATTN_MMA_DK / 4; e += ATTN_MMA8_THREADS) {
+            const int h = e >> 5, d = (e & 31) * 4;
+            *reinterpret_cast<float4 *>(dst + (size_t) h * CHONK_ATTN_HDIM + d) =
+                    *reinterpret_cast<const float4 *>(so + h * ATTN_MMA8_SLD + d);
+        }
+        if (nsplit > 1 && dg == 0 && tid < hvalid) {
+            pm[slot * ATTN_MMA8_HEADS + tid] = s.m[tid];
+            pl[slot * ATTN_MMA8_HEADS + tid] = s.l[tid];
+        }
+    }
+}
+
+template <int CH>
+__global__ void __launch_bounds__(ATTN_MMA8_THREADS) chonk_attn_gather_fast_kernel(
+        const float * __restrict__ q, __half * kc, __half * vc, int max_pos,
+        const int * __restrict__ ids, int n_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
+        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out,
+        const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
+    extern __shared__ __align__(16) char smem_raw[];
+    chonk_attn_gather_fast_body<CH>(q, kc, vc, max_pos, ids, n_pos, nsplit, head0, hvalid, part, pm, pl, out,
+                                    *reinterpret_cast<AttnGatherFastSmemT<CH> *>(smem_raw), k_new, v_new, append_pos);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Head-range variant for the decode card split (8 heads each: b.head0/b.nhead).  The 16-head kernel above stays
 // untouched for the chunk/MTP callers.  chonk_attn_gather8_kernel is the same 8-head tile layout, softmax and fold
 // as the dense exact range kernel (chonk_attn_mma8_kernel), with this file's by-id staging, 128-position splits and
@@ -633,7 +961,7 @@ inline void chonk_attn_gather_mma(const float * q, const __half * kc, const __ha
 // and written.  The 8-head kernel is bit-identical to the 16-head kernel's own heads.
 inline void chonk_attn_gather_mma_heads(const float * q, const __half * kc, const __half * vc, int max_pos,
                                         const int * ids, int n_pos, int head0, int n_heads, float * out, float * ws,
-                                        cudaStream_t stream = nullptr) {
+                                        cudaStream_t stream = nullptr, bool fast = false) {
     if (n_pos <= 0 || n_pos > CHONK_ATTN_MAXPOS || max_pos <= 0 || n_pos > max_pos || ids == nullptr || head0 < 0 ||
             n_heads <= 0 || head0 + n_heads > CHONK_ATTN_HEADS) {
         return;
@@ -644,6 +972,33 @@ inline void chonk_attn_gather_mma_heads(const float * q, const __half * kc, cons
     }
     static const cudaError_t init = chonk_attn_gather_mma_init();
     if (init != cudaSuccess) {
+        return;
+    }
+    if (fast && n_heads <= ATTN_MMA8_HEADS) {
+        const int ch = (n_pos <= 32 || (n_pos > 64 && n_pos <= 1024)) ? 32 : 64;
+        const int nsplit = max(1, (n_pos + ch - 1) / ch);
+        if (nsplit > ATTN_MMA_F_MAXSPLIT) return;
+        float * part = ws;
+        float * pm = ws + (size_t) nsplit * ATTN_MMA8_HEADS * CHONK_ATTN_HDIM;
+        float * pl = pm + (size_t) nsplit * ATTN_MMA8_HEADS;
+        for (int h0 = head0; h0 < head0 + n_heads; h0 += ATTN_MMA8_HEADS) {
+            const int hv = min(ATTN_MMA8_HEADS, head0 + n_heads - h0);
+            if (ch == 32) {
+                chonk_attn_gather_fast_kernel<32><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
+                                                     sizeof(AttnGatherFastSmemT<32>), stream>>>(
+                        q, const_cast<__half *>(kc), const_cast<__half *>(vc), max_pos, ids, n_pos, nsplit, h0, hv,
+                        part, pm, pl, out, nullptr, nullptr, -1);
+            } else {
+                chonk_attn_gather_fast_kernel<64><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
+                                                     sizeof(AttnGatherFastSmemT<64>), stream>>>(
+                        q, const_cast<__half *>(kc), const_cast<__half *>(vc), max_pos, ids, n_pos, nsplit, h0, hv,
+                        part, pm, pl, out, nullptr, nullptr, -1);
+            }
+            if (nsplit > 1) {
+                chonk_attn_mma_fold_f64_kernel<<<dim3(hv, 1, ATTN_MMA_FF_DB), ATTN_MMA_FF_TB, 0, stream>>>(
+                        part, pm, pl, nsplit, h0, out);
+            }
+        }
         return;
     }
     const int nsplit = chonk_attn_gather_mma_splits(n_pos);
@@ -657,6 +1012,54 @@ inline void chonk_attn_gather_mma_heads(const float * q, const __half * kc, cons
         if (nsplit > 1) {
             chonk_attn_mma_fold_heads_kernel<<<dim3(hv, 1, ATTN_MMA_FOLD8_DB), ATTN_MMA_FOLD8_TB, 0, stream>>>(
                     part, pm, pl, nsplit, h0, out);
+        }
+    }
+}
+
+// Decode call: the KV append and the 8-head attention in one launch. The fast gather kernel writes the new cache
+// column from block (0, 0, 0) and reads k_new/v_new directly for any kept column naming pos in every block, so
+// no block waits on another's write; the exact fallback (CHONK_ATTN_MMA_FAST=0 or a wider head range) issues
+// chonk_attn_append before the exact kernel, unchanged.
+inline void chonk_attn_gather_mma_heads_append(const float * q, __half * kc, __half * vc, const float * k_new,
+                                               const float * v_new, int pos, int max_pos, const int * ids, int n_pos,
+                                               int head0, int n_heads, float * out, float * ws,
+                                               cudaStream_t stream = nullptr, bool fast = false) {
+    if (k_new == nullptr || v_new == nullptr) {
+        chonk_attn_gather_mma_heads(q, kc, vc, max_pos, ids, n_pos, head0, n_heads, out, ws, stream, fast);
+        return;
+    }
+    if (pos < 0 || pos >= max_pos) return;
+    const bool fuse = fast && n_heads > 0 && n_heads <= ATTN_MMA8_HEADS &&
+                      !(head0 == 0 && n_heads == CHONK_ATTN_HEADS);
+    if (!fuse) {
+        chonk_attn_append(kc, vc, k_new, v_new, pos, max_pos, stream);
+        chonk_attn_gather_mma_heads(q, kc, vc, max_pos, ids, n_pos, head0, n_heads, out, ws, stream, fast);
+        return;
+    }
+    if (n_pos <= 0 || n_pos > CHONK_ATTN_MAXPOS || n_pos > max_pos || ids == nullptr || head0 < 0 ||
+            head0 + n_heads > CHONK_ATTN_HEADS) {
+        return;
+    }
+    const int ch = (n_pos <= 32 || (n_pos > 64 && n_pos <= 1024)) ? 32 : 64;
+    const int nsplit = max(1, (n_pos + ch - 1) / ch);
+    if (nsplit > ATTN_MMA_F_MAXSPLIT) return;
+    float * part = ws;
+    float * pm = ws + (size_t) nsplit * ATTN_MMA8_HEADS * CHONK_ATTN_HDIM;
+    float * pl = pm + (size_t) nsplit * ATTN_MMA8_HEADS;
+    for (int h0 = head0; h0 < head0 + n_heads; h0 += ATTN_MMA8_HEADS) {
+        const int hv = min(ATTN_MMA8_HEADS, head0 + n_heads - h0);
+        if (ch == 32) {
+            chonk_attn_gather_fast_kernel<32><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
+                                                 sizeof(AttnGatherFastSmemT<32>), stream>>>(
+                    q, kc, vc, max_pos, ids, n_pos, nsplit, h0, hv, part, pm, pl, out, k_new, v_new, pos);
+        } else {
+            chonk_attn_gather_fast_kernel<64><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
+                                                 sizeof(AttnGatherFastSmemT<64>), stream>>>(
+                    q, kc, vc, max_pos, ids, n_pos, nsplit, h0, hv, part, pm, pl, out, k_new, v_new, pos);
+        }
+        if (nsplit > 1) {
+            chonk_attn_mma_fold_f64_kernel<<<dim3(hv, 1, ATTN_MMA_FF_DB), ATTN_MMA_FF_TB, 0, stream>>>(part, pm, pl,
+                                                                                                    nsplit, h0, out);
         }
     }
 }

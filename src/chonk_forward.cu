@@ -24,6 +24,7 @@
 #include "chonk_gdp_mixer.cuh"
 #include "chonk_attn_gather_fused.cuh"
 #include "chonk_attn_mma.cuh"
+#include "chonk_attn_pre.cuh"
 #include "chonk_head.cuh"
 #include "chonk_mxfp4.cuh"
 #include "chonk_q8.cuh"
@@ -1015,24 +1016,24 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1
     iw.bq = w.idx.bq;
     iw.wproj = w.idx.wproj;
     if (pos < CHONK_ATTN_MAXPOS) {
-        // tensor-core attention (31-35x the half2 kernel at 2048, max abs 2e-5), same cache and outputs
-        chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
-        chonk_attn_mma_heads(b.q, kc, vc, pos, pos + 1, max_pos_, 1, b.head0, b.nhead, b.att, b.att_ws,
-                             b.stream, chonk_attn_mma_fast_on());
+        // tensor-core attention (31-35x the half2 kernel at 2048, max abs 2e-5), same cache and outputs; the
+        // decode fast path writes this position's KV cache entry inside the same launch
+        chonk_attn_mma_heads_append(b.q, kc, vc, b.k, b.v, pos, max_pos_, b.head0, b.nhead, b.att, b.att_ws,
+                                    b.stream, chonk_attn_mma_fast_on());
         // the indexer's key for this position, for the queries that will follow it past 2048
         if (dsa) chonk_dsa_key(b.cur, iw, w.idx_kc + (size_t) pos * CHONK_DSA_KEYDIM, b.dsa_work, b.stream);
     } else {
-        chonk_attn_append(kc, vc, b.k, b.v, pos, max_pos_, b.stream);
-        chonk_dsa_step_fused(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
-                             b.dsa_work, b.stream);
+        chonk_dsa_decode_step_fused(b.cur, w.idx_kc, max_pos_, pos, iw, b.dsa_mask, b.dsa_ids, b.dsa_n,
+                                    b.dsa_work, b.stream);
         // n is a host-side constant: this branch runs only at pos >= CHONK_ATTN_MAXPOS, and the top-k keeps
         // exactly min(pos + 1, CHONK_DSA_TOPK), so with both constants at 2048 nothing on the device can change it
         static_assert(CHONK_DSA_TOPK == CHONK_ATTN_MAXPOS, "the kept count is the compact cache's row stride");
         const int n = CHONK_DSA_TOPK;
         // the kept columns are read out of the cache by id inside the attention kernel: no compact copy, and
-        // only this card's 8 heads are computed (bit-identical to the 16-head gather for the owned heads)
-        chonk_attn_gather_mma_heads(b.q, kc, vc, max_pos_, b.dsa_ids, n, b.head0, b.nhead, b.att, b.att_ws,
-                                    b.stream);
+        // only this card's 8 heads are computed (bit-identical to the 16-head gather for the owned heads); the
+        // fast path writes this position's KV cache entry inside the same launch
+        chonk_attn_gather_mma_heads_append(b.q, kc, vc, b.k, b.v, pos, max_pos_, b.dsa_ids, n, b.head0, b.nhead,
+                                           b.att, b.att_ws, b.stream, chonk_attn_mma_fast_on());
     }
     matvec(w.wo, b.att + hd, b.upd, b.stream);
 }

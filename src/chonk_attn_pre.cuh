@@ -198,15 +198,16 @@ inline void chonk_dsa_scores_rows(const float * q, int qstride, const float * w,
 // tf_sort_key(score) searched from the largest bin down through tf_detail::tf_prefix_select; the k-th key and its
 // tie quota select the same kept set (the first ids holding the k-th key), the mask is 0.0f / -inf and the ids come
 // out ascending, as chonk_dsa_topk_fast's four launches produce. Row e's keys are staged in shared when n <=
-// TK_CACHE (the common chunks) and read from the score slice otherwise; the mask aliases the score slice and is
-// written only after that element's last read. The kept count lands in ws[tf_detail::TF_S_BASE - 1].
+// TK_CACHE (the common chunks and the decode path through a 4.8k context) and read from the score slice otherwise;
+// the mask aliases the score slice or is the caller's separate buffer, written only after that element's last
+// read. The kept count lands in ws[tf_detail::TF_S_BASE - 1].
 namespace ap_detail {
 
-constexpr int TK_CACHE = 4096;
+constexpr int TK_CACHE = 4800;
 
 __global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_kernel(
         float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride,
-        int * __restrict__ ids0, int ids_stride) {
+        int * __restrict__ ids0, int ids_stride, float * __restrict__ mask0, int * __restrict__ n_kept0) {
     __shared__ int sh[tf_detail::TF_BINS + 1];
     __shared__ int sscan[tf_detail::TF_WARPS + 1];
     __shared__ int out[4];
@@ -217,7 +218,9 @@ __global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_kernel(
     const int row = (int) blockIdx.x;
     const int n = n_base + row;
     float * score = score0 + (size_t) row * score_stride;
-    float * mask = score;   // aliases the row's scores; written only in the last pass
+    // Aliases the row's scores unless the caller supplies a separate mask (the decode path); written only in the
+    // last pass, after the element's last read.
+    float * mask = mask0 != nullptr ? mask0 + (size_t) row * score_stride : score;
     int * ws = ws0 + (size_t) row * ws_stride;
     int * ids = ids0 + (size_t) row * ids_stride;
     const float drop = __int_as_float(0xFF800000u);
@@ -314,7 +317,10 @@ __global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_kernel(
             if (keep) ids[wr++] = i;
         }
     }
-    if (tid == 0) ws[tf_detail::TF_S_BASE - 1] = kept_total;
+    if (tid == 0) {
+        ws[tf_detail::TF_S_BASE - 1] = kept_total;
+        if (n_kept0 != nullptr) n_kept0[row] = kept_total;
+    }
 }
 
 }  // namespace ap_detail
@@ -345,7 +351,148 @@ inline void chonk_dsa_topk_rows(const float * score, int score_stride, int n_bas
         return;   // the caller's slice is too narrow for its widest row's n
     }
     ap_detail::tk_rows_kernel<<<nrows, tf_detail::TF_THREADS, 0, stream>>>(
-            const_cast<float *>(score), score_stride, n_base, ws, ws_stride, ids, ids_stride);
+            const_cast<float *>(score), score_stride, n_base, ws, ws_stride, ids, ids_stride, nullptr, nullptr);
+}
+
+// One row's top-k (the decode path), to a separate mask buffer: the same one-block four-digit selection and
+// compaction as chonk_dsa_topk_rows, one launch instead of chonk_dsa_topk_fast's four. n > CHONK_DSA_TOPK and
+// n <= 4096 (where the shared key staging still pays); the kept count lands in *n_kept as well as ws[15].
+inline void chonk_dsa_topk_row(const float * score, int score_stride, int n, int * ws, int ws_stride, float * mask,
+                               int * ids, int ids_stride, int * n_kept, cudaStream_t stream = nullptr) {
+    if (n <= 0 || n <= CHONK_DSA_TOPK || n > ap_detail::TK_CACHE) {
+        return;
+    }
+    const size_t need = chonk_dsa_topk_fast_workspace_ints(n);
+    if (ws_stride < 0 || (size_t) ws_stride < need) return;
+    ap_detail::tk_rows_kernel<<<1, tf_detail::TF_THREADS, 0, stream>>>(
+            const_cast<float *>(score), score_stride, n, ws, ws_stride, ids, ids_stride, mask, n_kept);
+}
+
+// ---- decode indexer: the two index launches split for latency -----------------------------------------------
+//
+// chonk_dsa_index's post_kernel does LayerNorm_3072(x) in every one of its 64 blocks (about 5.6 us of the 21 us
+// post launch) and reads the 512 x 3072 wq_b rows with eight warps a block on 64 SMs. The decode path cannot
+// amortise these f32 matrices over rows the way the prefill chunk does, so the two launches are arranged around
+// what is actually on the critical path:
+//
+//   - kernel A, 17 blocks: blocks 0..15 project Wk * x into kraw (8 rows a block, the same dsa_detail::matvec_row);
+//     block 16 runs LayerNorm_3072(x) once into the caller's qn and the four Wproj rows into w, in parallel with
+//     the key projection (both finish before it does). Nothing it writes is read by blocks 0..15.
+//   - kernel B, 513 blocks: block 0 runs LayerNorm_128(kraw) into k_idx with a one-warp reduction that reproduces
+//     ln_f32's 256-thread double summation order bit for bit (its four warp sums folded as (s0+s2)+(s1+s3), the
+//     same order block_sum_d gives nwarp=8 with warps 4..7 zero); blocks 1..512 each project one wq_b row with
+//     one warp -- the 512x32 grid reads the cold 6.3 MB matrix ~15% faster than 64x256 and puts the block on every
+//     SM -- and read qn straight from the caller's buffer (written by kernel A, in L2).
+//
+// Every output -- kraw, k_idx, qn, q, w -- is chonk_dsa_index's bit for bit (checked against chonk_dsa_step_fused).
+namespace ap_detail {
+
+__device__ __forceinline__ void ln128_warp(const float * __restrict__ x, const float * __restrict__ gamma,
+                                           const float * __restrict__ beta, float * __restrict__ y, float eps) {
+    const int lane = threadIdx.x & 31;
+    // ln_f32's block_sum_d with 256 threads over n=128: four active warps sum 32 consecutive elements each in
+    // the shfl_down tree, lane 0 keeps the warp total, then the cross-warp tree over s[0..7] (s4..s7 = 0) folds
+    // as ((s0 + s2) + (s1 + s3)).
+    double mean = 0.0, var = 0.0;
+    {
+        double s[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            double v = (double) x[g * 32 + lane];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            s[g] = __shfl_sync(0xffffffffu, v, 0);
+        }
+        mean = (double) (float) (((s[0] + s[2]) + (s[1] + s[3])) / (double) CHONK_DSA_KEYDIM);
+        double v2s[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const double d = (double) x[g * 32 + lane] - mean;
+            double v = d * d;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+            v2s[g] = __shfl_sync(0xffffffffu, v, 0);
+        }
+        var = (double) (float) (((v2s[0] + v2s[2]) + (v2s[1] + v2s[3])) / (double) CHONK_DSA_KEYDIM);
+    }
+    const float mf = (float) mean;
+    const float vf = (float) var;
+    const float scale = 1.0f / sqrtf(vf + eps);
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int i = g * 32 + lane;
+        const float c = __fsub_rn(x[i], mf);
+        const float t = __fmul_rn(c, scale);
+        y[i] = __fadd_rn(__fmul_rn(t, gamma[i]), beta[i]);
+    }
+}
+
+// Kernel A: block 16 computes LayerNorm_3072(x) -> qn and wproj * x -> w[4] after its own warps are free; blocks
+// 0..15 do Wk * x -> kraw (16 blocks x 8 rows = 128).
+__global__ __launch_bounds__(CHONK_DSA_MATVEC_THREADS) void dsa_key_ln_kernel(
+        const float * __restrict__ x, chonk_dsa_weights wt, float * __restrict__ kraw, float * __restrict__ qn_out,
+        float * __restrict__ w) {
+    constexpr int WK_BLOCKS = (CHONK_DSA_KEYDIM + (CHONK_DSA_MATVEC_THREADS / 32) - 1) /
+                              (CHONK_DSA_MATVEC_THREADS / 32);
+    const int tid = threadIdx.x;
+    if (blockIdx.x < WK_BLOCKS) {
+        const int row = blockIdx.x * (CHONK_DSA_MATVEC_THREADS / 32) + (tid >> 5);
+        if (row < CHONK_DSA_KEYDIM) dsa_detail::matvec_row(wt.wk, x, kraw, row, CHONK_DSA_NEMBD, 1.0f);
+        return;
+    }
+    __shared__ double red[dsa_detail::LN_NWARPS];
+    dsa_detail::ln_f32(x, wt.gq, wt.bq, qn_out, CHONK_DSA_NEMBD, CHONK_DSA_EPS, red);
+    if ((tid >> 5) < CHONK_DSA_QHEADS) dsa_detail::matvec_row(wt.wproj, x, w, tid >> 5, CHONK_DSA_NEMBD, CHONK_DSA_SCALE);
+}
+
+// Kernel B: block 0 is the key LayerNorm; blocks 1..512 are one wq_b row each (32 threads).
+__global__ __launch_bounds__(32) void dsa_wqb_kernel(const float * __restrict__ kraw, chonk_dsa_weights wt,
+                                                     const float * __restrict__ qn, float * __restrict__ k_idx,
+                                                     float * __restrict__ q) {
+    if (blockIdx.x == 0) {
+        ln128_warp(kraw, wt.gk, wt.bk, k_idx, CHONK_DSA_EPS);
+        return;
+    }
+    const int row = (int) blockIdx.x - 1;
+    if (row < CHONK_DSA_QDIM) dsa_detail::matvec_row(wt.wq_b, qn, q, row, CHONK_DSA_NEMBD, 1.0f);
+}
+
+}  // namespace ap_detail
+
+// The indexer's key projection and norm/query remainder in two launches, bit-identical to chonk_dsa_index.
+inline void chonk_dsa_decode_index(const float * x, const chonk_dsa_weights & wt, float * k_idx, float * q,
+                                   float * w, float * kraw, float * qn, cudaStream_t stream = nullptr) {
+    constexpr int WK_BLOCKS = (CHONK_DSA_KEYDIM + (CHONK_DSA_MATVEC_THREADS / 32) - 1) /
+                              (CHONK_DSA_MATVEC_THREADS / 32);
+    ap_detail::dsa_key_ln_kernel<<<WK_BLOCKS + 1, CHONK_DSA_MATVEC_THREADS, 0, stream>>>(x, wt, kraw, qn, w);
+    ap_detail::dsa_wqb_kernel<<<CHONK_DSA_QDIM + 1, 32, 0, stream>>>(kraw, wt, qn, k_idx, q);
+}
+
+// chonk_dsa_step_fused for the decode path: the rearranged index, the scores, and the one-block top-k (n <=
+// TK_CACHE) instead of chonk_dsa_topk_fast's four launches. Same workspace layout, same values bit for bit.
+inline void chonk_dsa_decode_step_fused(const float * x, float * kc, int max_pos, int pos,
+                                        const chonk_dsa_weights & wt, float * mask, int * ids, int * n_kept,
+                                        float * work, cudaStream_t stream = nullptr) {
+    if (pos < 0 || pos >= max_pos) {
+        return;
+    }
+    float * kraw = work;
+    float * qn = kraw + CHONK_DSA_KEYDIM;
+    float * q = qn + CHONK_DSA_NEMBD;
+    float * w4 = q + CHONK_DSA_QDIM;
+    float * score = w4 + CHONK_DSA_QHEADS;
+
+    chonk_dsa_decode_index(x, wt, kc + (size_t) pos * CHONK_DSA_KEYDIM, q, w4, kraw, qn, stream);
+    chonk_dsa_scores(q, w4, kc, pos + 1, score, stream);
+    int * tws = (int *) (score + (size_t) max_pos);
+    const int n = pos + 1;
+    const int k = n < CHONK_DSA_TOPK ? n : CHONK_DSA_TOPK;
+    if (n > CHONK_DSA_TOPK && n <= ap_detail::TK_CACHE) {
+        chonk_dsa_topk_row(score, max_pos, n, tws, (int) chonk_dsa_topk_fast_workspace_ints(max_pos), mask, ids,
+                           CHONK_DSA_TOPK, n_kept, stream);
+    } else {
+        chonk_dsa_topk_fast(score, n, k, tws, mask, ids, n_kept, stream);
+    }
 }
 
 // The number of rows' score slices and workspaces that fit in about 48 MiB together: a group is widened to

@@ -977,9 +977,10 @@ template <int CH> __device__ __forceinline__ void attnf_tile_store(AttnMmaFastSm
 
 template <int CH>
 __device__ __forceinline__ void chonk_attn_mma_fast_body(
-        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        const float * __restrict__ q, __half * kc, __half * vc,
         int pos0, int n_pos, int max_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
-        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out, AttnMmaFastSmemT<CH> & s) {
+        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out, AttnMmaFastSmemT<CH> & s,
+        const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
     constexpr int SV_LD = CH + 8;
     constexpr int NG = CH / 32;   // 32-position groups per split: 1 for CH=32, 2 for CH=64
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -996,6 +997,14 @@ __device__ __forceinline__ void chonk_attn_mma_fast_body(
             pl[slot * ATTN_MMA8_HEADS + tid] = 0.0f;
         }
         return;
+    }
+    // The decode call's KV append rides in this launch: the split that stages append_pos's column writes the
+    // cache entry first (the same __float2half_rn bytes chonk_attn_append stores), then the barrier makes it
+    // visible before the tile load reads it.
+    if (k_new != nullptr && p0 <= append_pos && append_pos < p0 + CH) {
+        kc[(size_t) tid * max_pos + append_pos] = __float2half_rn(k_new[tid]);
+        vc[(size_t) tid * max_pos + append_pos] = __float2half_rn(v_new[tid]);
+        __syncthreads();
     }
 
     const int quad = (lane >> 2) & 3;
@@ -1180,12 +1189,13 @@ __device__ __forceinline__ void chonk_attn_mma_fast_body(
 
 template <int CH>
 __global__ void __launch_bounds__(ATTN_MMA_F_THREADS) chonk_attn_mma_fast_kernel(
-        const float * __restrict__ q, const __half * __restrict__ kc, const __half * __restrict__ vc,
+        const float * __restrict__ q, __half * kc, __half * vc,
         int pos0, int n_pos, int max_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
-        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out) {
+        float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out,
+        const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
     extern __shared__ __align__(16) char smem_raw[];
     chonk_attn_mma_fast_body<CH>(q, kc, vc, pos0, n_pos, max_pos, nsplit, head0, hvalid, part, pm, pl, out,
-                                 *reinterpret_cast<AttnMmaFastSmemT<CH> *>(smem_raw));
+                                 *reinterpret_cast<AttnMmaFastSmemT<CH> *>(smem_raw), k_new, v_new, append_pos);
 }
 
 template <int CH>
@@ -1195,8 +1205,9 @@ __global__ void __launch_bounds__(ATTN_MMA_F_THREADS) chonk_attn_mma_fast_kernel
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out) {
     extern __shared__ __align__(16) char smem_raw[];
     const int2 pv = *pos;
-    chonk_attn_mma_fast_body<CH>(q, kc, vc, pv.x, min(pv.y, max_pos), max_pos, nsplit, head0, hvalid, part, pm, pl, out,
-                                 *reinterpret_cast<AttnMmaFastSmemT<CH> *>(smem_raw));
+    chonk_attn_mma_fast_body<CH>(q, const_cast<__half *>(kc), const_cast<__half *>(vc), pv.x, min(pv.y, max_pos),
+                                 max_pos, nsplit, head0, hvalid, part, pm, pl, out,
+                                 *reinterpret_cast<AttnMmaFastSmemT<CH> *>(smem_raw), nullptr, nullptr, -1);
 }
 
 // Fold for the compact 8-head split layout: 64 dims a block, 64 threads of one dim each, up to 32 splits.  The
@@ -1389,11 +1400,13 @@ inline void chonk_attn_mma_heads(const float * q, const __half * kc, const __hal
             if (ch == 32) {
                 chonk_attn_mma_fast_kernel<32><<<dim3(nsplit, n_tok), ATTN_MMA_F_THREADS,
                                                  sizeof(AttnMmaFastSmemT<32>), stream>>>(
-                        q, kc, vc, pos0, n_pos, max_pos, nsplit, h0, hv, part, pm, pl, out);
+                        q, const_cast<__half *>(kc), const_cast<__half *>(vc), pos0, n_pos, max_pos, nsplit, h0, hv,
+                        part, pm, pl, out, nullptr, nullptr, -1);
             } else {
                 chonk_attn_mma_fast_kernel<64><<<dim3(nsplit, n_tok), ATTN_MMA_F_THREADS,
                                                  sizeof(AttnMmaFastSmemT<64>), stream>>>(
-                        q, kc, vc, pos0, n_pos, max_pos, nsplit, h0, hv, part, pm, pl, out);
+                        q, const_cast<__half *>(kc), const_cast<__half *>(vc), pos0, n_pos, max_pos, nsplit, h0, hv,
+                        part, pm, pl, out, nullptr, nullptr, -1);
             }
             if (nsplit > 1) {
                 chonk_attn_mma_fold_f64_kernel<<<dim3(hv, n_tok, ATTN_MMA_FF_DB), ATTN_MMA_FF_TB, 0, stream>>>(
@@ -1413,6 +1426,52 @@ inline void chonk_attn_mma_heads(const float * q, const __half * kc, const __hal
         if (nsplit > 1) {
             chonk_attn_mma_fold_heads_kernel<<<dim3(hv, n_tok, ATTN_MMA_FOLD8_DB), ATTN_MMA_FOLD8_TB, 0, stream>>>(
                     part, pm, pl, nsplit, h0, out);
+        }
+    }
+}
+
+// Decode call: the KV append and the 8-head fast attention in one launch. The fast kernel's split holding pos
+// writes kc/vc[d][pos] (the same __float2half_rn bytes chonk_attn_append stores) and the block barrier makes them
+// visible to its tile load; every other split attends positions before pos and never reads it. The exact
+// fallback (CHONK_ATTN_MMA_FAST=0 or a wider head range) issues chonk_attn_append first, unchanged.
+inline void chonk_attn_mma_heads_append(const float * q, __half * kc, __half * vc, const float * k_new,
+                                        const float * v_new, int pos, int max_pos, int head0, int n_heads,
+                                        float * out, float * ws, cudaStream_t stream = nullptr, bool fast = false) {
+    if (k_new == nullptr || v_new == nullptr) {
+        chonk_attn_mma_heads(q, kc, vc, pos, pos + 1, max_pos, 1, head0, n_heads, out, ws, stream, fast);
+        return;
+    }
+    if (pos < 0 || pos >= max_pos) return;
+    const bool fuse = fast && n_heads > 0 && n_heads <= ATTN_MMA8_HEADS &&
+                      !(head0 == 0 && n_heads == CHONK_ATTN_HEADS);
+    if (!fuse) {
+        chonk_attn_append(kc, vc, k_new, v_new, pos, max_pos, stream);
+        chonk_attn_mma_heads(q, kc, vc, pos, pos + 1, max_pos, 1, head0, n_heads, out, ws, stream, fast);
+        return;
+    }
+    if (head0 < 0 || head0 + n_heads > CHONK_ATTN_HEADS || pos + 1 > CHONK_ATTN_MAXPOS) return;
+    static const cudaError_t init = chonk_attn_mma_init();
+    if (init != cudaSuccess) return;
+    const int valid = pos + 1;
+    const int ch = chonk_attn_mma_heads_fast_ch(valid);
+    const int nsplit = chonk_attn_mma_heads_fast_splits(pos, valid, 1);
+    float * part = ws;
+    float * pm = ws + (size_t) nsplit * ATTN_MMA8_HEADS * CHONK_ATTN_HDIM;
+    float * pl = pm + (size_t) nsplit * ATTN_MMA8_HEADS;
+    for (int h0 = head0; h0 < head0 + n_heads; h0 += ATTN_MMA8_HEADS) {
+        const int hv = min(ATTN_MMA8_HEADS, head0 + n_heads - h0);
+        if (ch == 32) {
+            chonk_attn_mma_fast_kernel<32><<<dim3(nsplit, 1), ATTN_MMA_F_THREADS, sizeof(AttnMmaFastSmemT<32>),
+                                             stream>>>(q, kc, vc, pos, valid, max_pos, nsplit, h0, hv, part, pm, pl,
+                                                       out, k_new, v_new, pos);
+        } else {
+            chonk_attn_mma_fast_kernel<64><<<dim3(nsplit, 1), ATTN_MMA_F_THREADS, sizeof(AttnMmaFastSmemT<64>),
+                                             stream>>>(q, kc, vc, pos, valid, max_pos, nsplit, h0, hv, part, pm, pl,
+                                                       out, k_new, v_new, pos);
+        }
+        if (nsplit > 1) {
+            chonk_attn_mma_fold_f64_kernel<<<dim3(hv, 1, ATTN_MMA_FF_DB), ATTN_MMA_FF_TB, 0, stream>>>(part, pm, pl,
+                                                                                                    nsplit, h0, out);
         }
     }
 }
