@@ -70,10 +70,13 @@ def chat_tools():
 
 
 def chat_no_reasoning():
+    with urllib.request.urlopen(BASE + "/v1/models", timeout=30) as r:
+        can_off = json.load(r)["data"][0]["meta"]["thinking_off"]
     r, s = post("/v1/chat/completions", {"model": "x", "max_tokens": 200, "chat_template_kwargs": {"enable_thinking": False},
                                          "messages": [{"role": "user", "content": "What is 2+2? Answer with the number."}]})
     m = r["choices"][0]["message"]
-    check("chat reasoning off", "4" in (m.get("content") or "") and not m.get("reasoning_content"),
+    # a model that cannot stop thinking (thinking_off false) still keeps its reasoning out of the answer
+    check("chat reasoning off", "4" in (m.get("content") or "") and bool(m.get("reasoning_content")) != can_off,
           f"{s:.1f} s: {(m.get('content') or '')[:40]!r}, reasoning {len(m.get('reasoning_content') or '')} chars")
 
 

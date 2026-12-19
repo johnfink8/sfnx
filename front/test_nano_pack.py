@@ -165,6 +165,16 @@ class Replies(unittest.TestCase):
             httpd.server_close()
         return msg, [tok.decode(p) for p in engine.prompts]
 
+    def test_models_say_the_thinking_cannot_be_turned_off(self):
+        tok, template = pack()
+        httpd = serve(Service(MockEngine(tok, "ok", end_token="</s>"), tok, template), port=0)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{httpd.server_address[1]}/v1/models", timeout=30) as r:
+                self.assertIs(json.loads(r.read())["data"][0]["meta"]["thinking_off"], False)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_reasoning_answer_and_calls(self):
         msg, _ = self.run_chat(['[THINK]He said "hi"[/THINK]Calling f.[TOOL_CALLS]f[ARGS]{"a": 7}'
                                 '[TOOL_CALLS]f[ARGS]{"a": {"b": "}"}}'], tools=TOOLS)

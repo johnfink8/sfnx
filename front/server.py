@@ -4084,7 +4084,9 @@ def make_handler(svc: Service):
                 if self._authorized():
                     loaded = svc.loaded()
                     model = {"id": svc.model, "object": "model", "status": {"value": "loaded"},
-                             "meta": {"n_ctx": svc.reported_ctx()},
+                             # thinking_off: whether a client's enable_thinking=false turns the thinking off (Nano's template
+                             # has no switch: it thinks at its lowest level, its reasoning still apart from the answer)
+                             "meta": {"n_ctx": svc.reported_ctx(), "thinking_off": svc.profile.no_thinking is None},
                              "architecture": {"input_modalities": ["text", "image"] if svc.vision is not None else ["text"],
                                               "output_modalities": ["text"]}}
                     self._json(200, {"object": "list", "data": [model] if loaded else []})
