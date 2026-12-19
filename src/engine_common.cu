@@ -312,6 +312,9 @@ Engine::~Engine() {
         for (auto* slots : {&b->win_graphs, &b->mtp_graphs, &b->batch_graphs})
             for (CardBuf::GraphSlot& s : *slots)
                 if (s.exec) cudaGraphExecDestroy(s.exec);
+        for (std::vector<CardBuf::GraphSlot>& lane : b->mtp_lane_graphs)
+            for (CardBuf::GraphSlot& s : lane)
+                if (s.exec) cudaGraphExecDestroy(s.exec);
     }
     std::vector<std::function<void()>> o = take_owned();
     for (auto it = o.rbegin(); it != o.rend(); ++it) (*it)();
@@ -1218,6 +1221,24 @@ int Engine::draft(int T, bool from_main, int src_row, const std::vector<int>& to
     return draft_rows(src, T, tokens, pos0, pen, cands);
 }
 
+// FNX_DRAFT_GRAPHS=1: a draft graph per lane and size (CardBuf::mtp_lane_graphs); 0 (the default): one per size,
+// captured again whenever another lane drafts at that size
+static bool draft_graphs_per_lane() {
+    static const bool on = [] {
+        const long long v = env_int("FNX_DRAFT_GRAPHS", 0);
+        if (v != 0 && v != 1) throw std::runtime_error("FNX_DRAFT_GRAPHS: 0 or 1, got " + std::to_string(v));
+        return v == 1;
+    }();
+    return on;
+}
+
+static CardBuf::GraphSlot& draft_slot(CardBuf& b, int lane, int T) {
+    if (!draft_graphs_per_lane()) return b.mtp_graphs[(size_t) T];
+    if (b.mtp_lane_graphs.size() <= (size_t) lane)
+        b.mtp_lane_graphs.resize((size_t) lane + 1, std::vector<CardBuf::GraphSlot>(MAXT + 1));
+    return b.mtp_lane_graphs[(size_t) lane][(size_t) T];
+}
+
 int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
                        const Penalties::Row* pen, bool cands) {
     if (!mtp_) throw std::runtime_error("draft: no draft layer attached");
@@ -1250,17 +1271,19 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
         for (int c = 0; c < NCARD; ++c) h_.mtp_pen[(size_t) c * (1 + 2 * PEN_CAP)] = 0;
     }
     const std::vector<int> key = graph_key({cur_});
-    if (cb_[0]->mtp_graphs[T].key != key || !cb_[0]->mtp_graphs[T].exec) {   // capturing queues no work
+    std::vector<CardBuf::GraphSlot*> gs;   // each card's graph for this size (and lane, FNX_DRAFT_GRAPHS=1)
+    for (CardBuf* b : cb_) gs.push_back(&draft_slot(*b, cur_, T));
+    if (gs[0]->key != key || !gs[0]->exec) {   // capturing queues no work
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");
             ck(cudaStreamBeginCapture(b->st, cudaStreamCaptureModeRelaxed), "begin capture");
         }
         mtp_enqueue(T);
-        for (CardBuf* b : cb_) {
-            ck(cudaSetDevice(b->dev), "set");
+        for (size_t c = 0; c < cb_.size(); ++c) {
+            ck(cudaSetDevice(cb_[c]->dev), "set");
             cudaGraph_t g;
-            ck(cudaStreamEndCapture(b->st, &g), "end capture");
-            install_graph(b->mtp_graphs[T], g, key);
+            ck(cudaStreamEndCapture(cb_[c]->st, &g), "end capture");
+            install_graph(*gs[c], g, key);
         }
     }
     on_cards([&](int c) {
@@ -1272,7 +1295,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
                            cudaMemcpyHostToDevice, b.st), "draft penalties");
         if (pen_k[c]) ck(cudaMemcpyAsync(b.mtp_pen_par, h_.mtp_pen_par, 3 * 4, cudaMemcpyHostToDevice, b.st), "draft penalties");
         ck(cudaEventRecord(b.ev0, b.st), "event");
-        ck(cudaGraphLaunch(b.mtp_graphs[T].exec, b.st), "graph launch");
+        ck(cudaGraphLaunch(gs[(size_t) c]->exec, b.st), "graph launch");
         const MtpCard& mc = mtp_->cards[c];
         const int nv = mc.dv1 - mc.dv0, last = MTP_HEAD_EVERY_ROW ? T - 1 : 0;   // the last row's head row
         if (cands && nv > 0) {   // the last row's logits are penalized already
