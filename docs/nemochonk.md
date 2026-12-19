@@ -315,11 +315,11 @@ and the identity proof stay in the tree for that.
 ## Speed
 
 **Current (2026-12-18):** decode **124.0 tok/s** (8.07 ms/token, 84% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2366 tok/s** on a 2418-token prompt at chunk 1024 (**2712 tok/s** at chunk 4096),
+measured 815 GB/s) and prefill **2423 tok/s** on a 2418-token prompt at chunk 1024 (**2833 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2366 tok/s at chunk 1024 (2712 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2423 tok/s at chunk 1024 (2833 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -353,8 +353,11 @@ into the f16 scratch, the f32 `gu` round-trip and conversion launch gone, bit-id
 epilogue) → 2224 / 2580; and the **prefill chunk ring fused into the residual write and the consumer's norm/q8**
 (`chonk_ring_chunk.cuh` `k_fuse` / `push_fuse`, `chonk_rows.cu`: one launch does the 3072-wide exchange, the
 `rows_hc_write` update and `rows_hc_norm_q8` / `rows_hc_norm2_q8`, bit-identical to the reference kernels; the 144
-write and 144 prep launches per pass are gone, ~286 launches fewer; `CHONK_RING_FUSE=0` falls back) → 2366 / 2712.
-At 4096 the
+write and 144 prep launches per pass are gone, ~286 launches fewer; `CHONK_RING_FUSE=0` falls back) → 2366 / 2712;
+and the **GDN WY solve rewrite** (`chonk_gdp_chunk.cuh`: float4 prep/state, parallel pair dots, warp-column D solve
+with the CTA-barrier partial fallback; `chonk_gdp_chunk_test` max abs y 4.8e-6, state 1.7e-6 vs the per-row step)
+→ 2423 / 2833. The shared ring slots now use a fixed N stride in the token path (`hc_write_ring`,
+`hc_write_read_ring`, `moe_part2`), fixing a rare race where LAT=768 slot 1 overlapped N slot 0. At 4096 the
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
