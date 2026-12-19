@@ -361,10 +361,10 @@ with the CTA-barrier partial fallback; `chonk_gdp_chunk_test` max abs y 4.8e-6, 
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
-Seven non-bit-identical paths (five tensor-core kernels, the GDN WY solve and the decode attention fast kernel) are admitted by
-*token* identity against llama.cpp on the 2418-token prompt at chunk 1024 (default: generated tokens 2..32 equal
-llama.cpp's, 31 tokens, with token 1 the leading-whitespace near-tie 1266 against 2733; with `CHONK_ATTN_MMA_FAST=0`
-the first 32 tokens are identical, 1..32) and `--ref` 8/8, not by logits;
+Eight non-bit-identical paths (five tensor-core kernels, the GDN WY solve, the decode attention fast kernel and the
+opt-in compressed prefill ring) are admitted by *token* identity against llama.cpp on the 2418-token prompt at chunk
+1024 (default: generated tokens 2..32 equal llama.cpp's, 31 tokens, with token 1 the leading-whitespace near-tie 1266
+against 2733; with `CHONK_ATTN_MMA_FAST=0` the first 32 tokens are identical, 1..32) and `--ref` 8/8, not by logits;
 against a host fp64 reference they are the same class or closer than the chain they replace:
 
 | path | switch back to dp4a / scalar | accuracy vs host fp64 |
@@ -376,6 +376,7 @@ against a host fp64 reference they are the same class or closer than the chain t
 | GDN WY sub-chunk solve, default at chunk ≥ 128 (`chonk_gdp_chunk.cuh`) | `CHONK_GDN_WY=0` | mixer y within 3.8e-5 of the bit-identical chain (state 2.1e-6); logits max \|dlogit\| 8.5, token identity holds at 128..4096 |
 | router scores hi+lo f16 MMA, chunk ≥ 512 (`chonk_router.cuh`) | `CHONK_ROUTER_MMA=0` | 1e-6 of the row's L1; 0 expert-id slots differ over 143k at width 256 and 287k at 1024; max wt diff 1.3e-6 |
 | decode attention fast 8-head split kernel (`chonk_attn_mma.cuh`) | `CHONK_ATTN_MMA_FAST=0` | ≤ 2.1e-6 vs the exact kernel (large-logit stress 1.4e-5 < 2e-5); the exact 8-head range path is bit-identical |
+| compressed prefill ring, opt-in B24 (`CHONK_RING_F16=b24`, `chonk_ring_chunk.cuh`) | `CHONK_RING_F16=0` | block-scaled 24-bit fixed point (32 values/float scale): max err 1.68e-7 of block max, rms rel 1.4e-7; token identity at chunk 4096 exact 32/32, chunk 1024 matches llama.cpp 32/32 (2733 34...2731; default's leading near-tie is 1266), chunk 256 exact, chunk 370 only token 1 near-tie, chunk 128 leading near-tie with the offset-1 chain; ring 341 → 301 ms at chunk 4096 |
 
 Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
 `CHONK_MOE_TILED_MIN=371 CHONK_MOE_TILED=0 CHONK_GDP_PROJ_MMA=0 CHONK_Q8_PROJ_MMA=0 CHONK_DENSE_DOWN_MMA=0
@@ -408,8 +409,9 @@ Every roofline below should be read as ~90% of the number shown: decode's 5.53 G
 
 Decode at 8.04–8.10 ms is 84% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
 gdp_proj at 91% of stream, the gdp_wo / moe_ldown / attn_qkv matvecs (242–292 GB/s) and the exchange latency. The
-prefill pass at chunk 4096 (wall ~953 ms): ring ~355 ms (37%, PCIe; f16 compression halves it but fails token
-identity at chunk 128/370 — opt-in `CHONK_RING_F16`), gdn ~260 ms (gdn.mm 112.6 at 40 TFLOPS after f16
+prefill pass at chunk 4096 (wall ~953 ms): ring ~355 ms (37%, PCIe; opt-in `CHONK_RING_F16=b24` cuts it to ~301 ms
+and prefill to ~2960 tok/s / ~2500 tok/s at chunks 4096 / 1024, while f16 compression halves it faster but fails
+token identity at chunk 128/370 — opt-in `CHONK_RING_F16`), gdn ~260 ms (gdn.mm 112.6 at 40 TFLOPS after f16
 preconversion; WY step ~113; wo 10), moe ~150 ms (expert tile 121 at 35 TFLOPS / 388 GB/s; router scores and
 latent down after their tiles), attn ~52 ms (core 22.6 + fold 2.8 + prep 26.6), shared ~50, dense ~35, prep ~12,
 write 19, conv 8.1. Flash-Next's 250 tok/s is

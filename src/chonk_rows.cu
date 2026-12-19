@@ -1227,8 +1227,10 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
             if (std::getenv("CHONK_NOSUM")) return false;
             if (const char* e = std::getenv("CHONK_RING_FUSE"); e != nullptr && e[0] == '0') return false;
             if (ring_push_dir || ring_diag) return false;
-            if (ring_chunk::mode_from_env() != ring_chunk::RING_F32) return false;
-            if (ring_blocks != 8 && ring_blocks != 16) return false;
+            if (ring_chunk::mode_from_env() != ring_chunk::RING_F32 &&
+                ring_chunk::mode_from_env() != ring_chunk::RING_B24)
+                return false;
+            if (ring_blocks != 8 && ring_blocks != 16 && ring_blocks != 32) return false;
             return true;
         };
         // A fused exchange left the next layer's prep in rb.xq_n / xq_s / sc / cur: skip its separate prep launch.

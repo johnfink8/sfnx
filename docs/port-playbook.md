@@ -179,7 +179,7 @@ exchange volume small (only what must be summed) and measure it early.
 | copy-engine ring overlap / CE lockstep | isolated CE 9.2 vs SM 6.5 GB/s, but in situ both lose (ring 489 → 621 ms overlapped; lockstep 1327/1487 → 1280/1436 tok/s). Default stays the SM pull. |
 | GDN pipe at T=1 decode | fused/two-launch/ticket forms 16.4–18.8 µs/layer vs 14.77 monolith; decode 114.9 vs 116.4 tok/s. |
 | packed MXFP4 on the decode MoE up | wins microbench (553 GB/s), loses served path 8.563 → 8.625 ms/tok. |
-| f16 ring compression | halves the ring (355 → 190 ms) and prefill 2144 → 2543 / 2410 → 2891 tok/s, **but** breaks token identity at chunk 128/370 (diverge at token 25); lo8 (3 bytes) holds those but breaks chunk 4096 at token 25. Opt-in `CHONK_RING_F16`, default f32. |
+| f16 / lo8 ring compression | f16 halves the ring (355 → 190 ms) and prefill 2144 → 2543 / 2410 → 2891 tok/s, **but** breaks token identity at chunk 128/370 (diverge at token 25); lo8 (3 bytes) holds those at that base but breaks chunk 4096 at token 25. Both are rejected; opt-in `CHONK_RING_F16=b24` (block-scaled 24-bit fixed point, 3.125 bytes/value, 32 block-pulls) keeps token identity (chunk 4096 32/32, chunk 1024 matches llama.cpp 32/32, chunks 256/370/128 only the leading near-tie) and cuts the ring 341 → 301 ms / prefill to ~2960 / ~2500 tok/s. |
 | WY solve at chunk 64 | flips token 1; default threshold 128. |
 | f16-baked scale on 34-byte shared tiles | no faster (staging-bound), 3.5e-4 error. |
 | fast CH64 packed DSA gather | 16.8 vs 21.7 µs but flips greedy token 24 at 2418 context; exact 8-head range path shipped instead (30.0 → 21.5 µs, bit-identical). |

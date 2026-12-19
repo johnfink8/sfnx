@@ -79,7 +79,13 @@ __device__ __forceinline__ unsigned long long rc_now() {
 // chunk 370, but breaks gen32 chunk 4096 at token 25. Push direction is far worse (18.6 ms vs 1.9 ms lockstep).
 // All of them are opt-in; the default stays RING_F32 (bit-identical, strict recipe 1024/1024 at 0).
 
-enum { RING_F32 = 0, RING_F16 = 1, RING_BF16 = 2, RING_F16S = 3, RING_F16LO8 = 4 };
+// B24: block-scaled 24-bit fixed point (CHONK_RING_F16=b24).  Per 32-value block the publisher stores one f32 scale
+// (max|v| / 8388607) and each value as a signed 24-bit integer q = rn(v / scale), split into a 16-bit high part and
+// an 8-bit low part (the same planar 8+4 bytes per float4 layout lo8 uses) with the scales in a small array after
+// the payload.  The decode is q * scale in f32 (explicitly rounded before the add).  Worst-case error is
+// block_max / (2 * 8388607) ~= 6e-8 * block_max, ~20x finer than lo8's f16-ULP residual while still cutting the
+// exchanged bytes by 22%.
+enum { RING_F32 = 0, RING_F16 = 1, RING_BF16 = 2, RING_F16S = 3, RING_F16LO8 = 4, RING_B24 = 5 };
 
 inline int mode_from_env() {
     const char * e = std::getenv("CHONK_RING_F16");
@@ -87,6 +93,7 @@ inline int mode_from_env() {
     if (std::strcmp(e, "bf16") == 0) return RING_BF16;
     if (std::strcmp(e, "scaled") == 0) return RING_F16S;
     if (std::strcmp(e, "lo8") == 0) return RING_F16LO8;
+    if (std::strcmp(e, "b24") == 0) return RING_B24;
     return RING_F16;
 }
 
@@ -157,6 +164,71 @@ __device__ __forceinline__ float lo8_dequant(unsigned bits, int q) {
 
 __device__ __forceinline__ int lo8_s8(unsigned q) {
     return q >= 128u ? (int) q - 256 : (int) q;
+}
+
+// ---- block-scaled 24-bit fixed point (RING_B24) ----
+static constexpr float B24_QMAX = 8388607.0f;
+
+__device__ __forceinline__ void b24_scales(float m, float & scale, float & inv) {
+    scale = m > 0.0f ? m / B24_QMAX : 0.0f;
+    inv = m > 0.0f ? B24_QMAX / m : 0.0f;
+}
+
+// q in [-8388607, 8388607] packed as two's complement 24 bits: high 16 bits in the planar u16 array, low 8 bits in
+// the planar u8 array (both stored as 4 values per uint2 / uint32).
+__device__ __forceinline__ int b24_quant1(float v, float inv) {
+    const float f = v * inv;
+    int q = __float2int_rn(f);
+    q = q < -8388607 ? -8388607 : (q > 8388607 ? 8388607 : q);
+    return q;
+}
+
+__device__ __forceinline__ int b24_sign(unsigned h16, unsigned l8) {
+    const int raw = (int) (((h16 & 0xffffu) << 8) | (l8 & 0xffu));
+    return raw >= 0x800000 ? raw - 0x1000000 : raw;
+}
+
+__device__ __forceinline__ void b24_pack4(const float4 & v, float inv, uint2 & hi, unsigned & lo) {
+    const unsigned u0 = (unsigned) b24_quant1(v.x, inv) & 0xffffffu;
+    const unsigned u1 = (unsigned) b24_quant1(v.y, inv) & 0xffffffu;
+    const unsigned u2 = (unsigned) b24_quant1(v.z, inv) & 0xffffffu;
+    const unsigned u3 = (unsigned) b24_quant1(v.w, inv) & 0xffffffu;
+    hi = make_uint2(((u0 >> 8) & 0xffffu) | (((u1 >> 8) & 0xffffu) << 16),
+                    ((u2 >> 8) & 0xffffu) | (((u3 >> 8) & 0xffffu) << 16));
+    lo = (u0 & 0xffu) | ((u1 & 0xffu) << 8) | ((u2 & 0xffu) << 16) | ((u3 & 0xffu) << 24);
+}
+
+// Explicitly rounded multiply: with fmad on, the following u += b would otherwise contract into fma(q, scale, u),
+// making the decoded partial's add differ from the reference decode-then-add arithmetic by an ULP.
+__device__ __forceinline__ float b24_mul_rn(float q, float scale) {
+    float r;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(q), "f"(scale));
+    return r;
+}
+
+__device__ __forceinline__ float4 b24_unpack4(uint2 hi, unsigned lo, float scale) {
+    float4 r;
+    r.x = b24_mul_rn((float) b24_sign(hi.x & 0xffffu, lo & 0xffu), scale);
+    r.y = b24_mul_rn((float) b24_sign(hi.x >> 16, (lo >> 8) & 0xffu), scale);
+    r.z = b24_mul_rn((float) b24_sign(hi.y & 0xffffu, (lo >> 16) & 0xffu), scale);
+    r.w = b24_mul_rn((float) b24_sign(hi.y >> 16, lo >> 24), scale);
+    return r;
+}
+
+// planar layout inside a slot: [rows*n uint16 high halves][rows*n uint8 low bytes][rows*(n/32) f32 scales]
+__device__ __forceinline__ uint2 * b24_hi(float * base) { return reinterpret_cast<uint2 *>(base); }
+__device__ __forceinline__ unsigned * b24_lo(float * base, int rows, int n) {
+    return reinterpret_cast<unsigned *>(reinterpret_cast<unsigned char *>(base) + (size_t) 2 * rows * n);
+}
+__device__ __forceinline__ float * b24_sc(float * base, int rows, int n) {
+    return reinterpret_cast<float *>(reinterpret_cast<unsigned char *>(base) + (size_t) 3 * rows * n);
+}
+__device__ __forceinline__ const uint2 * b24_hi(const float * base) { return reinterpret_cast<const uint2 *>(base); }
+__device__ __forceinline__ const unsigned * b24_lo(const float * base, int rows, int n) {
+    return reinterpret_cast<const unsigned *>(reinterpret_cast<const unsigned char *>(base) + (size_t) 2 * rows * n);
+}
+__device__ __forceinline__ const float * b24_sc(const float * base, int rows, int n) {
+    return reinterpret_cast<const float *>(reinterpret_cast<const unsigned char *>(base) + (size_t) 3 * rows * n);
 }
 
 // Optional error statistics of the compressed partials on the real activations (CHONK_RING_F16_ERR): the publisher
@@ -274,6 +346,51 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
                 dlocal_add(dl, v.w, k3);
             }
         }
+    } else if constexpr (MODE == RING_B24) {
+        // every warp processes four 32-value blocks a step: the 8-lane block groups all execute the shuffles with
+        // the full warp mask (mixed per-group masks serialize the warp and cost 3x this loop), and inactive tail
+        // lanes quantize a zero block without storing.
+        uint2 * harr = b24_hi(send);
+        unsigned * larr = b24_lo(send, n_rows, n);
+        float * scales = b24_sc(send, n_rows, n);
+        const int nbpr = n / 32;
+        const int warp = gid >> 5;
+        const int nwarps = STR >> 5;
+        const int lane = (int) threadIdx.x & 31;
+        const int g4 = lane >> 3;
+        const int lane8 = lane & 7;
+        for (int r = warp; r < n_rows; r += nwarps) {
+            const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
+            for (int cb0 = 0; cb0 < nbpr; cb0 += 4) {
+            const int blk = r * nbpr + cb0 + g4;
+            const bool active = cb0 + g4 < nbpr;
+            const int c = (cb0 + g4) * 8 + lane8;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (active) v = u4[c];
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1, 8));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2, 8));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4, 8));
+            float scale, inv;
+            b24_scales(m, scale, inv);
+            uint2 hi;
+            unsigned lo;
+            b24_pack4(v, inv, hi, lo);
+            if (active) {
+                if (lane8 == 0) scales[blk] = scale;
+                const size_t i = (size_t) r * n4 + c;
+                harr[i] = hi;
+                larr[i] = lo;
+                if (diag != nullptr) {
+                    const float4 rk = b24_unpack4(hi, lo, scale);
+                    dlocal_add(dl, v.x, rk.x);
+                    dlocal_add(dl, v.y, rk.y);
+                    dlocal_add(dl, v.z, rk.z);
+                    dlocal_add(dl, v.w, rk.w);
+                }
+            }
+            }
+        }
     } else {
         // per-row scaled f16: one warp a row (widths the ring sums are multiples of 32 float4; a warp's lanes walk
         // the row coalesced and the row max reduces with shuffles)
@@ -338,8 +455,12 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
                 __threadfence_system();
                 *cnt = 0u;
                 ring_st_release(sig_o, tag);
-                *tagw = tag;
+                ring_st_release(tagw, tag);
                 if (PROF) rec[(size_t) ex * RECSTRIDE + BLOCKS * kPhases] = rc_now();
+            } else {
+                // a block seeing the peer's tag early must not consume (write upd) while its own card's last block
+                // is still publishing (reading upd)
+                ring_wait_tag_acquire((const volatile unsigned *) tagw, tag);
             }
         }
         ring_wait_tag_acquire(sig_i, tag);   // the acquire orders the recv reads below after the peer's tag
@@ -391,6 +512,32 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
             b.y = lo8_dequant(hh.x >> 16, lo8_s8((qw >> 8) & 0xffu));
             b.z = lo8_dequant(hh.y & 0xffffu, lo8_s8((qw >> 16) & 0xffu));
             b.w = lo8_dequant(hh.y >> 16, lo8_s8(qw >> 24));
+            float4 a = u4[c];
+            a.x += b.x;
+            a.y += b.y;
+            a.z += b.z;
+            a.w += b.w;
+            u4[c] = a;
+        }
+    } else if constexpr (MODE == RING_B24) {
+        const uint2 * harr = b24_hi(recv);
+        const unsigned * larr = b24_lo(recv, n_rows, n);
+        const float * scales = b24_sc(recv, n_rows, n);
+        const int nbpr = n / 32;
+        const int total_blocks = n_rows * nbpr;
+        const int group = gid >> 3;
+        const int lane8 = gid & 7;
+        const int groups = STR >> 3;
+        for (int blk = group; blk < total_blocks; blk += groups) {
+            const int r = blk / nbpr;
+            const int cb = blk - r * nbpr;
+            const int c = cb * 8 + lane8;
+            const size_t i = (size_t) r * n4 + c;
+            const uint2 hh = __ldcg(harr + i);
+            const unsigned qw = __ldcg(larr + i);
+            const float sc = __ldcg(scales + blk);
+            const float4 b = b24_unpack4(hh, qw, sc);
+            float4 * u4 = reinterpret_cast<float4 *>(upd + (size_t) r * stride);
             float4 a = u4[c];
             a.x += b.x;
             a.y += b.y;
@@ -459,6 +606,9 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
             else if (mode == RING_F16LO8)                                                                           \
                 k_push<B, T, true, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,       \
                                                                  n_rows, n, stride, slot_stride, rec, ex, diag);                 \
+            else if (mode == RING_B24)                                                                              \
+                k_push<B, T, true, RING_B24><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
+                                                              n, stride, slot_stride, rec, ex, diag);                            \
             else                                                                                                    \
                 k_push<B, T, true, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
                                                               n, stride, slot_stride, rec, ex, diag);                            \
@@ -475,6 +625,9 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
             else if (mode == RING_F16LO8)                                                                           \
                 k_push<B, T, false, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,      \
                                                                   n_rows, n, stride, slot_stride, nullptr, 0, diag);             \
+            else if (mode == RING_B24)                                                                              \
+                k_push<B, T, false, RING_B24><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
+                                                               n, stride, slot_stride, nullptr, 0, diag);                        \
             else                                                                                                    \
                 k_push<B, T, false, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
                                                                n, stride, slot_stride, nullptr, 0, diag);                        \
@@ -488,6 +641,7 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
     RING_CHUNK_BT(8, 512)
     RING_CHUNK_BT(12, 512)
     RING_CHUNK_BT(16, 512)
+    RING_CHUNK_BT(32, 512)
     RING_CHUNK_BT(8, 256)
     RING_CHUNK_BT(12, 256)
     RING_CHUNK_BT(16, 256)
@@ -504,6 +658,9 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
     else if (mode == RING_F16LO8)
         k_push<1, 512, false, RING_F16LO8><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
                                                                n, stride, slot_stride, nullptr, 0, diag);
+    else if (mode == RING_B24)
+        k_push<1, 512, false, RING_B24><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
+                                                            stride, slot_stride, nullptr, 0, diag);
     else
         k_push<1, 512, false, RING_F32><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
                                                             stride, slot_stride, nullptr, 0, diag);
@@ -561,7 +718,7 @@ __device__ __forceinline__ void rc_q8_store_f4(const float4 & vv, q8_1_block & o
     __stcs(reinterpret_cast<uint32_t *>(o.qs + g * 4), packed);
 }
 
-template <int BLOCKS, int K, int SITES>
+template <int BLOCKS, int K, int SITES, int MODE>
 __global__ __launch_bounds__(512) void k_fuse(
         float * __restrict__ x, const float * __restrict__ mix, const float * __restrict__ wr,
         float * __restrict__ upd, float * __restrict__ send_base, const float * __restrict__ recv_base,
@@ -592,8 +749,8 @@ __global__ __launch_bounds__(512) void k_fuse(
     unsigned * sig_o = sig_out + slot;
     const volatile unsigned * sig_i = sig_in + slot;
 
-    // 1. publish the partial into this card's slot (k_push MODE 0's flat walk)
-    {
+    // 1. publish the partial into this card's slot (k_push's flat walk; B24 uses its 8-lane block groups)
+    if constexpr (MODE == RING_F32) {
         const int STR = (int) gridDim.x * nthreads;
         const int gid = (int) blockIdx.x * nthreads + tid;
         const int tot = n_rows * NV;
@@ -602,6 +759,41 @@ __global__ __launch_bounds__(512) void k_fuse(
             const int c = i - r * NV;
             reinterpret_cast<float4 *>(send + (size_t) r * N)[c] =
                     reinterpret_cast<const float4 *>(upd + (size_t) r * stride)[c];
+        }
+    } else {
+        uint2 * harr = b24_hi(send);
+        unsigned * larr = b24_lo(send, n_rows, N);
+        float * scales = b24_sc(send, n_rows, N);
+        const int nbpr = N / 32;
+        const int steps_per_row = nbpr / 4;
+        const int total_steps = n_rows * steps_per_row;
+        const int STR = (int) gridDim.x * nthreads;
+        const int gid = (int) blockIdx.x * nthreads + tid;
+        const int warp = gid >> 5;
+        const int nwarps = STR >> 5;
+        const int g4 = lane >> 3;
+        const int lane8 = lane & 7;
+        for (int s = warp; s < total_steps; s += nwarps) {
+            const int r = s / steps_per_row;
+            const int cb0 = (s - r * steps_per_row) * 4;
+            const int blk = r * nbpr + cb0 + g4;
+            const int c = (cb0 + g4) * 8 + lane8;
+            const float4 v = reinterpret_cast<const float4 *>(upd + (size_t) r * stride)[c];
+            float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1, 8));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2, 8));
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4, 8));
+            float scale, inv;
+            b24_scales(m, scale, inv);
+            uint2 hi;
+            unsigned lo;
+            b24_pack4(v, inv, hi, lo);
+            {
+                if (lane8 == 0) scales[blk] = scale;
+                const size_t i = (size_t) r * NV + c;
+                harr[i] = hi;
+                larr[i] = lo;
+            }
         }
     }
     __syncthreads();
@@ -614,8 +806,12 @@ __global__ __launch_bounds__(512) void k_fuse(
             __threadfence_system();
             *cnt = 0u;
             ring_st_release(sig_o, tag);
-            *tagw = tag;
+            ring_st_release(tagw, tag);
             if (rec != nullptr) rec[(size_t) ex * RECSTRIDE + BLOCKS * kPhases] = rc_now();
+        } else {
+            // publish reads upd and consume writes it: every block of this launch must be past publish before any
+            // block of this launch starts consuming, even when the peer's tag is already set
+            ring_wait_tag_acquire((const volatile unsigned *) tagw, tag);
         }
         ring_wait_tag_acquire(sig_i, tag);
         if (rec != nullptr) mine[RC_T3] = rc_now();
@@ -629,6 +825,10 @@ __global__ __launch_bounds__(512) void k_fuse(
     float * sm1 = SITES == 2 ? smg + N : smg;
     __shared__ double red0[64];
     __shared__ double red1[64];
+    const uint2 * b24h = b24_hi(recv);
+    const unsigned * b24l = b24_lo(recv, n_rows, N);
+    const float * b24s = b24_sc(recv, n_rows, N);
+    const int nbpr = N / 32;
     for (int base = (int) blockIdx.x * G; base < n_rows; base += (int) gridDim.x * G) {
         const int r = base + g;
         const bool has = r < n_rows;
@@ -640,7 +840,15 @@ __global__ __launch_bounds__(512) void k_fuse(
 #pragma unroll
         for (int k = 0; k < K; ++k) {
             const int p = ltid + k * 256;
-            const float4 b = __ldcg(r4 + p);
+            float4 b;
+            if constexpr (MODE == RING_F32) {
+                b = __ldcg(r4 + p);
+            } else {
+                const uint2 hh = __ldcg(b24h + (size_t) r * NV + p);
+                const unsigned qw = __ldcg(b24l + (size_t) r * NV + p);
+                const float sc = __ldcg(b24s + (size_t) r * nbpr + (p >> 3));
+                b = b24_unpack4(hh, qw, sc);
+            }
             float4 u = u4[p];
             u.x += b.x;
             u.y += b.y;
@@ -814,7 +1022,7 @@ inline bool fuse_check(const void * x, const void * mix, const void * wr, const 
     if (sites < 0 || sites > 2) return false;
     if (sites >= 1 && !fuse_site_ok(s0)) return false;
     if (sites >= 2 && !fuse_site_ok(s1)) return false;
-    return blocks == 8 || blocks == 16;
+    return blocks == 8 || blocks == 16 || blocks == 32;
 }
 
 inline bool push_fuse(float * x, const float * mix, const float * wr, float * upd, float * send_base,
@@ -824,6 +1032,8 @@ inline bool push_fuse(float * x, const float * mix, const float * wr, float * up
                       unsigned long long * rec = nullptr, int ex = 0) {
     if (!fuse_check(x, mix, wr, upd, send_base, recv_base, n_rows, n, stride, slot_stride, blocks, sites, s0, s1))
         return false;
+    const int mode = mode_from_env();
+    if (mode != RING_F32 && mode != RING_B24) return false;
     // two 256-thread row groups a block: 8 blocks x 512 = the push kernel's thread count and 16 rows in flight
     const size_t sh = (size_t) 2 * sites * 3072 * sizeof(float);
     if (sites == 2) {
@@ -831,11 +1041,20 @@ inline bool push_fuse(float * x, const float * mix, const float * wr, float * up
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 16 && !attr_done[dev]) {
-            const int ok8 = (int) cudaFuncSetAttribute(k_fuse<8, 3, 2>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
-            const int ok16 = (int) cudaFuncSetAttribute(k_fuse<16, 3, 2>,
+            const int ok8a = (int) cudaFuncSetAttribute(k_fuse<8, 3, 2, RING_F32>,
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
-            if (ok8 != (int) cudaSuccess || ok16 != (int) cudaSuccess) {
+            const int ok16a = (int) cudaFuncSetAttribute(k_fuse<16, 3, 2, RING_F32>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            const int ok8b = (int) cudaFuncSetAttribute(k_fuse<8, 3, 2, RING_B24>,
+                                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            const int ok16b = (int) cudaFuncSetAttribute(k_fuse<16, 3, 2, RING_B24>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            const int ok32a = (int) cudaFuncSetAttribute(k_fuse<32, 3, 2, RING_F32>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            const int ok32b = (int) cudaFuncSetAttribute(k_fuse<32, 3, 2, RING_B24>,
+                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            if (ok8a != (int) cudaSuccess || ok16a != (int) cudaSuccess || ok8b != (int) cudaSuccess ||
+                ok16b != (int) cudaSuccess || ok32a != (int) cudaSuccess || ok32b != (int) cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
@@ -844,22 +1063,44 @@ inline bool push_fuse(float * x, const float * mix, const float * wr, float * up
     }
 #define RING_FUSE_B(B)                                                                                              \
     if (blocks == (B)) {                                                                                            \
-        if (sites == 0)                                                                                             \
-            k_fuse<B, 3, 0><<<B, 512, 0, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw,  \
-                                               n_rows, n, stride, slot_stride, nullptr, nullptr, nullptr, 0,        \
-                                               nullptr, nullptr, nullptr, nullptr, 0, nullptr, eps, rec, ex);       \
-        else if (sites == 1)                                                                                        \
-            k_fuse<B, 3, 1><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw, \
-                                                n_rows, n, stride, slot_stride, s0.r, s0.w, s0.y, s0.ystride, s0.xq,\
-                                                nullptr, nullptr, nullptr, 0, nullptr, eps, rec, ex);               \
-        else                                                                                                        \
-            k_fuse<B, 3, 2><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw, \
-                                                n_rows, n, stride, slot_stride, s0.r, s0.w, s0.y, s0.ystride, s0.xq,\
-                                                s1.r, s1.w, s1.y, s1.ystride, s1.xq, eps, rec, ex);                    \
+        if (mode == RING_F32) {                                                                                     \
+            if (sites == 0)                                                                                         \
+                k_fuse<B, 3, 0, RING_F32><<<B, 512, 0, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, \
+                                                             cnt, tagw, n_rows, n, stride, slot_stride, nullptr,    \
+                                                             nullptr, nullptr, 0, nullptr, nullptr, nullptr,        \
+                                                             nullptr, 0, nullptr, eps, rec, ex);                    \
+            else if (sites == 1)                                                                                    \
+                k_fuse<B, 3, 1, RING_F32><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out,       \
+                                                              sig_in, cnt, tagw, n_rows, n, stride, slot_stride,    \
+                                                              s0.r, s0.w, s0.y, s0.ystride, s0.xq, nullptr,        \
+                                                              nullptr, nullptr, 0, nullptr, eps, rec, ex);          \
+            else                                                                                                    \
+                k_fuse<B, 3, 2, RING_F32><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out,       \
+                                                              sig_in, cnt, tagw, n_rows, n, stride, slot_stride,    \
+                                                              s0.r, s0.w, s0.y, s0.ystride, s0.xq, s1.r, s1.w,     \
+                                                              s1.y, s1.ystride, s1.xq, eps, rec, ex);               \
+        } else {                                                                                                    \
+            if (sites == 0)                                                                                         \
+                k_fuse<B, 3, 0, RING_B24><<<B, 512, 0, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, \
+                                                             cnt, tagw, n_rows, n, stride, slot_stride, nullptr,    \
+                                                             nullptr, nullptr, 0, nullptr, nullptr, nullptr,        \
+                                                             nullptr, 0, nullptr, eps, rec, ex);                    \
+            else if (sites == 1)                                                                                    \
+                k_fuse<B, 3, 1, RING_B24><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out,       \
+                                                              sig_in, cnt, tagw, n_rows, n, stride, slot_stride,    \
+                                                              s0.r, s0.w, s0.y, s0.ystride, s0.xq, nullptr,        \
+                                                              nullptr, nullptr, 0, nullptr, eps, rec, ex);          \
+            else                                                                                                    \
+                k_fuse<B, 3, 2, RING_B24><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out,       \
+                                                              sig_in, cnt, tagw, n_rows, n, stride, slot_stride,    \
+                                                              s0.r, s0.w, s0.y, s0.ystride, s0.xq, s1.r, s1.w,     \
+                                                              s1.y, s1.ystride, s1.xq, eps, rec, ex);               \
+        }                                                                                                           \
         return true;                                                                                                \
     }
     RING_FUSE_B(8)
     RING_FUSE_B(16)
+    RING_FUSE_B(32)
 #undef RING_FUSE_B
     return false;
 }
@@ -871,7 +1112,9 @@ inline bool push_fuse(float * x, const float * mix, const float * wr, float * up
 // 8.2 / adds 105.5 on the wide sum, 8x512 publishes 5.1 / adds 100.4, 16x512 publishes 3.1 but pays a 68.6 us wait
 // for it; the chunk runs 373.8, 372.2 and 371.2 tok/s respectively, i.e. 4 and 8 are the same run and 16 is worse.
 inline void shape(int & blocks, int & threads) {
-    blocks = 8;
+    // B24's quantize/pack work is compute-heavy enough that 32 blocks (one per SM) hide it and the peer read
+    // better than the f32 path's 8 (measured at chunk 4096: ring 462 -> 301 ms); the explicit env still overrides.
+    blocks = mode_from_env() == RING_B24 ? 32 : 8;
     threads = 512;
     const char * e = std::getenv("CHONK_RING_CHUNK");
     if (e == nullptr || e[0] == '\0') return;
