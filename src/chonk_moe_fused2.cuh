@@ -59,9 +59,25 @@
 // moe_part1's launches -- and the shared down's input gu is produced by that same shared up, so the shared down is in
 // the same post-norm launch with no barrier between them.
 //
+// Decode MoE rates (2xV100-32GB, real blk.10 weights, two-card split; a single-card round-robin microbench of 20-call
+// blocks vs the same kernels before, then CHONK_DECODE_PROF on the served path):
+//   * the routed up's four-row kernel stays at 16.6 us (502 GB/s): its decode-only body is 9.5 us and its weight
+//     load-only 12.0 us, and a coalesced uint4 weight copy into shared or a 4-PRMT decode measured no faster.
+//   * down + shared up: 27.5 -> 25.0 us (547 -> 601 GB/s) with moe_down_shared_fold_kernel, bit-identical accum and
+//     shgu. The 128 appended shared-up blocks were a second wave of 1.6 blocks an SM after the routed 240 (3 an SM);
+//     spreading the 2048 shared-up rows over all 240 routed blocks removes that wave and the per-block quantize of
+//     cur is one lane a block (warps 0..2, overlapped with the routed matvec).
+//   * tail: 17.5 -> 15.6 us (452 -> 509 GB/s), bit-identical upd. moe2_quantize_fast replaces the per-block warp
+//     quantize (its quantize-only kernel measured 5.6 us, 3.9 us of work) with one lane a block, and the two-card
+//     split orders the latent and non-latent row blocks alternately so each SM's blocks get the same heavy/light mix.
+//   * served decode: moe_fused 1.409 -> 1.370 ms/token and moe_tail 0.579 -> 0.560 ms/token (64 profiled tokens,
+//     two cards, loadavg 5.4-6.8), the 256-token greedy bench 8.07 -> 7.96-7.98 ms/token (loadavg 5.4-6.0).
+//
 // Exactness. Every value here is the reference's, not merely close to it:
 //   * the q8_1 blocks are q8_1_quantize_kernel's: one warp to a 32-value block, the same five xor-shuffled fmaxf
-//     steps, d = m / 127, d == 0 stored as 1 and inverted to 0, rintf and the +-127 clamp;
+//     steps, d = m / 127, d == 0 stored as 1 and inverted to 0, rintf and the +-127 clamp (moe2_quantize_fast
+//     computes the same max, scale and rounded-to-nearest-even integer with one lane a block and the float clamp
+//     folded before the conversion);
 //   * the q8_0 rows are q8_0_matvec_dp4a_kernel's: a lane takes every 32nd block of its row, dp4a into an int
 //     accumulator, the block scale as q8_0_scale_kb(row) * xq.d, fmaf into the f32 accumulator, then the same
 //     five-step shuffle reduce -- the same value whichever layout the row is in, since a dp4a group is exact whatever
@@ -240,6 +256,65 @@ __device__ __forceinline__ void moe2_quantize(uint8_t * __restrict__ dst, const 
         q = q > 127 ? 127 : (q < -127 ? -127 : q);
         blk[e + lane] = (int8_t) q;
     }
+}
+
+// One lane's q8_1 block: q8_1_quantize_kernel's max / d / dd / inv, the clamp folded into the float before the
+// integer conversion (for any float x, rintf(clamp(x)) == clamp(rintf(x)) to +-127, and +-inf/NaN land on the same
+// +-127 the integer clamp gives), writing moe2_quantize's 44-byte slot: the zeros around the codes, the 32 codes at
+// the block's window offset and d at MOE2_QD. One lane per block rather than a warp per block removes the five-step
+// shuffle tree and lets the 32 blocks of a warp do their division and rintf in parallel.
+__device__ __forceinline__ int moe2_qcvt(float x) {
+    x = fminf(fmaxf(x, -127.0f), 127.0f);
+    return __float2int_rn(x);
+}
+
+__device__ __forceinline__ void moe2_quant_store4(uint8_t * __restrict__ dst, const float4 & v, float inv) {
+    dst[0] = (int8_t) moe2_qcvt(v.x * inv);
+    dst[1] = (int8_t) moe2_qcvt(v.y * inv);
+    dst[2] = (int8_t) moe2_qcvt(v.z * inv);
+    dst[3] = (int8_t) moe2_qcvt(v.w * inv);
+}
+
+__device__ __forceinline__ void moe2_quantize_fast(uint8_t * __restrict__ dst, const float * __restrict__ x, int nb,
+                                                   int chunk, int lane) {
+    const int b = chunk * 32 + lane;
+    if (b >= nb) return;
+    const float4 * p = reinterpret_cast<const float4 *>(x + (size_t) b * Q8_0_QK);
+    const float4 v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3];
+    const float4 v4 = p[4], v5 = p[5], v6 = p[6], v7 = p[7];
+    float m0 = fmaxf(fmaxf(fabsf(v0.x), fabsf(v1.x)), fmaxf(fabsf(v2.x), fabsf(v3.x)));
+    float m1 = fmaxf(fmaxf(fabsf(v0.y), fabsf(v1.y)), fmaxf(fabsf(v2.y), fabsf(v3.y)));
+    float m2 = fmaxf(fmaxf(fabsf(v0.z), fabsf(v1.z)), fmaxf(fabsf(v2.z), fabsf(v3.z)));
+    float m3 = fmaxf(fmaxf(fabsf(v0.w), fabsf(v1.w)), fmaxf(fabsf(v2.w), fabsf(v3.w)));
+    float m4 = fmaxf(fmaxf(fabsf(v4.x), fabsf(v5.x)), fmaxf(fabsf(v6.x), fabsf(v7.x)));
+    float m5 = fmaxf(fmaxf(fabsf(v4.y), fabsf(v5.y)), fmaxf(fabsf(v6.y), fabsf(v7.y)));
+    float m6 = fmaxf(fmaxf(fabsf(v4.z), fabsf(v5.z)), fmaxf(fabsf(v6.z), fabsf(v7.z)));
+    float m7 = fmaxf(fmaxf(fabsf(v4.w), fabsf(v5.w)), fmaxf(fabsf(v6.w), fabsf(v7.w)));
+    const float m = fmaxf(fmaxf(fmaxf(m0, m1), fmaxf(m2, m3)), fmaxf(fmaxf(m4, m5), fmaxf(m6, m7)));
+    const float d = m / 127.0f;
+    uint8_t * blk = dst + (size_t) b * MOE2_QSTRIDE;
+    const int e = MOE2_QE(b);
+    const float dd = d == 0.0f ? 1.0f : d;
+    memcpy(blk + MOE2_QD, &dd, sizeof dd);
+    blk[0] = 0;
+    blk[1] = 0;
+    if (e == 4) {
+        blk[2] = 0;
+        blk[3] = 0;
+    } else {
+        blk[MOE2_QD - 2] = 0;
+        blk[MOE2_QD - 1] = 0;
+    }
+    const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+    uint8_t * out = blk + e;
+    moe2_quant_store4(out + 0, v0, inv);
+    moe2_quant_store4(out + 4, v1, inv);
+    moe2_quant_store4(out + 8, v2, inv);
+    moe2_quant_store4(out + 12, v3, inv);
+    moe2_quant_store4(out + 16, v4, inv);
+    moe2_quant_store4(out + 20, v5, inv);
+    moe2_quant_store4(out + 24, v6, inv);
+    moe2_quant_store4(out + 28, v7, inv);
 }
 
 // The values q8_1_quantize_kernel writes, in the packed layout: the block's 32 codes at dst + b * 48 (one byte a lane,
@@ -499,11 +574,66 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_shared_kernel(
         if (rr >= n_out) {
             continue;
         }
-        float a = 0.0f;
-        for (int kk = 0; kk < n_exp; ++kk) {
-            a = fmaf(vy[(size_t) kk * n_out + rr], wts[kk], a);
-        }
-        accum[rr] = a;
+        accum[rr] = moe_mix_row(vy, wts, n_out, n_exp, rr);
+    }
+}
+
+// chonk_moe_fused.cuh's moe_down_mix_kernel with the shared expert's up rows spread over every routed block instead
+// of appended as extra blocks. Every routed block (n_routed_blocks * n_exp, 16 warps, 32 rows) stages one expert's
+// gu, quantizes the shared up's activation with moe2_quantize_fast (warps 0..2, overlapped with the routed matvec)
+// and takes its strided share of the shared up's rows (row = blockIdx.x + warp * gridDim.x) after the routed rows.
+// Same 240 blocks on the two-card split as the routed half alone, so the grid stays a multiple of the SM count with
+// no separate shared-up tail wave; the shared rows' sqrelu clamps are batched in the first warp like the old kernel.
+template <int WARPS, int ROWS>
+__global__ __launch_bounds__(32 * WARPS, 3) void moe_down_shared_fold_kernel(
+        const uint8_t * __restrict__ w, int64_t w_stride, const int * __restrict__ ids,
+        const float * __restrict__ gu, int gu_n, const float * __restrict__ wts,
+        float * __restrict__ y, float * __restrict__ accum, int n_out, int n_in, int n_exp,
+        int * __restrict__ tickets, int n_routed_blocks,
+        const uint8_t * __restrict__ sh_w, int sh_rows, int sh_in,
+        const float * __restrict__ sh_x, float * __restrict__ sh_gu) {
+    extern __shared__ __half2 smem[];
+    const int nb = n_in >> 5;
+    const size_t act_bytes = (size_t) (MXFP4_QK / 2) * ((size_t) n_in / MXFP4_QK + 1) * sizeof(__half2);
+    uint8_t * xq = (uint8_t *) smem + act_bytes;
+    const int sh_nb = sh_in / Q8_0_QK;
+    const int k = (int) blockIdx.x / n_routed_blocks;
+    const int xb = (int) blockIdx.x - k * n_routed_blocks;
+    moe_stage_half2(smem, gu + (size_t) k * gu_n, n_in);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp * 32 < sh_nb) moe2_quantize_fast(xq, sh_x, sh_nb, warp, lane);
+    const int row0 = (xb * ROWS) * WARPS + warp;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r * WARPS;
+        if (row >= n_out) break;
+        const uint8_t * ew = w + (size_t) ids[k] * (size_t) w_stride;
+        const float acc = moe_row_any<false>(ew, smem, nb, n_out, row, lane);
+        if (lane == 0) y[(size_t) k * n_out + row] = acc;
+    }
+    __shared__ float s_acc[WARPS];
+    const int G = (int) gridDim.x;
+    __syncthreads();
+    const int srow_local = (int) blockIdx.x + warp * G;
+    float sacc = 0.0f;
+    if (srow_local < sh_rows) sacc = moe2_q8_row_any(false, sh_w, sh_nb, sh_rows, srow_local, xq, lane);
+    if (lane == 0) s_acc[warp] = sacc;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x < WARPS) {
+        const int sr = (int) blockIdx.x + (int) threadIdx.x * G;
+        if (sr < sh_rows) sh_gu[sr] = elem_sqrelu_clamp(s_acc[threadIdx.x]);
+    }
+    __shared__ int s_done;
+    if (threadIdx.x == 0) s_done = atomicAdd(tickets + xb, 1) + 1;
+    __syncthreads();
+    if (s_done != n_exp) return;
+    const volatile float * vy = y;
+    for (int r = threadIdx.x; r < WARPS * ROWS; r += blockDim.x) {
+        const int rr = xb * (WARPS * ROWS) + r;
+        if (rr >= n_out) continue;
+        accum[rr] = moe_mix_row(vy, wts, n_out, n_exp, rr);
     }
 }
 
@@ -550,6 +680,52 @@ __global__ __launch_bounds__(32 * WARPS) void moe_shared_tail_kernel(
             upd[row] = a + sh;
         }
     }
+}
+
+// moe_shared_tail_kernel's unpacked path with the per-lane quantizer and a row order that mixes the two halves
+// across the grid: when the latent rows are half of n_out and aligned to WARPS (the two-card split), block 2j takes
+// latent row block j and block 2j + 1 takes the same index in the non-latent half, so each SM's 2-3 blocks get the
+// same heavy/light mix instead of all of one kind. Same moe2_q8_row arithmetic and a + sh epilogue -> bit-identical.
+template <int WARPS, bool ALT>
+__global__ __launch_bounds__(32 * WARPS, 2) void moe_shared_tail_fast_kernel(
+        const uint8_t * __restrict__ down_w, int down_nb,
+        const uint8_t * __restrict__ lat_w, int lat_nb,
+        const float * __restrict__ gu, const float * __restrict__ ln,
+        int n_out, int lat_row0, int lat_rows,
+        float * __restrict__ upd) {
+    extern __shared__ __half2 smem[];
+    uint8_t * xg = (uint8_t *) smem;
+    uint8_t * xl = xg + (size_t) down_nb * MOE2_QSTRIDE;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int b = (int) blockIdx.x;
+    int row0;
+    if constexpr (ALT) {
+        if ((b & 1) == 0) {
+            row0 = lat_row0 + (b >> 1) * WARPS;
+        } else {
+            const int li = (b >> 1) * WARPS;
+            row0 = li < lat_row0 ? li : li + lat_rows;
+        }
+    } else {
+        row0 = b * WARPS;
+    }
+    const bool need_lat = row0 + WARPS > lat_row0 && row0 < lat_row0 + lat_rows;
+    const int c_down = (down_nb + 31) / 32;
+    const int c_lat = need_lat ? (lat_nb + 31) / 32 : 0;
+    const int c_tot = c_down + c_lat;
+    for (int c = warp; c < c_tot; c += WARPS) {
+        if (c < c_down) moe2_quantize_fast(xg, gu, down_nb, c, lane);
+        else moe2_quantize_fast(xl, ln, lat_nb, c - c_down, lane);
+    }
+    __syncthreads();
+    const int row = row0 + warp;
+    if (row >= n_out) return;
+    const float sh = moe2_q8_row_any(false, down_w, down_nb, n_out, row, xg, lane);
+    float a = 0.0f;
+    if (row >= lat_row0 && row < lat_row0 + lat_rows) {
+        a = moe2_q8_row_any(false, lat_w, lat_nb, lat_rows, row - lat_row0, xl, lane);
+    }
+    if (lane == 0) upd[row] = a + sh;
 }
 
 constexpr size_t moe2_down_smem(int n_in, int sh_in, bool sh_packed) {
@@ -633,6 +809,24 @@ inline void moe_fused2_down(const void * down_w, int64_t down_stride, const int 
     if (down_packed && !moe_pack_ok(n_ff / MXFP4_QK, lat)) {
         return;
     }
+    if (!down_packed && !s.up_packed) {
+        // Every routed block also takes a strided slice of the shared up's rows, so the grid is only the routed
+        // half's and stays a multiple of the SM count with no appended shared-up tail wave. Needs one shared row a
+        // warp at most and the per-lane quantizer's 32-block chunks to fit the block's WARPS.
+        const int sh_nb = s.up_in / Q8_0_QK;
+        const unsigned grid = (unsigned) (nb_routed * n_exp);
+        if (nb_routed > 0 && grid > 0 && (n_ff % MXFP4_QK) == 0 && sh_nb > 0 &&
+            sh_nb <= MOE2_SHARED_WARPS * 32 && s.up_rows <= (int) (grid * MOE2_SHARED_WARPS)) {
+            const size_t fold_smem =
+                    (size_t) (MXFP4_QK / 2) * ((size_t) n_ff / MXFP4_QK + 1) * sizeof(__half2) +
+                    moe2_act_smem(sh_nb, false);
+            moe_down_shared_fold_kernel<MOE2_SHARED_WARPS, MOE_FUSED_DOWN_ROWS>
+                    <<<grid, 32 * MOE2_SHARED_WARPS, fold_smem, stream>>>(
+                            (const uint8_t *) down_w, down_stride, ids, gu, n_ff, wts, y, accum, lat, n_ff, n_exp,
+                            tickets, nb_routed, (const uint8_t *) s.up, s.up_rows, s.up_in, s.up_x, s.gu);
+            return;
+        }
+    }
     if (s.up_packed) {
         if (down_packed) {
             moe_down_shared_kernel<MOE2_SHARED_WARPS, MOE_FUSED_DOWN_ROWS, true, true>
@@ -688,6 +882,21 @@ inline void moe_shared_tail(const MoeSharedSlice & s, const float * ln, float * 
     const int down_nb = s.down_in / Q8_0_QK, lat_nb = s.lat_in / Q8_0_QK;
     const uint8_t * dw = (const uint8_t *) s.down;
     const uint8_t * lw = (const uint8_t *) s.lat_up;
+    if (!s.down_packed && !s.lat_packed) {
+        const bool alt = s.lat_rows > 0 && n_out == 2 * s.lat_rows &&
+                         (n_out % MOE2_TAIL_WARPS) == 0 && (s.lat_rows % MOE2_TAIL_WARPS) == 0 &&
+                         (s.lat_row0 == 0 || s.lat_row0 == s.lat_rows);
+        if (alt) {
+            moe_shared_tail_fast_kernel<MOE2_TAIL_WARPS, true>
+                    <<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
+                            dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
+        } else {
+            moe_shared_tail_fast_kernel<MOE2_TAIL_WARPS, false>
+                    <<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(
+                            dw, down_nb, lw, lat_nb, s.gu, ln, n_out, s.lat_row0, s.lat_rows, upd);
+        }
+        return;
+    }
     if (s.down_packed) {
         if (s.lat_packed) {
             moe_shared_tail_kernel<MOE2_TAIL_WARPS, 1, true, true><<<blocks, 32 * MOE2_TAIL_WARPS, smem, stream>>>(

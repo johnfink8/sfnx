@@ -453,6 +453,29 @@ __global__ __launch_bounds__(32 * WARPS, 4) void moe_up_act4_kernel(
     }
 }
 
+// One output row of the routed mix: sum_k wts[k] * y[k][rr] in ascending k with the reference's fmaf chain. y is
+// read through a volatile pointer (it was written by other blocks before the ticket), and four of its loads are
+// issued before their fmafs so the last block's ten L2 round trips overlap instead of serialising behind the chain.
+__device__ __forceinline__ float moe_mix_row(const volatile float * __restrict__ vy, const float * __restrict__ wts,
+                                             int n_out, int n_exp, int rr) {
+    float a = 0.0f;
+    int kk = 0;
+    for (; kk + 3 < n_exp; kk += 4) {
+        const float y0 = vy[(size_t) kk * n_out + rr];
+        const float y1 = vy[(size_t) (kk + 1) * n_out + rr];
+        const float y2 = vy[(size_t) (kk + 2) * n_out + rr];
+        const float y3 = vy[(size_t) (kk + 3) * n_out + rr];
+        a = fmaf(y0, wts[kk], a);
+        a = fmaf(y1, wts[kk + 1], a);
+        a = fmaf(y2, wts[kk + 2], a);
+        a = fmaf(y3, wts[kk + 3], a);
+    }
+    for (; kk < n_exp; ++kk) {
+        a = fmaf(vy[(size_t) kk * n_out + rr], wts[kk], a);
+    }
+    return a;
+}
+
 // y[k * n_out + row] = W_down[ids[k]] gu[k]; the block that finishes an output row group last adds the ten experts'
 // rows with their weights, in id order, into accum. ROWS rows a warp, the warp's rows WARPS apart.
 template <int WARPS, int ROWS = 1, bool PACKED = false>
@@ -499,11 +522,7 @@ __global__ __launch_bounds__(32 * WARPS) void moe_down_mix_kernel(
         if (rr >= n_out) {
             continue;
         }
-        float a = 0.0f;
-        for (int kk = 0; kk < n_exp; ++kk) {
-            a = fmaf(vy[(size_t) kk * n_out + rr], wts[kk], a);
-        }
-        accum[rr] = a;
+        accum[rr] = moe_mix_row(vy, wts, n_out, n_exp, rr);
     }
 }
 
