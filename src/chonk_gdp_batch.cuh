@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include "chonk_gdp.cuh"
+#include "chonk_q8.cuh"
 
 namespace fnx::chonk {
 
@@ -75,6 +76,7 @@ struct GdpGroupsArgs {
     float* y;               // [kGdpV] per group
     float* hist_out;        // [3][ld]
     float* mixed;           // [kGdpCh] per group; null ok
+    q8_1_block* y_q8;       // [kGdpV/32] per group, quantized y; null ok (only the subwarp kernel writes it)
 };
 
 // one CTA of kGdpS threads per group, blockIdx.x = the group

@@ -79,6 +79,7 @@ struct CardState {
     float *bet = nullptr;      // [72] ssm_beta x (pre-sigmoid)
     float *zg = nullptr;       // [768] attn_gate x, this card's groups
     float *gdp_y = nullptr;    // [768] the mixer's output, this card's groups
+    q8_1_block *gdp_yq = nullptr; // [768 / 32] gdp_y quantized in the step's epilogue (the wo matvec's input)
     float *gdp_mixed = nullptr;// [8448] the conv+silu a GDN step reads (diagnostics only)
     int *ids = nullptr;        // [10] the router's selection
     float *wts = nullptr;      // [10] the router's weights

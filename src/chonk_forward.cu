@@ -459,6 +459,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
         b.bet = dev_alloc(b.dev, 72);
         b.zg = dev_alloc(b.dev, LAT);
         b.gdp_y = dev_alloc(b.dev, LAT);
+        ck(cudaMalloc((void**) &b.gdp_yq, (size_t) (LAT / Q8_0_QK) * sizeof(q8_1_block)), "gdp_yq");
         b.gdp_mixed = dev_alloc(b.dev, 4 * b.ld);
         ck(cudaMalloc((void**) &b.ring_send, 2 * (size_t) N * sizeof(float)), "ring_send");
         ck(cudaMalloc((void**) &b.ring_flag, RING_FLAG_WORDS * sizeof(unsigned)), "ring_flag");
@@ -1153,8 +1154,20 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1_
     // its four rows in registers before it writes the three; every channel is one thread's).
     a.hist_out = win;
     a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
+    // the subwarp step quantizes its y output as it stores it (q8_1_quantize's math, bit for bit), so the wo
+    // matvec reads the blocks directly instead of paying a quantize launch; other dispatches and weight types
+    // fall back to the f32 activation
+    const bool yq_on = b.gdp_yq != nullptr && gdpfast::gdp_fast_use_subwarp &&
+                       gdpfast::gdp_fast_subwarp_on() && (w.wo.type == T_Q8_PACK || w.wo.type == T_Q8_0) &&
+                       w.wo.w != nullptr && w.wo.n_in > 0 && (w.wo.n_in % Q8_0_QK) == 0 &&
+                       (int64_t) b.ngroup * kGdpV == (int64_t) w.wo.n_in && w.wo.n_in <= LAT;
+    a.y_q8 = yq_on ? b.gdp_yq : nullptr;
     ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast_st");
-    matvec(w.wo, b.gdp_y, b.upd, b.stream);
+    if (yq_on) {
+        matvec_q(w.wo, b.gdp_yq, b.upd, b.stream);
+    } else {
+        matvec(w.wo, b.gdp_y, b.upd, b.stream);
+    }
     if (dump_now_) {
         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
         putf(b.card, "gdp_in" + tag, row, b.ld);
