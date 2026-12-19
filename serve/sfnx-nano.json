@@ -19,7 +19,7 @@
  ],
  "cwd": ".",
  "env": {
-  "FNX_KV_RESERVE_MIB": "5120"
+  "FNX_KV_RESERVE_MIB": "2048"
  },
  "tokenizer": "data/tokenizer-nano",
  "model_name": "nemochonk-nano-95b-a7b",
