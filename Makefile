@@ -206,6 +206,10 @@ bin/chonk_dense_down_test: tools/chonk_dense_down_test.cu src/chonk_dense_down_m
 # the one-warp-per-row form it replaced, memcmp on every shape, then us a call and the weight slice's GB/s
 bin/chonk_q8p_f32_test: tools/chonk_q8p_f32_test.cu src/chonk_q8_pack.cuh src/chonk_q8.cuh build/model
 	mkdir -p bin && $(NVCC) -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the decode q8_1-activation matvec variants (src/chonk_q8_pack.cuh): rows2 / hoisted / ptx-hoisted / fused qkv /
+# fused quantize+matvec against the one-warp-per-row kernel, bitwise memcmp on every dispatched shape
+bin/chonk_decode_matvec_test: tools/chonk_decode_matvec_test.cu src/chonk_q8_pack.cuh src/chonk_q8.cuh build/model
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # 1CatRT's SM70 GGUF dp4a GEMV (src/third_party/1cat, Apache-2.0) behind src/chonk_1cat_gemv.hpp:
 # our q8/mxfp4 kernels against it on real blk.10 tensors and random ones, then the probe's four shapes
 bin/chonk_1cat_gemm_test: tools/chonk_1cat_gemm_test.cu src/chonk_1cat_gemv.cu src/chonk_1cat_gemv.hpp \

@@ -243,4 +243,24 @@ inline void q8_0_dequant(const q8_0_block * w, float * y, int64_t nblocks,
     q8_0_dequant_kernel<<<(unsigned) blocks, threads, 0, stream>>>(w, y, nblocks);
 }
 
+// The SM count of the current device, cached per ordinal: the decode persistent matvec launches two CTAs a SM.
+// Falls back to 80 if the query is unavailable.
+inline int q8_device_sm_count() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        cudaGetLastError();
+        return 80;
+    }
+    static int sms[16] = {};
+    if (sms[dev] == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n <= 0) {
+            cudaGetLastError();
+            n = 80;
+        }
+        sms[dev] = n;
+    }
+    return sms[dev];
+}
+
 }  // namespace fnx

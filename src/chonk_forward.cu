@@ -144,6 +144,10 @@ void matvec(const Lin& L, const float* x, float* y, cudaStream_t st) {
         mxfp4_matvec_half2((const mxfp4_block*) L.w, x, y, (int) L.n_out, (int) L.n_in, st);
         return;
     }
+    if (L.type == T_Q8_PACK && L.n_in <= N &&
+        q8_pack_matvec_quant(pack_view(L), x, y, (int) L.n_out, (int) L.n_in, st)) {
+        return;
+    }
     q8_1_block* xq = quant_act(x, (int) L.n_in, st);
     if (xq != nullptr && L.type == T_Q8_0) {
         q8_0_matvec_dp4a((const q8_0_block*) L.w, xq, y, (int) L.n_out, (int) L.n_in, st);
@@ -1003,9 +1007,18 @@ void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1
     __half* kc = b.kc + (size_t) slot * ce;
     __half* vc = b.vc + (size_t) slot * ce;
     const q8_1_block* xq = xq_in != nullptr ? xq_in : quant_act(b.cur, N, b.stream);
-    matvec_q(w.wq, xq, b.q + hd, b.stream);
-    matvec_q(w.wk, xq, b.k, b.stream);
-    matvec_q(w.wv, xq, b.v, b.stream);
+    bool qkv_fused = false;
+    if (w.wq.type == T_Q8_PACK && w.wk.type == T_Q8_PACK && w.wv.type == T_Q8_PACK &&
+        w.wq.n_in == N && w.wk.n_in == N && w.wv.n_in == N) {
+        qkv_fused = q8_pack_matvec_dp4a_qkv(pack_view(w.wq), b.q + hd, (int) w.wq.n_out,
+                                           pack_view(w.wk), b.k, (int) w.wk.n_out,
+                                           pack_view(w.wv), b.v, (int) w.wv.n_out, N, xq, b.stream);
+    }
+    if (!qkv_fused) {
+        matvec_q(w.wq, xq, b.q + hd, b.stream);
+        matvec_q(w.wk, xq, b.k, b.stream);
+        matvec_q(w.wv, xq, b.v, b.stream);
+    }
     const bool dsa = n_attn_ > 0 && max_pos_ > CHONK_ATTN_MAXPOS;
     chonk_dsa_weights iw{};
     iw.wk = w.idx.wk;
