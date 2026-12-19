@@ -1078,9 +1078,6 @@ int main(int argc, char** argv) {
     Args a;
     try {
         a = parse_args(argc, argv);
-#if FNX_NANO
-        if (a.vision) throw std::runtime_error("--vision: a Nano build reads no pictures yet (its [IMG] grid is not wired)");
-#endif
         check_route_env();
         check_test_prompt();
     } catch (const std::exception& e) {

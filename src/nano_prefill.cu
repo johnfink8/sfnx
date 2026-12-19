@@ -37,9 +37,6 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
     if (CA < 1 || CA > NANO_PFR || CB > NANO_PFR) throw std::runtime_error("prefill: chunks of 1.." + std::to_string(NANO_PFR) + " rows");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (pos_ + CA + CB > max_ctx_) throw Refused("prefill: context full");
-    for (const std::vector<int>* ch : chunk)
-        for (int t : *ch)
-            if (t >= IMAGE_TOK) throw std::runtime_error("prefill: an image cell (pictures are not wired)");
     arena_churn();
     ensure_pages(pos_ + CA + CB);
     const auto t0 = std::chrono::steady_clock::now();

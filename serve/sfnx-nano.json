@@ -14,10 +14,13 @@
   "--conversation-cache-mib",
   "65536",
   "--batch",
-  "6"
+  "6",
+  "--vision"
  ],
  "cwd": ".",
- "env": {},
+ "env": {
+  "FNX_KV_RESERVE_MIB": "5120"
+ },
  "tokenizer": "data/tokenizer-nano",
  "model_name": "nemochonk-nano-95b-a7b",
  "log": "serve/sfnx-nano.log",
@@ -31,5 +34,14 @@
   1,
   2
  ],
- "reasoning_close_retry": true
+ "reasoning_close_retry": true,
+ "vision": {
+  "exe": "bin/sfnx-vision",
+  "cpu_exe": "bin/sfnx-vision",
+  "mmproj": "models/NemoChonk-Nano-95B-A7B/mmproj-F16.gguf",
+  "model": "models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
+  "gpu": true,
+  "max_tokens": 1024,
+  "cuda_device": 2
+ }
 }

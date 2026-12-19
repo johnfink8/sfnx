@@ -603,9 +603,7 @@ void Engine::embed_rows(int p0, int T, const std::function<int(int)>& tok_at_cel
     for (int t = 0; t < T; ++t) embed_token(tok_at_cell(p0 + t), p0 + t, emb + (size_t) t * N);
 }
 
-void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char* batched) {
-    for (int j = 0; j < k; ++j)
-        if (tok_at(p0 + j) >= IMAGE_TOK) throw std::runtime_error(std::string(batched ? batched : "nano") + ": an image cell (pictures are not wired)");
+void Engine::embed_into(int r, int k, int p0, const std::function<int(int)>& tok_at, const char*) {
     embed_rows(p0, k, tok_at, h_.R0 + (size_t) r * N, nullptr);
 }
 

@@ -206,6 +206,12 @@ class TemplateProfile:
     specials: tuple[tuple[str, str], ...] = ()   # template globals the template reads (bos_token, eos_token)
     nested_tools: bool = False    # the template reads OpenAI's {"type": "function", "function": {...}} tools
     no_thinking: str | None = None   # with no switch to turn thinking off: the template level a client's "none" gets
+    # a picture: the token the template writes for it (one, expanded to one per encoder row), the token right before it
+    # that marks it as the template's (None: every one is, the message text's copies being marked as literals), and the
+    # token after its rows (None: the template writes the close)
+    image_pad: str = "<|image_pad|>"
+    image_start: str | None = "<|vision_start|>"
+    image_end: str | None = None
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
@@ -249,7 +255,8 @@ QWEN4 = TemplateProfile("qwen4", {"low": "low", "medium": "high", "high": "high"
 NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "medium",
                        "[/INST]", "[/INST]", "[/THINK]", f"\n\n{_WRAP_UP}[/THINK]", 0, False, False, "nano",
                        output="mistral", stop_tokens=("</s>",), turn_token="[INST]",
-                       specials=(("bos_token", "<s>"), ("eos_token", "</s>")), nested_tools=True, no_thinking="low")
+                       specials=(("bos_token", "<s>"), ("eos_token", "</s>")), nested_tools=True, no_thinking="low",
+                       image_pad="[IMG]", image_start=None, image_end="[IMG_END]")
 PROFILES = (QWEN38, QWEN4, NANO)
 
 
@@ -349,8 +356,8 @@ def _check_parts(content, path: str, kinds):
 
 
 def images_of(messages: list[dict]) -> list[str]:
-    """The image sources of the rendered conversation, in prompt order (the template renders one
-    <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
+    """The image sources of the rendered conversation, in prompt order (the template renders one image marker per
+    image item, message by message: Qwen's <|vision_start|><|image_pad|><|vision_end|>, Nano's [IMG])."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
 

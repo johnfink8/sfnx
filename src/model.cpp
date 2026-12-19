@@ -1040,6 +1040,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     tok_embd = &g.t("token_embd.weight");
     if (tok_embd->type != T_Q8_0) throw std::runtime_error("nano: token_embd.weight is not Q8_0 (the host's embedding reads Q8_0)");
     vocab = (int) tok_embd->ne[1];
+    {   // [IMG]: a picture's cells in a prompt (tools/sfnx.cpp, GENI), each with its row from the mmproj (sfnx-vision)
+        const std::vector<std::string>& toks = g.tokens();
+        const auto it = std::find(toks.begin(), toks.end(), "[IMG]");
+        if (it == toks.end()) throw std::runtime_error("nano: the tokenizer has no [IMG] token");
+        ple_image = it - toks.begin();
+    }
     if (g.t("output.weight").ne[1] != vocab || g.t("output.weight").ne[0] != N)
         throw std::runtime_error("nano: output.weight is not [" + std::to_string(N) + "][" + std::to_string(vocab) + "] (token_embd's vocabulary)");
     {

@@ -77,7 +77,6 @@ from front.responses import ResponsesError, error_body as responses_error_body  
 
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
-IMAGE_PAD = "<|image_pad|>"
 
 
 # How long close() gives the engine at each step of ending it (seconds). Module values so that a test can shorten them.
@@ -124,7 +123,6 @@ def write_temporary(path: Path, parts: list) -> None:
             f.write(Path(part).read_bytes())
 
 
-VISION_START = "<|vision_start|>"
 # #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a
 # broken state that answers one token forever (an issue saw 36,689 tokens of "!"). The config's "repeat_stop_tokens"
 # sets it; 0 turns it off.
@@ -2865,8 +2863,10 @@ class Service:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (the config's \"vision\" section "
                                  "'vision'), so it cannot read images")
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
+            prof = self.profile
+            pad = self.tok.encode(prof.image_pad, parse_special=True)[0]
+            start = None if prof.image_start is None else self.tok.encode(prof.image_start, parse_special=True)[0]
+            end = [] if prof.image_end is None else self.tok.encode(prof.image_end, parse_special=True)
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
             # for as long as urlopen waited.
             def fetch(src):
@@ -2882,17 +2882,19 @@ class Service:
             with self._turn(cancel):
                 encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
                            else [self.vision.encode(src) for src in images])
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
+            # one image marker per image -> one per image token (then the profile's close, Nano's [IMG_END]).  Only
+            # the markers the template writes for an image (right after <|vision_start|> for Qwen) are images: the same
+            # text inside a message (an agent reading these docs, #150) is kept as plain text, or it took an image's
+            # place and the counts no longer matched.  Nano's [IMG] in a message's text is marked as a literal
+            # (a control token), so every [IMG] id is the template's
+            literal = self.tok.encode(prof.image_pad, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
+                if t == pad and (start is None or (j > 0 and ids[j - 1] == start)):
                     # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
-                    out += [pad] * encoded[k][1]
+                    out += [pad] * encoded[k][1] + end
                     k += 1
                 elif t == pad:
                     out += literal
