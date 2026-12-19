@@ -359,7 +359,7 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     out_norm_.assign((size_t) nc, nullptr);
     output_.resize((size_t) nc);
 
-    host_emb_.assign((size_t) N, 0.f);
+    ck(cudaHostAlloc((void**) &h_emb_, (size_t) N * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc emb");
     peer_ = nc == 2;
     // the loader already packed the matvec slices (the plan's TensorPlan::pack): no second arena, no repack pass
     bool q8_prepacked = false;
@@ -815,6 +815,8 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
     ck(cudaHostAlloc((void**) &hsum_, (size_t) 3072 * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     // the fused exchanges' base tag for the token in flight: one 4-byte copy a card a token stages it on the device
     ck(cudaHostAlloc((void**) &h_tag_, sizeof(unsigned), cudaHostAllocDefault), "cudaHostAlloc");
+    ck(cudaHostAlloc((void**) &h_logits_, (size_t) geo_.n_vocab * sizeof(float), cudaHostAllocDefault),
+       "cudaHostAlloc logits");
     ck(cudaHostAlloc((void**) &h_bv_, (size_t) nc * sizeof(float), cudaHostAllocDefault), "cudaHostAlloc");
     ck(cudaHostAlloc((void**) &h_bi_, (size_t) nc * sizeof(int), cudaHostAllocDefault), "cudaHostAlloc");
     // the sampler's 512 B, the cards' topk error bits, and (without peer access) one card's lists on their way over
@@ -831,6 +833,8 @@ Forward::~Forward() {
     if (hpart_ != nullptr) cudaFreeHost(hpart_);
     if (hsum_ != nullptr) cudaFreeHost(hsum_);
     if (h_tag_ != nullptr) cudaFreeHost(h_tag_);
+    if (h_emb_ != nullptr) cudaFreeHost(h_emb_);
+    if (h_logits_ != nullptr) cudaFreeHost(h_logits_);
     if (h_bv_ != nullptr) cudaFreeHost(h_bv_);
     if (h_bi_ != nullptr) cudaFreeHost(h_bi_);
     if (h_top_v_ != nullptr) cudaFreeHost(h_top_v_);
@@ -1331,12 +1335,12 @@ void Forward::token(int id, int pos) {
     dump_now_ = (dump_pos_ == pos || dump_pos_ == -2) && !dump_dir_.empty();
     const Tensor& te = g_.t("token_embd.weight");
     if (id < 0 || id >= geo_.n_vocab) bad("token id " + std::to_string(id));
-    q8_0_dequant_row((const q8_0_block*) (te.data + (size_t) id * te.row_bytes()), host_emb_.data(), N);
+    q8_0_dequant_row((const q8_0_block*) (te.data + (size_t) id * te.row_bytes()), h_emb_, N);
 
     for (CardState& b : cards_) {
         cudaSetDevice(b.dev);
         for (int s = 0; s < 3; ++s)
-            ck(cudaMemcpyAsync(b.x + (int64_t) s * N, host_emb_.data(), (size_t) N * sizeof(float),
+            ck(cudaMemcpyAsync(b.x + (int64_t) s * N, h_emb_, (size_t) N * sizeof(float),
                                cudaMemcpyHostToDevice, b.stream), "embedding");
     }
     // the fused exchanges' tags for this token: last token's are behind us, so this one's start above them, and the
@@ -1349,7 +1353,10 @@ void Forward::token(int id, int pos) {
         ck(cudaMemcpyAsync(b.ring_flag + RING_FUSED_TAGW, h_tag_, sizeof(unsigned), cudaMemcpyHostToDevice, b.stream),
            "ring tag base");
     }
-    sync();
+    // the embedding and tag copies are on each card's stream ahead of every kernel; the ring-fused path needs no
+    // stream drain here (the fallbacks keep the sync their host-side work assumes)
+    const bool fused_ring = ring_fused();
+    if (!fused_ring) sync();
 
     // Ring-fused path: each ring write folds the read that consumes the streams it has just written into the same
     // launch (src/hc_nobarrier.cuh's k_write_read_ring), so the pre-attention / FFN / head read and norm never
@@ -1358,7 +1365,7 @@ void Forward::token(int id, int pos) {
     // stays for the fallbacks (no peer, dump, trace, CHONK_NORING, CHONK_NOSUM) and for a shape the fused kernel
     // refuses. `xc` is the buffer the next read reads; the writes alternate xc/xn so the fused write+read is out of
     // place (a block reads the whole row while another writes its own chunk).
-    if (ring_fused()) {
+    if (fused_ring) {
         struct ReadSpec {
             const float* r0 = nullptr;
             const float* w0 = nullptr;
@@ -1732,11 +1739,27 @@ int Forward::sample_lists(float* const* lg, float temp, float top_p, int top_k, 
 
 void Forward::logits(std::vector<float>& out) const {
     out.resize((size_t) geo_.n_vocab);
+    if (h_logits_ == nullptr) {
+        for (const CardState& b : cards_) {
+            cudaSetDevice(b.dev);
+            const size_t c = (size_t) b.card;
+            ck(cudaMemcpy(out.data() + v0_[c], b.logits, (size_t) vn_[c] * sizeof(float), cudaMemcpyDeviceToHost),
+               "logits");
+        }
+        return;
+    }
+    // stage both cards' slices into pinned memory on their own streams, then one host copy into the vector
     for (const CardState& b : cards_) {
         cudaSetDevice(b.dev);
         const size_t c = (size_t) b.card;
-        ck(cudaMemcpy(out.data() + v0_[c], b.logits, (size_t) vn_[c] * sizeof(float), cudaMemcpyDeviceToHost), "logits");
+        ck(cudaMemcpyAsync(h_logits_ + v0_[c], b.logits, (size_t) vn_[c] * sizeof(float), cudaMemcpyDeviceToHost,
+                           b.stream), "logits");
     }
+    for (const CardState& b : cards_) {
+        cudaSetDevice(b.dev);
+        ck(cudaStreamSynchronize(b.stream), "logits sync");
+    }
+    std::memcpy(out.data(), h_logits_, (size_t) geo_.n_vocab * sizeof(float));
 }
 
 }  // namespace fnx::chonk

@@ -354,12 +354,13 @@ inline void write(const float * x, const float * mix, const float * wr, const fl
 // elem_hc_write_ring's, unchanged.
 template <int HC, bool TWO, int K>
 __global__ __launch_bounds__(HCN_THREADS) void k_write_read_ring(
-        const float * x, const float * __restrict__ mix, const float * __restrict__ wr,
-        const float * __restrict__ upd, float * send, const float * recv, unsigned * my_flag,
-        const volatile unsigned * peer_flag, const unsigned * __restrict__ tagw, unsigned tag_off,
-        float * ystreams, int n, const float * __restrict__ r0, const float * __restrict__ w0, float * y0,
-        q8_1_block * xq0, const float * __restrict__ r1, const float * __restrict__ w1, float * y1,
-        q8_1_block * xq1, float eps) {
+        const float * __restrict__ x, const float * __restrict__ mix, const float * __restrict__ wr,
+        const float * __restrict__ upd, float * __restrict__ send, const float * recv,
+        unsigned * my_flag, const volatile unsigned * peer_flag, const unsigned * __restrict__ tagw,
+        unsigned tag_off, float * __restrict__ ystreams, int n, const float * __restrict__ r0,
+        const float * __restrict__ w0, float * __restrict__ y0, q8_1_block * __restrict__ xq0,
+        const float * __restrict__ r1, const float * __restrict__ w1, float * __restrict__ y1,
+        q8_1_block * __restrict__ xq1, float eps) {
     static_assert(HC == 3, "the fused write+read is the model's three-stream hyper-connection");
     __shared__ double red0[32];
     __shared__ double red1[TWO ? 32 : 1];
@@ -385,14 +386,23 @@ __global__ __launch_bounds__(HCN_THREADS) void k_write_read_ring(
         __syncthreads();   // the block's stores before thread 0's release (it covers the block)
         if (tid == 0) {
             chonk::ring_st_release(my_flag, tag);
-            chonk::ring_wait_tag_acquire(peer_flag, tag);
-        }
+            // issue this thread's old-stream loads before the wait so their latency sits inside the spin
 #pragma unroll
-        for (int k = 0; k < K; ++k) {
-            const int i = tid + k * HCN_THREADS;
-            px0[k] = x[i];
-            px1[k] = x[n + i];
-            px2[k] = x[(int64_t) 2 * n + i];
+            for (int k = 0; k < K; ++k) {
+                const int i = tid + k * HCN_THREADS;
+                px0[k] = x[i];
+                px1[k] = x[n + i];
+                px2[k] = x[(int64_t) 2 * n + i];
+            }
+            chonk::ring_wait_tag_acquire(peer_flag, tag);
+        } else {
+#pragma unroll
+            for (int k = 0; k < K; ++k) {
+                const int i = tid + k * HCN_THREADS;
+                px0[k] = x[i];
+                px1[k] = x[n + i];
+                px2[k] = x[(int64_t) 2 * n + i];
+            }
         }
     } else {
         // the old streams are local: issue them before the peer wait so their latency overlaps it
@@ -409,25 +419,36 @@ __global__ __launch_bounds__(HCN_THREADS) void k_write_read_ring(
     }
     __syncthreads();
 
-    double rd0[HC], rd1[HC];
+    // issue every peer-slot load before the first arithmetic: one round of memory latency for the whole row
+    float rv[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        rv[k] = recv[tid + k * HCN_THREADS];
+    }
+    double rd0[HC], rd1[HC], md[HC * HC], wd[HC];
 #pragma unroll
     for (int j = 0; j < HC; ++j) {
         rd0[j] = r0[j];
+        wd[j] = wr[j];
         if constexpr (TWO) {
             rd1[j] = r1[j];
         }
+    }
+#pragma unroll
+    for (int j = 0; j < HC * HC; ++j) {
+        md[j] = mix[j];
     }
     double s0 = 0.0, s1 = 0.0;
     float mown0 = 0.0f, mown1 = 0.0f;
 #pragma unroll
     for (int k = 0; k < K; ++k) {
         const int i = tid + k * HCN_THREADS;
-        const float ui = pu[k] + recv[i];
+        const float ui = pu[k] + rv[k];
         float ys[HC];
 #pragma unroll
         for (int s = 0; s < HC; ++s) {
-            const double acc = (double) mix[s * HC + 0] * px0[k] + (double) mix[s * HC + 1] * px1[k] +
-                               (double) mix[s * HC + 2] * px2[k] + (double) wr[s] * ui;
+            const double acc = md[s * HC + 0] * (double) px0[k] + md[s * HC + 1] * (double) px1[k] +
+                               md[s * HC + 2] * (double) px2[k] + wd[s] * (double) ui;
             ys[s] = (float) acc;
         }
         if (k == bx) {

@@ -282,7 +282,8 @@ private:
     std::vector<std::vector<char*>> ckpt_;   // [slot][card]: that card's state array, then its win array
     bool dump_now_ = false;
 
-    std::vector<float> host_emb_;
+    float *h_emb_ = nullptr;                   // [N] pinned embedding row (the three H2D copies per card)
+    float *h_logits_ = nullptr;                // [n_vocab] pinned staging for logits()'s two card copies
     float *h_bv_ = nullptr;                    // [ncard] the greedy sampler's per-card best logit (pinned)
     int *h_bi_ = nullptr;                      // [ncard] its row
     float *h_top_v_ = nullptr;                 // [CHONK_TOPK_N] the sampler's merged candidates (pinned)
