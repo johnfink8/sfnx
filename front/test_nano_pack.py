@@ -116,6 +116,35 @@ class Prompts(unittest.TestCase):
         self.assertEqual([i for i in ids if i in (2, 9, 32, 34)], [])
         self.assertEqual((ids.count(3), ids.count(4)), (1, 1))    # the template's own [INST] ... [/INST]
 
+    def test_a_picture_is_its_rows_of_img_then_img_end(self):
+        """The template's one [IMG] becomes one [IMG] a row of the encoder (its [IMG_BREAK] rows among them), then
+        [IMG_END], as llama.cpp's mtmd lays out pixtral; an [IMG] in the message's text stays text."""
+        import tempfile
+
+        class FakeVision:
+            def __init__(self, d):
+                self.rows = Path(d) / "img.sve"
+                self.rows.write_bytes(b"rows")
+
+            def encode(self, source):
+                return self.rows, 5
+
+        img, img_end = 10, 13
+        with tempfile.TemporaryDirectory() as d:
+            svc = Service(MockEngine(self.tok, "ok", end_token="</s>"), self.tok, pack()[1], vision=FakeVision(d))
+            for text in ("what is it? the docs write [IMG] for a picture", "what is it?"):
+                with self.subTest(text=text):
+                    msgs, tools, kwargs = openai_to_messages({"messages": [{"role": "user", "content": [
+                        {"type": "text", "text": text},
+                        {"type": "image_url", "image_url": {"url": "x.png"}}]}]})
+                    ids, _, _ = svc.prepare(msgs, tools, kwargs)
+                    self.assertEqual(ids.count(img), 5)
+                    self.assertEqual(ids.count(img_end), 1)
+                    k = ids.index(img)
+                    self.assertEqual(ids[k:k + 6], [img] * 5 + [img_end])
+                    self.assertIn(text, self.tok.decode(ids))
+            svc.embeddings.path.unlink(missing_ok=True)
+
 
 class Replies(unittest.TestCase):
     """Nano opens its thinking itself, answers right after [/THINK], and writes its calls right after the answer."""
