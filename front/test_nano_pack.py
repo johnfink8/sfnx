@@ -123,7 +123,8 @@ class Prompts(unittest.TestCase):
 
         class FakeVision:
             def __init__(self, d):
-                self.rows = Path(d) / "img.sve"
+                self.dir = Path(d)
+                self.rows = self.dir / "img.sve"
                 self.rows.write_bytes(b"rows")
 
             def encode(self, source):
