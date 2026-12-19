@@ -161,7 +161,7 @@ void Gguf::load_shard(const std::string& path, bool meta) {
             const uint32_t et = c.get<uint32_t>();
             const uint64_t n = c.get<uint64_t>();
             if (et == 8) {
-#if FNX_27B   // the tokenizer's tokens: the 27B finds its image-pad token there (Flash-Next's GGUF names it)
+#if FNX_27B || FNX_NANO   // the tokenizer's tokens: the 27B and Nano find their image-pad token there
                 if (meta && key == "tokenizer.ggml.tokens") {
                     std::vector<std::string> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = c.str();
@@ -261,7 +261,7 @@ const std::string& Gguf::s(const std::string& key) const {
     if (it == strs_.end()) throw std::runtime_error("gguf: no string key " + key);
     return it->second;
 }
-#if FNX_27B
+#if FNX_27B || FNX_NANO
 const std::vector<std::string>& Gguf::tokens() const {
     auto it = str_arrays_.find("tokenizer.ggml.tokens");
     if (it == str_arrays_.end()) throw std::runtime_error("gguf: no tokenizer.ggml.tokens");

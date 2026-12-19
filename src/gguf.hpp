@@ -73,7 +73,7 @@ public:
     const std::map<std::string, std::string>& str_keys() const { return strs_; }
     const std::map<std::string, std::vector<int64_t>>& int_array_keys() const { return int_arrays_; }
     const std::set<std::string>& all_keys() const { return keys_; }
-#if FNX_27B
+#if FNX_27B || FNX_NANO
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
@@ -90,7 +90,7 @@ private:
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B
+#if FNX_27B || FNX_NANO
     std::map<std::string, std::vector<std::string>> str_arrays_;
 #endif
     std::set<std::string> keys_;
