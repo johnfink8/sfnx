@@ -7,7 +7,7 @@
   <rect x="0" y="0" width="960" height="640" rx="14" fill="#f6f8fa"/>
 
   <text x="24" y="34" font-size="22" font-weight="700" fill="#1f2328">The model-port loop — sfnx on 2× V100-32GB</text>
-  <text x="24" y="54" font-size="12" fill="#57606a">Mistral 5 Nano, 2026-12-18: decode 124.3 → 8.04 ms/token (124 tok/s; stream roofline 147) · prefill 199 → 2423 / 2833 tok/s</text>
+  <text x="24" y="54" font-size="12" fill="#57606a">Mistral 5 Nano, 2026-12-18: decode 124.3 → 7.89 ms/token (127 tok/s; stream roofline 147) · prefill 199 → 2423 / 2833 tok/s</text>
   <text x="24" y="70" font-size="12" fill="#57606a">llama.cpp on the same box: 58.6 tok/s decode, 1318 tok/s prefill. Two cards, width split, no NVLink.</text>
 
   <!-- row A: 0 -> 1 -> 2 -->
