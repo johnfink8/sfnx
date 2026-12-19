@@ -315,11 +315,11 @@ and the identity proof stay in the tree for that.
 ## Speed
 
 **Current (2026-12-18):** decode **124.0 tok/s** (8.07 ms/token, 84% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2188 tok/s** on a 2418-token prompt at chunk 1024 (**2537 tok/s** at chunk 4096),
+measured 815 GB/s) and prefill **2224 tok/s** on a 2418-token prompt at chunk 1024 (**2580 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2188 tok/s at chunk 1024 (2537 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2224 tok/s at chunk 1024 (2580 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -347,7 +347,10 @@ per two tokens, 48 KiB swizzled shared, 2 blocks/SM, coalesced gather; at.core 5
 top-k radix; own stages 35.7 → 10.6 ms at 4096, launches 560 → 288) → 2162 / 2464; and the **pre-converted f16
 projection weight planes** (`chonk_proj_f16_stage.cuh`: per-card arena, each layer's Q8 values converted once a
 pass, exact scales kept; gdn.mm 135.3 → 112.6 ms at 40.2 TFLOPS, shared 56.5 → 50.1, at.prj 16.0 → 14.4, +96
-MiB/card; `CHONK_PROJ_F16=0` A/B, bit-identical) → 2188 / 2537. At 4096 the
+MiB/card; `CHONK_PROJ_F16=0` A/B, bit-identical) → 2188 / 2537; and the **MoE tile epilogue fused into the f16
+scratch plus a 128-byte aligned h16 offset** (`chonk_moe_tiled.cuh`: the up pass writes its sqrelu result straight
+into the f16 scratch, the f32 `gu` round-trip and conversion launch gone, bit-identical to the rounded f32
+epilogue) → 2224 / 2580. At 4096 the
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
