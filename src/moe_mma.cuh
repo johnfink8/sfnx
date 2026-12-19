@@ -324,6 +324,52 @@ template <> struct MmTile<GGML_TYPE_Q8_0> {
     }
 };
 
+// MXFP4 (Nano's routed experts): 17 bytes a block, the e8m0 scale then 16 bytes (byte l: value l low nibble, value
+// l + 16 high). An e2m1 value is exact in f16 and the scale 2^(e - 128) (llama.cpp's e8m0 times 0.5) is a power of
+// two, so the product is exact where it stays a normal f16
+template <> struct MmTile<T_MXFP4> {
+    uint32_t q[4];
+    uint32_t e;
+    bool live, item;
+    __device__ __forceinline__ void fetch(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 17;
+            e = b[0];
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+                q[w] = (uint32_t) b[1 + 4 * w] | ((uint32_t) b[2 + 4 * w] << 8) | ((uint32_t) b[3 + 4 * w] << 16) | ((uint32_t) b[4 + 4 * w] << 24);
+        }
+    }
+    // an e2m1 code: magnitudes 0, 1, 2, 3, 4, 6, 8, 12, the sign in bit 3
+    static __device__ __forceinline__ float e2m1(uint32_t c) {
+        const uint32_t m = c & 7u;
+        const float v = m < 4u ? (float) m : (float) ((4u + 2u * (m & 1u)) << ((m >> 1) - 2u));
+        return (c & 8u) ? -v : v;
+    }
+    __device__ __forceinline__ void put(int, int kc, __half* sw) const {
+        if (!item) return;
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
+        __half2 lo[8], hi[8];
+        if (live) {
+            const float d = (e == 0 ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23)) * 0.5f;
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint32_t b0 = (q[p / 2] >> (16 * (p % 2))) & 0xFFu, b1 = (q[p / 2] >> (16 * (p % 2) + 8)) & 0xFFu;
+                lo[p] = __floats2half2_rn(e2m1(b0 & 15u) * d, e2m1(b1 & 15u) * d);
+                hi[p] = __floats2half2_rn(e2m1(b0 >> 4) * d, e2m1(b1 >> 4) * d);
+            }
+        } else {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) lo[l] = hi[l] = __float2half2_rn(0.f);
+        }
+        mm_store8(sw + r * MM_LD + u * 32, lo);
+        mm_store8(sw + r * MM_LD + u * 32 + 16, hi);
+    }
+};
+
 // the job's activation rows for one k-step: rows past n (up to the token tiles' 16 * nt) are zeros. A thread's rows and
 // columns are the same at every step (element e = threadIdx.x + i * MM_THREADS is row e / MM_V8, 8 columns e % MM_V8)
 constexpr int MM_V8 = MM_KC / 8;

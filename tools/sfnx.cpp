@@ -52,7 +52,14 @@ namespace {
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
+// the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
+#if FNX_NANO
+const std::vector<int> EOS{2};   // </s>
+constexpr int TURN = 3;          // [INST]
+#else
 const std::vector<int> EOS{248044, 248046};
+constexpr int TURN = 248045;
+#endif
 
 std::mutex out_mu;
 void say(const std::string& line) {
@@ -451,7 +458,7 @@ struct Server {
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
         slots[0].lane = 0;
-        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, 0);
+        slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
         for (int i = 1; i < a.batch; ++i) lane_for(i);
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
@@ -465,7 +472,7 @@ struct Server {
         Slot& sl = slots[(size_t) slot];
         if (sl.lane < 0) {
             sl.lane = e.add_lane();
-            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, 248045, cache, sl.lane);
+            sl.sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, sl.lane);
         }
         return *sl.sess;
     }
@@ -1108,7 +1115,7 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
-        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) +
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });

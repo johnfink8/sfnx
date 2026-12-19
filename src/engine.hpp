@@ -30,6 +30,9 @@ struct CardPool;
 // reading every batched row (1 or unset). Read once; a value it does not know throws
 enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
+#if FNX_NANO
+void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+#endif
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
 bool ring_f32();
@@ -337,11 +340,19 @@ private:
     void attention(int T, CardBuf& b, const CardW& w, const LayerW& L, uint16_t* kc, uint16_t* vc, const int* ctl,
                    uint16_t* qsa_ring, uint16_t* qsa_pooled, int call);
     void ffn_half(int T, int call, CardBuf& b, const CardW& w, const LayerW& L, float* R, const int* ctl);
-#if FNX_27B
-    // the 27B's window (s27_engine.cu): the layers and head over T rows, one sequence's or a batched window's (lanes),
-    // with the recurrent core each kind runs
+#if FNX_27B || FNX_NANO
+    // the 27B's window (s27_engine.cu) and Nano's (nano_engine.cu): the layers and head over T rows, one sequence's or a
+    // batched window's (lanes), with the recurrent core each kind runs
     using GdnFn = std::function<void(CardBuf&, const CardW&, const LayerW&, int)>;
     void enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps);
+#endif
+#if FNX_NANO
+    // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_)
+    void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
+    // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
+    // sums cross the cards while the other computes
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);
+    std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };
 

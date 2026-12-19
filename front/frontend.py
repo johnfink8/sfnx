@@ -99,16 +99,29 @@ class ChatTemplate:
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
                   "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
                  for i in range(2)]
+        # a template that reads OpenAI's nested tools (Nano's) gets them so; Qwen's take them flat
+        nested = [{"type": "function", "function": t} for t in tools]
         tool_prompt = render([user], tools)
+        if "strata_caps_call_0" not in tool_prompt:
+            tool_prompt, tools = render([user], nested), nested
 
         def calls_supported(count):
             calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
                      for i in range(count)]
+            ids = [f"stratacp{i}" for i in range(count)]   # Mistral's call ids: nine letters and digits
             messages = [user, {"role": "assistant", "content": "",
-                               "tool_calls": [{"function": call} for call in calls]}]
+                               "tool_calls": [{"type": "function", "id": d, "function": call} for d, call in zip(ids, calls)]}]
             replies = [f"strata_caps_result_{i}" for i in range(count)]
-            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            messages += [{"role": "tool", "content": reply, "tool_call_id": d} for d, reply in zip(ids, replies)] + [user]
             prompt = render(messages, tools)
+            # Mistral's format: [TOOL_CALLS]name[ARGS]{json} for each call
+            mistral = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^\[]*?\})(?=\[TOOL_CALLS\]|</s>|\[)", prompt)
+            if mistral:
+                try:
+                    got = [{"name": n, "arguments": json.loads(a)} for n, a in mistral]
+                except ValueError:
+                    return False
+                return got == calls and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -122,8 +135,8 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+        return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description")) and (
+                    all(s in tool_prompt for s in ("<tool_call>", "<function=")) or "[AVAILABLE_TOOLS]" in tool_prompt),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),
@@ -199,15 +212,46 @@ class TemplateProfile:
                                   # (right after a quote) is the model quoting the tag
     tool_response_wrap: bool      # a user turn that is all <tool_response>...</tool_response> is a tool result here
     model_card: str               # MODEL_CARD_SAMPLING's family
+    # the format's output: "qwen" (OutputParser, forced_call) or "mistral" (MistralOutputParser, forced_call_mistral)
+    output: str = "qwen"
+    stop_tokens: tuple[str, ...] = ("<|endoftext|>", "<|im_end|>")   # end the reply (the engine's EOS)
+    turn_token: str = "<|im_start|>"   # opens each message: the engine checkpoints where the last one starts
+    specials: tuple[tuple[str, str], ...] = ()   # template globals the template reads (bos_token, eos_token)
+    nested_tools: bool = False    # the template reads OpenAI's {"type": "function", "function": {...}} tools
+    no_thinking: str | None = None   # with no switch to turn thinking off: the template level a client's "none" gets
+    # a picture: the token the template writes for it (one, expanded to one per encoder row), the token right before it
+    # that marks it as the template's (None: every one is, the message text's copies being marked as literals), and the
+    # token after its rows (None: the template writes the close)
+    image_pad: str = "<|image_pad|>"
+    image_start: str | None = "<|vision_start|>"
+    image_end: str | None = None
 
     def kwargs(self, kwargs: dict) -> dict:
         """The template kwargs with the client's level in the template's spelling."""
+        if self.no_thinking is not None and kwargs.get("enable_thinking") is False:
+            kwargs = {k: v for k, v in kwargs.items() if k != "enable_thinking"}
+            return {**kwargs, **dict(self.specials), "reasoning_effort": self.no_thinking}
         level = kwargs.get("reasoning_effort")
         if level is None:
-            return kwargs
+            return {**kwargs, **dict(self.specials)}
         if level not in self.levels:
             raise ValueError(f"reasoning effort {level!r} has no level in the {self.name} template")
-        return {**kwargs, "reasoning_effort": self.levels[level]}
+        return {**kwargs, **dict(self.specials), "reasoning_effort": self.levels[level]}
+
+    def tools(self, tools):
+        """The request's tools (flat: name, description, parameters) as the template reads them."""
+        if not self.nested_tools or not tools:
+            return tools
+        return [{"type": "function", "function": t} for t in tools]
+
+    def parser(self, thinking: bool, tools, **kw):
+        """The output parser for this format.  A template that cannot turn thinking off may always open it."""
+        if self.output == "mistral":
+            return MistralOutputParser(thinking=thinking or self.no_thinking is not None, tools=tools, **kw)
+        return OutputParser(thinking=thinking, tools=tools, quoted_think_end=self.quoted_think_end, **kw)
+
+    def forced_call(self, tool_choice, tools):
+        return (forced_call_mistral if self.output == "mistral" else forced_call)(tool_choice, tools)
 
 
 _WRAP_UP = "I have thought about this long enough; time to give my answer."
@@ -219,7 +263,14 @@ QWEN38 = TemplateProfile("qwen3.8", {"low": "low", "medium": "medium", "high": "
 QWEN4 = TemplateProfile("qwen4", {"low": "low", "medium": "high", "high": "high", "xhigh": "xhigh"}, "medium",
                         "<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>",
                         "</think>", f"\n\n{_WRAP_UP}</think>", 0, False, False, "qwen4")
-PROFILES = (QWEN38, QWEN4)
+# Mistral 5 Nano (data/tokenizer-nano, mistral_common v15): no generation prompt (the model opens [THINK] itself), the
+# effort in [MODEL_SETTINGS] as low, high or max, and no way to turn the thinking off: a client's "none" gets low
+NANO = TemplateProfile("nano", {"low": "low", "medium": "high", "high": "high", "xhigh": "max"}, "medium",
+                       "[/INST]", "[/INST]", "[/THINK]", f"\n\n{_WRAP_UP}[/THINK]", 0, False, False, "nano",
+                       output="mistral", stop_tokens=("</s>",), turn_token="[INST]",
+                       specials=(("bos_token", "<s>"), ("eos_token", "</s>")), nested_tools=True, no_thinking="low",
+                       image_pad="[IMG]", image_start=None, image_end="[IMG_END]")
+PROFILES = (QWEN38, QWEN4, NANO)
 
 
 def template_profile(template: ChatTemplate) -> TemplateProfile:
@@ -318,8 +369,8 @@ def _check_parts(content, path: str, kinds):
 
 
 def images_of(messages: list[dict]) -> list[str]:
-    """The image sources of the rendered conversation, in prompt order (the template renders one
-    <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
+    """The image sources of the rendered conversation, in prompt order (the template renders one image marker per
+    image item, message by message: Qwen's <|vision_start|><|image_pad|><|vision_end|>, Nano's [IMG])."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
 
@@ -892,6 +943,7 @@ RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
+    think_end = THINK_END          # what ends the thinking in this format (the server's held-end checks)
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  declared_only: bool = False, quoted_think_end: bool = True):
@@ -1401,3 +1453,190 @@ class OutputParser:
         self._reset_scan()
         self.state, self.lead = "content", True
         return [Event("tool_call", call=call)]
+
+
+# Mistral's format (Nano, mistral_common v15): the model opens its thinking itself, `[THINK]...[/THINK]`, then answers,
+# then writes its calls as `[TOOL_CALLS]NAME[ARGS]{JSON}`, one after another, and ends.  Each tag is one control token.
+M_THINK, M_THINK_END = "[THINK]", "[/THINK]"
+M_CALLS, M_ARGS, M_CALL_ID = "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"
+M_NAME_MAX = 256                # a name longer than this before `[ARGS]` is text that looked like a call
+
+
+def json_end(text: str) -> int:
+    """The end of the JSON object `text` starts with (after whitespace): the index after its closing brace, -1 while it
+    is open, -2 when the text does not start an object."""
+    i = len(text) - len(text.lstrip())
+    if i == len(text):
+        return -1
+    if text[i] != "{":
+        return -2
+    depth, in_str, esc = 0, False, False
+    for j in range(i, len(text)):
+        c = text[j]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return -1
+
+
+def forced_call_mistral(tool_choice, tools: list[dict] | None) -> str | None:
+    """forced_call for Mistral's format: `[TOOL_CALLS]` for any tool, `[TOOL_CALLS]NAME[ARGS]` for a named one."""
+    kind, name = tool_choice_of(tool_choice)
+    names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
+    if kind in ("auto", "none"):
+        return None
+    if kind == "required" and len(names) == 1:
+        kind, name = "named", next(iter(names))
+    if kind == "required" and names:
+        return M_CALLS
+    if kind == "named" and name in names:
+        return M_CALLS + name + M_ARGS
+    print(f"[sfnx] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
+          "request): the model decides, as with \"auto\"", flush=True)
+    return None
+
+
+class MistralOutputParser(OutputParser):
+    """OutputParser's events and counters for Mistral's format.  Before the first token it is undecided (state
+    "content", nothing emitted): a leading `[THINK]` makes it "reasoning", anything else is the answer.  A call's
+    arguments are streamed as the model writes them (they are JSON already) and the call is whole when its object
+    closes.  A call for a tool the request did not declare (OutputParser._callable), a name that never reaches
+    `[ARGS]`, or arguments that are not a JSON object come back as text (`unread`)."""
+    think_end = M_THINK_END
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 declared_only: bool = False, quoted_think_end: bool = False):
+        super().__init__(False, tools, stream_tools, declared_only, False)
+        self.opening = thinking         # the model may still open its thinking
+        self.cname = None               # the call being read: its name once `[ARGS]` is seen
+        self.csent = 0                  # how much of its arguments went out as tool_args
+
+    def _text(self, kind: str, text: str) -> list[Event]:
+        return [Event(kind, self._track(text))] if text else []
+
+    def _not_call(self, raw: str) -> list[Event]:
+        self.unread += 1
+        self.state, self.cname, self.scall, self.csent = "content", None, None, 0
+        return self._text("content", raw)
+
+    def feed(self, delta: str) -> list[Event]:
+        self.buf += delta
+        out: list[Event] = []
+        while True:
+            if self.opening:
+                if self.buf.startswith(M_THINK):
+                    self.buf, self.state = self.buf[len(M_THINK):], "reasoning"
+                elif M_THINK.startswith(self.buf):
+                    return out
+                self.opening = False
+            if self.state == "reasoning":
+                i, c = self.buf.find(M_THINK_END), self.buf.find(M_CALLS)
+                if i < 0 and c < 0:
+                    keep = self._hold(self.buf, (M_THINK_END, M_CALLS))
+                    out += self._text("reasoning", self.buf[:len(self.buf) - keep])
+                    self.buf = self.buf[len(self.buf) - keep:]
+                    return out
+                if c >= 0 and (i < 0 or c < i):     # a call written before `[/THINK]` ends the thinking: an act
+                    out += self._text("reasoning", self.buf[:c])
+                    self.buf = self.buf[c:]
+                    self.state = "content"
+                    continue
+                out += self._text("reasoning", self.buf[:i])
+                self.buf = self.buf[i + len(M_THINK_END):]
+                self.state, self.lead = "content", True
+                self.fence, self.line, self.ticks = "", "", 0
+            elif self.state == "content":
+                if self.lead:
+                    stripped = self.buf.lstrip("\n")
+                    if not stripped:
+                        self.buf = ""
+                        return out
+                    self.buf, self.lead = stripped, False
+                i = self.buf.find(M_CALLS)
+                if i < 0:
+                    j = len(self.buf) - self._hold(self.buf, (M_CALLS,))
+                    while j > 0 and self.buf[j - 1] == "\n":
+                        j -= 1
+                    out += self._text("content", self.buf[:j])
+                    self.buf = self.buf[j:]
+                    return out
+                if self.buf[:i].strip():
+                    out += self._text("content", self.buf[:i].rstrip("\n"))
+                self.buf = self.buf[i + len(M_CALLS):]
+                self.state, self.cname, self.csent = "call", None, 0
+            else:                               # "call": self.buf is what follows `[TOOL_CALLS]`
+                if self.cname is None:
+                    a = self.buf.find(M_ARGS)
+                    if a < 0:
+                        if "\n" in self.buf or len(self.buf) > M_NAME_MAX + len(M_CALL_ID) + 64:
+                            raw, self.buf = M_CALLS + self.buf, ""
+                            out += self._not_call(raw)
+                        return out
+                    name = self.buf[:a].partition(M_CALL_ID)[0].strip()
+                    if not name or len(name) > M_NAME_MAX or not self._callable(name):
+                        raw, self.buf = M_CALLS + self.buf[:a + len(M_ARGS)], self.buf[a + len(M_ARGS):]
+                        out += self._not_call(raw)
+                        continue
+                    self.cname, self.buf = name, self.buf[a + len(M_ARGS):]
+                end = json_end(self.buf)
+                if end == -2:                   # arguments that are not an object: never a call
+                    raw, self.buf = M_CALLS + self.cname + M_ARGS + self.buf, ""
+                    out += self._not_call(raw)
+                    continue
+                if not self.buf.strip():        # announced once its object opens
+                    return out
+                if self.stream_tools and self.scall is None:
+                    self.scall = ToolCall(name=self.cname, arguments={})
+                    out.append(Event("tool_start", call=self.scall))
+                upto = len(self.buf) if end < 0 else end
+                if self.stream_tools and self.scall is not None and upto > self.csent:
+                    piece = self.buf[self.csent:upto]
+                    if self.csent == 0:
+                        piece = piece.lstrip()
+                    if piece:
+                        out.append(Event("tool_args", piece, call=self.scall))
+                    self.csent = upto
+                if end < 0:
+                    return out
+                body, self.buf = self.buf[:end], self.buf[end:]
+                try:
+                    args = json.loads(body)
+                except ValueError:
+                    args = None
+                if not isinstance(args, dict):  # streamed already when announced: it stays unfinished (#211)
+                    out += self._not_call("" if self.scall is not None else M_CALLS + self.cname + M_ARGS + body)
+                    continue
+                call = ToolCall(name=self.cname, arguments=args)
+                if self.scall is not None:
+                    call.id = self.scall.id
+                out.append(Event("tool_call", call=call))
+                self.state, self.lead, self.cname, self.scall, self.csent = "content", True, None, None, 0
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        """End of generation: what is held goes out as text; a call the output ended inside stays unfinished when it
+        was announced (no "tool_call" follows it, #211), else it is text."""
+        out = []
+        if self.state == "call":
+            if self.scall is None:
+                name = "" if self.cname is None else self.cname + M_ARGS
+                out += self._not_call(M_CALLS + name + self.buf)
+            self.buf, self.state, self.cname, self.scall, self.csent = "", "content", None, None, 0
+            return out
+        if self.opening and self.buf:
+            self.opening = False
+        if self.buf:
+            out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))
+            self.buf = ""
+        return out

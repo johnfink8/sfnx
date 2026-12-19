@@ -35,9 +35,17 @@ class EngineLimits(unittest.TestCase):
     def test_batch_slots(self):
         self.check("PARALLEL_MAX", "tools/sfnx_input.hpp", r"constexpr int MAX_SLOTS = (\d+);")
 
-    def test_eos_ids(self):
-        self.check("EOS_IDS", "tools/sfnx.cpp", r"const std::vector<int> EOS\{([\d, ]+)\};",
-                   read=lambda s: {int(x) for x in s.split(",")})
+    def test_engine_ids(self):
+        # sfnx.cpp's #if FNX_NANO block: Mistral's EOS and turn token, then (#else) Qwen's
+        found = re.findall(r"#if FNX_NANO\nconst std::vector<int> EOS\{([\d, ]+)\};[^\n]*\nconstexpr int TURN = (\d+);[^\n]*\n"
+                           r"#else\nconst std::vector<int> EOS\{([\d, ]+)\};\nconstexpr int TURN = (\d+);\n#endif",
+                           (FNX / "tools/sfnx.cpp").read_text(encoding="utf-8"))
+        self.assertEqual(len(found), 1, "tools/sfnx.cpp: its EOS and TURN block changed: update test_engine_limits.py "
+                                        "and front/engine_limits.py ENGINE_IDS together")
+        m_eos, m_turn, q_eos, q_turn = found[0]
+        ids = lambda s: {int(x) for x in s.split(",")}
+        self.assertEqual(engine_limits.ENGINE_IDS, {"qwen": (ids(q_eos), int(q_turn)), "mistral": (ids(m_eos), int(m_turn))})
+        self.assertEqual(engine_limits.EOS_IDS, ids(q_eos))
 
     def test_penalty_window_cap(self):
         self.check("PENALTY_LAST_N_MAX", "src/engine.hpp", r"static constexpr int PEN_CAP = (\d+);")

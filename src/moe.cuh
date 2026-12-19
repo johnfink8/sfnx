@@ -15,8 +15,9 @@ constexpr int RR_THREADS = 256, RR_WPR = 2, RR_ROWS = RR_THREADS / 32 / RR_WPR; 
 // one warp: the layer's jobs whose experts are in a slot keep it (ref 2: not to be taken); each other one takes the
 // slot of the layer's pool that the pool's CLOCK hand reaches first with ref 0 (a ref 1 it passes drops to 0), its old
 // expert pointing back at RAM. The hand goes round the pool's slots past its lent ones. list: how many took a slot,
-// then their ids
-__device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache& ec, int* list) {
+// then their ids. expert(j): job j's expert (distinct over the nj jobs)
+template <typename E>
+__device__ void cache_plan(E expert, int nj, int layer, const ExpertCache& ec, int* list) {
     const int lane = threadIdx.x & 31, base = layer * NEXP, p = ec.pool_of[layer], lent = ec.lent[p];
     // an arena's pools hold every expert until it lends, and then only its own pool's experts can be missing
     if (ec.arena_full && (p != ec.arena_pool || lent == 0)) {
@@ -25,15 +26,15 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
     }
     const int s0 = ec.s0[p] + lent, n = ec.n[p] - lent;
     for (int j = lane; j < nj; j += 32)
-        if (const int s = ec.slot_of[base + jobs[j].w]; s >= 0) ec.ref[s] = 2;
+        if (const int s = ec.slot_of[base + expert(j)]; s >= 0) ec.ref[s] = 2;
     __syncwarp();
     int hand = ec.hand[p] - s0, k = 0;   // within the slots not lent
     if (hand < 0 || hand >= n) hand = 0;
     // the misses found 32 jobs at a time (a load each, side by side), then taken in job order
     for (int j0 = 0; j0 < nj; j0 += 32) {
-        unsigned miss = __ballot_sync(0xffffffffu, j0 + lane < nj && ec.slot_of[base + jobs[j0 + lane].w] < 0);
+        unsigned miss = __ballot_sync(0xffffffffu, j0 + lane < nj && ec.slot_of[base + expert(j0 + lane)] < 0);
         while (miss) {
-            const int g = base + jobs[j0 + __ffs(miss) - 1].w;
+            const int g = base + expert(j0 + __ffs(miss) - 1);
             miss &= miss - 1;
             int victim = -1;
             while (victim < 0) {
@@ -63,7 +64,7 @@ __device__ void cache_plan(const Job* jobs, int nj, int layer, const ExpertCache
             __syncwarp();
         }
     }
-    for (int j = lane; j < nj; j += 32) ec.ref[ec.slot_of[base + jobs[j].w]] = 1;
+    for (int j = lane; j < nj; j += 32) ec.ref[ec.slot_of[base + expert(j)]] = 1;
     if (lane == 0) {
         ec.hand[p] = s0 + hand;
         list[0] = k;
@@ -198,7 +199,7 @@ __global__ void __launch_bounds__(RR_THREADS) k_router_route(const float* __rest
     }
     if (!ec.n_slots) return;
     __syncthreads();
-    if (warp == 0) cache_plan(gu, nj, layer, ec, list);
+    if (warp == 0) cache_plan([&](int j) { return gu[j].w; }, nj, layer, ec, list);
 }
 
 // rows of one job: tmp[j] = W row . y[ys[j]] for j < n <= TT, G lanes per row
@@ -312,7 +313,9 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
 // down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
 // jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory; thread (row, u) then dots its 32-column unit u of the
 // row with each token's h, and the block sums a row's units into out row jb.out[j]
-constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;   // DN_MAXB: ffs / 32 on any card
+// DN_MAXB: ffs / 32 on any card. A Nano build compiles these kernels and never launches them (its MXFP4 experts run on
+// its own): the floor there, whose shared memory fits at any card count; moe_launch_big refuses a wider slice
+constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = !FNX_NANO && FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;
 
 // every pair's h for k_moe_down, made once by k_moe_h (each of the ~70 down blocks of a job made its own). One MoE runs at
 // a time on a card (its window's stream), so one buffer per card

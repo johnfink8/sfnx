@@ -1,6 +1,8 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
 #   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
-#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B
+#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
+#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/fnx_run and its contract's
+#                   programs; the Qwen layers' programs are refused)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
@@ -9,7 +11,8 @@
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
 #   LLAMA=path      llama.cpp at a37cc46 somewhere other than ./llama.cpp
-#   LLAMA_REF=path  the llama.cpp the references and the picture encoder link: LLAMA, or ./llama.cpp-qwen4 for 35b
+#   LLAMA_REF=path  the llama.cpp the references and the picture encoder link: LLAMA, ./llama.cpp-qwen4 for 35b,
+#                   ./llama.cpp-nano for nano
 #   ARCH=86         the cards' compute capability: 70 (V100, prod, the default), 86 (RTX 3090), or 80, 89, 90, 100, 120
 #                   (build, never run)
 #   CUDA=path       the CUDA toolkit, /usr/local/cuda by default: nvcc, CUPTI and llama.cpp's build all come from it
@@ -69,7 +72,8 @@ GG := $(LLAMA)/ggml
 # the llama.cpp the reference tools (ref/) and the picture encoder link: they load the model itself, and the 35B's GGUF
 # (fused tensors, the "qwen4" pre-tokenizer) needs one with its support (ggml-org/llama.cpp#33626; a274a3948 here): a
 # checkout in llama.cpp-qwen4/, or LLAMA_REF=path. The engine's kernels keep the ggml headers above for every model
-LLAMA_REF ?= $(if $(filter 35b,$(FNX_MODEL)),$(CURDIR)/llama.cpp-qwen4,$(LLAMA))
+# Nano's ("nemochonk", ggml-org/llama.cpp#35028, its draft block in the GGUF #35052) is 3ea58b12 or later, in llama.cpp-nano/
+LLAMA_REF ?= $(if $(filter 35b,$(FNX_MODEL)),$(CURDIR)/llama.cpp-qwen4,$(if $(filter nano,$(FNX_MODEL)),$(CURDIR)/llama.cpp-nano,$(LLAMA)))
 NVFLAGS := -DFNX_DIR='"$(CURDIR)"' -O3 --use_fast_math -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets -I$(GG)/src/ggml-cuda -I$(GG)/src -I$(GG)/include --expt-relaxed-constexpr
 # the cards every layer is split across (src/model.hpp): 3 (prod), or 2, 4, 6 or 8 (make FNX_NCARD=4 ...; the counts
 # the model's shapes divide by, src/card_split.hpp; above three untested on hardware). build/ncard holds the count the
@@ -84,14 +88,16 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # the model (src/model.hpp): 35b (Qwen4-35B-A3B, prod: Flash-Next's architecture at smaller shapes, the same
 # engine), fnx (Qwen3.8-Flash-Next: serve/sfnx-fnx.json and its variants) or 27b (Qwen3.8-27B: src/s27_*,
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
-# (src/s27_attn.cuh: every card reads as many KV heads), other counts refused
+# (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
+# the goals below)
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
-$(if $(filter fnx 35b 27b,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b or 27b, not '$(FNX_MODEL)'))
+$(if $(filter fnx 35b 27b nano,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b or nano, not '$(FNX_MODEL)'))
 $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error FNX_MODEL=27b: two, three or four cards (its K/V heads are placed for those), not FNX_NCARD=$(FNX_NCARD)))
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
-MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B)
+FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
+MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_NANO=$(FNX_NANO)
 NVFLAGS += $(MODEL_DEFS)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
 # before the stamps below, which a refused make must leave as they were
@@ -99,6 +105,18 @@ S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's and the 35B's, not FNX_MODEL=27b's))
+# what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
+# model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
+# name, and the bare make makes the contract's programs, the engine and the encoder
+NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
+NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
+$(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
+ifeq ($(FNX_NANO),1)
+.DEFAULT_GOAL := nano
+endif
+.PHONY: nano
+nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -121,6 +139,12 @@ bin/ple_test: tools/ple_test.cpp tools/ref_tokens.hpp src/ple_io.cpp src/ple_io.
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread $(MODEL_DEFS) -o $@ tools/ple_test.cpp src/ple_io.cpp src/gguf.cpp
 bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/stage_test.cpp src/gguf.cpp -lpthread
+# Nano's loader contract on the CPU: a real file (nano_probe) and the downloaded files' layouts, whole and broken (nano_contract_test)
+NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf.cpp src/gguf.hpp build/model
+bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
+bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
 # the batched drafts' row plan, on the CPU alone
@@ -141,9 +165,11 @@ bin/card_check_test: tools/card_check_test.cpp src/card_check.hpp src/peer_probe
 # kernels.cu compiles as KPARTS objects in parallel (make -j), each with its share of the launchers (FNX_KPART)
 KPARTS := 0 1 2 3 4 5 6 7 8
 KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
-# the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path; everything else links shared
-ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,)
-ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o
+# the 27B's Engine (engine.hpp's interface) is its own: s27_engine.cu and its prompt path, Nano's nano_engine.cu and
+# nano_prefill.cu with its kernels; everything else links shared
+ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
+ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
+ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
 	@mkdir -p build
@@ -177,7 +203,7 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
-bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test: bin/%: build/tool_%.o $(ENG_OBJ)
+bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
 
@@ -264,7 +290,7 @@ bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
 $(LU)/build/bin/libmtmd.so:
-	test -d $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
+	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)

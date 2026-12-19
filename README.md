@@ -182,6 +182,31 @@ Two cards need the fp32 sums (`FNX_RING_F32=1`, 25% slower) for UD-Q4_K_XL's edi
 build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b),
 [docs/verification.md](docs/verification.md#the-35b).
 
+## Mistral 5 Nano
+
+`make FNX_MODEL=nano` builds sFNX for Mistral's NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`serve/sfnx-nano.json`,
+port 8096): its dense matrices Q8_0, its 14,336 experts MXFP4 as shipped. It runs on the shared engine (lanes, drafts
+from its draft block, lookup drafts, the conversation cache, pictures through its pixtral mmproj), with Nano's layers
+of its own: three residual streams, a gated delta rule of three updates a token, single-K/V-head attention with an
+indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide latent ([docs/config.md](docs/config.md#model)).
+
+| Workload, through the server unless the row says otherwise | three cards | two cards |
+| --- | --- | --- |
+| Code edit, greedy | 502–517 tok/s | 490–503 tok/s |
+| New code, greedy | ~237 tok/s | |
+| Prose, the model's sampling | ~189 tok/s (179–209) | ~150 tok/s |
+| Six conversations decoding at once (`serve/peak_rate.py 6`) | 456 tok/s combined | |
+| One token a window, no drafts (`fnx_run rows`) | 6.66 ms (150 tok/s) | 7.85 ms (127 tok/s) |
+| Prompt reading: 8k / 32k / 64k / 114k tokens (`fnx_run prompt`) | 3,671 / 3,698 / 3,587 / 3,432 tok/s | 3,234 / 3,230 tok/s (8k / 32k) |
+
+Every row beats Flash-Next's on three cards. Nano always thinks, and the server's thinking budget splits a request in
+two engine calls: the new-code and prose rows are the engine's rate over both. Its logits sit within the gap between
+llama.cpp's CPU and CUDA backends on Nano (the bar) on a code edit and a 6k prompt, on three cards and on two, by
+windows and by the prompt path ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM,
+`FNX_EXPERT_RAM_GIB` keeps the coldest experts in RAM by `data/expert-routes-nano.bin`: on two cards, 8 / 16 GiB out
+costs a window 5% / 26% and the prompt path reads them in place (1,154 tok/s at 32k with 16 GiB out), logits byte for
+byte the same.
+
 ## Running it
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked

@@ -527,7 +527,7 @@ void Engine::reset() {
         ck(cudaSetDevice(b.dev), "set");
         for (int l = 0; l < NL; ++l) {
             if (is_attn(l)) continue;
-            ck(cudaMemsetAsync(b.S[l], 0, (size_t) w.nv() * HS * HS * 4, b.st), "reset state");
+            ck(cudaMemsetAsync(b.S[l], 0, state_floats(w) * 4, b.st), "reset state");
             ck(cudaMemsetAsync(b.chist[l], 0, (size_t) 2 * 3 * w.conv_ch() * 4, b.st), "reset conv history");
         }
         ck(reset_hists(b), "reset histories");
@@ -560,14 +560,14 @@ void Engine::commit(int n) {
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
             const CardW& w = m_.cards[c];
-            const size_t sbytes = (size_t) w.nv() * HS * HS * 4, hfloats = (size_t) 3 * w.conv_ch();
+            const size_t sbytes = state_floats(w) * 4, hfloats = (size_t) 3 * w.conv_ch();
             // the page-locked table again only once the last commit's upload from it is done
             ck(cudaEventSynchronize(b.commit_ev), "commit table");
             CopyJob* jobs = static_cast<CopyJob*>(h_.commit_jobs) + (size_t) c * CJ;
             int k = 0;
             for (int l = 0; l < NL; ++l) {
                 if (is_attn(l)) continue;
-                jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * w.nv() * HS * HS, sbytes};
+                jobs[k++] = {b.S[l], b.snap[l] + (size_t) (n - 1) * state_floats(w), sbytes};
                 jobs[k++] = {b.chist[l] + wrote * hfloats, b.hsnap[l] + (size_t) (n - 1) * hfloats, hfloats * 4};
             }
             k += hist_jobs(jobs + k, b, nullptr, (size_t) (n - 1));
@@ -1175,7 +1175,7 @@ void Engine::commit_rows(const std::vector<int>& keep) {
         on_cards([&](int c) {
             CardBuf& b = *cb_[c];
             const CardW& cw = m_.cards[c];
-            const size_t sfloats = (size_t) cw.nv() * HS * HS, hfloats = (size_t) 3 * cw.conv_ch();
+            const size_t sfloats = state_floats(cw), hfloats = (size_t) 3 * cw.conv_ch();
             // the page-locked table again only once the last commit_rows' upload from it is done
             ck(cudaEventSynchronize(b.rows_commit_ev), "commit_rows table");
             CopyJob* jobs = static_cast<CopyJob*>(h_.rows_commit_jobs) + (size_t) c * MAXT * CJ;

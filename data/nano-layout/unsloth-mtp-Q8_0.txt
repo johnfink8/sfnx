@@ -1,0 +1,94 @@
+kv general.architecture str nemochonk
+kv general.base_model.0.name str NemoChonk Nano 95B A7B Preview
+kv general.base_model.0.organization str Mistralai
+kv general.base_model.0.repo_url str https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+kv general.base_model.count int 1
+kv general.basename str NemoChonk-Nano
+kv general.file_type int 7
+kv general.languages other
+kv general.license str other
+kv general.license.link str https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md
+kv general.license.name str mistral-5-ecosystem-open-weight-license
+kv general.name str NemoChonk-Nano-95B-A7B-Preview
+kv general.quantization_version int 2
+kv general.quantized_by str Unsloth
+kv general.repo_url str https://huggingface.co/unsloth
+kv general.sampling.min_p float 0.004999999888241291
+kv general.sampling.temp float 1.0
+kv general.sampling.top_p float 1.0
+kv general.size_label str 512x1.7B
+kv general.tags other
+kv general.type str model
+kv nemochonk.attention.head_count int 16
+kv nemochonk.attention.head_count_kv ints 0 0 0 1 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0 0 0 1
+kv nemochonk.attention.indexer.head_count int 4
+kv nemochonk.attention.indexer.key_length int 128
+kv nemochonk.attention.indexer.top_k int 2048
+kv nemochonk.attention.key_length int 256
+kv nemochonk.attention.layer_norm_epsilon float 9.999999974752427e-07
+kv nemochonk.attention.layer_norm_rms_epsilon float 9.999999747378752e-06
+kv nemochonk.attention.value_length int 256
+kv nemochonk.block_count int 41
+kv nemochonk.context_length int 1048576
+kv nemochonk.embedding_length int 3072
+kv nemochonk.expert_count int 512
+kv nemochonk.expert_feed_forward_length ints 0 0 0 4096 4096 4096 0 4096 4096 4096 4096 0 4096 4096 4096 4096 0 4096 4096 4096 4096 0 4096 4096 4096 4096 0 4096 4096 4096 4096 0 4096 4096 4096 0 4096 4096 0 0 4096
+kv nemochonk.expert_gating_func int 2
+kv nemochonk.expert_shared_count int 1
+kv nemochonk.expert_used_count int 10
+kv nemochonk.expert_weights_norm int 1
+kv nemochonk.expert_weights_scale float 3.1600000858306885
+kv nemochonk.feed_forward_length ints 12288 12288 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12288 12288 0
+kv nemochonk.hyper_connection.count int 3
+kv nemochonk.moe_latent_size int 768
+kv nemochonk.nextn_predict_layers int 1
+kv nemochonk.rope.freq_base float 10000.0
+kv nemochonk.router_bias_space str score
+kv nemochonk.ssm.conv_kernel int 4
+kv nemochonk.ssm.group_count int 24
+kv nemochonk.ssm.inner_size int 1536
+kv nemochonk.ssm.state_size int 128
+kv nemochonk.ssm.time_step_rank int 24
+kv nemochonk.vocab_size int 262144
+kv tokenizer.chat_template other
+kv tokenizer.ggml.add_bos_token int 1
+kv tokenizer.ggml.add_eos_token int 0
+kv tokenizer.ggml.bos_token_id int 1
+kv tokenizer.ggml.eos_token_id int 2
+kv tokenizer.ggml.merges other
+kv tokenizer.ggml.model str gpt2
+kv tokenizer.ggml.padding_token_id int 11
+kv tokenizer.ggml.pre str tekken-num3
+kv tokenizer.ggml.scores other
+kv tokenizer.ggml.token_type other
+kv tokenizer.ggml.tokens other
+kv tokenizer.ggml.unknown_token_id int 0
+t blk.40.attn_k.weight Q8_0 3072 256 1 1
+t blk.40.attn_norm.weight F32 3072 1 1 1
+t blk.40.attn_output.weight Q8_0 4096 3072 1 1
+t blk.40.attn_q.weight Q8_0 3072 4096 1 1
+t blk.40.attn_v.weight Q8_0 3072 256 1 1
+t blk.40.exp_probs_b.bias F32 512 1 1 1
+t blk.40.ffn_down_exps.weight MXFP4 4096 768 512 1
+t blk.40.ffn_down_shexp.weight Q8_0 4096 3072 1 1
+t blk.40.ffn_gate_inp.weight F32 3072 512 1 1
+t blk.40.ffn_latent_down.weight Q8_0 3072 768 1 1
+t blk.40.ffn_latent_up.weight Q8_0 768 3072 1 1
+t blk.40.ffn_norm.weight F32 3072 1 1 1
+t blk.40.ffn_pre_exp_norm.weight F32 3072 1 1 1
+t blk.40.ffn_routed_norm.weight F32 768 1 1 1
+t blk.40.ffn_up_exps.weight MXFP4 768 4096 512 1
+t blk.40.ffn_up_shexp.weight Q8_0 3072 4096 1 1
+t blk.40.indexer.attn_k.weight Q8_0 3072 128 1 1
+t blk.40.indexer.attn_q_b.weight Q8_0 3072 512 1 1
+t blk.40.indexer.k_norm.bias F32 128 1 1 1
+t blk.40.indexer.k_norm.weight F32 128 1 1 1
+t blk.40.indexer.proj.weight F32 3072 4 1 1
+t blk.40.indexer.q_norm.bias F32 3072 1 1 1
+t blk.40.indexer.q_norm.weight F32 3072 1 1 1
+t blk.40.nextn.eh_proj.weight Q8_0 6144 3072 1 1
+t blk.40.nextn.enorm.weight F32 3072 1 1 1
+t blk.40.nextn.hnorm.weight F32 3072 1 1 1
+t blk.40.nextn.shared_head_norm.weight F32 3072 1 1 1
+t output.weight Q8_0 3072 262144 1 1
+t token_embd.weight Q8_0 3072 262144 1 1

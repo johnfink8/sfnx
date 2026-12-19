@@ -1,0 +1,14 @@
+{
+ "model": "gpt2",
+ "pre": "tekken-num3",
+ "vocab_size": 262144,
+ "n_merges": 532391,
+ "special_ids": {
+  "tokenizer.ggml.eos_token_id": 2,
+  "tokenizer.ggml.padding_token_id": 11,
+  "tokenizer.ggml.bos_token_id": 1
+ },
+ "add_bos_token": true,
+ "pre_pattern": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+ "pre_pattern_source": "the model's tokenizer.json tekken pattern (quoted at llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN) with LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3's three-digit groups"
+}
