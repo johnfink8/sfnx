@@ -179,6 +179,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | Setting | Effect |
 | --- | --- |
 | `FNX_PF_ROWS=N` | a prompt's rows per chunk: a multiple of 16 up to 8,192, default 4,096 (prod). ~20% faster than 1,024 past 1k tokens, for ~1.1 GiB more a card |
+| `FNX_PAR_LAUNCH=0` or `1` | batched windows (`step`, `verify_rows`: two lanes or more) upload, launch and download on every card at once (1), as one request's windows always do, the graph captured before the uploads when its layout has none; or one card after another (0, the default), which started the last card ~2.3 ms after the first on three cards while the rest waited at their first ring sum. The same graphs and inputs: byte for byte the same windows. Measured (code1, every lane decoding): +2.3, +4.5 and +2.4% at 2, 4 and 6 lanes on four V100s (2x32 + 2x16 GB, PCIe gen3); within run-to-run noise on two V100-PCIE-32GB, where one card follows another by less |
 | `FNX_PF_PASS=N` | chunks of 1,024 rows through each layer before the next: default 4 with an expert cache, 2 without, at most 8 |
 | `FNX_PF_STAGE_MIB=N` | each of the two VRAM stages that hold a layer's experts not in a slot while the layer before computes (default 384) |
 | `FNX_PF_STAGE_ROWS=N` | reads shorter than this take the experts in place instead of staging them (default 2,048) |
