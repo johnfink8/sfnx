@@ -20,6 +20,10 @@
 #include "chonk_load.hpp"
 #include "chonk_model.hpp"
 
+namespace fnx {
+struct q8_1_block;   // chonk_q8.cuh's quantized activation block (the fused read's optional output)
+}  // namespace fnx
+
 namespace fnx::chonk {
 
 struct SpecCtx;   // chonk_spec.cuh's window context (only Forward::rows_run's signature needs the name)
@@ -50,6 +54,9 @@ struct CardState {
     int card = 0, dev = -1;
     cudaStream_t stream = nullptr;
     float *x = nullptr;        // [3*N] the residual streams, stream-major (stream s at s*N)
+    float *xalt = nullptr;     // [3*N] the out-of-place half of the ring-fused write+read's stream buffers
+    q8_1_block *xq0 = nullptr; // [N / 32] the pre-attention (or dense-FFN / head) read's quantized output
+    q8_1_block *xq1 = nullptr; // [N / 32] the MoE shortcut read's quantized output (this card's latent down)
     float *m = nullptr;        // [N] a read's weighted stream sum
     float *cur = nullptr;      // [N] a read after its RMS norm
     float *sc = nullptr;       // [N] the MoE shortcut (the pre-attention read)
@@ -234,10 +241,16 @@ private:
     bool ring_fused() const;
     RingTag ring_tag();
     void hc_write_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t);
-    void attn_mix(CardState& b, const LayerW& w, int pos, int l);
-    void gdp_mix(CardState& b, const LayerW& w, int pos, int l);
-    void dense_ffn(CardState& b, const LayerW& w, int l);
-    void moe_part1(CardState& b, const LayerW& w, int l);   // router, latent down, experts -> upd[768]
+    // The fused ring write + its consumer's read (src/hc_nobarrier.cuh's write_read_ring): the exchange and the
+    // 3-stream write, then the next read's norm and optional q8_1 quantize into y0/xq0 (and y1/xq1), one launch a
+    // card.  False when the shape is not the fused kernel's, so the caller runs the two launches instead.
+    bool hc_write_read_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t, float* x,
+                            float* ystreams, const float* r0, const float* w0, float* y0, q8_1_block* xq0,
+                            const float* r1, const float* w1, float* y1, q8_1_block* xq1);
+    void attn_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1_block* xq);
+    void gdp_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1_block* xq);
+    void dense_ffn(CardState& b, const LayerW& w, int l, const q8_1_block* xq);
+    void moe_part1(CardState& b, const LayerW& w, int l, const q8_1_block* xq_sc);   // router, latent down, experts -> upd[768]
     void moe_part2(CardState& b, const LayerW& w, int l, const RingTag& t);   // routed norm, latent up, shared expert -> upd[3072]
     void where(const char* stage, int l, int pos);
     void put(int card, const char* name, int l, const float* dev, int64_t n);

@@ -439,6 +439,9 @@ Forward::Forward(const Gguf& g, const Geometry& geo, const CardPlan& plan, const
            "gdp staged shared memory");
 
         b.x = dev_alloc(b.dev, 3 * N);
+        b.xalt = dev_alloc(b.dev, 3 * N);
+        ck(cudaMalloc((void**) &b.xq0, (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)), "xq0");
+        ck(cudaMalloc((void**) &b.xq1, (size_t) (N / Q8_0_QK) * sizeof(q8_1_block)), "xq1");
         b.m = dev_alloc(b.dev, N);
         b.cur = dev_alloc(b.dev, N);
         b.sc = dev_alloc(b.dev, N);
@@ -838,12 +841,12 @@ Forward::~Forward() {
     for (CardState& b : cards_) {
         if (b.dev < 0) continue;
         cudaSetDevice(b.dev);
-        float* bufs[] = {b.x, b.m, b.cur, b.sc, b.upd, b.ln, b.latent, b.accum, b.eout, b.gu, b.q, b.k, b.v,
+        float* bufs[] = {b.x, b.xalt, b.m, b.cur, b.sc, b.upd, b.ln, b.latent, b.accum, b.eout, b.gu, b.q, b.k, b.v,
                          b.att, b.alph, b.bet, b.zg, b.gdp_y, b.gdp_mixed, b.win, b.hist, b.state, b.logits,
                          b.small, b.routers, b.tkv, b.mgv};
         for (float* p : bufs)
             if (p != nullptr) cudaFree(p);
-        for (void* p : {(void*) b.tki, (void*) b.mgi, (void*) b.tkerr})
+        for (void* p : {(void*) b.tki, (void*) b.mgi, (void*) b.tkerr, (void*) b.xq0, (void*) b.xq1})
             if (p != nullptr) cudaFree(p);
         if (b.q8p != nullptr) cudaFree(b.q8p);
         if (b.kc != nullptr) cudaFree(b.kc);
@@ -955,14 +958,46 @@ void Forward::hc_write_ring(CardState& b, int n, const float* mix, const float* 
                        b.ring_flag + RING_FUSED_TAGW, t.off, b.x, n, b.stream);
 }
 
-void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l) {
+bool Forward::hc_write_read_ring(CardState& b, int n, const float* mix, const float* wr, const RingTag& t, float* x,
+                                 float* ystreams, const float* r0, const float* w0, float* y0, q8_1_block* xq0,
+                                 const float* r1, const float* w1, float* y1, q8_1_block* xq1) {
+    CardState& p = cards_[(size_t) (1 - b.card)];
+    const size_t off = (size_t) t.slot * (size_t) n;
+    bool ok = r1 != nullptr
+                  ? hcn::write_read_ring<HC_STREAMS, true>(x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
+                                                           p.ring_flag + RING_FUSED_FLAG + t.slot,
+                                                           b.ring_flag + RING_FUSED_FLAG + t.slot,
+                                                           b.ring_flag + RING_FUSED_TAGW, t.off, ystreams, n, r0, w0,
+                                                           y0, xq0, r1, w1, y1, xq1, geo_.eps, b.stream)
+                  : hcn::write_read_ring<HC_STREAMS, false>(
+                        x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
+                        p.ring_flag + RING_FUSED_FLAG + t.slot, b.ring_flag + RING_FUSED_FLAG + t.slot,
+                        b.ring_flag + RING_FUSED_TAGW, t.off, ystreams, n, r0, w0, y0, xq0, nullptr, nullptr, nullptr,
+                        nullptr, geo_.eps, b.stream);
+    if (ok) {
+        return true;
+    }
+    // a shape the fused kernel refuses (n not a multiple of 256): the two-launch pair, in place on x
+    elem_hc_write_ring(x, mix, wr, b.upd, p.ring_send + off, b.ring_send + off,
+                       p.ring_flag + RING_FUSED_FLAG + t.slot, b.ring_flag + RING_FUSED_FLAG + t.slot,
+                       b.ring_flag + RING_FUSED_TAGW, t.off, x, n, b.stream);
+    if (r1 != nullptr) {
+        hcn::read_norm2_q<HC_STREAMS>(x, HC_STREAMS * n, r0, w0, y0, r1, w1, y1, 1, n, geo_.eps, HC_BPR, xq0, xq1,
+                                      b.stream);
+    } else {
+        hcn::read_norm_q<HC_STREAMS>(x, HC_STREAMS * n, r0, w0, y0, 1, n, geo_.eps, HC_BPR, xq0, b.stream);
+    }
+    return false;
+}
+
+void Forward::attn_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1_block* xq_in) {
     const int64_t hd = (int64_t) b.head0 * CHONK_ATTN_HDIM;
     const size_t ce = chonk_attn_cache_elems(max_pos_);
     int slot = 0;
     for (int ll = 0; ll < l; ++ll) slot += (geo_.kinds[(size_t) ll] & ATTN) != 0;
     __half* kc = b.kc + (size_t) slot * ce;
     __half* vc = b.vc + (size_t) slot * ce;
-    q8_1_block* xq = quant_act(b.cur, N, b.stream);
+    const q8_1_block* xq = xq_in != nullptr ? xq_in : quant_act(b.cur, N, b.stream);
     matvec_q(w.wq, xq, b.q + hd, b.stream);
     matvec_q(w.wk, xq, b.k, b.stream);
     matvec_q(w.wv, xq, b.v, b.stream);
@@ -1070,14 +1105,13 @@ void Forward::ckpt_load(int slot, int pos) {
     sync();
 }
 
-void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
+void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l, const q8_1_block* xq_in) {
     const int64_t L = l;
     float* win = b.win + L * 4 * b.ld;
-    float* hist = b.hist + L * 3 * b.ld;
     float* state = b.state + L * (int64_t) b.ngroup * GS;
     float* row = win + 3 * b.ld;
     const int ng = b.ngroup;
-    q8_1_block* xq = quant_act(b.cur, N, b.stream);
+    const q8_1_block* xq = xq_in != nullptr ? xq_in : quant_act(b.cur, N, b.stream);
     gdpmix::gdp_mix((const gdpmix::GdpMixDesc*) ((const char*) b.gdp_desc + (size_t) l * 10 * sizeof(gdpmix::GdpMixDesc)),
                     10, gdp_blocks_[(size_t) b.card * geo_.n_layer + (size_t) l], xq, N, b.stream);
 
@@ -1111,11 +1145,12 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     a.nw = w.ssm_norm;
     a.eps_norm = geo_.eps;
     a.y = b.gdp_y;
-    a.hist_out = hist;
+    // the step's history rows 0..2 are rows 1..3 of the window it just read: written in place into `win`, the same
+    // 3 rows the copy into b.hist used to carry, so the 99 KB D2D copy per layer disappears (the step's conv holds
+    // its four rows in registers before it writes the three; every channel is one thread's).
+    a.hist_out = win;
     a.mixed = (dump_now_) ? b.gdp_mixed : nullptr;
     ck(gdpfast::gdp_groups_step_fast(a, ng, b.stream), "gdp_groups_step_fast_st");
-    ck(cudaMemcpyAsync(win, hist, (size_t) 3 * b.ld * sizeof(float), cudaMemcpyDeviceToDevice, b.stream),
-       "gdp history");
     matvec(w.wo, b.gdp_y, b.upd, b.stream);
     if (dump_now_) {
         const std::string tag = "-" + std::to_string(l) + "-c" + std::to_string(b.card);
@@ -1126,8 +1161,12 @@ void Forward::gdp_mix(CardState& b, const LayerW& w, int pos, int l) {
     }
 }
 
-void Forward::dense_ffn(CardState& b, const LayerW& w, int l) {
-    matvec(w.ffn_up, b.cur, b.gu, b.stream);
+void Forward::dense_ffn(CardState& b, const LayerW& w, int l, const q8_1_block* xq) {
+    if (xq != nullptr && (w.ffn_up.type == T_Q8_PACK || w.ffn_up.type == T_Q8_0)) {
+        matvec_q(w.ffn_up, xq, b.gu, b.stream);
+    } else {
+        matvec(w.ffn_up, b.cur, b.gu, b.stream);
+    }
     elem_sqrelu_clamp(b.gu, b.gu, (int) w.ffn_up.n_out, b.stream);
     if (dump_now_)
         putf(b.card, "gu-" + std::to_string(l) + "-c" + std::to_string(b.card), b.gu, w.ffn_up.n_out);
@@ -1156,10 +1195,14 @@ void moe_shared_slice(const CardState& b, const LayerW& w, MoeSharedSlice& s) {
     s.gu = b.gu;
 }
 
-void Forward::moe_part1(CardState& b, const LayerW& w, int l) {
+void Forward::moe_part1(CardState& b, const LayerW& w, int l, const q8_1_block* xq_sc) {
     chonk_router((const float*) w.router.w, b.sc, w.router_bias, 1, geo_.n_exp, N, geo_.n_topk, CHONK_ROUTER_SCALE,
                  b.ids, b.wts, b.stream);
-    matvec(w.latent_down, b.sc, b.latent, b.stream);
+    if (xq_sc != nullptr && (w.latent_down.type == T_Q8_PACK || w.latent_down.type == T_Q8_0)) {
+        matvec_q(w.latent_down, xq_sc, b.latent, b.stream);
+    } else {
+        matvec(w.latent_down, b.sc, b.latent, b.stream);
+    }
     MoeFusedScratch sc;
     sc.gu = b.moe_gu;
     sc.y = b.moe_y;
@@ -1276,6 +1319,162 @@ void Forward::token(int id, int pos) {
     }
     sync();
 
+    // Ring-fused path: each ring write folds the read that consumes the streams it has just written into the same
+    // launch (src/hc_nobarrier.cuh's k_write_read_ring), so the pre-attention / FFN / head read and norm never
+    // round-trips the 3-stream buffer through a second kernel, and the read's q8_1 quantize is published in the
+    // same launch for the mixers, the MoE latent down, the dense FFN up and the head. The old two-launch sequence
+    // stays for the fallbacks (no peer, dump, trace, CHONK_NORING, CHONK_NOSUM) and for a shape the fused kernel
+    // refuses. `xc` is the buffer the next read reads; the writes alternate xc/xn so the fused write+read is out of
+    // place (a block reads the whole row while another writes its own chunk).
+    if (ring_fused()) {
+        struct ReadSpec {
+            const float* r0 = nullptr;
+            const float* w0 = nullptr;
+            float* y0 = nullptr;
+            q8_1_block* xq0 = nullptr;
+            const float* r1 = nullptr;
+            const float* w1 = nullptr;
+            float* y1 = nullptr;
+            q8_1_block* xq1 = nullptr;
+        };
+        auto q8_slice = [](const Lin& L) { return L.type == T_Q8_PACK || L.type == T_Q8_0; };
+        // pre-attention read of layer l: site 0 is the MoE shortcut norm (b.sc) when the layer has one, else the
+        // attention norm (b.cur); site 1 is the attention norm (b.cur) of a MoE layer.  The mixer's q8_1 is b.xq0;
+        // the shortcut's, for the latent down, is b.xq1 (site 0).
+        auto pre_attn_spec = [&](CardState& b, const LayerW& w) {
+            ReadSpec s;
+            if ((w.kind & MOE) != 0) {
+                s.r0 = w.moe_read;
+                s.w0 = w.pre_exp_norm;
+                s.y0 = b.sc;
+                s.xq0 = q8_slice(w.latent_down) ? b.xq1 : nullptr;
+                s.r1 = w.hc_attn_read;
+                s.w1 = w.attn_norm;
+                s.y1 = b.cur;
+                s.xq1 = b.xq0;
+            } else {
+                s.r0 = w.hc_attn_read;
+                s.w0 = w.attn_norm;
+                s.y0 = b.cur;
+                s.xq0 = b.xq0;
+            }
+            return s;
+        };
+        auto ffn_spec = [&](CardState& b, const LayerW& w) {
+            ReadSpec s;
+            s.r0 = w.hc_ffn_read;
+            s.w0 = w.ffn_norm;
+            s.y0 = b.cur;
+            if ((w.kind & DENSE) != 0 && q8_slice(w.ffn_up)) {
+                s.xq0 = b.xq0;
+            }
+            return s;
+        };
+        auto head_spec = [&](CardState& b) {
+            ReadSpec s;
+            s.r0 = head_read_[(size_t) b.card];
+            s.w0 = out_norm_[(size_t) b.card];
+            s.y0 = b.cur;
+            s.xq0 = b.xq0;
+            return s;
+        };
+        auto next_spec = [&](CardState& b, int l) {
+            if ((size_t) (l + 1) < geo_.n_layer) {
+                return pre_attn_spec(b, lw_[(size_t) b.card][(size_t) l + 1]);
+            }
+            return head_spec(b);
+        };
+        auto launch_read = [&](CardState& b, const float* x, const ReadSpec& s) {
+            if (s.r1 != nullptr) {
+                hcn::read_norm2_q<HC_STREAMS>(x, HC_STREAMS * N, s.r0, s.w0, s.y0, s.r1, s.w1, s.y1, 1, N,
+                                              geo_.eps, HC_BPR, s.xq0, s.xq1, b.stream);
+            } else {
+                hcn::read_norm_q<HC_STREAMS>(x, HC_STREAMS * N, s.r0, s.w0, s.y0, 1, N, geo_.eps, HC_BPR, s.xq0,
+                                             b.stream);
+            }
+        };
+
+        float* xc[MAX_DEVS] = {};
+        float* xn[MAX_DEVS] = {};
+        for (CardState& b : cards_) {
+            cudaSetDevice(b.dev);
+            const LayerW& w = lw_[(size_t) b.card][0];
+            launch_read(b, b.x, pre_attn_spec(b, w));
+            xc[b.card] = b.x;
+            xn[b.card] = b.xalt;
+        }
+        for (int l = 0; l < geo_.n_layer; ++l) {
+            const bool attn = (geo_.kinds[(size_t) l] & ATTN) != 0;
+            const bool ffn_layer = (geo_.kinds[(size_t) l] & (DENSE | MOE)) != 0;
+            if (pos >= max_pos_)
+                bad("position " + std::to_string(pos) + " beyond the cache (" + std::to_string(max_pos_) + ")");
+            for (CardState& b : cards_) {
+                cudaSetDevice(b.dev);
+                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                if (attn) {
+                    attn_mix(b, w, pos, l, b.xq0);
+                } else {
+                    gdp_mix(b, w, pos, l, b.xq0);
+                }
+            }
+            const RingTag tm = ring_tag();
+            // the mixer's update write + the read that consumes the streams it leaves
+            for (CardState& b : cards_) {
+                cudaSetDevice(b.dev);
+                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                const ReadSpec rs = ffn_layer ? ffn_spec(b, w) : next_spec(b, l);
+                if (hc_write_read_ring(b, N, w.hc_attn_mix, w.hc_attn_write, tm, xc[b.card], xn[b.card], rs.r0,
+                                       rs.w0, rs.y0, rs.xq0, rs.r1, rs.w1, rs.y1, rs.xq1)) {
+                    std::swap(xc[b.card], xn[b.card]);
+                }
+            }
+            if (!ffn_layer) {
+                continue;
+            }
+            for (CardState& b : cards_) {
+                cudaSetDevice(b.dev);
+                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                if ((w.kind & DENSE) != 0) {
+                    dense_ffn(b, w, l, b.xq0);
+                } else {
+                    moe_part1(b, w, l, b.xq1);
+                }
+            }
+            if ((geo_.kinds[(size_t) l] & MOE) != 0) {
+                const RingTag tl = ring_tag();
+                for (CardState& b : cards_) {
+                    cudaSetDevice(b.dev);
+                    moe_part2(b, lw_[(size_t) b.card][(size_t) l], l, tl);
+                }
+            }
+            const RingTag tf = ring_tag();
+            for (CardState& b : cards_) {
+                cudaSetDevice(b.dev);
+                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                const ReadSpec rs = next_spec(b, l);
+                if (hc_write_read_ring(b, N, w.hc_ffn_mix, w.hc_ffn_write, tf, xc[b.card], xn[b.card], rs.r0, rs.w0,
+                                       rs.y0, rs.xq0, rs.r1, rs.w1, rs.y1, rs.xq1)) {
+                    std::swap(xc[b.card], xn[b.card]);
+                }
+            }
+        }
+        // the head read was fused into the last write: its q8_1 blocks are in b.xq0
+        for (CardState& b : cards_) {
+            cudaSetDevice(b.dev);
+            const size_t c = (size_t) b.card;
+            head_matvec(output_[c].w, b.xq0, b.logits, (int) vn_[c], N, b.stream);
+        }
+        // the alternating writes leave the last streams in whichever buffer they ended in; hand that back as b.x
+        for (CardState& b : cards_) {
+            if (xc[b.card] != b.x) {
+                b.xalt = b.x;
+                b.x = xc[b.card];
+            }
+        }
+        sync();
+        return;
+    }
+
     for (int l = 0; l < geo_.n_layer; ++l) {
         const bool attn = (geo_.kinds[(size_t) l] & ATTN) != 0;
         if (pos >= max_pos_)
@@ -1293,9 +1492,9 @@ void Forward::token(int id, int pos) {
             }
             if (dump_now_ && b.card == 0) put(b.card, "attn_norm", l, b.cur, N);
             if (attn) {
-                attn_mix(b, w, pos, l);
+                attn_mix(b, w, pos, l, nullptr);
             } else {
-                gdp_mix(b, w, pos, l);
+                gdp_mix(b, w, pos, l, nullptr);
             }
         }
         const RingTag tm = ring_tag();
@@ -1325,9 +1524,9 @@ void Forward::token(int id, int pos) {
                                        b.stream);
             if (dump_now_ && b.card == 0) put(b.card, "ffn_norm", l, b.cur, N);
             if ((w.kind & DENSE) != 0) {
-                dense_ffn(b, w, l);
+                dense_ffn(b, w, l, nullptr);
             } else {
-                moe_part1(b, w, l);
+                moe_part1(b, w, l, nullptr);
             }
         }
         if ((geo_.kinds[(size_t) l] & MOE) != 0) {
