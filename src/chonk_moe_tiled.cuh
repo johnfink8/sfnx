@@ -7,8 +7,8 @@
 //     which is what HMMA.884's A-fragment row sharing then reads as a broadcast rather than as a second register
 //     decode (chonk_moe_mma4.cuh's packed staging decoded per lane and lost 12% on the up for exactly that), read
 //     through the read-only cache so a row's lines survive the tile's k-steps;
-//   * the activation tile, f16: up reads the latent rows converted once into the front of the h16 scratch, down
-//     reads the h16 rows the conversion launch wrote (up to the shape check's lat <= topk * n_ff).
+//   * the activation tile, f16: up reads the latent rows converted once into the front of the gu scratch, down
+//     reads the h16 rows the up epilogue wrote (up to the shape check's lat <= topk * n_ff).
 // Each warp then takes a 32-row x 32-token corner on HMMA.884 (mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32, the
 // fragment map of src/moe_mma.cuh), with the next step's weights and activations fetched into registers while the
 // tensor cores run the current one. A job of at most 32 pairs is split over the two token warps' k chunks (the
@@ -18,11 +18,13 @@
 // into 64-pair TiledJobs (up's rows are the tokens p / topk, its outputs the pairs; down's rows and outputs are the
 // pairs), in a section of the caller's hist buffer. The layer's three compute launches follow prefill.cu's pattern
 // (gate|up, swiglu_h16, down) in chonk's single-up + squared-relu form:
-//   k_tiled_gemm (up, sqrelu epilogue)       -> gu[pair][row] f32
-//   k_tiled_f16 (gu)                         -> h16[pair][row] f16   (the swiglu_h16 intermediate)
+//   k_tiled_gemm (up, sqrelu epilogue)       -> h16[pair][row] f16  (the swiglu_h16 intermediate, rounded once)
 //   k_tiled_gemm (down)                      -> y[pair][row] f32
-// with k_tiled_f16 on x first (a small prepass so every up CTA reads f16 rows) and k_tiled_mix summing the ten pairs
-// of each token in k order (fmaf, same chain as the scalar union's mix).
+// with k_tiled_f16 on x first (a small prepass into the front of the caller's gu scratch, so every up CTA reads f16
+// rows) and k_tiled_mix summing the ten pairs of each token in k order (fmaf, same chain as the scalar union's mix).
+// The up GEMM writes its f16 intermediate directly: the separate f32 gu[pair][row] write and its f16 conversion
+// pass are gone, and the values are bit-identical to what that conversion produced (the same f32 epilogue value
+// rounded to f16 once).
 //
 // Numerics: the MXFP4 weights are exact in f16 (an integer <= 12 times a power of two; blocks whose E8M0 scale is
 // below f16's subnormal range contribute < 4e-7 weights and round to zero), and the activations are rounded to f16
@@ -99,7 +101,10 @@ inline constexpr size_t tiled_jobs_alloc(int n_pairs) {
 }
 
 inline constexpr size_t tiled_h16_off_ints(int n_pairs) {
-    return (size_t) TL_JOBS_OFF + 2 * tiled_jobs_alloc(n_pairs) * (size_t) TL_JOB_INTS;
+    // 128-byte aligned: the f16 tiles are read and written in 128-byte row segments (8 uint4s a row), so a
+    // 64-byte-misaligned h16 split every segment across two cache lines.
+    const size_t end = (size_t) TL_JOBS_OFF + 2 * tiled_jobs_alloc(n_pairs) * (size_t) TL_JOB_INTS;
+    return (end + 31) / 32 * 32;
 }
 
 inline constexpr size_t tiled_hist_ints(int n_pairs) {
@@ -257,11 +262,13 @@ __device__ __forceinline__ moe_blk17 tl_load_block17(const uint8_t * __restrict_
 
 // out[jb.out[j] * nrows + row0 + r] = ACT(sum_k W[jb.w][row][k] * x[jb.y[j]][k]) for the job's pairs j and the
 // CTA's 64 rows. PACKED selects chonk_moe_pack.hpp's planes over ggml's 17-byte blocks; ACT applies the squared-relu
-// clamp in the epilogue (up). Follows src/moe_mma.cuh's k_moe_mma loop and fragment map.
-template <bool PACKED, bool ACT>
+// clamp in the epilogue (up). OUT_F16 writes the epilogue as f16 (the up pass's h16 intermediate, the rounding the
+// old gu conversion did); false writes f32 (down's y, or the up f32 used to check the epilogue's precision).
+// Follows src/moe_mma.cuh's k_moe_mma loop and fragment map.
+template <bool PACKED, bool ACT, bool OUT_F16>
 __global__ __launch_bounds__(TL_THREADS) void k_tiled_gemm(
         const uint8_t * __restrict__ w, size_t sa, size_t row_a, const TiledJob * __restrict__ jobs,
-        const int * __restrict__ njobs, const void * __restrict__ x, int ldx, float * __restrict__ out, int nrows,
+        const int * __restrict__ njobs, const void * __restrict__ x, int ldx, void * __restrict__ out, int nrows,
         int ncols) {
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
@@ -385,12 +392,16 @@ __global__ __launch_bounds__(TL_THREADS) void k_tiled_gemm(
             for (int g = 1; g < WT; ++g) v += so[g * LO * TL_SLD + j * TL_SLD + r];
         }
         if constexpr (ACT) v = elem_sqrelu_clamp(v);
-        out[(size_t) jb.out[j] * nrows + row] = v;
+        if constexpr (OUT_F16) {
+            reinterpret_cast<__half *>(out)[(size_t) jb.out[j] * nrows + row] = __float2half_rn(v);
+        } else {
+            reinterpret_cast<float *>(out)[(size_t) jb.out[j] * nrows + row] = v;
+        }
     }
 }
 
-// f32 row(s) -> f16 rows (x before the up pass, gu before the down pass), 8 values a thread in one 16-byte store.
-// n must be a multiple of 8 (the shape check's 64-value rows make it so). Same rounding as chunk_stage_rows.
+// f32 rows -> f16 rows (x before the up pass, into the front of the gu scratch), 8 values a thread in one 16-byte
+// store. n must be a multiple of 8 (the shape check's 64-value rows make it so). Same rounding as chunk_stage_rows.
 __global__ void k_tiled_f16(const float * __restrict__ gu, __half * __restrict__ h16, size_t n) {
     const size_t n8 = n >> 3;
     for (size_t e = (size_t) blockIdx.x * blockDim.x + threadIdx.x; e < n8; e += (size_t) gridDim.x * blockDim.x) {
@@ -423,19 +434,20 @@ inline unsigned tl_blocks(size_t n) {
     return (unsigned) std::min<size_t>(4096, (n + 255) / 256);
 }
 
-template <bool PACKED, bool ACT>
+template <bool PACKED, bool ACT, bool OUT_F16 = true>
 inline void tiled_gemm_launch(const void * w, int64_t sa, const TiledJob * jobs, const int * njobs,
-                              const void * x, int ldx, float * out, int nrows, int ncols, int njobs_grid,
+                              const void * x, int ldx, void * out, int nrows, int ncols, int njobs_grid,
                               cudaStream_t stream = nullptr) {
     const size_t row_a = (size_t) (ncols / MXFP4_QK) * sizeof(mxfp4_block);
     const dim3 grid((unsigned) ((nrows + TL_BM - 1) / TL_BM), (unsigned) njobs_grid);
-    k_tiled_gemm<PACKED, ACT><<<grid, TL_THREADS, tl_smem_bytes(), stream>>>(
+    k_tiled_gemm<PACKED, ACT, OUT_F16><<<grid, TL_THREADS, tl_smem_bytes(), stream>>>(
             static_cast<const uint8_t *>(w), (size_t) sa, row_a, jobs, njobs, x, ldx, out, nrows, ncols);
 }
 
-// The whole tiled pass: job table, up GEMM (sqrelu epilogue), f16 conversion, down GEMM, mix. Caller's buffers:
-// gu n_pairs * n_ff floats, y n_pairs * lat floats, hist hist_ints(n_pairs) ints (includes the h16 scratch),
-// accum n_tok * accum_stride floats. Returns false when the shape is outside the tiled path.
+// The whole tiled pass: job table, up GEMM (sqrelu epilogue, f16 out), down GEMM, mix. Caller's buffers: gu is
+// the union's scratch (its front holds the x f16 rows: n_tok * lat halves), y n_pairs * lat floats, hist
+// hist_ints(n_pairs) ints (includes the h16 scratch the up pass writes and the down pass reads), accum n_tok *
+// accum_stride floats. Returns false when the shape is outside the tiled path.
 inline bool moe_tiled_union(int n_exp, const void * up_w, int64_t up_stride, const void * down_w,
                             int64_t down_stride, int n_ff, int lat, const int * ids, const float * wts, int topk,
                             int n_tok, const float * x, float * gu, float * y, int * hist, float * accum,
@@ -449,9 +461,9 @@ inline bool moe_tiled_union(int n_exp, const void * up_w, int64_t up_stride, con
         return false;
     }
     if (lay.up && (!moe_pack_ok(lat / MXFP4_QK, n_ff) || !moe_pack_ok(n_ff / MXFP4_QK, lat))) return false;
-    // x (n_tok x lat f32) is converted to f16 once into the front of the h16 scratch; the up GEMM reads it there,
-    // and the f16 conversion of gu afterwards overwrites it. That needs lat <= topk * n_ff, which holds for the
-    // model (768 <= 10 * 2048); without it the shape stays on the scalar union.
+    // x (n_tok x lat f32) is converted to f16 once into the front of the gu scratch; the up GEMM reads it there and
+    // writes its f16 intermediate to the h16 scratch, which the down GEMM then reads. Needs n_tok * lat <= n_pairs *
+    // n_ff halves (holds for the model: 768 <= 10 * 2048); without it the shape stays on the scalar union.
     if ((int64_t) n_tok * lat > (int64_t) n_pairs * n_ff) return false;
 
     const size_t jobs_alloc = tiled_jobs_alloc(n_pairs);
@@ -461,6 +473,7 @@ inline bool moe_tiled_union(int n_exp, const void * up_w, int64_t up_stride, con
     TiledJob * const jobs_gu = reinterpret_cast<TiledJob *>(hist + TL_JOBS_OFF);
     TiledJob * const jobs_dn = jobs_gu + jobs_alloc;
     __half * const h16 = reinterpret_cast<__half *>(hist + tiled_h16_off_ints(n_pairs));
+    __half * const x16 = reinterpret_cast<__half *>(gu);  // x's f16 rows at the front of the scratch
     // Every active expert has at least one job: sum ceil(c/64) <= min(n_exp, n_pairs) + ceil(n_pairs / 64).
     const int grid_jobs =
             (int) ((size_t) std::min(n_exp, n_pairs) + ((size_t) n_pairs + TL_JOB - 1) / TL_JOB);
@@ -470,21 +483,21 @@ inline bool moe_tiled_union(int n_exp, const void * up_w, int64_t up_stride, con
     k_tiled_jobbase<<<1, ((n_exp + 31) / 32) * 32, 0, stream>>>(cnt, n_exp, jbase, njobs);
     k_tiled_fill<<<n_exp, TL_FILL_THREADS, 0, stream>>>(ids, n_pairs, topk, cnt, jbase, jobs_gu, jobs_dn);
 
-    const size_t n_pairs_ff = (size_t) n_pairs * (size_t) n_ff;
     k_tiled_f16<<<tl_blocks(((size_t) n_tok * (size_t) lat + 7) / 8), 256, 0, stream>>>(
-            x, h16, (size_t) n_tok * (size_t) lat);
+            x, x16, (size_t) n_tok * (size_t) lat);
     if (lay.up) {
-        tiled_gemm_launch<true, true>(up_w, up_stride, jobs_gu, njobs, h16, lat, gu, n_ff, lat, grid_jobs, stream);
+        tiled_gemm_launch<true, true, true>(up_w, up_stride, jobs_gu, njobs, x16, lat, h16, n_ff, lat, grid_jobs,
+                                            stream);
     } else {
-        tiled_gemm_launch<false, true>(up_w, up_stride, jobs_gu, njobs, h16, lat, gu, n_ff, lat, grid_jobs, stream);
+        tiled_gemm_launch<false, true, true>(up_w, up_stride, jobs_gu, njobs, x16, lat, h16, n_ff, lat, grid_jobs,
+                                             stream);
     }
-    k_tiled_f16<<<tl_blocks((n_pairs_ff + 7) / 8), 256, 0, stream>>>(gu, h16, n_pairs_ff);
     if (lay.down) {
-        tiled_gemm_launch<true, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat, n_ff, grid_jobs,
-                                       stream);
+        tiled_gemm_launch<true, false, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat, n_ff,
+                                              grid_jobs, stream);
     } else {
-        tiled_gemm_launch<false, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat, n_ff, grid_jobs,
-                                        stream);
+        tiled_gemm_launch<false, false, false>(down_w, down_stride, jobs_dn, njobs, h16, n_ff, y, lat, n_ff,
+                                               grid_jobs, stream);
     }
     k_tiled_mix<<<tl_blocks((size_t) n_tok * (size_t) lat), 256, 0, stream>>>(y, wts, topk, n_tok, lat, accum,
                                                                             accum_stride);
