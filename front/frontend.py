@@ -99,16 +99,29 @@ class ChatTemplate:
         tools = [{"name": f"strata_caps_call_{i}", "description": "strata_caps_description",
                   "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}}}
                  for i in range(2)]
+        # a template that reads OpenAI's nested tools (Nano's) gets them so; Qwen's take them flat
+        nested = [{"type": "function", "function": t} for t in tools]
         tool_prompt = render([user], tools)
+        if "strata_caps_call_0" not in tool_prompt:
+            tool_prompt, tools = render([user], nested), nested
 
         def calls_supported(count):
             calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}}
                      for i in range(count)]
+            ids = [f"stratacp{i}" for i in range(count)]   # Mistral's call ids: nine letters and digits
             messages = [user, {"role": "assistant", "content": "",
-                               "tool_calls": [{"function": call} for call in calls]}]
+                               "tool_calls": [{"type": "function", "id": d, "function": call} for d, call in zip(ids, calls)]}]
             replies = [f"strata_caps_result_{i}" for i in range(count)]
-            messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
+            messages += [{"role": "tool", "content": reply, "tool_call_id": d} for d, reply in zip(ids, replies)] + [user]
             prompt = render(messages, tools)
+            # Mistral's format: [TOOL_CALLS]name[ARGS]{json} for each call
+            mistral = re.findall(r"\[TOOL_CALLS\](strata_caps_call_\d+)\[ARGS\](\{[^\[]*?\})(?=\[TOOL_CALLS\]|</s>|\[)", prompt)
+            if mistral:
+                try:
+                    got = [{"name": n, "arguments": json.loads(a)} for n, a in mistral]
+                except ValueError:
+                    return False
+                return got == calls and all(reply in prompt for reply in replies)
             # Instructions include example XML and literal tag names, which are not model output. Parse only
             # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
@@ -122,8 +135,8 @@ class ChatTemplate:
 
         history = [user, {"role": "assistant", "content": "strata_caps_answer",
                           "reasoning_content": "strata_caps_reasoning"}, user]
-        return {"supports_tools": all(s in tool_prompt for s in
-                                      ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<function=")),
+        return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description")) and (
+                    all(s in tool_prompt for s in ("<tool_call>", "<function=")) or "[AVAILABLE_TOOLS]" in tool_prompt),
                 "supports_tool_calls": calls_supported(1),
                 "supports_system_role": "strata_caps_system" in render(
                     [{"role": "system", "content": "strata_caps_system"}, user]),

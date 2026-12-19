@@ -5064,6 +5064,10 @@ MODEL_CARD_SAMPLING = {
     # Qwen4-35B-A3B (huggingface.co/Qwen/Qwen4-35B-A3B; its generation_config.json has the thinking set)
     "qwen4": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
               "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
+    # Mistral 5 Nano (the GGUF's general.sampling: temp 1.0, top_p 1.0, min_p 0.005). It always thinks (no_thinking), so
+    # both sets are the one it ships
+    "nano": {"thinking": {"temperature": 1.0, "min_p": 0.005},
+             "instruct": {"temperature": 1.0, "min_p": 0.005}},
 }
 
 
