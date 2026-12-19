@@ -96,8 +96,12 @@ constexpr int kPjTG = 2;                   // warps across a CTA: 2 token groups
 constexpr int kPjMinT = 64;                // the chunk width from which the tensor cores pay
 // The grid's super-tile: kPjSR row tiles by kPjST token tiles, consecutive CTAs in launch order. A wave of CTAs
 // inside one super-tile reads its kPjSR weight tiles and kPjST activation tiles through L2 once instead of from
-// DRAM per CTA: 8 x 418 KB + 8 x 221 KB = 5.1 MB of unique bytes against the card's 6 MB L2.
-constexpr int kPjSR = 8;
+// DRAM per CTA. With the pre-converted f16 arena (chonk_proj_f16_stage.cuh) a weight tile is 128 x 3072 x 2 B =
+// 786 KB, double the packed q8 tile the 8 x 8 shape was sized for: 8 x 786 KB + 8 x 221 KB = 8.1 MB overflows the
+// card's 6 MB L2, while 4 x 8 is 4 x 786 KB + 8 x 221 KB = 4.9 MB and fits. Measured (GPU0 V100, T = 4096, ten GDN
+// projections, f16 arena, min of reps): 8 x 8 5905-5921 us, 4 x 8 5862-5874 us (about 0.8%; source 34-byte tile
+// 7020 -> 7012 us).
+constexpr int kPjSR = 4;
 constexpr int kPjST = 8;
 constexpr int kPjWordR = (int) ((2 * sizeof(q8_0_block) + 3) / 4);  // 4-byte words in a row's two Q8_0 blocks (68 bytes)
 constexpr int kPjWordX = (int) ((2 * sizeof(q8_1_block) + 3) / 4);  // ... and in a row's two q8_1 blocks (72 bytes)

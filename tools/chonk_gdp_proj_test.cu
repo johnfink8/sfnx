@@ -210,9 +210,11 @@ int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string path = kDefaultGguf;
     int reps_scale = 1;
+    bool time_only = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--reps" && i + 1 < argc) {
+        if (a == "--time") time_only = true;
+        else if (a == "--reps" && i + 1 < argc) {
             reps_scale = std::max(1, std::atoi(argv[++i]));
         } else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "unknown option %s\n", a.c_str());
@@ -315,7 +317,7 @@ int main(int argc, char** argv) {
                 (double) (vtot + dtot + 10.0 * 9312.0 * nb * 34.0) / conv_us / 1e3);
 
     // ---- exactness: the tile against the dp4a chain over every row, both against fp64 on a sample
-    for (int ti = 0; ti < 3; ++ti) {
+    for (int ti = 0; ti < (time_only ? 0 : 3); ++ti) {
         const int T = ts[ti];
         run_ref(T);
         run_mma(T);
