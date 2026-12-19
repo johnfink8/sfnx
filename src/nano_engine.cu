@@ -120,16 +120,19 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
 // down projection, this card's FF slice of each row's ten experts
 void stage_mark(int c, CardBuf& b, const char* name);
 // (c: the card, for stage_mark; -1 marks nothing)
-// (l: the trunk block, whose experts a card's ExpertCache may hold; -1: the draft block's, all in VRAM)
-void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, float expert_scale, int T, int c = -1) {
+// (l: the trunk block, whose experts a card's ExpertCache may hold; -1: the draft block's, all in VRAM. prompt: a
+// prompt pass's chunk, which reads experts out of a slot in place: its two chunks run side by side, and only a window,
+// one at a time on a card, plans the cache)
+void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool prompt, float expert_scale, int T, int c = -1) {
     const int ffs = w.ff1 - w.ff0;
     mv32(b, L.router, b.sx, b.lg, NEXP, T);
     stage_mark(c, b, "router gemv");
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
-    if (b.route_cnt && l >= 0) route_count(b.topi, T * TOPK, b.route_cnt + (size_t) ((T > MAXT ? NL : 0) + l) * NEXP, b.st);
+    if (b.route_cnt && l >= 0) route_count(b.topi, T * TOPK, b.route_cnt + (size_t) ((prompt ? NL : 0) + l) * NEXP, b.st);
     // a window's experts missing from VRAM copied into slots; a prompt chunk's (most of the 512) read in place from RAM
-    if (T <= MAXT && l >= 0 && w.ec.n_slots) {
+    if (!prompt && l >= 0 && w.ec.n_slots) {
+        if (T > MAXT) throw std::runtime_error("routed_partial: a window of " + std::to_string(T) + " rows");
         cache_plan_topi(b.topi, T * TOPK, l, w.ec, b.cache_list, b.st);
         moe_cache(l, L.e_up_stride, L.e_dn_stride, w.ec, b.cache_list, b.st);
         stage_mark(c, b, "expert copies");
@@ -714,7 +717,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             stage_mark(mk(c), b, "streams");
             if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
                 side_begin(b, T);
-                routed_partial(b, w, L, l, m_.expert_scale, T, mk(c));
+                routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c));
                 side_end(b, T);
             }
             // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history it
@@ -896,7 +899,7 @@ void Engine::mtp_enqueue(int T) {
         nano_rms(b.mtp_x, N, L.pre_exp_norm, b.sx, N, N, T, eps, b.st);
         quantize_q8_1(b.sx, b.sq, N, T, b.st);
         mqa_partial(b, w, L, NANO_SLOTS - 1, b.mtp_ctl, LaneRows{}, m_.eps_ln, T);
-        routed_partial(b, w, L, -1, m_.expert_scale, T);
+        routed_partial(b, w, L, -1, false, m_.expert_scale, T);
         sum_cards(b, NANO_BO, T, b.mtp_ctl, 0);
     });
     each([&](int, CardBuf& b, const CardW&, const MtpCard& mc) {

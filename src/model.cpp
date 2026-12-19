@@ -1103,7 +1103,10 @@ void Model::choose_residency() {
     char* end = nullptr;
     const double gib = std::strtod(ram_s, &end);
     if (end == ram_s || *end || !(gib >= 0)) throw std::runtime_error(std::string("nano: FNX_EXPERT_RAM_GIB: GiB (0 or more), not '") + ram_s + "'");
-    if (gib == 0) return;
+    if (gib == 0) {
+        if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set with FNX_EXPERT_RAM_GIB=0, which puts no expert in RAM to rank");
+        return;
+    }
     const char* prof_s = std::getenv("FNX_EXPERT_PROFILE");
     const std::string prof = prof_s ? prof_s : std::string(FNX_DIR) + "/data/expert-routes-nano.bin";
     std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
