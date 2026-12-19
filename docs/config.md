@@ -142,24 +142,41 @@ Flash-Next setting applies. What differs:
 - **The front end** knows the 35B's chat template (its tool-call ids, its `xhigh` reasoning effort) and refuses a
   template it does not know.
 
-**Mistral 5 Nano** (`make FNX_MODEL=nano`; NemoChonk-Nano-95B-A7B, GGUF architecture `nemochonk`) has its loader's
-contract and no engine yet: the build makes `bin/nano_probe` and `bin/nano_contract_test` (the bare `make`'s goal there),
-the model-free CPU tests and the reference tools, and refuses every other program by name. Its shapes and how it
-divides over the cards are `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a gated delta rule of 3 updates a token,
-24 heads) and 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer keeping 2,048 positions), 28 with
-512 experts (top 10, MXFP4, in a 768-wide latent) and 4 with a dense FFN, three residual streams of 3072.
+**Mistral 5 Nano** (`make FNX_MODEL=nano`, `serve/sfnx-nano.json`; NemoChonk-Nano-95B-A7B, GGUF architecture
+`nemochonk`) runs on the shared engine with layers of its own (`src/nano_*`). Its shapes and how it divides over the
+cards are `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a gated delta rule of 3 updates a token, 24 heads, split by
+heads) and 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer keeping 2,048 positions; query heads
+split, the K/V on every card), 28 with 512 experts (top 10, MXFP4, in a 768-wide latent; each expert's FF width split)
+and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision`, `bin/fnx_run`,
+its contract's programs and tests, and refuses every other program by name.
 
+- **What it runs**: Unsloth's UD-Q4_K_XL (dense matrices Q8_0, experts MXFP4) with its draft block from
+  `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8
+  build and have never run. A file whose dense matrices are not Q8_0, or whose experts are not MXFP4, is refused as it
+  loads, naming the tensor.
+- **Its prompt path** reads passes of two 2,048-row chunks, the second on buffers of its own, each layer's sums on the
+  copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a window's or a chunk's
+  stages on card 0 (chunks then run one at a time).
+- **Experts in RAM**: `FNX_EXPERT_RAM_GIB=G` (default 0: every expert in VRAM) keeps the coldest G GiB in page-locked RAM,
+  ranked by `FNX_EXPERT_PROFILE` (default `data/expert-routes-nano.bin`: Nano's picks over 45 code-review requests of this
+  repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache); a prompt
+  chunk reads them in place. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the
+  K/V pool does not borrow expert slots).
+- **Pictures**: `--vision` with a `vision` section naming `mmproj-F16.gguf` (pixtral): each picture is a run of `[IMG]`
+  cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` runs the
+  encoder on card 2 and keeps 2 GiB a card beside the K/V pool (`FNX_KV_RESERVE_MIB`).
+- **The front end** knows Nano's chat template (mistral_common v15): no way to turn thinking off (a client's "none" gets
+  its low level), the effort in `[MODEL_SETTINGS]`, its `[TOOL_CALLS]name[ARGS]{…}` calls, and the GGUF's sampling
+  (temperature 1.0, min_p 0.005) when nothing else sets one.
 - `bin/nano_probe MODEL.gguf [DRAFT.gguf]` holds a file to the contract on the CPU (every tensor's type and shape,
   every key the engine reads, a tensor it does not know refused) and prints the blocks and each card's share. Unsloth
-  ships the draft block as a GGUF of its own (`mtp-…-Q8_0.gguf`): its output head and embeddings must be the main
-  file's byte for byte. ggml-org's MXFP4 GGUF carries the draft block inside.
-- `bin/nano_contract_test` runs the contract on the layouts of those files (`data/nano-layout/*.txt`, written by
-  `tools/gguf_layout.py` from their headers) on every card count, and on copies broken one way at a time.
+  ships the draft block as a GGUF of its own: its output head and embeddings must be the main file's byte for byte.
+  ggml-org's MXFP4 GGUF carries the draft block inside. `bin/nano_contract_test` runs the contract on the layouts of
+  those files (`data/nano-layout/*.txt`, written by `tools/gguf_layout.py`) on every card count, and on copies broken
+  one way at a time.
 - Its references come from llama.cpp 3ea58b12 or later (Nano's support and its draft block in the GGUF): the
   reference tools link `llama.cpp-nano/`. Its tokenizer is llama.cpp's, so a prompt is `llama-tokenize -m MODEL
-  --ids -p TEXT` through `tools/ids_prompt.py`; `ref/nano1.bin` is 21 tokens of plain text (no chat template), and
-  `FNX_LOGREF_GPU=0 ref/fnx_logref MODEL ref/nano1.bin 32 ref/lgr/nano1-cpu.lgr` its CPU reference, while the
-  service holds the cards.
+  --ids -p TEXT` through `tools/ids_prompt.py`. The checks: [docs/verification.md](verification.md#mistral-5-nano).
 
 ## Engine settings
 
@@ -174,7 +191,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_ARENA_RESERVE_MIB=N` | VRAM held back for what is allocated after the arena: the window graphs captured at first use, cuBLAS's workspaces, the lanes' page tables. The decode and prompt buffers and the draft layer are allocated before the arena is sized, so they need no share of it. Default 512: those took ~270 MiB a card on three cards and ~340 on two, through one to six lanes with batched drafts and a 114k prompt |
 | `FNX_ARENA_BASE_PAGES=N` | the pool's own pages, fixed — for the checks |
 | `FNX_EXPERT_RAM_GIB=N` | keep the coldest N GiB of experts in page-locked RAM. Needs `FNX_EXPERT_PROFILE` |
-| `FNX_EXPERT_PROFILE=FILE` | the routing profile ranking expert coldness (`data/expert-routes.bin`) |
+| `FNX_EXPERT_PROFILE=FILE` | the routing profile ranking expert coldness (`data/expert-routes.bin`; the 35B's `-35b`, Nano's `-nano`) |
 | `FNX_ROUTE_COUNT=1`, `FNX_ROUTE_FILE=FILE` | tally routing to write a profile: decode and prompt picks weighted equally per byte |
 
 **The n-gram table** (`per_layer_token_embd`: 28.8 GB in Q4_K_XL, 54.4 GB in Q8_0 builds; [docs/memory.md](memory.md#the-n-gram-table-on-disk))

@@ -335,6 +335,42 @@ byte for byte identical on all four prompts. Its batched windows pass, and its d
   it, so a rebuilt library was never loaded and a changed kernel looked like it changed nothing. `fnx_lab` now compares
   the inode it runs with the file's and refuses, and `tools/lab.sh cmd reload` starts a new worker.
 
+## Mistral 5 Nano
+
+NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`make FNX_MODEL=nano`, [docs/config.md](config.md#model)), measured
+2026-12-18 against llama.cpp 3ea58b12 (`llama.cpp-nano/`, the first with Nano and its draft block). The bar is the
+gap between llama.cpp's CPU and CUDA backends on Nano, each teacher-forced on its CUDA greedy run's tokens
+(`ref/fnx_logref`); sFNX is held to it against both. Prompts: `ref/nano_edit1.bin` (a code edit, 641 tokens, Nano's
+chat template) and `ref/nano_long6k.bin` (5,999 tokens, past the indexer's 2,048), 64 steps each, f16 K/V, every
+expert in VRAM.
+
+| Prompt | | Top-1 agrees | KL mean |
+| --- | --- | --- | --- |
+| Code edit | the bar: llama.cpp CPU against CUDA | | 3.31e-3 |
+| | sFNX, three cards, against CPU | 98.44% | 1.98e-3 |
+| | sFNX, three cards, against CUDA | 96.88% | 2.52e-3 |
+| | sFNX, two cards, against CPU | 98.44% | 2.20e-3 (windows), 2.08e-3 (prompt path) |
+| 6k prompt | the bar: llama.cpp CPU against CUDA | | 3.76e-3 |
+| | sFNX, three cards, against CPU | 95.31% | 3.14e-3 |
+| | sFNX, three cards, against CUDA | 96.88% | 3.19e-3 |
+| | sFNX, two cards, against CPU | 98.44% / 100% | 3.53e-3 (windows), 3.59e-3 (prompt path) |
+
+The prompt path (two 2,048-row chunks a pass, the indexer's scores and attention on the tensor cores) against sFNX's own
+windows over the same prompt: KL 2.04e-3 on the edit (64 of 64 top-1) and 3.17e-3 on the 6k prompt (62 of 64).
+
+- **Experts in RAM** (`FNX_EXPERT_RAM_GIB=16` on two cards): logits byte for byte those of every expert in VRAM, on both
+  prompts, by windows and by the prompt path.
+- **Lanes** (`fnx_run lanes_greedy`, 6 lanes of `nano_long6k` rotated, 24 tokens each): every lane's tokens as alone.
+- **The indexer's top 2,048** (`bin/nano_top_test`): the selection kernel against a CPU stable sort on 36 cases with
+  ties, negatives and signed zeros, no difference.
+- **Pictures**: the encoder is llama.cpp's mtmd on the mmproj (pixtral: rows of cells, an `[IMG_BREAK]` row between
+  them, then `[IMG_END]`); checked by asking about `ref/img/cat.png` and `ref/img/sphinx.png`, both described
+  correctly. No logits reference for pictures yet.
+
+**What the checks found on the way:** six requests at once failed with a vector's size error. The batcher counted a
+lane's page room in Flash-Next's 192-position pages, and Nano's hold 256. A Nano build's `KVP_POS` is its page now,
+and a lane short of pages for its position throws by name.
+
 ## Other card counts
 
 Four, six and eight cards build (`make FNX_NCARD=n`, [docs/config.md](config.md#card-count)) but **have never run**:
