@@ -314,12 +314,12 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
-**Current (2026-12-18):** decode **120.8 tok/s** (8.28 ms/token, 82% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2162 tok/s** on a 2418-token prompt at chunk 1024 (**2464 tok/s** at chunk 4096),
+**Current (2026-12-18):** decode **124.0 tok/s** (8.07 ms/token, 84% of the 147 tok/s stream roofline at the cards'
+measured 815 GB/s) and prefill **2188 tok/s** on a 2418-token prompt at chunk 1024 (**2537 tok/s** at chunk 4096),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2162 tok/s at chunk 1024 (2464 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2188 tok/s at chunk 1024 (2537 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -344,7 +344,10 @@ from 128 rows** (`chonk_gdp_chunk.cuh`, the recurrence reassociated per sub-chun
 per two tokens, 48 KiB swizzled shared, 2 blocks/SM, coalesced gather; at.core 51.1 → 22.6 ms, at.fold 5.2 → 2.8 ms;
 `CHONK_ATTN_MMA_FAST=0` selects the exact 8-head gather) → 2134 / 2413; and the **batched attention prep**
 (shared-tile DSA matvecs 32 rows x 16 tokens, per-token indexer prep + tiled Wq_b, two-row scores, one-block
-top-k radix; own stages 35.7 → 10.6 ms at 4096, launches 560 → 288) → 2162 / 2464. At 4096 the
+top-k radix; own stages 35.7 → 10.6 ms at 4096, launches 560 → 288) → 2162 / 2464; and the **pre-converted f16
+projection weight planes** (`chonk_proj_f16_stage.cuh`: per-card arena, each layer's Q8 values converted once a
+pass, exact scales kept; gdn.mm 135.3 → 112.6 ms at 40.2 TFLOPS, shared 56.5 → 50.1, at.prj 16.0 → 14.4, +96
+MiB/card; `CHONK_PROJ_F16=0` A/B, bit-identical) → 2188 / 2537. At 4096 the
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
 
@@ -369,8 +372,10 @@ Strict bit-identity (`--check` 1024/1024 rows at `0.000e+00`, 32/32 tokens) is
 CHONK_GDN_WY=0 CHONK_ROUTER_MMA=0 CHONK_ATTN_MMA_FAST=0`. With these paths on, `--check` at chunk 1024 is not
 bit-identical by design (with `CHONK_MOE_TILED=0`, the rest on: 1014/1024 top-1, max |dlogit| 8.679).
 
-Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.28 ms
-(120.8 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
+Decode moved from the first 2-card forward's **124.3 ms/token (8.0 tok/s)** through 11.32 ms (88.3) to **8.04–8.10 ms
+(123.5–124.3 tok/s; ring-fused write+read `k_write_read_ring` does the publish/consume plus the consumer's norm and
+q8_1 quant in one launch, `attn_mix`/`gdp_mix`/`dense_ffn`/`moe_part1`/head take pre-quantized inputs, gdp_hist and
+the history copies gone, launches 655 → 478)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
 before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the DSA gather kernels'
 8-head range path (`chonk_attn_gather_fused.cuh`, bit-identical owned heads: 30.0 → 21.5 µs at cache 2048, 34.4 →
 24.9 at 4096; 2418-context decode 106.1 → 106.4-106.7 tok/s), the router's prefetch/stream form
@@ -378,20 +383,21 @@ before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/t
 reader's U16 tail gone), gdp_proj at 91% of the stream, head at 96% of DRAM. 147 tok/s is the stream roofline at
 5.53 GB/token and 815 GB/s. The per-step tables from the earlier milestones, the roofline arithmetic and the
 commands are in [nemochonk-speed.md](nemochonk-speed.md); the prefill stage profile is below and in the commit
-messages.
+messages. The playbook for porting the next model (loop, gates, agent brief, patterns, negatives) is
+[port-playbook.md](port-playbook.md).
 
 **The 900 GB/s figure these tables use is an assumption, and the cards' measured plain-stream ceiling is 810–821 GB/s**
 (`gdp_proj`'s probe: a `uint4` stream of the same 30.4 MB runs at 809.9 GB/s on the PCIe-32GB card and 821.1 on the SXM2).
 Every roofline below should be read as ~90% of the number shown: decode's 5.53 GB/token at 815 GB/s is **6.8 ms
 (147 tok/s)**, not 6.4 ms, and the prefill floor is correspondingly ~10% higher than quoted.
 
-Decode at 8.28 ms is 82% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
-gdp_proj at 91% of stream and the exchange latency. The prefill pass's stage profile (chunk 4096, before the last
-three commits): gdn 454.5 ms (gdn.mm at 98% of the projection tile's ceiling; gdn.step chain 253 ms at its
-4533-cycle dependency floor), ring 359.2 ms (24%: SM pull 6.5 GB/s, copy engine 9.2 GB/s isolated; overlap and CE
-lockstep both measured slower in situ), moe 216 ms (router scores 62.8 ms at 3.4 TFLOPS FP32; expert tile 121 ms at
-35 TFLOPS / 388 GB/s), attn core 22.6 + fold 2.8 ms + prep 26.6, shared ~57, dense ~15, prep ~12 (with the WY solve the gdn
-stage reads ~320 ms, step ~164). Flash-Next's 250 tok/s is
+Decode at 8.04–8.10 ms is 84% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
+gdp_proj at 91% of stream, the gdp_wo / moe_ldown / attn_qkv matvecs (242–292 GB/s) and the exchange latency. The
+prefill pass at chunk 4096 (wall ~953 ms): ring ~355 ms (37%, PCIe; f16 compression halves it but fails token
+identity at chunk 128/370 — opt-in `CHONK_RING_F16`), gdn ~260 ms (gdn.mm 112.6 at 40 TFLOPS after f16
+preconversion; WY step ~113; wo 10), moe ~150 ms (expert tile 121 at 35 TFLOPS / 388 GB/s; router scores and
+latent down after their tiles), attn ~52 ms (core 22.6 + fold 2.8 + prep 26.6), shared ~50, dense ~35, prep ~12,
+write 19, conv 8.1. Flash-Next's 250 tok/s is
 batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the single-stream target is its per-request
 rate, not 250.
 
