@@ -14,7 +14,7 @@ tokenizer measurable, get **one correct token** through the width-split forward 
 gate first), then run a **continuous loop**: profile the pass, name the biggest wall, dispatch one
 subagent per stage slice with explicit files and gates, verify its patch myself on a clean worktree,
 commit, push the fork branch `chonk`, update the PR body and these docs — and immediately re-profile.
-Decode 124.3 → 7.80 ms/token (128 tok/s, roofline 147) and prefill 199 → 2423 / 2833 tok/s (chunk
+Decode 124.3 → 7.58 ms/token (132 tok/s, roofline 147) and prefill 199 → 2497 / 2825 tok/s (chunk
 1024 / 4096) in one day of that loop; strict bit-identical remains as an env recipe.
 
 ## 0. Fetch + oracle

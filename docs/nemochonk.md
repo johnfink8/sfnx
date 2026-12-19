@@ -314,12 +314,13 @@ and the identity proof stay in the tree for that.
 
 ## Speed
 
-**Current (2026-12-18):** decode **128.2 tok/s** (7.80 ms/token, 87% of the 147 tok/s stream roofline at the cards'
-measured 815 GB/s) and prefill **2423 tok/s** on a 2418-token prompt at chunk 1024 (**2833 tok/s** at chunk 4096),
+**Current (2026-12-18):** decode **131.9 tok/s** (7.58 ms/token, 90% of the 147 tok/s stream roofline at the cards'
+measured 815 GB/s) and prefill **2497 tok/s** on a 2418-token prompt at chunk 1024 (**2825 tok/s** at chunk 4096;
+opt-in B24 ring **2547 / 3001**),
 against llama.cpp's 58.5 tok/s decode and 1318 tok/s prefill measured on this box with `80ca635` (`bin/chonk_bench`
 25.9 s, `bin/chonk_long_chunk_test` `--prompt 2418 --chunks 1024,4096`, loadavg 1.8–2.8).
 
-The prefill path moved 199 → 2423 tok/s at chunk 1024 (2833 at 4096) in this order, each step with its measurement
+The prefill path moved 199 → 2497 tok/s at chunk 1024 (2825 at 4096) in this order, each step with its measurement
 in the kernel header: layer-outer/chunk-inner passes with **1024-row chunks** and the **GDN pipe** (prologue as a
 block per row/group, the chain a CTA per group, state in registers: 32.5 → 7.1 ms for 32 layers × 64 rows) → 843;
 the **tensor-core expert tile** (`chonk_moe_tiled.cuh`, 64-pair `mma.sync` jobs, weights staged to f16 in shared:
@@ -356,7 +357,9 @@ epilogue) → 2224 / 2580; and the **prefill chunk ring fused into the residual 
 write and 144 prep launches per pass are gone, ~286 launches fewer; `CHONK_RING_FUSE=0` falls back) → 2366 / 2712;
 and the **GDN WY solve rewrite** (`chonk_gdp_chunk.cuh`: float4 prep/state, parallel pair dots, warp-column D solve
 with the CTA-barrier partial fallback; `chonk_gdp_chunk_test` max abs y 4.8e-6, state 1.7e-6 vs the per-row step)
-→ 2423 / 2833. The shared ring slots now use a fixed N stride in the token path (`hc_write_ring`,
+→ 2423 / 2833; and the **MoE router select/job table** (select 3.15 → 1.10 ms, job table 2.16 → 0.55 ms) plus the
+**dense FFN double-buffered hi+lo tile** (dense 31.1 → 27.5 ms) → **2497 / 2825**; opt-in **B24 compressed ring**
+(`CHONK_RING_F16=b24`, 3.125 B/value, ring 341 → 301 ms) → **2547 / 3001**. The shared ring slots now use a fixed N stride in the token path (`hc_write_ring`,
 `hc_write_read_ring`, `moe_part2`), fixing a rare race where LAT=768 slot 1 overlapped N slot 0. At 4096 the
 2418-token prompt is one chunk; at 1024 it is 1024 + 1024 + 370. Decode's router scores got the same header's
 prefetch/stream form (20.4 → 13.2 µs a layer, 0.57 → 0.37 ms/token).
@@ -391,7 +394,10 @@ step kernel tuning** (`chonk_gdp_subwarp.cuh` `y_q8`, conv preload, warp-paralle
 separate gdp_yq launch gone) → 7.89–7.90 ms (126.6–126.7 tok/s), and **decode attention: KV append fused into the
 attention launch, fast 8-head gather and single-launch DSA decode index+top-k** (`chonk_attn_mma.cuh`,
 `chonk_attn_gather_fused.cuh`, `chonk_attn_pre.cuh`: append 8 launches -> 0, DSA 7 -> 4 launches a layer, gather
-20.7 -> 15.7 us at 2048 columns; prompt-2418 decode 8.99 -> 8.59 ms) → **7.80–7.81 ms (128.1–128.2 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
+20.7 -> 15.7 us at 2048 columns; prompt-2418 decode 8.99 -> 8.59 ms) → 7.80–7.81 ms (128.1–128.2 tok/s), **decode
+matvec variants + token-overhead cuts** (fused qkv, conflict-free persistent quant+matvec, NV loads; ring peer loads
+hoisted, pinned logits staging, no start-of-token drain) and **long-context attention** (DSA index A split, fast
+top-k row, wider gather launch; prompt-2418 decode 8.59 → 8.24 ms) → **7.58–7.59 ms (131.8–131.9 tok/s)**: decode attention's 8-head fast split kernel (each card computed all 16 heads from zero query rows
 before; 25.0 → 11.2 µs a call at valid 512, 23.2 → 14.2 at 2048, ~0.22 ms/token), the DSA gather kernels'
 8-head range path (`chonk_attn_gather_fused.cuh`, bit-identical owned heads: 30.0 → 21.5 µs at cache 2048, 34.4 →
 24.9 at 4096; 2418-context decode 106.1 → 106.4-106.7 tok/s), the router's prefetch/stream form
@@ -407,14 +413,14 @@ messages. The playbook for porting the next model (loop, gates, agent brief, pat
 Every roofline below should be read as ~90% of the number shown: decode's 5.53 GB/token at 815 GB/s is **6.8 ms
 (147 tok/s)**, not 6.4 ms, and the prefill floor is correspondingly ~10% higher than quoted.
 
-Decode at 8.04–8.10 ms is 84% of the 147 tok/s stream floor; what remains is the fused MoE (routed up 480 / down 539 GB/s),
-gdp_proj at 91% of stream, the gdp_wo / moe_ldown / attn_qkv matvecs (242–292 GB/s) and the exchange latency. The
-prefill pass at chunk 4096 (wall ~953 ms): ring ~355 ms (37%, PCIe; opt-in `CHONK_RING_F16=b24` cuts it to ~301 ms
-and prefill to ~2960 tok/s / ~2500 tok/s at chunks 4096 / 1024, while f16 compression halves it faster but fails
-token identity at chunk 128/370 — opt-in `CHONK_RING_F16`), gdn ~260 ms (gdn.mm 112.6 at 40 TFLOPS after f16
-preconversion; WY step ~113; wo 10), moe ~150 ms (expert tile 121 at 35 TFLOPS / 388 GB/s; router scores and
-latent down after their tiles), attn ~52 ms (core 22.6 + fold 2.8 + prep 26.6), shared ~50, dense ~35, prep ~12,
-write 19, conv 8.1. Flash-Next's 250 tok/s is
+Decode at 7.58 ms is 90% of the 147 tok/s stream floor; what remains is the fused MoE (routed up/down ~600 GB/s
+after the shared-up fold and tail quantize), gdp_proj at 91% of stream, the exchange latency (ring stages
+~1.2 ms/card before the overhead cuts) and the MoE router/matvec stages. The
+prefill pass at chunk 4096 (wall ~856 ms default; ~806 ms with B24): ring ~341 ms default / ~301 ms B24 (PCIe;
+opt-in `CHONK_RING_F16=b24`; f16 compression fails token identity at chunk 128/370), gdn (gdn.mm 112.6 at 40 TFLOPS
+after f16 preconversion; WY solve rewritten; wo 10), moe ~129 ms (expert tile ~100 ms at 35 TFLOPS / 388 GB/s;
+router+latent after their tiles), attn ~52 ms (core 22.6 + fold 2.8 + prep 26.6), shared ~50, dense 27.5, prep ~2,
+write 0 (fused), conv 8.1. Flash-Next's 250 tok/s is
 batched and speculated (config `--batch 6 --lookup 15 --spec 6`), so the single-stream target is its per-request
 rate, not 250.
 
