@@ -144,6 +144,11 @@ __host__ __device__ inline int kv_local_block(int j) { return j / NCARD; }
 // the 27B's pages hold S27_PP positions in S27_SLOTS slots, laid out as s27_attn.cuh says. The blocks and slots here are
 // Flash-Next's, for the attention kernels of kernels.cu a 27B build compiles and never launches
 constexpr int KVP_BLOCKS = 48, KVP_POS = S27_PP, KVP_SLOTS = 13;
+#elif FNX_NANO
+// Nano's pages hold 256 positions of its MQA blocks and draft block (nano_kernels.hpp's NANO_PP): what the shared page
+// arithmetic (batch.cpp, sfnx) counts. The blocks and slots here are Flash-Next's, for the attention kernels of
+// kernels.cu a Nano build compiles and never launches
+constexpr int KVP_BLOCKS = 48, KVP_POS = 256, KVP_SLOTS = NL / 4 + 1;
 #else
 // slots: the attention layers (every fourth, is_attn) + the draft layer: Flash-Next's 13, the 35B's 11
 constexpr int KVP_BLOCKS = 48, KVP_POS = 192, KVP_SLOTS = NL / 4 + 1;
@@ -301,6 +306,9 @@ void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
 // With jobs, the plan runs here first, a launch of its own (when router_route did not plan)
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs = nullptr,
                const int* njobs = nullptr);
+// a window's slots planned from its n top-k picks (topi, device; up to MAXT * TOPK) instead of jobs: the list moe_cache
+// (without jobs) then copies in. Nano's router builds no jobs
+void cache_plan_topi(const int* topi, int n, int layer, const ExpertCache& ec, int* list, void* st);
 // pool p's listed experts (list: device, its count then the experts' ids, each with its slot in ec.slot_of already) from
 // their host copies into their slots, one kernel: the arena's fill
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st);

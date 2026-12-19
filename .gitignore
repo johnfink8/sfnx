@@ -8,6 +8,8 @@ __pycache__/
 
 # llama.cpp at a37cc46: a checkout (or link) here, see Makefile
 llama.cpp
+# llama.cpp at 3ea58b12 or later: FNX_MODEL=nano's references (Makefile, LLAMA_REF)
+llama.cpp-nano
 
 # made locally: the draft layer's runtime files (tools/mtp_experts.py), lab output, profiler captures
 data/mtp-rt

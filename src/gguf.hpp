@@ -4,7 +4,7 @@
 #pragma once
 
 #ifndef FNX_27B
-#error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx or 27b)"
+#error "FNX_27B is unset: build through the Makefile (make FNX_MODEL=fnx, 35b, 27b or nano)"
 #endif
 
 #include <atomic>
@@ -22,6 +22,7 @@ namespace fnx {
 enum GgmlType : uint32_t {
     T_F32 = 0, T_F16 = 1, T_Q4_0 = 2, T_Q4_1 = 3, T_Q5_0 = 6, T_Q5_1 = 7, T_Q8_0 = 8, T_Q8_1 = 9, T_Q2_K = 10,
     T_Q3_K = 11, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_Q8_K = 15, T_IQ4_NL = 20, T_BF16 = 30,
+    T_MXFP4 = 39,   // 32 e2m1 values and one e8m0 scale (Nano's routed experts)
 };
 
 // Engine-only layouts, never read from a file (type_info refuses them): K-quant expert down matrices repacked by the
@@ -66,7 +67,13 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
-#if FNX_27B
+    // every key of the first shard by its type, for a contract that reads them all (src/nano_model.cpp)
+    const std::map<std::string, int64_t>& int_keys() const { return ints_; }
+    const std::map<std::string, double>& float_keys() const { return floats_; }
+    const std::map<std::string, std::string>& str_keys() const { return strs_; }
+    const std::map<std::string, std::vector<int64_t>>& int_array_keys() const { return int_arrays_; }
+    const std::set<std::string>& all_keys() const { return keys_; }
+#if FNX_27B || FNX_NANO
     const std::vector<std::string>& tokens() const;   // tokenizer.ggml.tokens (throws when missing)
 #endif
     const std::map<std::string, Tensor>& tensors() const { return tensors_; }
@@ -83,7 +90,7 @@ private:
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
     std::map<std::string, std::string> strs_;
-#if FNX_27B
+#if FNX_27B || FNX_NANO
     std::map<std::string, std::vector<std::string>> str_arrays_;
 #endif
     std::set<std::string> keys_;

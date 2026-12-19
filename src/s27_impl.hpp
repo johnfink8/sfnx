@@ -128,6 +128,8 @@ constexpr int HIST_JOBS = 0;
 inline int hist_jobs(CopyJob*, const CardBuf&, const LaneDev*, size_t) { return 0; }
 inline const float* draft_src(const CardBuf& b, bool from_main) { return from_main ? b.hfin : b.mtp_out; }
 constexpr bool MTP_HEAD_EVERY_ROW = false;   // mtp_enqueue: the last row through the head
+// a lane's recurrent state on a card, floats a layer
+inline size_t state_floats(const CardW& w) { return (size_t) w.nv() * HS * HS; }
 inline unsigned* err_word(CardBuf& b) { return b.err; }
 inline const char* window_error(unsigned err, bool draft) {
     if (err & 1u) return "a ring sum timed out";

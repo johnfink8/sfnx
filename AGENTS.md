@@ -33,6 +33,16 @@ the verification and the settings.
   in `#if FNX_27B` blocks. Its tools: `s27_run` (a prompt and greedy decode with drafts), `s27_ring_test` (its sums,
   timed and checked), `s27_probe` / `s27_bw_probe` (the weight-reading floor), `s27_cmp.py` (a layer dump against
   llama.cpp's), `s27_detok.py`, and `s27.sh` (runs any of them, and the checks, with the memlock limit).
+- **Mistral 5 Nano** (`make FNX_MODEL=nano`, `serve/sfnx-nano.json`, docs/config.md "Model"): the shared engine with
+  Nano's layers. `nano_engine.cu` (its windows, lanes and draft block: `nano_layers` enqueues a window or a prompt
+  pass), `nano_prefill.cu` (passes of two 2,048-row chunks, the second on the twin buffers `cbh_`, sums by
+  `pf_ring_run`), `nano_kernels.cu` (GDP, MQA and its indexer, the MXFP4 experts, the radix top-2,048),
+  `nano_ring.cuh` (a window's sums), `nano_impl.hpp` (a card's buffers); `nano_model.hpp` / `nano_model.cpp` (its
+  shapes, every tensor and key it reads, the card split), `nano_layout.hpp`. Its tools: `nano_probe` (a real file on
+  the CPU), `nano_contract_test` (`data/nano-layout/`, whole and broken), `nano_top_test` (the top-2,048 against a
+  sort), `fnx_run prompt` (prompt reading speed), `ids_prompt.py` (a prompt from `llama-tokenize --ids`, as its
+  tokenizer is llama.cpp's); `FNX_NANO_STAGES=1` times the stages. Its references link `llama.cpp-nano/` (3ea58b12 or
+  later); `ref/nano_*.bin` are its prompts, `serve/solo_decode.sh` takes a Qwen GGUF for the Qwen-token bench prompts.
 - **`tools/`**: `sfnx.cpp` is the engine process (a line protocol on stdin, `sfnx_input.hpp`); `fnx_run.cpp` is the
   lab harness; `fnx_hold` / `fnx_lab` + `lab.sh` are the lab; the `*_test` programs and `*_check.sh` scripts are the
   checks (they share `labenv.sh`); the `*_probe` / `*_bench` programs measured the hardware the design rests on.
@@ -44,7 +54,8 @@ the verification and the settings.
 - **`ref/`**: reference prompts (`*.bin`, token ids), the llama.cpp reference tools and their comparison scripts.
 - **`data/`**: the tokenizer, the draft vocabulary, and `expert-routes.bin` (expert use tallied over an agentic
   code-review panel; it ranks which experts go to RAM; `expert-routes-35b.bin` the 35B's, over the same panel's
-  changesets), `tokenizer-35b/` the 35B's tokenizer.
+  changesets; `expert-routes-nano.bin` Nano's, over 45 code-review requests of this repository's files),
+  `tokenizer-35b/` and `tokenizer-nano/` those models' tokenizers and templates, `nano-layout/` Nano's GGUF layouts.
 
 ## Who uses it, and what it may assume
 

@@ -28,6 +28,10 @@ EDGES = [
     "{\"key\": [1, 2, {\"a\": null}]}", "<think>reasoning</think> <tool_call>{}</tool_call> <|im_start|>user",
     "https://example.com/a?b=c&d=e#f", "naïve​zero‍width", "x" * 300 + " " + "ab" * 200,
     "αβγ ΑΒΓ кириллица עברית العربية हिन्दी", "the the the and and in on on there other",
+    # Mistral's control tags (Nano) and digit runs past three (tekken-num3 groups them from the right)
+    "[INST]hi[/INST][THINK]x[/THINK] [TOOL_CALLS]f[ARGS]{\"a\": 1}</s> [SYSTEM_PROMPT]s[/SYSTEM_PROMPT]",
+    "12345 123456 1234567 12345678901 ١٢٣٤٥ ²³⁴⁵ x1000y 2026-12-18",
+    "HTTPServer getHTTPResponse ÉCOLE Élan ﬁne ǅungla McDonald's iPhone",
     # vocabulary entries the merges do not rebuild, each a whole pre-token (a line's start, or its own leading space):
     # where "qwen4"'s ignore_merges gives one id and "qwen35" several
     "俱乐部\n加拿大\n众所周知\n毛泽东思想\n全心全意为人民\nanjutnya\nматри\nسبب\nx документа x задолжен",

@@ -9,6 +9,7 @@
 // fnx_run MODEL.gguf spec REF.bin GEN.txt K [BAD%]  speculative windows of K perfect drafts from gen's output, BAD% of
 //                                             windows with one draft corrupted: the output must be gen's
 // fnx_run MODEL.gguf logits PROMPT.bin CONT.lgr T OUT.lgr  the prompt, then CONT.lgr's steps in windows of T: top-64s
+// fnx_run MODEL.gguf lanes_greedy REF.bin L N  L lanes decoding together (a row a lane) give each lane's greedy tokens alone
 // fnx_run MODEL.gguf exact|read|decode|batch|compare ...   the lab's standard checks (lab_check below)
 #include <cmath>
 #include <numeric>
@@ -1011,11 +1012,21 @@ static bool lab_mode(const std::string& mode) {
 static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
-                       mode == "spec" || mode == "logits";
+                       mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt";
+#if FNX_NANO
+    // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
+    if (lab_mode(mode) && mode != "compare") {
+        std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
+                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt and compare\n",
+                     mode.c_str());
+        return false;
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
+               "  lanes_greedy REF.bin L N | prompt REF.bin N [N...]\n"
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
     return false;
@@ -1282,6 +1293,48 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                     "%zu of %zu tokens match the reference\n", K, bad * 100, windows, got.size() - 1,
                     (got.size() - 1.0) / windows, ms / windows, (got.size() - 1.0) * 1000.0 / ms, same, got.size());
         return same == got.size() ? 0 : 1;
+    } else if (mode == "lanes_greedy") {
+        // L lanes, each the prompt rotated by 97 r tokens: N greedy tokens each alone (one lane at a time, a row a window),
+        // then the same N on L more lanes decoding together (step: a row a lane). Exit 1 unless every lane's tokens match
+        if (argc < 6) { std::fprintf(stderr, "lanes_greedy needs L N (FNX_LANES >= 2 L)\n"); return 2; }
+        const int L = std::atoi(argv[4]), n = std::atoi(argv[5]);
+        if (L < 1 || L > fnx::MAXT || n < 1) { std::fprintf(stderr, "lanes_greedy: L 1..%d, N >= 1\n", fnx::MAXT); return 2; }
+        auto rotated = [&](int r) {
+            std::vector<int> p(toks.size());
+            for (size_t i = 0; i < toks.size(); ++i) p[i] = toks[(i + 97 * (size_t) r) % toks.size()];
+            return p;
+        };
+        std::vector<int> alone_lanes{0}, together;
+        while ((int) alone_lanes.size() < L) alone_lanes.push_back(e.add_lane());
+        while ((int) together.size() < L) together.push_back(e.add_lane());
+        std::vector<std::vector<int>> alone((size_t) L);
+        for (int r = 0; r < L; ++r) {
+            e.use_lane(alone_lanes[(size_t) r]);
+            const std::vector<int> p = rotated(r);
+            e.prefill(std::vector<int>(p.begin(), p.end() - 1));
+            int x = p.back();
+            for (int i = 0; i < n; ++i) alone[(size_t) r].push_back(x = e.window({x}).back());
+        }
+        std::vector<int> x((size_t) L);
+        for (int r = 0; r < L; ++r) {
+            e.use_lane(together[(size_t) r]);
+            const std::vector<int> p = rotated(r);
+            e.prefill(std::vector<int>(p.begin(), p.end() - 1));
+            x[(size_t) r] = p.back();
+        }
+        std::vector<std::vector<int>> got((size_t) L);
+        for (int i = 0; i < n; ++i) {
+            x = e.step(together, x);
+            for (int r = 0; r < L; ++r) got[(size_t) r].push_back(x[(size_t) r]);
+        }
+        int bad = 0;
+        for (int r = 0; r < L; ++r) {
+            size_t same = 0;
+            while (same < (size_t) n && got[(size_t) r][same] == alone[(size_t) r][same]) ++same;
+            std::printf("lane %d: %zu of %d tokens as alone\n", r, same, n);
+            bad += same < (size_t) n;
+        }
+        return bad ? 1 : 0;
     } else if (mode == "bench_step") {
         // what a window costs by its rows, at a context of C tokens of the prompt (read through the prompt path) on every
         // lane: verify windows of 1..MAXT rows on one lane, then batched windows (step: one row per lane) on 1..L lanes
@@ -1357,6 +1410,24 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         stats(gpu, gm, gt);
         std::printf("bench %d windows of %d rows: wall median %.3f trimmed %.3f ms, gpu median %.3f trimmed %.3f ms\n", n - 1, T, wm, wt,
                     gm, gt);
+    } else if (mode == "prompt") {   // cold reads of N tokens (REF.bin's, cycled to length) on one engine, reset between
+        if (argc < 5) { std::fprintf(stderr, "prompt needs N [N...]\n"); return 2; }
+        for (int i = 4; i < argc; ++i) {
+            const int n = std::atoi(argv[i]);
+            if (n < 1 || n >= e.max_ctx()) {
+                std::fprintf(stderr, "prompt: N in 1..%d (FNX_MAX_CTX sets the context)\n", e.max_ctx() - 1);
+                return 2;
+            }
+            std::vector<int> p((size_t) n);
+            for (int t = 0; t < n; ++t) p[(size_t) t] = toks[(size_t) t % toks.size()];
+            e.reset();
+            sync_cards();
+            const auto t0 = std::chrono::steady_clock::now();
+            e.prefill(p);
+            sync_cards();
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("prompt of %d tokens: %.0f ms, %.0f tok/s\n", n, s * 1000, n / s);
+        }
     } else if (mode == "rows") {
         if (argc < 6) { std::fprintf(stderr, "rows needs T N\n"); return 2; }
         const int T = std::atoi(argv[4]), n = std::atoi(argv[5]);
@@ -1374,9 +1445,18 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
                 for (int c = 0; c < fnx::NCARD; ++c) card[c].push_back(e.last_card_ms[c]);
             }
         }
+        std::string cards;
+        for (int c = 0; c < fnx::NCARD; ++c) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%s%.2f", c ? " / " : "", median(card[c]));
+            cards += b;
+        }
         std::printf("%d windows of %d rows: median wall %.2f ms, gpu %.2f ms (p90 wall %.2f), graph launches %.3f ms; "
-                    "each card's gpu %.2f / %.2f / %.2f ms\n",
-                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), median(card[0]), median(card[1]), median(card[2]));
+                    "each card's gpu %s ms\n",
+                    n - 1, T, median(wall), median(gpu), pct(wall, 0.9), median(launch), cards.c_str());
+#if FNX_NANO
+        if (fnx::env_int("FNX_NANO_STAGES", 0) == 1) fnx::nano_stage_report();
+#endif
     } else {   // gen
         const int n = std::atoi(argv[4]);
         if (n < 2) { std::fprintf(stderr, "gen: N 2 or more\n"); return 2; }

@@ -1746,7 +1746,31 @@ __global__ void k_route_trace(const int* topi, int n, int layer, unsigned* trace
 namespace {
 // the plan alone (cache_plan, moe.cuh), one warp
 __global__ void __launch_bounds__(32) k_cache_plan(const Job* jobs, const int* njobs, int layer, ExpertCache ec, int* list) {
-    cache_plan(jobs, njobs[0], layer, ec, list);
+    cache_plan([&](int j) { return jobs[j].w; }, njobs[0], layer, ec, list);
+}
+// a window's distinct experts among its n picks (topi), in pick order, then their slots planned as k_cache_plan does
+constexpr int TP_MAX = MAXT * TOPK;
+__global__ void __launch_bounds__(32) k_cache_plan_topi(const int* topi, int n, int layer, ExpertCache ec, int* list) {
+    __shared__ unsigned seen[(NEXP + 31) / 32];
+    __shared__ int uniq[TP_MAX];
+    const int lane = threadIdx.x;
+    for (int i = lane; i < (NEXP + 31) / 32; i += 32) seen[i] = 0;
+    __syncwarp();
+    int nu = 0;
+    for (int i0 = 0; i0 < n; i0 += 32) {
+        const bool in = i0 + lane < n;
+        const int e = in ? topi[i0 + lane] : -1 - lane;   // past n: a value no other lane has
+        const unsigned same = __match_any_sync(0xffffffffu, e);
+        const bool fresh = in && (unsigned) lane == (unsigned) (__ffs(same) - 1) && !(seen[e >> 5] >> (e & 31) & 1u);
+        const unsigned f = __ballot_sync(0xffffffffu, fresh);
+        if (fresh) {
+            uniq[nu + __popc(f & ((1u << lane) - 1))] = e;
+            atomicOr(&seen[e >> 5], 1u << (e & 31));
+        }
+        nu += __popc(f);
+        __syncwarp();
+    }
+    cache_plan([&](int j) { return uniq[j]; }, nu, layer, ec, list);
 }
 // the listed experts' matrices (gu_bytes and dn_bytes each, multiples of 16: the layer's) from their host copies to
 // their slots in pool p
@@ -1766,6 +1790,11 @@ __global__ void __launch_bounds__(256) k_cache_copy(ExpertCache ec, int p, const
 void cache_copy(const ExpertCache& ec, int p, const int* list, void* st) {
     k_cache_copy<<<640, 256, 0, (cudaStream_t) st>>>(ec, p, list, ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]);
     ck_launch("cache_copy");
+}
+void cache_plan_topi(const int* topi, int n, int layer, const ExpertCache& ec, int* list, void* st) {
+    if (n < 1 || n > TP_MAX) throw std::runtime_error("cache_plan_topi: " + std::to_string(n) + " picks, a window has 1 to " + std::to_string(TP_MAX));
+    k_cache_plan_topi<<<1, 32, 0, (cudaStream_t) st>>>(topi, n, layer, ec, list);
+    ck_launch("cache_plan_topi");
 }
 void moe_cache(int layer, size_t gu_stride, size_t dn_stride, const ExpertCache& ec, int* list, void* st, const Job* jobs, const int* njobs) {
     const int p = ec.pool_of[layer];
@@ -1822,12 +1851,16 @@ void probe_score(const int* topi, const int* guess, int T, const int* slot_of, u
 }
 // int8 K/V is prod's and the default; FNX_KV8=0: f16
 bool kv_q8() {
+#if FNX_NANO
+    return false;   // Nano's K/V is f16 (nano_kernels.hpp); its engine refuses FNX_KV8
+#else
     static const bool q8 = [] {
         const char* s = std::getenv("FNX_KV8");
         if (s && std::strcmp(s, "0") && std::strcmp(s, "1")) throw std::runtime_error(std::string("FNX_KV8: 0 or 1, not '") + s + "'");
         return !s || !std::strcmp(s, "1");
     }();
     return q8;
+#endif
 }
 void kv_append(const float* k, const float* v, uint16_t* kc, uint16_t* vc, const KvPages& g, int card, int T, const int* pos0, void* st) {
     k_kv_append<<<dim3(1, T), 256, 0, (cudaStream_t) st>>>(k, v, reinterpret_cast<__half*>(kc), reinterpret_cast<__half*>(vc), g, card,
