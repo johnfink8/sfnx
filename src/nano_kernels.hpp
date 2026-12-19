@@ -120,11 +120,11 @@ void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, 
 // scores normalized and scaled: topi, topw [T][TOPK]
 void nano_route(const float* lg, int ls, const float* bias, float scale, int* topi, float* topw, int T, cudaStream_t st);
 // the routed experts of this card's FF slice (ffs wide), MXFP4 blocks as the file has them: up [NEXP][ffs][LAT / 32]
-// blocks (expert e at e * up_stride bytes), down [NEXP][LAT][ffs / 32]. h = act(up_e · latent) for each row's experts
+// blocks (expert e at e * up_stride bytes, or at ep[e] when ep: a card's ExpertCache table), down [NEXP][LAT][ffs / 32]. h = act(up_e · latent) for each row's experts
 // ([T][TOPK][ffs]; latq: q8_1 rows of LAT), then out[t][o] = Σ_k topw · down_e(h) for the latent's 768 (hq: q8_1 rows of
 // ffs, out rows at stride os)
-void nano_experts_up(const void* up, size_t up_stride, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st);
-void nano_experts_down(const void* dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os,
+void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st);
+void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os,
                        int T, cudaStream_t st);
 
 // a prompt chunk's experts grouped by expert (rows past MAXT): nano_group lists each expert's picks (off [NEXP + 1],

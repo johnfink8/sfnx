@@ -175,6 +175,19 @@ TypeInfo block32(const Tensor& t) {
     return ti;
 }
 
+// a layer's routed experts as the ExpertCache sees them: gate|up (Nano: up) and down, each expert stride bytes; 0: none
+#if FNX_NANO
+size_t ec_stride_gu(const LayerW& L) { return L.e_up_stride; }
+size_t ec_stride_dn(const LayerW& L) { return L.e_dn_stride; }
+DW& ec_gu(LayerW& L) { return L.e_up; }
+DW& ec_dn(LayerW& L) { return L.e_dn; }
+#else
+size_t ec_stride_gu(const LayerW& L) { return L.gu_e_stride; }
+size_t ec_stride_dn(const LayerW& L) { return L.down_e_stride; }
+DW& ec_gu(LayerW& L) { return L.gu_e; }
+DW& ec_dn(LayerW& L) { return L.down_e; }
+#endif
+
 struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
@@ -224,18 +237,24 @@ struct Up {
         else ck(cudaHostGetDevicePointer(&dp, (void*) h, 0), "place: mapped pointer");
         for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = (const char*) dp + e * stride;
     }
-#if !FNX_NANO   // Nano keeps every routed expert in VRAM (no ExpertCache yet)
     // the card's ExpertCache: a slot for each resident expert (res) in its size's pool, filled from its host copy; the
     // layers' tables. With arena_score (FNX_ARENA) the largest pool's slots go coldest first and are neither allocated
     // nor filled here: the engine puts them in its arena (Engine::arena_fill); until then its experts point at RAM
+    // (layers without routed experts, Nano's dense and FFN-less blocks, are in no pool and hold no resident expert)
     void expert_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu, const std::vector<const char*>& hdn,
                       const std::vector<double>* arena_score) {
         ExpertCache& ec = c.ec;
         std::vector<std::pair<size_t, size_t>> sizes;   // each pool's (gate|up, down) bytes
         for (int l = 0; l < NL; ++l) {
             const LayerW& L = c.L[(size_t) l];
-            if (L.gu_e_stride % 16 || L.down_e_stride % 16) throw std::runtime_error("expert cache: expert strides not in 16-byte units");
-            const std::pair<size_t, size_t> s{L.gu_e_stride, L.down_e_stride};
+            ec.pool_of[l] = -1;
+            if (!ec_stride_gu(L)) {
+                if (std::find(res[(size_t) l].begin(), res[(size_t) l].end(), 1) != res[(size_t) l].end())
+                    throw std::runtime_error("expert cache: block " + std::to_string(l) + " has no routed experts to keep resident");
+                continue;
+            }
+            if (ec_stride_gu(L) % 16 || ec_stride_dn(L) % 16) throw std::runtime_error("expert cache: expert strides not in 16-byte units");
+            const std::pair<size_t, size_t> s{ec_stride_gu(L), ec_stride_dn(L)};
             auto it = std::find(sizes.begin(), sizes.end(), s);
             if (it == sizes.end()) {
                 if (sizes.size() == EC_POOLS) throw std::runtime_error("expert cache: more than " + std::to_string(EC_POOLS) + " expert sizes");
@@ -283,8 +302,8 @@ struct Up {
             if (p == ec.arena_pool) continue;
             const LayerW& L = c.L[(size_t) (i / NEXP)];
             char* at = ec.pool[p] + (size_t) (s - ec.s0[p]) * ec.slot_bytes[p];
-            ck(cudaMemcpy(at, hgu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), "expert cache: fill");
-            ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), "expert cache: fill");
+            ck(cudaMemcpy(at, hgu[(size_t) i], ec_stride_gu(L), cudaMemcpyDefault), "expert cache: fill");
+            ck(cudaMemcpy(at + ec.dn_off[p], hdn[(size_t) i], ec_stride_dn(L), cudaMemcpyDefault), "expert cache: fill");
             epg[(size_t) i] = at;
             epd[(size_t) i] = at + ec.dn_off[p];
         }
@@ -303,12 +322,12 @@ struct Up {
         ec.hand = put<int>(ec.s0, sizeof ec.s0);   // each pool's hand at its first slot
         const int none[EC_POOLS] = {};
         ec.lent = put<int>(none, sizeof none);
-        for (int l = 0; l < NL; ++l) {
-            c.L[(size_t) l].gu_e.ep = ec.ep_gu + (size_t) l * NEXP;
-            c.L[(size_t) l].down_e.ep = ec.ep_dn + (size_t) l * NEXP;
-        }
+        for (int l = 0; l < NL; ++l)
+            if (ec.pool_of[l] >= 0) {
+                ec_gu(c.L[(size_t) l]).ep = ec.ep_gu + (size_t) l * NEXP;
+                ec_dn(c.L[(size_t) l]).ep = ec.ep_dn + (size_t) l * NEXP;
+            }
     }
-#endif
     // row r of t (counting every matrix's rows, in order), which must be one of its rows: a row list made from the model's
     // geometry would otherwise read the next tensor's bytes from the mapping when a GGUF's tensor is shorter than it
     static const uint8_t* row_of(const Tensor& t, int r, size_t row_bytes) {
@@ -643,7 +662,7 @@ struct Up {
             throw std::runtime_error(t.name + ": rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") asked for, it has " +
                                      std::to_string(t.ne[1]) + " a matrix");
     }
-    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride) {
+    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
         row_range(t, r0, r1);
         DW w;
         w.type = t.type;
@@ -652,9 +671,11 @@ struct Up {
         w.row_bytes = t.row_bytes();
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t src_mat = (size_t) t.ne[1] * w.row_bytes;
-        std::vector<uint8_t> h((size_t) t.ne[2] * stride);
+        const size_t bytes = (size_t) t.ne[2] * stride;
+        std::vector<uint8_t> tmp;
+        uint8_t* h = expert_buf(bytes, host_of, tmp);
         for (int64_t e = 0; e < t.ne[2]; ++e) std::memcpy(&h[e * stride], t.data + e * src_mat + (size_t) r0 * w.row_bytes, stride);
-        w.p = put<uint8_t>(h.data(), h.size());
+        place(w, h, bytes, stride, host_of);
         return w;
     }
     // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
@@ -876,7 +897,8 @@ float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx)
 // one block's tensors (T: its tensor by name after "blk.L."): a GDP or an MQA mixer and an FFN of the given kind; with
 // streams, its residual streams' reads, writes and mixes (the draft block has none)
 void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
-                     bool mqa, nano::Ffn ffn, bool streams, const std::string& at) {
+                     bool mqa, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
+                     const char** host_dn = nullptr) {
     const int g = c.ngh, GH = nano::GH;
     if (streams) {
         std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
@@ -939,8 +961,8 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
         w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
         w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), s.out_r));
-        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride);
-        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride);
+        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up);
+        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn);
         w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), s.fe_r));
         w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), s.fe_b));
         nano_q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
@@ -955,18 +977,27 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
     }
 }
 
-void nano_load_card(Stager& st, CardW& c) {
+// resident: the routed experts VRAM holds (Model::resident; empty: all of them). With some out, every routed expert gets a
+// copy in mapped page-locked RAM and the card an ExpertCache of slots for the resident ones
+void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c};
     const NanoSlices s = nano_slices(c);
     c.L.resize(NL);
+    if (!resident.empty()) {
+        c.ec_host_gu.assign((size_t) NL * NEXP, nullptr);
+        c.ec_host_dn.assign((size_t) NL * NEXP, nullptr);
+    }
     for (int l = 0; l < NL; ++l) {
         const std::string blk = "blk." + std::to_string(l) + ".";
+        const bool host = !resident.empty() && nano_moe(l);
         nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l),
                         nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
-                        "block " + std::to_string(l) + "'s ");
+                        "block " + std::to_string(l) + "'s ", host ? &c.ec_host_gu[(size_t) l * NEXP] : nullptr,
+                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr);
         st.done(l);
     }
+    if (!resident.empty()) up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
     c.hc_head = up.put<float>(nano_f32v(st.t(NL, "hc_head_read.weight"), 3), 12);
     c.out_norm = up.f32(st.t(NL, "output_norm.weight"), N);
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
@@ -988,10 +1019,10 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                                      " of them, or build for " + std::to_string(ndev) + " (make FNX_NCARD=" + std::to_string(ndev) + ")");
         check_cards();
     }
-    // settings Qwen's engine reads that Nano's would leave unread: every routed expert stays in VRAM, and there is no
-    // n-gram table
-    for (const char* v : {"FNX_EXPERT_RAM_GIB", "FNX_ARENA", "FNX_EXPERT_PROFILE", "FNX_NGRAM", "FNX_NGRAM_CACHE_MIB", "FNX_NGRAM_THREADS"})
-        if (std::getenv(v)) throw std::runtime_error(std::string("nano: ") + v + " is set, and Nano keeps every routed expert in VRAM with no n-gram table");
+    // settings Qwen's engine reads that Nano's would leave unread: no arena (the K/V pool does not borrow expert slots),
+    // no n-gram table
+    for (const char* v : {"FNX_ARENA", "FNX_NGRAM", "FNX_NGRAM_CACHE_MIB", "FNX_NGRAM_THREADS"})
+        if (std::getenv(v)) throw std::runtime_error(std::string("nano: ") + v + " is set, and Nano has no arena and no n-gram table");
     plan = nano::plan(nano::layout_of(g), nullptr, NCARD);
     {   // the engine's blocks are compiled (model.hpp's nano_mqa, nano_dense, nano_noffn): a file of another pattern is refused
         nano::Plan compiled;
@@ -1029,6 +1060,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.v0 = s.v0, cw.v1 = s.v1;
         if (cw.nq > NANO_NQ_MAX) throw std::runtime_error("nano: card " + std::to_string(c) + " holds " + std::to_string(cw.nq) + " query heads, the attention takes " + std::to_string(NANO_NQ_MAX));
     }
+    choose_residency();
     const auto t0 = std::chrono::steady_clock::now();
     Stager st(g, nano_groups(g), NCARD);
     std::vector<std::thread> th;
@@ -1036,9 +1068,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                nano_load_card(st, cards[(size_t) c]);
+                nano_load_card(st, cards[(size_t) c], resident);
             } catch (const std::exception& e) {
                 errs[(size_t) c] = e.what();
+                if (std::strstr(e.what(), "out of memory"))
+                    errs[(size_t) c] += std::string(" (the weights do not fit this card's VRAM: FNX_EXPERT_RAM_GIB=G keeps the coldest G GiB of "
+                                                    "routed experts in RAM") + (resident.empty() ? ")" : ", more of them)");
                 st.abort("card " + std::to_string(c) + " failed");
             }
         });
@@ -1049,7 +1084,65 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
-void Model::choose_residency() { resident.clear(); }
+// FNX_EXPERT_RAM_GIB=G (default 0: every routed expert in VRAM) keeps the coldest G GiB of them (whole experts, every
+// card's slices) in RAM, ranked by FNX_EXPERT_PROFILE (FNX_ROUTE_COUNT's tallies, [decode | prompt][NL][NEXP]; default
+// data/expert-routes-nano.bin): decode and prompt picks weighted equally, per byte
+void Model::choose_residency() {
+    resident.clear();
+    const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
+    if (!ram_s) {
+        if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set without FNX_EXPERT_RAM_GIB, which it ranks for");
+        return;
+    }
+    char* end = nullptr;
+    const double gib = std::strtod(ram_s, &end);
+    if (end == ram_s || *end || !(gib >= 0)) throw std::runtime_error(std::string("nano: FNX_EXPERT_RAM_GIB: GiB (0 or more), not '") + ram_s + "'");
+    if (gib == 0) return;
+    const char* prof_s = std::getenv("FNX_EXPERT_PROFILE");
+    const std::string prof = prof_s ? prof_s : std::string(FNX_DIR) + "/data/expert-routes-nano.bin";
+    std::vector<unsigned> cnt((size_t) 2 * NL * NEXP);
+    {
+        std::FILE* f = std::fopen(prof.c_str(), "rb");
+        const bool ok = f && std::fread(cnt.data(), sizeof(unsigned), cnt.size(), f) == cnt.size() && std::fgetc(f) == EOF;
+        if (f) std::fclose(f);
+        if (!ok) throw std::runtime_error("nano: FNX_EXPERT_PROFILE " + prof + ": not " + std::to_string(cnt.size()) + " tallies (FNX_ROUTE_COUNT's)");
+    }
+    double td = 0, tp = 0;
+    for (int i = 0; i < NL * NEXP; ++i) td += cnt[(size_t) i], tp += cnt[(size_t) (NL * NEXP + i)];
+    if (td == 0 || tp == 0) throw std::runtime_error("nano: FNX_EXPERT_PROFILE " + prof + ": no decode or no prompt picks tallied");
+    std::vector<double> bytes(NL, 0.0), score((size_t) NL * NEXP, 0.0);
+    std::vector<int> order;
+    for (int l = 0; l < NL; ++l) {
+        if (!nano_moe(l)) {
+            for (int e = 0; e < NEXP; ++e)
+                if (cnt[(size_t) l * NEXP + e] || cnt[(size_t) (NL + l) * NEXP + e])
+                    throw std::runtime_error("nano: FNX_EXPERT_PROFILE " + prof + ": picks tallied in block " + std::to_string(l) + ", which has no routed experts");
+            continue;
+        }
+        const std::string b = "blk." + std::to_string(l) + ".";
+        bytes[(size_t) l] = (double) (g.t(b + "ffn_up_exps.weight").nbytes + g.t(b + "ffn_down_exps.weight").nbytes) / NEXP;
+        for (int e = 0; e < NEXP; ++e) {
+            const size_t i = (size_t) l * NEXP + e;
+            score[i] = (cnt[i] / td + cnt[(size_t) NL * NEXP + i] / tp) / bytes[(size_t) l];
+            order.push_back((int) i);
+        }
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[(size_t) a] < score[(size_t) b]; });
+    resident.assign(NL, std::vector<char>(NEXP, 0));
+    for (int l = 0; l < NL; ++l)
+        if (nano_moe(l)) std::fill(resident[(size_t) l].begin(), resident[(size_t) l].end(), 1);
+    const double want = gib * (double) (1ull << 30);
+    double moved = 0;
+    int n = 0;
+    for (int i : order) {
+        if (moved >= want) break;
+        resident[(size_t) (i / NEXP)][(size_t) (i % NEXP)] = 0;
+        moved += bytes[(size_t) (i / NEXP)];
+        ++n;
+    }
+    if (n == (int) order.size()) throw std::runtime_error("nano: FNX_EXPERT_RAM_GIB=" + std::string(ram_s) + " puts every routed expert in RAM; a window needs slots");
+    std::fprintf(stderr, "nano: %d of %zu routed experts (%.1f GiB) in RAM, ranked by %s\n", n, order.size(), moved / (1ull << 30), prof.c_str());
+}
 void Model::place_experts() { throw std::runtime_error("nano: no lab workers (plain loads only)"); }
 void Model::free_experts() { throw std::runtime_error("nano: no lab workers (plain loads only)"); }
 std::string Model::image() const { throw std::runtime_error("nano: no lab holder (plain loads only)"); }

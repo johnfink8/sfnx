@@ -120,12 +120,20 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
 // down projection, this card's FF slice of each row's ten experts
 void stage_mark(int c, CardBuf& b, const char* name);
 // (c: the card, for stage_mark; -1 marks nothing)
-void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_scale, int T, int c = -1) {
+// (l: the trunk block, whose experts a card's ExpertCache may hold; -1: the draft block's, all in VRAM)
+void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, float expert_scale, int T, int c = -1) {
     const int ffs = w.ff1 - w.ff0;
     mv32(b, L.router, b.sx, b.lg, NEXP, T);
     stage_mark(c, b, "router gemv");
     nano_route(b.lg, NEXP, L.probs_b, expert_scale, b.topi, b.topw, T, b.st);
     stage_mark(c, b, "router");
+    if (b.route_cnt && l >= 0) route_count(b.topi, T * TOPK, b.route_cnt + (size_t) ((T > MAXT ? NL : 0) + l) * NEXP, b.st);
+    // a window's experts missing from VRAM copied into slots; a prompt chunk's (most of the 512) read in place from RAM
+    if (T <= MAXT && l >= 0 && w.ec.n_slots) {
+        cache_plan_topi(b.topi, T * TOPK, l, w.ec, b.cache_list, b.st);
+        moe_cache(l, L.e_up_stride, L.e_dn_stride, w.ec, b.cache_list, b.st);
+        stage_mark(c, b, "expert copies");
+    }
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T);
     if (T > MAXT) {   // a prompt chunk: the experts on the tensor cores
         stage_mark(c, b, "latent down");
@@ -135,10 +143,10 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, float expert_sc
     }
     quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
     stage_mark(c, b, "latent down");
-    nano_experts_up(L.e_up.p, L.e_up_stride, ffs, b.topi, b.latq, b.eh, T, b.st);
+    nano_experts_up(L.e_up.p, L.e_up_stride, L.e_up.ep, ffs, b.topi, b.latq, b.eh, T, b.st);
     quantize_q8_1(b.eh, b.ehq, ffs, T * TOPK, b.st);
     stage_mark(c, b, "experts up");
-    nano_experts_down(L.e_dn.p, L.e_dn_stride, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
+    nano_experts_down(L.e_dn.p, L.e_dn_stride, L.e_dn.ep, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st);
 }
 
 // FNX_NANO_STAGES=1: card 0 records an event after each stage of a window (in its graph too), and nano_stage_report()
@@ -254,6 +262,7 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c) {
         }
         b->lg = dalloc<float>((size_t) NANO_PFR * NEXP);
         b->topi = dalloc<int>((size_t) NANO_PFR * TOPK);
+        if (w.ec.n_slots) b->cache_list = dalloc<int>(1 + (size_t) MAXT * TOPK);
         b->topw = dalloc<float>((size_t) NANO_PFR * TOPK);
         b->lat = dalloc<float>((size_t) NANO_PFR * LAT);
         b->latq = dalloc<uint8_t>((size_t) NANO_PFR * q8_1_bytes(LAT));
@@ -317,11 +326,11 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     if (max_ctx > m.ctx_train)
         throw std::runtime_error("nano: context " + std::to_string(max_ctx) + " is past the model's trained " + std::to_string(m.ctx_train));
     // settings of Qwen's engines that Nano's has nothing for: one given is a mistake, not a run of the default
-    for (const char* k : {"FNX_RING_F32", "FNX_KV8", "FNX_ROPE_SCALE", "FNX_YARN_ORIG_CTX", "FNX_EXPERT_RAM_GIB", "FNX_EXPERT_PROFILE",
+    for (const char* k : {"FNX_RING_F32", "FNX_KV8", "FNX_ROPE_SCALE", "FNX_YARN_ORIG_CTX",
                           "FNX_ARENA", "FNX_ARENA_RESERVE_MIB", "FNX_ARENA_BASE_PAGES", "FNX_ARENA_CHURN", "FNX_HC1", "FNX_HC_BAR_WRAP",
                           "FNX_NO_TWIN", "FNX_RING_TAG_START", "FNX_PF_OVERLAP", "FNX_PF_PASS", "FNX_PF_STAGE_ROWS", "FNX_PF_STAGE_MIB",
                           "FNX_PF_RING_SM", "FNX_PF_ATT_PIECES", "FNX_PF_QSA_ROWS", "FNX_PF_ATTN_DEC", "FNX_PF_F16ACC", "FNX_PF_MOE_Q8",
-                          "FNX_PF_DRAFT8", "FNX_ROUTE_COUNT", "FNX_ROUTE_TRACE", "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE",
+                          "FNX_PF_DRAFT8", "FNX_ROUTE_TRACE", "FNX_PREFETCH_PROBE", "FNX_PF_SEQ_START", "FNX_QSA_DENSE",
                           "FNX_MTP_EXPERTS", "FNX_PF_GEMM_LOG", "FNX_PF_HC_CHECK", "FNX_PF_ROWS", "FNX_PF_GDN_CHECK",
                           "FNX_PF_GDN_CHUNK", "FNX_PF_SCORES", "FNX_PF_SCORE_MIB", "FNX_PF_SKIP", "FNX_PF_SKIP_CONFIRM", "FNX_PF_TIMING",
                           "FNX_PF_WINDOWS"})
@@ -373,6 +382,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         ck(cudaSetDevice(t->dev), "cudaSetDevice");
         alloc_rows(t, m.cards[(size_t) c], max_ctx, c);
         cbh_.push_back(t);
+    }
+    if (env_flag("FNX_ROUTE_COUNT")) {   // card 0's picks, both sets' (a pass's second chunk counts on its twin)
+        ck(cudaSetDevice(cb_[0]->dev), "cudaSetDevice");
+        unsigned* rc = dalloc<unsigned>((size_t) 2 * NL * NEXP);
+        ck(cudaMemset(rc, 0, (size_t) 2 * NL * NEXP * sizeof(unsigned)), "route counts");
+        cb_[0]->route_cnt = cbh_[0]->route_cnt = rc;
     }
     for (int c = 0; c < NCARD; ++c)
         for (auto* set : {&cb_, &cbh_}) {
@@ -509,7 +524,14 @@ void Engine::ensure_pages_of(int lane, int n_pos) {
 
 // no routed-expert tallies yet
 std::vector<unsigned long long> Engine::probe_counts() const { return {}; }
-std::vector<unsigned> Engine::route_counts() const { return {}; }
+std::vector<unsigned> Engine::route_counts() const {
+    const CardBuf& b = *cb_[0];
+    if (!b.route_cnt) return {};
+    std::vector<unsigned> v((size_t) 2 * NL * NEXP);
+    ck(cudaSetDevice(b.dev), "set");
+    ck(cudaMemcpy(v.data(), b.route_cnt, v.size() * sizeof(unsigned), cudaMemcpyDeviceToHost), "route counts");
+    return v;
+}
 std::vector<unsigned> Engine::route_trace(size_t) const { return {}; }
 
 std::vector<int> Engine::graph_key(const std::vector<int>& lanes) const { return lanes; }
@@ -694,7 +716,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             stage_mark(mk(c), b, "streams");
             if (moe) {   // the routed experts on st2 beside the mixer: they read the MoE read, write bo's latent part
                 side_begin(b, T);
-                routed_partial(b, w, L, m_.expert_scale, T, mk(c));
+                routed_partial(b, w, L, l, m_.expert_scale, T, mk(c));
                 side_end(b, T);
             }
             // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history it
@@ -876,7 +898,7 @@ void Engine::mtp_enqueue(int T) {
         nano_rms(b.mtp_x, N, L.pre_exp_norm, b.sx, N, N, T, eps, b.st);
         quantize_q8_1(b.sx, b.sq, N, T, b.st);
         mqa_partial(b, w, L, NANO_SLOTS - 1, b.mtp_ctl, LaneRows{}, m_.eps_ln, T);
-        routed_partial(b, w, L, m_.expert_scale, T);
+        routed_partial(b, w, L, -1, m_.expert_scale, T);
         sum_cards(b, NANO_BO, T, b.mtp_ctl, 0);
     });
     each([&](int, CardBuf& b, const CardW&, const MtpCard& mc) {

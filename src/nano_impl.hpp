@@ -66,6 +66,8 @@ struct CardBuf {
     int iscore_w = 0, iscore_rows = 0;   // the scores' width (the context) and rows (a window's, or more for prompt chunks)
     float* lg = nullptr;      // [MAXT][NEXP] router logits
     int* topi = nullptr;      // [MAXT][TOPK]
+    int* cache_list = nullptr;   // with an ExpertCache: a window's planned copies (cache_plan_topi, moe_cache)
+    unsigned* route_cnt = nullptr;   // FNX_ROUTE_COUNT, card 0: [decode | prompt][NL][NEXP] picks (both sets share it)
     float* topw = nullptr;
     float* lat = nullptr;     // [MAXT][LAT]
     void* latq = nullptr;     // q8_1 rows of LAT
