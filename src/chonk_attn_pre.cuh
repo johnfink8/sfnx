@@ -323,6 +323,207 @@ __global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_kernel(
     }
 }
 
+// The same one-block selection for rows whose n fits TK_CACHE: keys staged once, a double-buffered 256-bin shared
+// histogram filled with warp-aggregated adds (one barrier after the scan), the bin selected by warp 0 over 8 bins
+// a lane, then ballot bitmasks for the tie quota and the kept set. The mask is written coalesced and the kept ids
+// compacted coalesced in ascending order. Exactness is the same integer key comparison and tie rule as
+// tk_rows_kernel; only the shape of the work around it changed.
+__global__ __launch_bounds__(tf_detail::TF_THREADS) void tk_rows_fast_kernel(
+        const float * __restrict__ score0, int score_stride, int n_base, int * __restrict__ ws0, int ws_stride,
+        int * __restrict__ ids0, int ids_stride, float * __restrict__ mask0, int * __restrict__ n_kept0) {
+    constexpr int THREADS = tf_detail::TF_THREADS;
+    constexpr int NW = tf_detail::TF_WARPS;
+    constexpr int MAXW = (TK_CACHE + 31) / 32;
+    __shared__ int out[4];
+    __shared__ unsigned s_limit;
+    __shared__ unsigned skey[TK_CACHE];
+    __shared__ unsigned whist[2][tf_detail::TF_BINS + 1];
+    __shared__ unsigned sbits[MAXW];
+    __shared__ int wbase[MAXW];
+    __shared__ int s_wcnt[NW + 1];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int row = (int) blockIdx.x;
+    const int n = n_base + row;
+    const float * score = score0 + (size_t) row * score_stride;
+    float * mask = mask0 != nullptr ? mask0 + (size_t) row * score_stride
+                                    : const_cast<float *>(score0) + (size_t) row * score_stride;
+    int * ws = ws0 + (size_t) row * ws_stride;
+    int * ids = ids0 + (size_t) row * ids_stride;
+    const float drop = __int_as_float(0xFF800000u);
+    for (int i = tid; i < n; i += THREADS) skey[i] = tf_sort_key(score[i]);
+    for (int i = tid; i < 2 * (tf_detail::TF_BINS + 1); i += THREADS) (&whist[0][0])[i] = 0u;
+    if (tid == 0) {
+        out[0] = 0;
+        out[1] = 0;
+    }
+    __syncthreads();
+
+    auto digit = [&](int pass, int shift, bool filter, unsigned pfx_hi, int rank) {
+        unsigned * h = &whist[pass & 1][0];
+        for (int b = 0; b < n; b += THREADS) {
+            const int i = b + tid;
+            unsigned bin = (unsigned) tf_detail::TF_BINS;
+            if (i < n) {
+                const unsigned key = skey[i];
+                if (!filter || (key >> (shift + 8)) == pfx_hi) bin = (key >> shift) & 0xFFu;
+            }
+            tf_detail::tf_hist_add(h, bin);
+        }
+        __syncthreads();
+        if (warp == 0) {
+            // lane l owns bins 255-(l+32*g), g = 0..7: eight descending 32-bin groups.
+            int cnt[8];
+#pragma unroll
+            for (int g = 0; g < 8; ++g) cnt[g] = (int) h[255 - (lane + 32 * g)];
+            int base = 0;
+            int bin_found = -1, before_found = 0;
+#pragma unroll
+            for (int g = 0; g < 8; ++g) {
+                int x = cnt[g];
+                const int orig = x;
+#pragma unroll
+                for (int off = 1; off < 32; off <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, x, off);
+                    if (lane >= off) x += y;
+                }
+                const int excl = base + x - orig;
+                const int incl = base + x;
+                const int total = __shfl_sync(0xffffffffu, incl, 31);
+                if (bin_found < 0 && rank <= incl && rank > excl) {
+                    bin_found = 255 - (lane + 32 * g);
+                    before_found = excl;
+                }
+                base = total;
+            }
+            if (bin_found >= 0) {
+                out[0] = bin_found;
+                out[1] = before_found;
+            }
+        } else if (pass < 3) {
+            // Zero the other buffer while warp 0 selects: its rows come ready for the next digit.
+            unsigned * nh = &whist[(pass + 1) & 1][0];
+            for (int i = tid - 32; i < tf_detail::TF_BINS + 1; i += THREADS - 32) nh[i] = 0u;
+        }
+        __syncthreads();
+    };
+
+    digit(0, 24, false, 0u, CHONK_DSA_TOPK);
+    unsigned pfx = (unsigned) out[0] << 24;
+    int rank = CHONK_DSA_TOPK - out[1];
+    digit(1, 16, true, pfx >> 24, rank);
+    pfx |= (unsigned) out[0] << 16;
+    rank -= out[1];
+    digit(2, 8, true, pfx >> 16, rank);
+    pfx |= (unsigned) out[0] << 8;
+    rank -= out[1];
+    digit(3, 0, true, pfx >> 8, rank);
+    const unsigned thr = pfx | (unsigned) out[0];
+    const int quota = rank - out[1];
+
+    // Tie quota: the quota-th smallest id holding thr (kept ties are the first ones in index order).
+    const int nwords = (n + 31) >> 5;
+    for (int w = warp; w < nwords; w += NW) {
+        const int idx = (w << 5) + lane;
+        const bool tie = idx < n && skey[idx] == thr;
+        const unsigned b = __ballot_sync(0xffffffffu, tie);
+        if (lane == 0) sbits[w] = b;
+    }
+    __syncthreads();
+    if (tid == 0) s_limit = 0xFFFFFFFFu;
+    if (warp == 0) {
+        const int wpt = (nwords + 31) / 32;
+        const int wlo = lane * wpt;
+        const int whi = min(wlo + wpt, nwords);
+        int cnt = 0;
+        for (int w = wlo; w < whi; ++w) cnt += __popc(sbits[w]);
+        int x = cnt;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, x, off);
+            if (lane >= off) x += y;
+        }
+        const int base = x - cnt;
+        if (base < quota && quota <= x) {
+            int want = quota - base;
+            unsigned lim = 0xFFFFFFFFu;
+            for (int w = wlo; w < whi; ++w) {
+                unsigned b = sbits[w];
+                const int c = __popc(b);
+                if (want > c) {
+                    want -= c;
+                    continue;
+                }
+                while (b) {
+                    const int l = __ffs((int) b) - 1;
+                    if (--want == 0) {
+                        lim = (unsigned) ((w << 5) + l);
+                        break;
+                    }
+                    b &= b - 1;
+                }
+                break;
+            }
+            s_limit = lim;
+        }
+    }
+    __syncthreads();
+    const unsigned id_limit = s_limit;
+
+    // Kept set: coalesced mask writes and a ballot bitmask per 32 positions.
+    for (int w = warp; w < nwords; w += NW) {
+        const int idx = (w << 5) + lane;
+        bool keep = false;
+        if (idx < n) {
+            const unsigned key = skey[idx];
+            keep = key > thr || (key == thr && (unsigned) idx <= id_limit);
+            mask[idx] = keep ? 0.0f : drop;
+        }
+        const unsigned b = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0) sbits[w] = b;
+    }
+    __syncthreads();
+
+    // Ordered compaction: one prefix pass over the words, then lanes write their kept ids coalesced.
+    int cnt = 0;
+    if (tid < nwords) cnt = __popc(sbits[tid]);
+    int x = cnt;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, off);
+        if (lane >= off) x += y;
+    }
+    if (lane == 31) s_wcnt[warp] = x;
+    __syncthreads();
+    if (warp == 0) {
+        int t = lane < NW ? s_wcnt[lane] : 0;
+        int y = t;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int z = __shfl_up_sync(0xffffffffu, y, off);
+            if (lane >= off) y += z;
+        }
+        if (lane < NW) s_wcnt[lane] = y - t;
+        if (lane == NW - 1) s_wcnt[NW] = y;
+    }
+    __syncthreads();
+    const int base = s_wcnt[warp] + x - cnt;
+    if (tid < nwords) wbase[tid] = base;
+    __syncthreads();
+    for (int w = warp; w < nwords; w += NW) {
+        const unsigned b = sbits[w];
+        const int idx = (w << 5) + lane;
+        if (b & (1u << lane)) {
+            const int pos = wbase[w] + __popc(b & ((1u << lane) - 1u));
+            ids[pos] = idx;
+        }
+    }
+    if (tid == 0) {
+        const int total = s_wcnt[NW];
+        ws[tf_detail::TF_S_BASE - 1] = total;
+        if (n_kept0 != nullptr) n_kept0[row] = total;
+    }
+}
+
 }  // namespace ap_detail
 
 // Top-k for nrows rows: row e's scores are score + e * score_stride over n_base + e elements, its compacted kept
@@ -350,8 +551,13 @@ inline void chonk_dsa_topk_rows(const float * score, int score_stride, int n_bas
     if (ws_stride < 0 || (size_t) ws_stride < need) {
         return;   // the caller's slice is too narrow for its widest row's n
     }
-    ap_detail::tk_rows_kernel<<<nrows, tf_detail::TF_THREADS, 0, stream>>>(
-            const_cast<float *>(score), score_stride, n_base, ws, ws_stride, ids, ids_stride, nullptr, nullptr);
+    if (n_max <= ap_detail::TK_CACHE) {
+        ap_detail::tk_rows_fast_kernel<<<nrows, tf_detail::TF_THREADS, 0, stream>>>(
+                score, score_stride, n_base, ws, ws_stride, ids, ids_stride, nullptr, nullptr);
+    } else {
+        ap_detail::tk_rows_kernel<<<nrows, tf_detail::TF_THREADS, 0, stream>>>(
+                const_cast<float *>(score), score_stride, n_base, ws, ws_stride, ids, ids_stride, nullptr, nullptr);
+    }
 }
 
 // One row's top-k (the decode path), to a separate mask buffer: the same one-block four-digit selection and
@@ -364,8 +570,8 @@ inline void chonk_dsa_topk_row(const float * score, int score_stride, int n, int
     }
     const size_t need = chonk_dsa_topk_fast_workspace_ints(n);
     if (ws_stride < 0 || (size_t) ws_stride < need) return;
-    ap_detail::tk_rows_kernel<<<1, tf_detail::TF_THREADS, 0, stream>>>(
-            const_cast<float *>(score), score_stride, n, ws, ws_stride, ids, ids_stride, mask, n_kept);
+    ap_detail::tk_rows_fast_kernel<<<1, tf_detail::TF_THREADS, 0, stream>>>(
+            score, score_stride, n, ws, ws_stride, ids, ids_stride, mask, n_kept);
 }
 
 // ---- decode indexer: the two index launches split for latency -----------------------------------------------
@@ -375,9 +581,10 @@ inline void chonk_dsa_topk_row(const float * score, int score_stride, int n, int
 // amortise these f32 matrices over rows the way the prefill chunk does, so the two launches are arranged around
 // what is actually on the critical path:
 //
-//   - kernel A, 17 blocks: blocks 0..15 project Wk * x into kraw (8 rows a block, the same dsa_detail::matvec_row);
-//     block 16 runs LayerNorm_3072(x) once into the caller's qn and the four Wproj rows into w, in parallel with
-//     the key projection (both finish before it does). Nothing it writes is read by blocks 0..15.
+//   - kernel A, 18 blocks: blocks 0..15 project Wk * x into kraw (8 rows a block, the same dsa_detail::matvec_row);
+//     block 16 runs LayerNorm_3072(x) once into the caller's qn and block 17 the four Wproj rows into w, in
+//     parallel with the key projection and with each other. Nothing they write is read by blocks 0..15 or by
+//     each other.
 //   - kernel B, 513 blocks: block 0 runs LayerNorm_128(kraw) into k_idx with a one-warp reduction that reproduces
 //     ln_f32's 256-thread double summation order bit for bit (its four warp sums folded as (s0+s2)+(s1+s3), the
 //     same order block_sum_d gives nwarp=8 with warps 4..7 zero); blocks 1..512 each project one wq_b row with
@@ -427,8 +634,9 @@ __device__ __forceinline__ void ln128_warp(const float * __restrict__ x, const f
     }
 }
 
-// Kernel A: block 16 computes LayerNorm_3072(x) -> qn and wproj * x -> w[4] after its own warps are free; blocks
-// 0..15 do Wk * x -> kraw (16 blocks x 8 rows = 128).
+// Kernel A: blocks 0..15 do Wk * x -> kraw (16 blocks x 8 rows = 128); block 16 computes LayerNorm_3072(x) -> qn;
+// block 17 computes wproj * x -> w[4]. The norm and wproj are independent and each has its own block so neither
+// waits on the other (the pair ran back-to-back in one block before, making that block the launch's critical path).
 __global__ __launch_bounds__(CHONK_DSA_MATVEC_THREADS) void dsa_key_ln_kernel(
         const float * __restrict__ x, chonk_dsa_weights wt, float * __restrict__ kraw, float * __restrict__ qn_out,
         float * __restrict__ w) {
@@ -440,8 +648,11 @@ __global__ __launch_bounds__(CHONK_DSA_MATVEC_THREADS) void dsa_key_ln_kernel(
         if (row < CHONK_DSA_KEYDIM) dsa_detail::matvec_row(wt.wk, x, kraw, row, CHONK_DSA_NEMBD, 1.0f);
         return;
     }
-    __shared__ double red[dsa_detail::LN_NWARPS];
-    dsa_detail::ln_f32(x, wt.gq, wt.bq, qn_out, CHONK_DSA_NEMBD, CHONK_DSA_EPS, red);
+    if (blockIdx.x == WK_BLOCKS) {
+        __shared__ double red[dsa_detail::LN_NWARPS];
+        dsa_detail::ln_f32(x, wt.gq, wt.bq, qn_out, CHONK_DSA_NEMBD, CHONK_DSA_EPS, red);
+        return;
+    }
     if ((tid >> 5) < CHONK_DSA_QHEADS) dsa_detail::matvec_row(wt.wproj, x, w, tid >> 5, CHONK_DSA_NEMBD, CHONK_DSA_SCALE);
 }
 
@@ -464,7 +675,7 @@ inline void chonk_dsa_decode_index(const float * x, const chonk_dsa_weights & wt
                                    float * w, float * kraw, float * qn, cudaStream_t stream = nullptr) {
     constexpr int WK_BLOCKS = (CHONK_DSA_KEYDIM + (CHONK_DSA_MATVEC_THREADS / 32) - 1) /
                               (CHONK_DSA_MATVEC_THREADS / 32);
-    ap_detail::dsa_key_ln_kernel<<<WK_BLOCKS + 1, CHONK_DSA_MATVEC_THREADS, 0, stream>>>(x, wt, kraw, qn, w);
+    ap_detail::dsa_key_ln_kernel<<<WK_BLOCKS + 2, CHONK_DSA_MATVEC_THREADS, 0, stream>>>(x, wt, kraw, qn, w);
     ap_detail::dsa_wqb_kernel<<<CHONK_DSA_QDIM + 1, 32, 0, stream>>>(kraw, wt, qn, k_idx, q);
 }
 

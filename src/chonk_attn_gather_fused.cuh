@@ -309,7 +309,9 @@ __device__ __forceinline__ void chonk_attn_gather_body(
 // Decode fast gather: the 8-head by-id kernel with a smaller position split (64 positions, 32 splits at the 2048
 // kept columns), compact 8-head split workspace, the decode fold_f64, and the V tile's loads issued before the
 // score pass so they overlap it.  The split width halves the per-CTA tile (128 dims x 72) so 32 splits x 2 dim
-// groups run 64 CTAs on 80 SMs instead of 32; the arithmetic differs from the exact gather only in where the
+// groups run 64 CTAs on 80 SMs instead of 32; the 64-position kernel loads its by-id tiles with eight warps (the
+// active warps run the score/PV fragments, the others share the scattered cache reads), which cuts the load
+// latency hiding the tile behind the HMMAs; the arithmetic differs from the exact gather only in where the
 // softmax split boundaries fall, so it is the decode fast path (CHONK_ATTN_MMA_FAST, default on) and the exact
 // gather8 kernel above stays for CHONK_ATTN_MMA_FAST=0.
 template <int CH> struct AttnGatherFastSmemT {
@@ -327,21 +329,23 @@ template <int CH> struct AttnGatherFastSmemT {
     };
 };
 
-template <int CH> struct AttnGatherTileFT {
+template <int CH, int THREADS = ATTN_MMA8_THREADS> struct AttnGatherTileFT {
     static constexpr int OCT = CH / 8;
-    static constexpr int NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+    static constexpr int NPT = ATTN_MMA_DK * OCT / THREADS;
+    static_assert(NPT * THREADS == ATTN_MMA_DK * OCT, "tile loader grid");
     uint4 v[NPT];
 };
 
-template <int CH>
-__device__ __forceinline__ void attn_gather_tilef_load(AttnGatherTileFT<CH> & t, const __half * __restrict__ src,
-                                                       int dchunk, int max_pos, const int (&cols)[8], int np,
-                                                       bool zero_pad, int tid, const float * __restrict__ nsrc,
-                                                       int append_pos, bool any_new) {
-    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+template <int CH, int THREADS = ATTN_MMA8_THREADS>
+__device__ __forceinline__ void attn_gather_tilef_load(AttnGatherTileFT<CH, THREADS> & t,
+                                                       const __half * __restrict__ src, int dchunk, int max_pos,
+                                                       const int (&cols)[8], int np, bool zero_pad, int tid,
+                                                       const float * __restrict__ nsrc, int append_pos,
+                                                       bool any_new) {
+    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / THREADS;
 #pragma unroll
     for (int i = 0; i < NPT; ++i) {
-        const int e = tid + i * ATTN_MMA8_THREADS;
+        const int e = tid + i * THREADS;
         const int d = e / OCT;
         const __half * row = src + (size_t) (dchunk + d) * max_pos;
         const __half nh = any_new ? __float2half_rn(nsrc[dchunk + d]) : __ushort_as_half(0);
@@ -360,26 +364,26 @@ __device__ __forceinline__ void attn_gather_tilef_load(AttnGatherTileFT<CH> & t,
     }
 }
 
-template <int CH>
-__device__ __forceinline__ void attn_gather_tilef_store(AttnGatherFastSmemT<CH> & s, const AttnGatherTileFT<CH> & t,
-                                                        int tid) {
-    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS, SV_LD = CH + 8;
+template <int CH, int THREADS = ATTN_MMA8_THREADS>
+__device__ __forceinline__ void attn_gather_tilef_store(AttnGatherFastSmemT<CH> & s,
+                                                        const AttnGatherTileFT<CH, THREADS> & t, int tid) {
+    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / THREADS, SV_LD = CH + 8;
 #pragma unroll
     for (int i = 0; i < NPT; ++i) {
-        const int e = tid + i * ATTN_MMA8_THREADS;
+        const int e = tid + i * THREADS;
         const int d = e / OCT, po = (e % OCT) * 8;
         *reinterpret_cast<uint4 *>(s.kv + d * SV_LD + po) = t.v[i];
     }
 }
 
-template <int CH>
+template <int CH, int THREADS = ATTN_MMA8_THREADS>
 __device__ __forceinline__ void chonk_attn_gather_fast_body(
         const float * __restrict__ q, __half * kc, __half * vc, int max_pos,
         const int * __restrict__ ids, int n_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out, AttnGatherFastSmemT<CH> & s,
         const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
     constexpr int SV_LD = CH + 8;
-    constexpr int OCT = CH / 8, NPT = ATTN_MMA_DK * OCT / ATTN_MMA8_THREADS;
+    constexpr int OCT = CH / 8;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int spl = blockIdx.x, tok = blockIdx.y, dg = blockIdx.z;
     const int p0 = spl * CH;
@@ -405,10 +409,12 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     // column naming this position is read from k_new/v_new directly here, so no block waits on another's write.
     if (k_new != nullptr && spl == 0 && tok == 0 && dg == 0) {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int d = tid + j * ATTN_MMA8_THREADS;
-            kc[(size_t) d * max_pos + append_pos] = __float2half_rn(k_new[d]);
-            vc[(size_t) d * max_pos + append_pos] = __float2half_rn(v_new[d]);
+        for (int j = 0; j < (CHONK_ATTN_HDIM + THREADS - 1) / THREADS; ++j) {
+            const int d = tid + j * THREADS;
+            if (d < CHONK_ATTN_HDIM) {
+                kc[(size_t) d * max_pos + append_pos] = __float2half_rn(k_new[d]);
+                vc[(size_t) d * max_pos + append_pos] = __float2half_rn(v_new[d]);
+            }
         }
     }
     // This thread's eight kept columns, read straight from ids (no shared staging or barrier in front of K).
@@ -423,15 +429,15 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     any_new = any_new && k_new != nullptr;
 
     // K stage 0's global reads issue first; q staging runs inside their latency.
-    AttnGatherTileFT<CH> tk;
-    attn_gather_tilef_load<CH>(tk, kc, 0, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
+    AttnGatherTileFT<CH, THREADS> tk;
+    attn_gather_tilef_load<CH, THREADS>(tk, kc, 0, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
     {
         const float * qg = q + (size_t) tok * CHONK_ATTN_HEADS * CHONK_ATTN_HDIM;
-        constexpr int QV = ATTN_MMA8_HEADS * CHONK_ATTN_HDIM / (ATTN_MMA8_THREADS * 4);
+        constexpr int QV = ATTN_MMA8_HEADS * CHONK_ATTN_HDIM / (THREADS * 4);
         float4 qv[QV];
 #pragma unroll
         for (int i = 0; i < QV; ++i) {
-            const int e = tid * 4 + i * ATTN_MMA8_THREADS * 4;
+            const int e = tid * 4 + i * THREADS * 4;
             const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
             qv[i] = h < hvalid ? *reinterpret_cast<const float4 *>(
                                          qg + (size_t) (head0 + h) * CHONK_ATTN_HDIM + d)
@@ -439,7 +445,7 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
         }
 #pragma unroll
         for (int i = 0; i < QV; ++i) {
-            const int e = tid * 4 + i * ATTN_MMA8_THREADS * 4;
+            const int e = tid * 4 + i * THREADS * 4;
             const int h = e / CHONK_ATTN_HDIM, d = e % CHONK_ATTN_HDIM;
             const float xv[4] = {qv[i].x, qv[i].y, qv[i].z, qv[i].w};
 #pragma unroll
@@ -450,18 +456,18 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
             }
         }
     }
-    attn_gather_tilef_store<CH>(s, tk, tid);
+    attn_gather_tilef_store<CH, THREADS>(s, tk, tid);
     __syncthreads();
 
     // Stage 1 and this CTA's V half both issue into registers before the score multiplies, so their reads overlap
     // the score pass and the softmax; their stores wait for the K tile to be done with shared memory.
-    AttnGatherTileFT<CH> tv;
-    attn_gather_tilef_load<CH>(tk, kc, ATTN_MMA_DK, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
-    attn_gather_tilef_load<CH>(tv, vc, dg * ATTN_MMA_DK, max_pos, cols, np, true, tid, v_new, append_pos, any_new);
+    AttnGatherTileFT<CH, THREADS> tv;
+    attn_gather_tilef_load<CH, THREADS>(tk, kc, ATTN_MMA_DK, max_pos, cols, np, false, tid, k_new, append_pos, any_new);
+    attn_gather_tilef_load<CH, THREADS>(tv, vc, dg * ATTN_MMA_DK, max_pos, cols, np, true, tid, v_new, append_pos, any_new);
 
     float sc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     const bool active = wpos < np;
-    {
+    if (active) {
         const __half * qh = s.qh + hd_a * ATTN_MMA_SQ_LD;
         const __half * ql = s.ql + hd_a * ATTN_MMA_SQ_LD;
         const __half * bp = s.kv + (wpos + bc);
@@ -477,9 +483,9 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
         }
     }
     __syncthreads();
-    attn_gather_tilef_store<CH>(s, tk, tid);
+    attn_gather_tilef_store<CH, THREADS>(s, tk, tid);
     __syncthreads();
-    {
+    if (active) {
         const __half * qh = s.qh + hd_a * ATTN_MMA_SQ_LD + ATTN_MMA_DK;
         const __half * ql = s.ql + hd_a * ATTN_MMA_SQ_LD + ATTN_MMA_DK;
         const __half * bp = s.kv + (wpos + bc);
@@ -496,7 +502,7 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     }
     __syncthreads();
     // The K tile is no longer read: V's store shares it and overlaps the score scatter's barrier.
-    attn_gather_tilef_store<CH>(s, tv, tid);
+    attn_gather_tilef_store<CH, THREADS>(s, tv, tid);
 
     if (active) {
         const int hd0 = r0;
@@ -515,8 +521,8 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     }
     __syncthreads();
 
-    // Softmax: 16 threads a head, CH/16 positions each.
-    {
+    // Softmax: 16 threads a head, CH/16 positions each (the first 128 threads own the 8 heads).
+    if (tid < ATTN_MMA8_THREADS) {
         const int h = tid >> 4, slot16 = tid & 15;
         if (np == CH) {
             constexpr int NP = CH / 16;
@@ -579,7 +585,7 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     __syncthreads();
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    {
+    if (warp < ATTN_MMA8_WARPS) {
         const __half * aph = s.ph + hd_a * SV_LD;
         const __half * apl = s.pl + hd_a * SV_LD;
         const __half * bv = s.kv + (warp * 32 + bc) * SV_LD;
@@ -601,16 +607,18 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
         const int off[4] = {0, 1, 4, 5};
         const float inv0 = nsplit == 1 ? 1.0f / s.l[hd0] : 1.0f;
         const float inv1 = nsplit == 1 ? 1.0f / s.l[hd0 + 2] : 1.0f;
+        if (warp < ATTN_MMA8_WARPS) {
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            so[hd0 * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j]] * inv0;
-            so[(hd0 + 2) * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j] + 2] * inv1;
+            for (int j = 0; j < 4; ++j) {
+                so[hd0 * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j]] * inv0;
+                so[(hd0 + 2) * ATTN_MMA8_SLD + dm0 + off[j]] = acc[off[j] + 2] * inv1;
+            }
         }
         __syncthreads();
         const int dim0 = dg * ATTN_MMA_DK;
         float * dst = nsplit == 1 ? out + ((size_t) tok * CHONK_ATTN_HEADS + head0) * CHONK_ATTN_HDIM + dim0
                                  : part + ((slot * ATTN_MMA8_HEADS + 0) * CHONK_ATTN_HDIM) + dim0;
-        for (int e = tid; e < hvalid * ATTN_MMA_DK / 4; e += ATTN_MMA8_THREADS) {
+        for (int e = tid; e < hvalid * ATTN_MMA_DK / 4; e += THREADS) {
             const int h = e >> 5, d = (e & 31) * 4;
             *reinterpret_cast<float4 *>(dst + (size_t) h * CHONK_ATTN_HDIM + d) =
                     *reinterpret_cast<const float4 *>(so + h * ATTN_MMA8_SLD + d);
@@ -622,15 +630,16 @@ __device__ __forceinline__ void chonk_attn_gather_fast_body(
     }
 }
 
-template <int CH>
-__global__ void __launch_bounds__(ATTN_MMA8_THREADS) chonk_attn_gather_fast_kernel(
+template <int CH, int THREADS = ATTN_MMA8_THREADS>
+__global__ void __launch_bounds__(THREADS) chonk_attn_gather_fast_kernel(
         const float * __restrict__ q, __half * kc, __half * vc, int max_pos,
         const int * __restrict__ ids, int n_pos, int nsplit, int head0, int hvalid, float * __restrict__ part,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ out,
         const float * __restrict__ k_new, const float * __restrict__ v_new, int append_pos) {
     extern __shared__ __align__(16) char smem_raw[];
-    chonk_attn_gather_fast_body<CH>(q, kc, vc, max_pos, ids, n_pos, nsplit, head0, hvalid, part, pm, pl, out,
-                                    *reinterpret_cast<AttnGatherFastSmemT<CH> *>(smem_raw), k_new, v_new, append_pos);
+    chonk_attn_gather_fast_body<CH, THREADS>(q, kc, vc, max_pos, ids, n_pos, nsplit, head0, hvalid, part, pm, pl,
+                                             out, *reinterpret_cast<AttnGatherFastSmemT<CH> *>(smem_raw), k_new, v_new,
+                                             append_pos);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -989,8 +998,8 @@ inline void chonk_attn_gather_mma_heads(const float * q, const __half * kc, cons
                         q, const_cast<__half *>(kc), const_cast<__half *>(vc), max_pos, ids, n_pos, nsplit, h0, hv,
                         part, pm, pl, out, nullptr, nullptr, -1);
             } else {
-                chonk_attn_gather_fast_kernel<64><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
-                                                     sizeof(AttnGatherFastSmemT<64>), stream>>>(
+                chonk_attn_gather_fast_kernel<64, 256><<<dim3(nsplit, 1, ATTN_MMA8_DG), 256,
+                                                         sizeof(AttnGatherFastSmemT<64>), stream>>>(
                         q, const_cast<__half *>(kc), const_cast<__half *>(vc), max_pos, ids, n_pos, nsplit, h0, hv,
                         part, pm, pl, out, nullptr, nullptr, -1);
             }
@@ -1053,8 +1062,8 @@ inline void chonk_attn_gather_mma_heads_append(const float * q, __half * kc, __h
                                                  sizeof(AttnGatherFastSmemT<32>), stream>>>(
                     q, kc, vc, max_pos, ids, n_pos, nsplit, h0, hv, part, pm, pl, out, k_new, v_new, pos);
         } else {
-            chonk_attn_gather_fast_kernel<64><<<dim3(nsplit, 1, ATTN_MMA8_DG), ATTN_MMA8_THREADS,
-                                                 sizeof(AttnGatherFastSmemT<64>), stream>>>(
+            chonk_attn_gather_fast_kernel<64, 256><<<dim3(nsplit, 1, ATTN_MMA8_DG), 256,
+                                                     sizeof(AttnGatherFastSmemT<64>), stream>>>(
                     q, kc, vc, max_pos, ids, n_pos, nsplit, h0, hv, part, pm, pl, out, k_new, v_new, pos);
         }
         if (nsplit > 1) {
