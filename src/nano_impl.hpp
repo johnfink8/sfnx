@@ -106,6 +106,7 @@ struct CardBuf {
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    std::vector<std::vector<GraphSlot>> mtp_lane_graphs;   // FNX_DRAFT_GRAPHS=1: [lane][T] (engine_impl.hpp)
     // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done
     std::vector<cudaEvent_t> pass_ev;
     // a prompt chunk's sums on the copy engines (pf_common.cuh's pf_ring_run): f16 rows of NANO_BO (a card's share of
