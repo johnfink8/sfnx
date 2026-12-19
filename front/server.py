@@ -5256,6 +5256,10 @@ def main(argv=None) -> int:
             raise SystemExit(f"[sfnx] config {e}")
         engine = StrataEngine(exe, engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=env)
         engine.eos, engine.TURN_ID = ENGINE_IDS[profile.output]
+        if engine.info.get("turn") != engine.TURN_ID:   # an engine built for another model than the pack's template
+            engine.close()
+            raise SystemExit(f"[sfnx] the engine ends a turn at {engine.info.get('turn')!r}, the tokenizer pack's "
+                             f"{profile.output} format at {engine.TURN_ID}: build the engine for the pack's model (FNX_MODEL)")
         engine.silence_s = silence                      # an attribute of its own: restart() keeps it
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
