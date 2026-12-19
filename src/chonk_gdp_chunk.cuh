@@ -55,6 +55,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include <cuda_runtime.h>
 
@@ -75,10 +76,22 @@ constexpr int kChunkMax = 64;
 constexpr int kChunkMin = 3;   // below this many rows the chunk's four launches lose to the per-row step
 constexpr int kWyMinT = 128;   // rows the WY solve defaults on for: it wins at 64 but flips a token there, and holds
                                // token identity at 128 / 256 / 370 (the chunk-1024 tail) / 1024 / 4096
-constexpr int kPrepThr = kS;
-constexpr int kRecThr = 256;
+constexpr int kPrepThr = 192;   // one thread a 4-channel chunk of the 704 (176 chunks; 192 = six warps)
+constexpr int kRecThr = 384;   // 12 warps: the cooperative width (S_upd's 384 column chunks; W/out split k 2x)
 constexpr int kRPB = 4;     // rows a prep/epilogue block
 constexpr int kPrepBThr = 256;   // prep b's threads (it has 12 blocks at T=16: fill the card)
+
+// raw PTX shuffles (the full-mask form; the packed solve keeps every lane in the same control flow)
+__device__ __forceinline__ float wy_shfl_xor(float v, int lane) {
+    float r;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(lane));
+    return r;
+}
+__device__ __forceinline__ float wy_shfl_idx(float v, int src) {
+    float r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x1f, 0xffffffff;" : "=f"(r) : "f"(v), "r"(src));
+    return r;
+}
 // shared-memory row pads: 129 floats keeps a column of a [row][kS] tile in distinct banks, and a [col][kS] state in
 // distinct banks per column
 constexpr int kPad = kS + 1;
@@ -145,6 +158,7 @@ struct GdpChunkArgs {
     int mixed_row;
     float* scr;                // gdp_chunk_scratch_floats(T, ngroups)
     int T;
+    int ngroups;
 };
 
 // ---- prep a: conv + silu, the q/k L2 norms, g_log --------------------------------------------------------------
@@ -166,24 +180,96 @@ __global__ void __launch_bounds__(kPrepThr) gdp_chunk_prep_a_kernel(GdpChunkArgs
     ch.v = a.v + gl * a.v_stride;
     ch.v_step = a.v_step;
     ch.ld = a.ld;
-    for (int e = tid; e < nr * kGdpCh; e += kPrepThr) {
-        const int row = e / kGdpCh, e2 = e % kGdpCh;
-        const int c = gdp_channel(ch, e2);
-        float acc = 0.0f;
+    // The 704 channels are [q 128 | k 3x128 | v 3x64], every segment a multiple of 4, and the card's channel bases
+    // and strides are multiples of 4; with the conv window/weights and mixed 16-byte aligned, one float4 covers
+    // four channels of a row and a tap. The scalar path is the same arithmetic for any other layout.
+    const bool v4 = ((a.ld | a.ldw | a.q | a.q_stride | a.k | a.k_stride | a.k_step | a.v | a.v_stride | a.v_step) & 3) == 0 &&
+                    ((reinterpret_cast<uintptr_t>(a.conv_win) | reinterpret_cast<uintptr_t>(a.conv_w)) & 15) == 0 &&
+                    (a.mixed == nullptr ||
+                     (((a.mixed_row | (gl * kGdpCh)) & 3) == 0 && (reinterpret_cast<uintptr_t>(a.mixed) & 15) == 0));
+    if (v4) {
+        // One thread a 4-channel chunk, weights loaded once and the window rolled across the block's rows: the block
+        // moves 11 float4 reads a chunk instead of 4 x (4 window + 4 weight) (4x less L2 traffic on the weights).
+        constexpr int kC4 = kGdpCh / 4;   // 176 float4 chunks a row
+        for (int e = tid; e < kC4; e += kPrepThr) {
+            const int e2 = e * 4;
+            int c;
+            if (e2 < kS) {
+                c = ch.q + e2;
+            } else if (e2 < kS + kR * kS) {
+                c = ch.k + ((e2 - kS) / kS) * ch.k_step + (e2 - kS) % kS;
+            } else {
+                c = ch.v + ((e2 - kS - kR * kS) / kV) * ch.v_step + (e2 - kS - kR * kS) % kV;
+            }
+            const float* win = a.conv_win + (size_t) r0 * a.ld + c;
+            const float* cw = a.conv_w + c;
+            const float4 w0 = *reinterpret_cast<const float4*>(cw);
+            const float4 w1 = *reinterpret_cast<const float4*>(cw + a.ldw);
+            const float4 w2 = *reinterpret_cast<const float4*>(cw + 2 * (size_t) a.ldw);
+            const float4 w3 = *reinterpret_cast<const float4*>(cw + 3 * (size_t) a.ldw);
+            float4 x0 = *reinterpret_cast<const float4*>(win);
+            float4 x1 = *reinterpret_cast<const float4*>(win + a.ld);
+            float4 x2 = *reinterpret_cast<const float4*>(win + 2 * (size_t) a.ld);
+            float4 x3 = *reinterpret_cast<const float4*>(win + 3 * (size_t) a.ld);
+            for (int row = 0; row < nr; ++row) {
+                float4 acc;
+                acc.x = fmaf(x0.x, w0.x, 0.0f);
+                acc.y = fmaf(x0.y, w0.y, 0.0f);
+                acc.z = fmaf(x0.z, w0.z, 0.0f);
+                acc.w = fmaf(x0.w, w0.w, 0.0f);
+                acc.x = fmaf(x1.x, w1.x, acc.x);
+                acc.y = fmaf(x1.y, w1.y, acc.y);
+                acc.z = fmaf(x1.z, w1.z, acc.z);
+                acc.w = fmaf(x1.w, w1.w, acc.w);
+                acc.x = fmaf(x2.x, w2.x, acc.x);
+                acc.y = fmaf(x2.y, w2.y, acc.y);
+                acc.z = fmaf(x2.z, w2.z, acc.z);
+                acc.w = fmaf(x2.w, w2.w, acc.w);
+                acc.x = fmaf(x3.x, w3.x, acc.x);
+                acc.y = fmaf(x3.y, w3.y, acc.y);
+                acc.z = fmaf(x3.z, w3.z, acc.z);
+                acc.w = fmaf(x3.w, w3.w, acc.w);
+                float4 y;
+                y.x = acc.x / (1.0f + expf(-acc.x));
+                y.y = acc.y / (1.0f + expf(-acc.y));
+                y.z = acc.z / (1.0f + expf(-acc.z));
+                y.w = acc.w / (1.0f + expf(-acc.w));
+                if (e2 < kS) {
+                    *reinterpret_cast<float4*>(&s_q[row][e2]) = y;
+                } else if (e2 < kS + kR * kS) {
+                    *reinterpret_cast<float4*>(&s_k[row][(e2 - kS) / kS][(e2 - kS) % kS]) = y;
+                } else {
+                    *reinterpret_cast<float4*>(&s_v[row][(e2 - kS - kR * kS) / kV][(e2 - kS - kR * kS) % kV]) = y;
+                }
+                if (a.mixed) {
+                    *reinterpret_cast<float4*>(a.mixed + (size_t) (r0 + row) * a.mixed_row + gl * kGdpCh + e2) = y;
+                }
+                if (row + 1 < nr) {
+                    x0 = x1, x1 = x2, x2 = x3;
+                    x3 = *reinterpret_cast<const float4*>(win + (size_t) (row + 4) * a.ld);
+                }
+            }
+        }
+    } else {
+        for (int e = tid; e < nr * kGdpCh; e += kPrepThr) {
+            const int row = e / kGdpCh, e2 = e % kGdpCh;
+            const int c = gdp_channel(ch, e2);
+            float acc = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kGdpConv; ++k) {
-            acc = fmaf(a.conv_win[(size_t) (r0 + row + k) * a.ld + c], a.conv_w[(size_t) k * a.ldw + c], acc);
-        }
-        const float y = acc / (1.0f + expf(-acc));
-        if (e2 < kS) {
-            s_q[row][e2] = y;
-        } else if (e2 < kS + kR * kS) {
-            s_k[row][(e2 - kS) / kS][(e2 - kS) % kS] = y;
-        } else {
-            s_v[row][(e2 - kS - kR * kS) / kV][(e2 - kS - kR * kS) % kV] = y;
-        }
-        if (a.mixed) {
-            a.mixed[(size_t) (r0 + row) * a.mixed_row + gl * kGdpCh + e2] = y;
+            for (int k = 0; k < kGdpConv; ++k) {
+                acc = fmaf(a.conv_win[(size_t) (r0 + row + k) * a.ld + c], a.conv_w[(size_t) k * a.ldw + c], acc);
+            }
+            const float y = acc / (1.0f + expf(-acc));
+            if (e2 < kS) {
+                s_q[row][e2] = y;
+            } else if (e2 < kS + kR * kS) {
+                s_k[row][(e2 - kS) / kS][(e2 - kS) % kS] = y;
+            } else {
+                s_v[row][(e2 - kS - kR * kS) / kV][(e2 - kS - kR * kS) % kV] = y;
+            }
+            if (a.mixed) {
+                a.mixed[(size_t) (r0 + row) * a.mixed_row + gl * kGdpCh + e2] = y;
+            }
         }
     }
     if (tid < nr) {   // g_log: one row a lane
@@ -204,17 +290,26 @@ __global__ void __launch_bounds__(kPrepThr) gdp_chunk_prep_a_kernel(GdpChunkArgs
         s_scale[row][part] = 1.0f / sqrtf((float) (ss / kS) + eps);
     }
     __syncthreads();
-    for (int e = tid; e < nr * kS; e += kPrepThr) {   // q_hat, coalesced
-        const int row = e / kS, i = e % kS;
-        qh[(size_t) (r0 + row) * kS + i] = (s_q[row][i] * s_scale[row][0]) * qk;
-    }
-    for (int e = tid; e < nr * kR * kS; e += kPrepThr) {   // k_hat, coalesced
-        const int row = e / (kR * kS), rr = (e / kS) % kR, i = e % kS;
-        kh[(size_t) ((r0 + row) * kR + rr) * kS + i] = (s_k[row][rr][i] * s_scale[row][1 + rr]) * qk;
-    }
-    for (int e = tid; e < nr * kR * kV; e += kPrepThr) {
-        const int row = e / (kR * kV), rr = (e / kV) % kR, j = e % kV;
-        vv[(size_t) (r0 + row) * kR * kV + rr * kV + j] = s_v[row][rr][j];
+    {   // q_hat/k_hat/v, four floats a thread step
+        for (int e = tid; e < nr * (kS / 4); e += kPrepThr) {
+            const int row = e / (kS / 4), i = (e % (kS / 4)) * 4;
+            const float sc = s_scale[row][0];
+            float4 v = *reinterpret_cast<const float4*>(&s_q[row][i]);
+            v.x = (v.x * sc) * qk, v.y = (v.y * sc) * qk, v.z = (v.z * sc) * qk, v.w = (v.w * sc) * qk;
+            *reinterpret_cast<float4*>(qh + (size_t) (r0 + row) * kS + i) = v;
+        }
+        for (int e = tid; e < nr * kR * (kS / 4); e += kPrepThr) {
+            const int row = e / (kR * (kS / 4)), rr = (e / (kS / 4)) % kR, i = (e % (kS / 4)) * 4;
+            const float sc = s_scale[row][1 + rr];
+            float4 v = *reinterpret_cast<const float4*>(&s_k[row][rr][i]);
+            v.x = (v.x * sc) * qk, v.y = (v.y * sc) * qk, v.z = (v.z * sc) * qk, v.w = (v.w * sc) * qk;
+            *reinterpret_cast<float4*>(kh + (size_t) ((r0 + row) * kR + rr) * kS + i) = v;
+        }
+        for (int e = tid; e < nr * kR * (kV / 4); e += kPrepThr) {
+            const int row = e / (kR * (kV / 4)), rr = (e / (kV / 4)) % kR, j = (e % (kV / 4)) * 4;
+            *reinterpret_cast<float4*>(vv + (size_t) (r0 + row) * kR * kV + rr * kV + j) =
+                *reinterpret_cast<const float4*>(&s_v[row][rr][j]);
+        }
     }
 }
 
@@ -239,44 +334,129 @@ __global__ void __launch_bounds__(kPrepBThr) gdp_chunk_prep_b_kernel(GdpChunkArg
     __shared__ float gsub[kSub];            // g_t inside the sub-chunk
 
 
+    __shared__ float sal[kSub][kR * kR];
     // vector reads: scr_off_* keep every region of a group's block on a 4-float boundary and scr_floats rounds the
     // group stride to 8 floats, so these 16-byte loads are aligned for every T (a 9T-wide region is not)
-    for (int e = tid; e < n * kR * kS / 4; e += kPrepBThr) {
-        const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
-        const float4 v4 = *reinterpret_cast<const float4*>(kh + (size_t) (t0 * kR + row) * kS + i4);
-        float* d = kt[row] + i4;
-        d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
-    }
-    for (int e = tid; e < n * kS / 4; e += kPrepBThr) {
-        const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
-        const float4 v4 = *reinterpret_cast<const float4*>(qh + (size_t) (t0 + row) * kS + i4);
-        float* d = qt[row] + i4;
-        d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
-    }
-    if (tid == 0) {
-        for (int i = 0; i < n; ++i) gsub[i] = expf(lg[t0 + i]);   // the reference's own g: expf of the float log
-        for (int i = 0; i < n; ++i) {   // ratio[t][s] = g_{s+1} ... g_t, the reference's own products
-            ratio[i][i] = 1.0f;
-            for (int s = i - 1; s >= 0; --s) ratio[i][s] = ratio[i][s + 1] * gsub[s + 1];
+    {
+        const float4* mk = reinterpret_cast<const float4*>(kh + (size_t) t0 * kR * kS);
+        const float4* mq = reinterpret_cast<const float4*>(qh + (size_t) t0 * kS);
+        if (n == kSub) {
+            constexpr int NK = kSub * kR * kS / 4 / kPrepBThr;   // 6 float4 a thread
+            constexpr int NQ = kSub * kS / 4 / kPrepBThr;        // 2
+            float4 vk[NK], vq[NQ];
+#pragma unroll
+            for (int q = 0; q < NK; ++q) vk[q] = mk[tid + q * kPrepBThr];
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) vq[q] = mq[tid + q * kPrepBThr];
+#pragma unroll
+            for (int q = 0; q < NK; ++q) {
+                const int e = tid + q * kPrepBThr;
+                const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                float* d = kt[row] + i4;
+                d[0] = vk[q].x, d[1] = vk[q].y, d[2] = vk[q].z, d[3] = vk[q].w;
+            }
+#pragma unroll
+            for (int q = 0; q < NQ; ++q) {
+                const int e = tid + q * kPrepBThr;
+                const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                float* d = qt[row] + i4;
+                d[0] = vq[q].x, d[1] = vq[q].y, d[2] = vq[q].z, d[3] = vq[q].w;
+            }
+        } else {
+            const int nk4 = n * kR * kS / 4, nq4 = n * kS / 4;
+#pragma unroll 4
+            for (int e = tid; e < nk4; e += kPrepBThr) {
+                const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                const float4 v4 = mk[e];
+                float* d = kt[row] + i4;
+                d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
+            }
+#pragma unroll 4
+            for (int e = tid; e < nq4; e += kPrepBThr) {
+                const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                const float4 v4 = mq[e];
+                float* d = qt[row] + i4;
+                d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
+            }
         }
-        for (int i = 0; i < n; ++i) {
-            gg[i] = ratio[i][0] * gsub[0];
-            dl[i] = ratio[n - 1][i];
-        }
+    }
+    // the decay table in parallel: a row of the reference's own products a lane (the serial form was ~4k cycles)
+    if (tid < n) gsub[tid] = expf(lg[t0 + tid]);
+    __syncthreads();
+    if (tid < n) {   // ratio[t][s] = g_{s+1} ... g_t, the reference's own products
+        ratio[tid][tid] = 1.0f;
+        for (int s = tid - 1; s >= 0; --s) ratio[tid][s] = ratio[tid][s + 1] * gsub[s + 1];
     }
     __syncthreads();
-    __shared__ float sal[kSub][kR * kR];
-    if (tid < 3 * n) {   // A_t's strict lower triangle, one lane a dot
-        const int tl = tid / 3, which = tid % 3;
-        const int r = which == 0 ? 1 : 2, rp = which == 2 ? 1 : 0;
-        const float* kr = kt[tl * kR + r];
-        const float* kp = kt[tl * kR + rp];
-        float d = 0.0f;
+    if (tid < n) {
+        gg[tid] = ratio[tid][0] * gsub[0];
+        dl[tid] = ratio[n - 1][tid];
+    }
+    // the dots: one thread a (t, s) pair of row-blocks, its nine B_ts entries and three K_s^T q_t entries together
+    // (the K rows are loaded once for both), and one thread a diagonal block for A_t's three entries and the t == s
+    // pq row. Accumulators are 4-way in i (reassociation is the WY's own), the operands stay in shared.
+    const int npair = n * (n - 1) / 2;
+    const int npq = n * (n + 1) / 2;
+    if (tid < npair + n) {
+        if (tid < npair) {
+            int tl = 1, rem = tid;
+            while (rem >= tl) {
+                rem -= tl;
+                ++tl;
+            }
+            const float* kt0 = kt[tl * kR + 0];
+            const float* kt1 = kt[tl * kR + 1];
+            const float* kt2 = kt[tl * kR + 2];
+            const float* ks0 = kt[rem * kR + 0];
+            const float* ks1 = kt[rem * kR + 1];
+            const float* ks2 = kt[rem * kR + 2];
+            const float* qr = qt[tl];
+            float b[9] = {}, p[3] = {};
+#pragma unroll 4
+            for (int i = 0; i < kS; i += 4) {
 #pragma unroll
-        for (int i = 0; i < kS; ++i) {
-            d = fmaf(kr[i], kp[i], d);
+                for (int u = 0; u < 4; ++u) {
+                    const float x0 = kt0[i + u], x1 = kt1[i + u], x2 = kt2[i + u];
+                    const float y0 = ks0[i + u], y1 = ks1[i + u], y2 = ks2[i + u];
+                    const float qv = qr[i + u];
+                    b[0] = fmaf(x0, y0, b[0]); b[1] = fmaf(x0, y1, b[1]); b[2] = fmaf(x0, y2, b[2]);
+                    b[3] = fmaf(x1, y0, b[3]); b[4] = fmaf(x1, y1, b[4]); b[5] = fmaf(x1, y2, b[5]);
+                    b[6] = fmaf(x2, y0, b[6]); b[7] = fmaf(x2, y1, b[7]); b[8] = fmaf(x2, y2, b[8]);
+                    p[0] = fmaf(y0, qv, p[0]); p[1] = fmaf(y1, qv, p[1]); p[2] = fmaf(y2, qv, p[2]);
+                }
+            }
+            const float rt = ratio[tl][rem];
+#pragma unroll
+            for (int r = 0; r < 9; ++r) bsm[tid * 9 + r] = b[r];
+            float* pout = pq + (size_t) (tl * (tl + 1) / 2 + rem) * 3;
+            pout[0] = p[0] * rt, pout[1] = p[1] * rt, pout[2] = p[2] * rt;
+        } else {
+            const int tl = tid - npair;
+            const float* k0 = kt[tl * kR + 0];
+            const float* k1 = kt[tl * kR + 1];
+            const float* k2 = kt[tl * kR + 2];
+            const float* qr = qt[tl];
+            float a10 = 0.0f, a20 = 0.0f, a21 = 0.0f, q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
+#pragma unroll 4
+            for (int i = 0; i < kS; i += 4) {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const float x0 = k0[i + u], x1 = k1[i + u], x2 = k2[i + u];
+                    const float qv = qr[i + u];
+                    a10 = fmaf(x1, x0, a10);
+                    a20 = fmaf(x2, x0, a20);
+                    a21 = fmaf(x2, x1, a21);
+                    q0 = fmaf(x0, qv, q0);
+                    q1 = fmaf(x1, qv, q1);
+                    q2 = fmaf(x2, qv, q2);
+                }
+            }
+            sal[tl][1 * kR + 0] = a10;
+            sal[tl][2 * kR + 0] = a20;
+            sal[tl][2 * kR + 1] = a21;
+            float* pout = pq + (size_t) (tl * (tl + 1) / 2 + tl) * 3;
+            pout[0] = q0, pout[1] = q1, pout[2] = q2;
         }
-        sal[tl][r * kR + rp] = d;
     }
     __syncthreads();
     if (tid < n) {   // F_t = (I + A_t)^{-1} diag(b_t)
@@ -306,62 +486,43 @@ __global__ void __launch_bounds__(kPrepBThr) gdp_chunk_prep_b_kernel(GdpChunkArg
         }
     }
     __syncthreads();
-    const int npair = n * (n - 1) / 2;
-    for (int e = tid; e < 9 * npair; e += kPrepBThr) {   // B_ts = K_t^T K_s
-        const int pr = e / 9, rr = e % 9;
+    if (tid < npair) {   // M_ts = F_t (G_t/G_s) B_ts, the nine entries of a pair together
+        const int pr = tid;
         int tl = 1, rem = pr;
         while (rem >= tl) {
             rem -= tl;
             ++tl;
         }
-        const float* kr = kt[tl * kR + rr / 3];
-        const float* kp = kt[rem * kR + rr % 3];
-        float d = 0.0f;
+        const float rt = ratio[tl][rem];
+        const float* f = ft[tl];
+        const float* b = bsm + pr * 9;
+        float* m = mm + (size_t) pr * 9;
 #pragma unroll
-        for (int i = 0; i < kS; ++i) {
-            d = fmaf(kr[i], kp[i], d);
+        for (int rr = 0; rr < 9; ++rr) {
+            const int r = rr / 3, rp = rr % 3;
+            float s = 0.0f;
+            for (int q = 0; q < kR; ++q) {
+                s = fmaf(f[r * 3 + q], b[q * 3 + rp], s);
+            }
+            m[rr] = s * rt;
         }
-        bsm[pr * 9 + rr] = d;
     }
-    __syncthreads();
-    for (int e = tid; e < 9 * npair; e += kPrepBThr) {   // M_ts = F_t (G_t/G_s) B_ts
-        const int pr = e / 9, rr = e % 9, r = rr / 3, rp = rr % 3;
-        int tl = 1, rem = pr;
-        while (rem >= tl) {
-            rem -= tl;
-            ++tl;
-        }
-        float m = 0.0f;
-        for (int q = 0; q < kR; ++q) {
-            m = fmaf(ft[tl][r * 3 + q], bsm[pr * 9 + q * 3 + rp], m);
-        }
-        mm[(size_t) pr * 9 + rr] = m * ratio[tl][rem];
-    }
-    for (int e = tid; e < 3 * (n * (n + 1) / 2); e += kPrepBThr) {   // (G_t/G_s) K_s^T q_t, s <= t
-        const int pr = e / 3, r = e % 3;
-        int tl = 0, rem = pr;
-        while (rem > tl) {
-            rem -= tl + 1;
-            ++tl;
-        }
-        const float* kr = kt[rem * kR + r];
-        const float* qr = qt[tl];
-        float d = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kS; ++i) {
-            d = fmaf(kr[i], qr[i], d);
-        }
-        pq[(size_t) pr * 3 + r] = d * ratio[tl][rem];
-    }
+    (void) npq;
 }
 
 // ---- the recurrence: one CTA per (group, value-column slice) ----------------------------------------------------
-// KV0 = kV / SPLIT state columns per CTA; SP threads share a triangular-solve output (adjacent lanes, a shuffle).
-template <int SPLIT>
+// The groups' 64 value columns are split over pc CTAs (a card's 12 groups make 72 CTAs, at most one a SM, each
+// holding 9..11 columns) so no SM carries two CTAs' work. COLMAX is the padded column count (a multiple of 8 = a
+// solve warp's 8 columns); a CTA's width nc is dynamic (c0 .. c0+nc-1), the columns nc..COLMAX-1 are private padding
+// and never touch global memory. dd's row stride has one extra column (kStride) as the sink of the packed solve's
+// idle lanes.
+template <int COLMAX>
 __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, int st) {
-    constexpr int KV0 = kV / SPLIT;
-    constexpr int SP = (kRecThr / (kR * KV0)) > 4 ? 4 : ((kRecThr / (kR * KV0)) < 1 ? 1 : kRecThr / (kR * KV0));
-    const int T = a.T, tid = threadIdx.x, gl = (int) blockIdx.x / SPLIT, c0 = ((int) blockIdx.x % SPLIT) * KV0;
+    constexpr int kStride = COLMAX + 1;
+    const int T = a.T, tid = threadIdx.x;
+    const int pc = (int) gridDim.x / a.ngroups;
+    const int gl = (int) blockIdx.x / pc, sl = (int) blockIdx.x % pc;
+    const int c0 = (sl * kV) / pc, nc = ((sl + 1) * kV) / pc - c0;
     float* base = a.scr + (size_t) gl * st;
     const float* qh = base;
     const float* kh = base + scr_off_kh(T);
@@ -372,19 +533,25 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
     const float* mm = base + scr_off_mm(T);
     const float* pq = base + scr_off_pq(T);
     extern __shared__ float sm[];
-    float* ss = sm;                     // [KV0][kPad] the state, a column a row
-    float* dd = ss + KV0 * kPad;        // [kTileRows][KV0] D_t, then (G_last/G_s) D_s
-    float* kt = dd + kTileRows * KV0;   // [kTileRows][kPad] the sub-chunk's k_hat rows
-    float* qt = kt + kTileRows * kPad;  // [kSub][kPad] the sub-chunk's q_hat rows
-    float* mt = qt + kSub * kPad;       // [kMPairs*9] this sub-chunk's M blocks
-    float* pt = mt + kMPairs * 9;       // [kPPairs*3] this sub-chunk's output pairs
+    float* ss = sm;                      // [COLMAX][kPad] the state, a column a row
+    float* dd = ss + COLMAX * kPad;      // [kTileRows][kStride] W, then w, then D, then (G_last/G_s) D
+    float* kt = dd + kTileRows * kStride;   // [kTileRows][kPad] the sub-chunk's k_hat rows
+    float* qt = kt + kTileRows * kPad;      // [kSub][kPad] the sub-chunk's q_hat rows
+    float* mt = qt + kSub * kPad;           // [kMPairs*9] this sub-chunk's M blocks
+    float* pt = mt + kMPairs * 9;           // [kPPairs*3] this sub-chunk's output pairs
     const float* stin = a.state + (size_t) gl * kGdpState;
     float* stout = a.state_out + (size_t) gl * kGdpState;
 
-    // the state's columns: the packed layout has i (the key dim) contiguous inside a column
-    for (int e = tid; e < KV0 * kS; e += kRecThr) {
-        const int c = e / kS, i = e % kS;
-        ss[c * kPad + i] = stin[(size_t) (c0 + c) * kS + i];
+    // the state's columns: the packed layout has i (the key dim) contiguous inside a column, 32 float4 a column;
+    // with nc <= COLMAX <= 11 columns a thread loads at most one float4
+    {
+        const float4* s4 = reinterpret_cast<const float4*>(stin + (size_t) c0 * kS);
+        for (int e = tid; e < nc * (kS / 4); e += kRecThr) {
+            const int c = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+            const float4 v = s4[e];
+            float* d = ss + c * kPad + i4;
+            d[0] = v.x, d[1] = v.y, d[2] = v.z, d[3] = v.w;
+        }
     }
     __syncthreads();
     const int nsc = scr_nsc(T);
@@ -393,27 +560,78 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
         const float* gsc = gg + sc * kSub;
         const float* dsc = dl + sc * kSub;
         const int npair = n * (n - 1) / 2;
-        // the sub-chunk's inputs: the k/q tiles, and this sub-chunk's M and output pairs
-        for (int e = tid; e < n * kR * kS / 4; e += kRecThr) {
-            const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
-            const float4 v4 = *reinterpret_cast<const float4*>(kh + (size_t) (t0 * kR + row) * kS + i4);
-            float* d = kt + row * kPad + i4;
-            d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
-        }
-        for (int e = tid; e < n * kS / 4; e += kRecThr) {
-            const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
-            const float4 v4 = *reinterpret_cast<const float4*>(qh + (size_t) (t0 + row) * kS + i4);
-            float* d = qt + row * kPad + i4;
-            d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
-        }
-        for (int e = tid; e < 9 * npair; e += kRecThr) mt[e] = mm[(size_t) sc * kMPairs * 9 + e];
-        for (int e = tid; e < 3 * (n * (n + 1) / 2); e += kRecThr) pt[e] = pq[(size_t) sc * kPPairs * 3 + e];
-        __syncthreads();
-        // W = S0^T K: W[t*3+r][c] = sum_i kt[t*3+r][i] ss[c][i]
+        // the sub-chunk's inputs: the k/q tiles, and this sub-chunk's M and output pairs. Every source and the
+        // destination pair arrays are 16-byte aligned (scr_up4/scr_floats), and a sub-chunk's scratch regions are
+        // kMPairs*9 / kPPairs*3 floats, so the rounded-up float4 copies read and write only scratch. Unrolled so the
+        // loads overlap instead of one latency a loop step.
         {
-            const int rows = n * kR, nc = KV0 / 4;
-            for (int slot = tid; slot < rows * nc; slot += kRecThr) {
-                const int row = slot / nc, j0 = (slot % nc) * 4;
+            const float4* mk = reinterpret_cast<const float4*>(kh + (size_t) t0 * kR * kS);
+            const float4* mq = reinterpret_cast<const float4*>(qh + (size_t) t0 * kS);
+            const float4* mm4 = reinterpret_cast<const float4*>(mm + (size_t) sc * kMPairs * 9);
+            const float4* pq4 = reinterpret_cast<const float4*>(pq + (size_t) sc * kPPairs * 3);
+            if (n == kSub) {
+                // full sub-chunk: issue every load first, then store, so the copy is one memory latency a step.
+                // kt is 1536 float4 = 4 * kRecThr; qt 512 = kRecThr + 128; mt 270; pq 102.
+                constexpr int NK = kSub * kR * kS / 4 / kRecThr;
+                constexpr int NM = (9 * kMPairs + 3) / 4;
+                constexpr int NP = (3 * kPPairs + 3) / 4;
+                static_assert(kSub * kR * kS / 4 == NK * kRecThr, "kt copy is a whole number of thread passes");
+                float4 vk[NK];
+#pragma unroll
+                for (int q = 0; q < NK; ++q) vk[q] = mk[tid + q * kRecThr];
+                const float4 vq0 = mq[tid];
+                const float4 vq1 = tid < kSub * kS / 4 - kRecThr ? mq[tid + kRecThr] : make_float4(0, 0, 0, 0);
+                const float4 vm0 = tid < NM ? mm4[tid] : make_float4(0, 0, 0, 0);
+                const float4 vp0 = tid < NP ? pq4[tid] : make_float4(0, 0, 0, 0);
+#pragma unroll
+                for (int q = 0; q < NK; ++q) {
+                    const int e = tid + q * kRecThr;
+                    const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                    float* d = kt + row * kPad + i4;
+                    d[0] = vk[q].x, d[1] = vk[q].y, d[2] = vk[q].z, d[3] = vk[q].w;
+                }
+                {
+                    const int row = tid / (kS / 4), i4 = (tid % (kS / 4)) * 4;
+                    float* d = qt + row * kPad + i4;
+                    d[0] = vq0.x, d[1] = vq0.y, d[2] = vq0.z, d[3] = vq0.w;
+                }
+                if (tid < kSub * kS / 4 - kRecThr) {
+                    const int e = tid + kRecThr;
+                    const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                    float* d = qt + row * kPad + i4;
+                    d[0] = vq1.x, d[1] = vq1.y, d[2] = vq1.z, d[3] = vq1.w;
+                }
+                if (tid < NM) reinterpret_cast<float4*>(mt)[tid] = vm0;
+                if (tid < NP) reinterpret_cast<float4*>(pt)[tid] = vp0;
+            } else {
+                const int nk4 = n * kR * kS / 4, nq4 = n * kS / 4, nm4 = (9 * npair + 3) / 4,
+                          np4 = (3 * (n * (n + 1) / 2) + 3) / 4;
+#pragma unroll 4
+                for (int e = tid; e < nk4; e += kRecThr) {
+                    const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                    const float4 v4 = mk[e];
+                    float* d = kt + row * kPad + i4;
+                    d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
+                }
+#pragma unroll 4
+                for (int e = tid; e < nq4; e += kRecThr) {
+                    const int row = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+                    const float4 v4 = mq[e];
+                    float* d = qt + row * kPad + i4;
+                    d[0] = v4.x, d[1] = v4.y, d[2] = v4.z, d[3] = v4.w;
+                }
+#pragma unroll 4
+                for (int e = tid; e < nm4; e += kRecThr) reinterpret_cast<float4*>(mt)[e] = mm4[e];
+#pragma unroll 4
+                for (int e = tid; e < np4; e += kRecThr) reinterpret_cast<float4*>(pt)[e] = pq4[e];
+            }
+        }
+        __syncthreads();
+        // W = S0^T K: W[t*3+r][c] = sum_i kt[t*3+r][i] ss[c][i], 4 columns a slot
+        {
+            const int rows = n * kR, nc4 = (nc + 3) / 4;
+            for (int slot = tid; slot < rows * nc4; slot += kRecThr) {
+                const int row = slot / nc4, j0 = (slot % nc4) * 4;
                 const float* krow = kt + row * kPad;
                 const float* s0 = ss + (j0 + 0) * kPad;
                 const float* s1 = ss + (j0 + 1) * kPad;
@@ -428,19 +646,19 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
                     a2 = fmaf(kv, s2[i], a2);
                     a3 = fmaf(kv, s3[i], a3);
                 }
-                float* d = dd + row * KV0 + j0;
+                float* d = dd + row * kStride + j0;
                 d[0] = a0, d[1] = a1, d[2] = a2, d[3] = a3;
             }
         }
         __syncthreads();
         // w = F_t (v_t - G_t W_t), in place: one thread a (row, column), so the 3 rows it rewrites are its own
-        for (int e = tid; e < n * KV0; e += kRecThr) {
-            const int tl = e / KV0, c = e % KV0;
+        for (int e = tid; e < n * nc; e += kRecThr) {
+            const int tl = e / nc, c = e % nc;
             const float g = gsc[tl];
             float x[kR];
 #pragma unroll
             for (int q = 0; q < kR; ++q) {
-                x[q] = vv[(size_t) ((t0 + tl) * kR + q) * kV + c0 + c] - g * dd[(tl * kR + q) * KV0 + c];
+                x[q] = vv[(size_t) ((t0 + tl) * kR + q) * kV + c0 + c] - g * dd[(tl * kR + q) * kStride + c];
             }
             float o[kR] = {};
 #pragma unroll
@@ -449,36 +667,82 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
                 for (int q = 0; q < kR; ++q) o[r] = fmaf(ff[(size_t) (t0 + tl) * 9 + r * 3 + q], x[q], o[r]);
             }
 #pragma unroll
-            for (int r = 0; r < kR; ++r) dd[(tl * kR + r) * KV0 + c] = o[r];
+            for (int r = 0; r < kR; ++r) dd[(tl * kR + r) * kStride + c] = o[r];
         }
         __syncthreads();
-        // the triangular solve D_t = w_t - sum_{s<t} M_ts D_s: SP lanes an output (adjacent, a shuffle), rows in order
-        {
-            const int outn = kR * KV0, idx = tid / SP, part = tid % SP;
+        // the triangular solve D_t = w_t - sum_{s<t} M_ts D_s. It decouples by value column, so a warp handles a
+        // block of eight columns: each column is three consecutive lanes (r = 0..2, lane = j*3 + r, 24 lanes a
+        // warp) holding all D_s(q) of its column in registers. With the t loop unrolled for a full sub-chunk the
+        // 3 x 3 M_ts blocks are broadcast from shared (three words a load across the whole warp) and the only
+        // cross-lane traffic is three shuffles a row; the lane's own acc is written to dd (a warp-uniform sink
+        // column takes the idle lanes, so no lane ever branches).
+        if (n == kSub) {
+            // full sub-chunk: two columns a warp, twelve lanes a column (r = 0..2, part = 0..3); part strides 4
+            // through s and the pair sums xor2 then xor1, which is the reference-association tree bit for bit.
+            const int warp = tid >> 5, lane = tid & 31;
+            const int kWarps = kRecThr / 32;
+            const int cl = lane / 12, lw = lane % 12;
+            const bool active = lane < 24;
+            const int r = active ? lw / 4 : 0;
+            const int part = lw & 3;
+            const int srcb = active ? cl * 12 : 0;
+            for (int cb = warp * 2; cb < COLMAX; cb += kWarps * 2) {
+                const int c = active ? cb + cl : COLMAX;
+                float d0[4] = {}, d1[4] = {}, d2[4] = {};
+#pragma unroll
+                for (int t = 0; t < kSub; ++t) {
+                    float acc = part == 0 ? dd[(t * kR + r) * kStride + c] : 0.0f;
+                    const int pb = t * (t - 1) / 2;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int s = part + 4 * j;
+                        const int sj = s < t ? s : 0;
+                        const float* m = mt + (pb + sj) * 9 + r * 3;
+                        const float term = s < t ? (m[0] * d0[j] + (m[1] * d1[j] + m[2] * d2[j])) : 0.0f;
+                        acc -= term;
+                    }
+                    acc += wy_shfl_xor(acc, 2);
+                    acc += wy_shfl_xor(acc, 1);
+                    const float w0 = wy_shfl_idx(acc, srcb + 0);
+                    const float w1 = wy_shfl_idx(acc, srcb + 4);
+                    const float w2 = wy_shfl_idx(acc, srcb + 8);
+                    const int ji = t / 4, tp = t % 4;
+                    d0[ji] = part == tp ? w0 : d0[ji];
+                    d1[ji] = part == tp ? w1 : d1[ji];
+                    d2[ji] = part == tp ? w2 : d2[ji];
+                    const bool wr = active && part == 0;
+                    dd[(t * kR + (wr ? r : 0)) * kStride + (wr ? c : COLMAX)] = acc;
+                }
+            }
+        } else {
+            // a partial sub-chunk (the last of a chunk): SP lanes an output with a CTA barrier a row
+            const int outn = kR * nc;
+            const int SP = outn * 4 <= kRecThr ? 4 : (outn * 2 <= kRecThr ? 2 : 1);
+            const int idx = tid / SP, part = tid % SP;
             const bool live = tid < outn * SP;
-            const int r = idx / KV0, c = idx % KV0;
+            const int r = idx / nc, c = idx % nc;
             for (int t = 0; t < n; ++t) {
                 float acc = 0.0f;
                 if (live) {
-                    acc = part == 0 ? dd[(t * kR + r) * KV0 + c] : 0.0f;
+                    acc = part == 0 ? dd[(t * kR + r) * kStride + c] : 0.0f;
                     const float* mrow = mt + (size_t) (t * (t - 1) / 2) * 9 + r * 3;
-#pragma unroll 2
                     for (int s = part; s < t; s += SP) {
-                        const float* d2 = dd + (size_t) s * kR * KV0 + c;
+                        const float* d2 = dd + (size_t) s * kR * kStride + c;
                         const float* m2 = mrow + s * 9;
-                        acc -= m2[0] * d2[0] + (m2[1] * d2[KV0] + m2[2] * d2[2 * KV0]);
+                        acc -= m2[0] * d2[0] + (m2[1] * d2[kStride] + m2[2] * d2[2 * kStride]);
                     }
                 }
                 for (int o = SP / 2; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-                if (live && part == 0) dd[(t * kR + r) * KV0 + c] = acc;
+                if (live && part == 0) dd[(t * kR + r) * kStride + c] = acc;
                 __syncthreads();
             }
         }
+        __syncthreads();
         // o_t = G_t (S0^T q_t) + sum_{s<=t} (K_s^T q_t) D_s, over sqrt(kS), into y
         {
             const float is = gdp_inv_sqrt_s();
-            for (int e = tid; e < n * KV0; e += kRecThr) {
-                const int tl = e / KV0, c = e % KV0;
+            for (int e = tid; e < n * nc; e += kRecThr) {
+                const int tl = e / nc, c = e % nc;
                 const float* qrow = qt + tl * kPad;
                 const float* scol = ss + c * kPad;
                 float acc = 0.0f;
@@ -486,23 +750,24 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
                 for (int i = 0; i < kS; ++i) acc = fmaf(qrow[i], scol[i], acc);
                 float o = acc * gsc[tl];
                 const float* prow = pt + (size_t) (tl * (tl + 1) / 2) * 3;
+#pragma unroll 4
                 for (int s = 0; s <= tl; ++s) {
                     const float* p = prow + s * 3;
-                    const float* ds = dd + (size_t) s * kR * KV0 + c;
-                    o += p[0] * ds[0] + (p[1] * ds[KV0] + p[2] * ds[2 * KV0]);
+                    const float* ds = dd + (size_t) s * kR * kStride + c;
+                    o += p[0] * ds[0] + (p[1] * ds[kStride] + p[2] * ds[2 * kStride]);
                 }
                 a.y[(size_t) (t0 + tl) * a.y_row + gl * kV + c0 + c] = o * is;
             }
         }
         __syncthreads();
         // S_end = G_last S0 + sum_s (G_last/G_s) K_s D_s
-        for (int e = tid; e < n * kR * KV0; e += kRecThr) dd[e] *= dsc[e / (kR * KV0)];
+        for (int e = tid; e < n * kR * kStride; e += kRecThr) dd[e] *= dsc[e / (kR * kStride)];
         __syncthreads();
         {
             const float glast = gsc[n - 1];
-            const int rows = n * kR, nc = KV0 / 4;
-            for (int slot = tid; slot < kS * nc; slot += kRecThr) {
-                const int i = slot / nc, j0 = (slot % nc) * 4;
+            const int rows = n * kR, nc4 = (nc + 3) / 4;
+            for (int slot = tid; slot < kS * nc4; slot += kRecThr) {
+                const int i = slot / nc4, j0 = (slot % nc4) * 4;
                 float a0 = glast * ss[(j0 + 0) * kPad + i];
                 float a1 = glast * ss[(j0 + 1) * kPad + i];
                 float a2 = glast * ss[(j0 + 2) * kPad + i];
@@ -510,7 +775,7 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
 #pragma unroll 4
                 for (int row = 0; row < rows; ++row) {
                     const float kv = kt[row * kPad + i];
-                    const float* d = dd + (size_t) row * KV0 + j0;
+                    const float* d = dd + (size_t) row * kStride + j0;
                     a0 = fmaf(kv, d[0], a0);
                     a1 = fmaf(kv, d[1], a1);
                     a2 = fmaf(kv, d[2], a2);
@@ -524,9 +789,13 @@ __global__ void __launch_bounds__(kRecThr) gdp_chunk_rec_kernel(GdpChunkArgs a, 
         }
         __syncthreads();
     }
-    for (int e = tid; e < KV0 * kS; e += kRecThr) {
-        const int c = e / kS, i = e % kS;
-        stout[(size_t) (c0 + c) * kS + i] = ss[c * kPad + i];
+    {
+        float4* d4 = reinterpret_cast<float4*>(stout + (size_t) c0 * kS);
+        for (int e = tid; e < nc * (kS / 4); e += kRecThr) {
+            const int c = e / (kS / 4), i4 = (e % (kS / 4)) * 4;
+            const float* s = ss + c * kPad + i4;
+            d4[e] = make_float4(s[0], s[1], s[2], s[3]);
+        }
     }
 }
 
@@ -557,11 +826,15 @@ __global__ void __launch_bounds__(kRPB * kV) gdp_chunk_epi_kernel(GdpChunkArgs a
 }
 
 // ---- launchers ------------------------------------------------------------------------------------------------
-// the column split rec runs with (one CTA per group and slice); A/B knob for tools/chonk_gdp_chunk_test.cu
-inline int gdp_chunk_split = 8;
+template <int COLMAX>
+inline size_t gdp_chunk_rec_shm() {
+    return (size_t) (COLMAX * kPad + kTileRows * (COLMAX + 1) + kTileRows * kPad + kSub * kPad + kMPairs * 9 +
+                     kPPairs * 3) *
+           sizeof(float);
+}
 
-template <int SPLIT>
-inline cudaError_t gdp_chunk_launch_split(const GdpChunkArgs& a, int ngroups, cudaStream_t stream) {
+template <int COLMAX>
+inline cudaError_t gdp_chunk_launch_colmax(const GdpChunkArgs& a, int ngroups, int pc, cudaStream_t stream) {
     const int T = a.T;
     if (ngroups <= 0 || T <= 0) {
         return cudaSuccess;
@@ -569,38 +842,48 @@ inline cudaError_t gdp_chunk_launch_split(const GdpChunkArgs& a, int ngroups, cu
     if (T > kChunkMax) {
         return cudaErrorInvalidValue;
     }
-    constexpr int KV0 = kV / SPLIT;
     const int st = scr_floats(T);
     const int nsc = scr_nsc(T);
     const dim3 pgrid((T + kRPB - 1) / kRPB, ngroups);
     gdp_chunk_prep_a_kernel<<<pgrid, kPrepThr, 0, stream>>>(a, st);
     gdp_chunk_prep_b_kernel<<<dim3(nsc, ngroups), kPrepBThr, 0, stream>>>(a, st);
-    const std::size_t shm = (std::size_t) (KV0 * kPad + kTileRows * KV0 + kTileRows * kPad + kSub * kPad +
-                                          kMPairs * 9 + kPPairs * 3) *
-                            sizeof(float);
     static int configured[16] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         dev = 0;
     }
     if (dev >= 0 && dev < 16 && configured[dev] == 0) {
-        cudaFuncSetAttribute(gdp_chunk_rec_kernel<SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 - 1024);
+        cudaFuncSetAttribute(gdp_chunk_rec_kernel<COLMAX>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 - 1024);
         configured[dev] = 1;
         if (cudaGetLastError() != cudaSuccess) {
             return cudaGetLastError();
         }
     }
-    gdp_chunk_rec_kernel<SPLIT><<<ngroups * SPLIT, kRecThr, shm, stream>>>(a, st);
+    gdp_chunk_rec_kernel<COLMAX><<<ngroups * pc, kRecThr, gdp_chunk_rec_shm<COLMAX>(), stream>>>(a, st);
     gdp_chunk_epi_kernel<<<pgrid, kRPB * kV, 0, stream>>>(a);
     return cudaGetLastError();
 }
 
+// The column split: pc CTAs a group with ngroups * pc <= 80 (the card's SM count), so no SM runs two CTAs; COLMAX is
+// the columns of a CTA rounded up to a solve warp's eight.
 inline cudaError_t gdp_groups_chunk(const GdpChunkArgs& a, int ngroups, cudaStream_t stream = nullptr) {
-    switch (gdp_chunk_split) {
-        case 1: return gdp_chunk_launch_split<1>(a, ngroups, stream);
-        case 2: return gdp_chunk_launch_split<2>(a, ngroups, stream);
-        case 4: return gdp_chunk_launch_split<4>(a, ngroups, stream);
-        default: return gdp_chunk_launch_split<8>(a, ngroups, stream);
+    if (ngroups <= 0 || a.T <= 0) {
+        return cudaSuccess;
+    }
+    if (a.T > kChunkMax) {
+        return cudaErrorInvalidValue;
+    }
+    int pc = 80 / ngroups;
+    if (pc < 1) pc = 1;
+    if (pc > 8) pc = 8;
+    const int colmax = ((kV + pc - 1) / pc + 7) / 8 * 8;
+    switch (colmax) {
+        case 8: return gdp_chunk_launch_colmax<8>(a, ngroups, pc, stream);
+        case 16: return gdp_chunk_launch_colmax<16>(a, ngroups, pc, stream);
+        case 24: return gdp_chunk_launch_colmax<24>(a, ngroups, pc, stream);
+        case 32: return gdp_chunk_launch_colmax<32>(a, ngroups, pc, stream);
+        case 64: return gdp_chunk_launch_colmax<64>(a, ngroups, pc, stream);
+        default: return cudaErrorInvalidValue;
     }
 }
 
@@ -956,6 +1239,7 @@ inline cudaError_t gdp_groups_rows_wy(const GdpRowsArgs& ra, int ngroups, cudaSt
     a.mixed = r.mixed;
     a.mixed_row = 0;   // the per-row loop writes one row's dump block a call; every row lands in the same buffer
     a.scr = scr;
+    a.ngroups = ngroups;
     // kChunkMax is a performance knob, not a ceiling: a wider chunk is sliced, each slice starting from the state the
     // last one left (the rows path never exceeds it today, but nothing here should have to know kRowsMax)
     const bool check = gdp_wy_check();

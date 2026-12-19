@@ -162,20 +162,20 @@ gdpchunk::GdpChunkArgs chunk_args(const Dev& d, int t0, int T) {
     a.mixed_row = 0;
     a.scr = d.scr;
     a.T = T;
+    a.ngroups = kNg;
     return a;
 }
 
-// the four launches separately, min of `iters` repeats: prep a, prep b, rec (split 4), epilogue
-template <int SPLIT>
-void time_phases(const Dev& d, int T, int iters, double* out_us) {
+// the four launches separately, min of `iters` repeats: prep a, prep b, rec (balanced columns), epilogue
+inline void time_phases(const Dev& d, int T, int iters, double* out_us) {
     const int st = gdpchunk::scr_floats(T);
     const gdpchunk::GdpChunkArgs a = chunk_args(d, kRows, T);
-    constexpr int KV0 = kGdpV / SPLIT;
-    const dim3 grid(T, kNg), pgrid(gdpchunk::scr_nsc(T), kNg);
-    const std::size_t shm = (std::size_t) (KV0 * gdpchunk::kPad + gdpchunk::kTileRows * KV0 +
-                                        gdpchunk::kTileRows * gdpchunk::kPad + gdpchunk::kSub * gdpchunk::kPad +
-                                        gdpchunk::kMPairs * 9 + gdpchunk::kPPairs * 3) * sizeof(float);
-    CUDA_TRY(cudaFuncSetAttribute(gdpchunk::gdp_chunk_rec_kernel<SPLIT>,
+    const int pc = 80 / kNg;
+    const int colmax = ((kGdpV + pc - 1) / pc + 7) / 8 * 8;
+    const dim3 pgrid((T + gdpchunk::kRPB - 1) / gdpchunk::kRPB, kNg), grid(T, kNg);
+    const std::size_t shm = gdpchunk::gdp_chunk_rec_shm<16>();
+    (void) colmax;
+    CUDA_TRY(cudaFuncSetAttribute(gdpchunk::gdp_chunk_rec_kernel<16>,
                                   cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024 - 1024));
     cudaEvent_t e0, e1;
     CUDA_TRY(cudaEventCreate(&e0));
@@ -185,13 +185,13 @@ void time_phases(const Dev& d, int T, int iters, double* out_us) {
         for (int r = 0; r < iters; ++r) {
             CUDA_TRY(cudaEventRecord(e0));
             switch (p) {
-                case 0: gdpchunk::gdp_chunk_prep_a_kernel<<<grid, gdpchunk::kPrepThr, 0, nullptr>>>(a, st); break;
+                case 0: gdpchunk::gdp_chunk_prep_a_kernel<<<pgrid, gdpchunk::kPrepThr, 0, nullptr>>>(a, st); break;
                 case 1: gdpchunk::gdp_chunk_prep_b_kernel<<<dim3(gdpchunk::scr_nsc(T), kNg), gdpchunk::kPrepBThr, 0, nullptr>>>(a, st); break;
                 case 2:
-                    gdpchunk::gdp_chunk_rec_kernel<SPLIT>
-                        <<<kNg * SPLIT, gdpchunk::kRecThr, shm, nullptr>>>(a, st);
+                    gdpchunk::gdp_chunk_rec_kernel<16>
+                        <<<kNg * pc, gdpchunk::kRecThr, shm, nullptr>>>(a, st);
                     break;
-                default: gdpchunk::gdp_chunk_epi_kernel<<<grid, kGdpV, 0, nullptr>>>(a); break;
+                default: gdpchunk::gdp_chunk_epi_kernel<<<pgrid, gdpchunk::kRPB * kGdpV, 0, nullptr>>>(a); break;
             }
             CUDA_TRY(cudaEventRecord(e1));
             CUDA_TRY(cudaEventSynchronize(e1));
@@ -357,11 +357,9 @@ int main(int argc, char** argv) {
     // stay 16-byte aligned for those, which is what scr_up4 and scr_floats' rounding to 8 floats buy
     std::vector<int> Tset = {1, 10, 16, 32, 44, 64};
     if (argc > 2) Tset.assign(1, std::atoi(argv[2]));
-    const int Ns[] = {1, 2, 4, 8};
     const int NT = (int) Tset.size();
     std::vector<double> us_seq((size_t) NT, 0.0);
-    std::vector<std::array<double, 4>> us_chunk((size_t) NT);
-    for (auto& u : us_chunk) u.fill(0.0);
+    std::vector<double> us_chunk((size_t) NT, 0.0);
     std::vector<float> yerr((size_t) NT, 0.0f), serr((size_t) NT, 0.0f);
     int bad = 0;
     for (int it = 0; it < NT; ++it) {
@@ -375,9 +373,7 @@ int main(int argc, char** argv) {
         CUDA_TRY(cudaMemcpy(yr.data(), d.yref + (size_t) kRows * kNg * kGdpV, yr.size() * sizeof(float),
                             cudaMemcpyDeviceToHost));
         CUDA_TRY(cudaMemcpy(st2_h.data(), d.state, st2_h.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        for (int is = 0; is < 4; ++is) {
-            const int sp = Ns[is];
-            gdpchunk::gdp_chunk_split = sp;
+        {
             CUDA_TRY(cudaMemcpy(d.st_chunk, d.st_ref, (size_t) kNg * kGdpState * sizeof(float),
                                 cudaMemcpyDeviceToDevice));
             CUDA_TRY(gdpchunk::gdp_groups_chunk(chunk_args(d, kRows, T), kNg, nullptr));
@@ -398,11 +394,10 @@ int main(int argc, char** argv) {
             yerr[(size_t) it] = std::max(yerr[(size_t) it], ey);
             serr[(size_t) it] = std::max(serr[(size_t) it], es);
             if (ynan || snan) {
-                std::printf("  T=%2d split=%d: %d non-finite y, %d non-finite state\n", T, sp, ynan, snan);
+                std::printf("  T=%2d: %d non-finite y, %d non-finite state\n", T, ynan, snan);
                 ++bad;
             }
-            std::printf("  T=%2d split=%d: y max abs %.3e   state max abs %.3e   (state max |S| %.3f)\n", T, sp, ey,
-                        es, smax);
+            std::printf("  T=%2d: y max abs %.3e   state max abs %.3e   (state max |S| %.3f)\n", T, ey, es, smax);
         }
         // timing: min of `iters` interleaved repeats
         for (int w = 0; w < 2; ++w) {
@@ -421,14 +416,13 @@ int main(int argc, char** argv) {
             float ms = 0.0f;
             CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
             us_seq[(size_t) it] = r == 0 ? ms * 1000.0 : std::min(us_seq[(size_t) it], (double) ms * 1000.0);
-            for (int is = 0; is < 4; ++is) {
-                gdpchunk::gdp_chunk_split = Ns[is];
+            {
                 CUDA_TRY(cudaEventRecord(e0));
                 CUDA_TRY(gdpchunk::gdp_groups_chunk(chunk_args(d, kRows, T), kNg, nullptr));
                 CUDA_TRY(cudaEventRecord(e1));
                 CUDA_TRY(cudaEventSynchronize(e1));
                 CUDA_TRY(cudaEventElapsedTime(&ms, e0, e1));
-                us_chunk[(size_t) it][is] = r == 0 ? ms * 1000.0 : std::min(us_chunk[(size_t) it][is], (double) ms * 1000.0);
+                us_chunk[(size_t) it] = r == 0 ? ms * 1000.0 : std::min(us_chunk[(size_t) it], (double) ms * 1000.0);
             }
         }
         CUDA_TRY(cudaEventDestroy(e0));
@@ -436,15 +430,14 @@ int main(int argc, char** argv) {
     }
 
     std::printf("\nus per layer, T rows (12 groups; min of %d repeats)\n", iters);
-    std::printf("   T   sequential  chunk s1  chunk s2  chunk s4  chunk s8   best us/row  speedup  state bytes\n");
+    std::printf("   T   sequential  chunk  us/row  speedup  state bytes\n");
     for (int it = 0; it < NT; ++it) {
         const int T = Tset[(size_t) it];
-        double best = us_chunk[(size_t) it][0];
-        for (int is = 1; is < 4; ++is) best = std::min(best, us_chunk[(size_t) it][is]);
+        const double best = us_chunk[(size_t) it];
         const size_t seq_bytes = (size_t) T * kNg * kGdpState * 2 * sizeof(float);
         const size_t ch_bytes = (size_t) kNg * kGdpState * 2 * sizeof(float);
-        std::printf("%4d  %9.2f  %8.2f  %8.2f  %8.2f  %8.2f   %10.3f  %6.1fx  %.2f MB -> %.2f MB\n", T, us_seq[(size_t) it],
-                    us_chunk[(size_t) it][0], us_chunk[(size_t) it][1], us_chunk[(size_t) it][2], us_chunk[(size_t) it][3], best / T, us_seq[(size_t) it] / best,
+        std::printf("%4d  %9.2f  %8.2f   %10.3f  %6.1fx  %.2f MB -> %.2f MB\n", T, us_seq[(size_t) it],
+                    us_chunk[(size_t) it], best / T, us_seq[(size_t) it] / best,
                     seq_bytes / 1048576.0, ch_bytes / 1048576.0);
     }
     // ---- the rows entry, over a width the chunk cannot hold: T = 100 must flow through gdp_groups_rows_wy as
@@ -637,12 +630,10 @@ int main(int argc, char** argv) {
 
     std::printf("\nphases of the chunk path (us): prep a / prep b / rec / epilogue\n");
     for (int it = 0; it < NT; ++it) {
-        double ph[4], ph1[4], ph8[4];
-        time_phases<4>(d, Tset[(size_t) it], iters, ph);
-        time_phases<1>(d, Tset[(size_t) it], iters, ph1);
-        time_phases<8>(d, Tset[(size_t) it], iters, ph8);
-        std::printf("  T=%2d  %7.2f  %7.2f  s1 %7.2f  s4 %7.2f  s8 %7.2f  epi %7.2f\n", Tset[(size_t) it], ph1[0],
-                    ph1[1], ph1[2], ph[2], ph8[2], ph[3]);
+        double ph[4];
+        time_phases(d, Tset[(size_t) it], iters, ph);
+        std::printf("  T=%2d  prep_a %7.2f  prep_b %7.2f  rec %7.2f  epi %7.2f\n", Tset[(size_t) it], ph[0], ph[1],
+                    ph[2], ph[3]);
     }
     std::printf("\nmax abs over all T and splits: y %.3e, state %.3e\n", *std::max_element(yerr.begin(), yerr.end()),
                 *std::max_element(serr.begin(), serr.end()));
