@@ -155,6 +155,10 @@ bin/chonk_attn_pre_test: tools/chonk_attn_pre_test.cu src/chonk_attn_pre.cuh
 # Pipe): the link floor at the ring's message sizes, bit-identity vs push(), the in-situ shapes, the overlap
 bin/chonk_ring_overlap_test: tools/chonk_ring_overlap_test.cu src/chonk_ring_chunk.cuh
 	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
+# the chunk ring fused into the residual write and the consumer norm/q8 (k_fuse / push_fuse): bit-identity against
+# rows_hc_write_kernel + rows_hc_norm_q8_kernel / rows_hc_norm2_q8_kernel over T = 1..1024 and every site
+bin/chonk_ring_fuse_test: tools/chonk_ring_fuse_test.cu src/chonk_ring_chunk.cuh src/chonk_rows.cuh
+	mkdir -p bin && $(NVCC) -O3 -std=c++17 -arch=sm_$(ARCH) -ccbin g++-14 -o $@ $<
 # the GDN layer's ten projections on the tensor cores (chonk_gdp_proj_mma.cuh) against the dp4a tile and a host fp64 dot
 # on real Q8_0 weights, at T = 64 / 1024 / 4096: max |diff| per projection, microseconds and TFLOPS for both
 bin/chonk_gdp_proj_test: tools/chonk_gdp_proj_test.cu src/chonk_gdp_proj_mma.cuh src/chonk_rows_mm.cuh src/gguf.cpp \

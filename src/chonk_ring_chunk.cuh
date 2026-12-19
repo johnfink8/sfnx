@@ -42,6 +42,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "chonk_q8.cuh"
 #include "chonk_ring.cuh"
 
 namespace fnx::chonk {
@@ -198,7 +199,7 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
                                                   float * __restrict__ recv_base, unsigned * __restrict__ sig_out,
                                                   const volatile unsigned * sig_in, unsigned * __restrict__ cnt_base,
                                                   unsigned * __restrict__ tagw, int n_rows, int n, int stride,
-                                                  unsigned long long * __restrict__ rec,
+                                                  int slot_stride, unsigned long long * __restrict__ rec,
                                                   int ex, RingDiag * __restrict__ diag) {
     constexpr int RECSTRIDE = BLOCKS * kPhases + 2;
     unsigned long long * mine = PROF ? rec + (size_t) ex * RECSTRIDE + (size_t) blockIdx.x * kPhases : nullptr;
@@ -208,8 +209,12 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
     // the two cards' words stay in step and slot = tag & 1 alternates between the chunk's two slots.
     const unsigned tag = tagw[0] + 1u;
     const unsigned slot = tag & 1u;
-    float * send = send_base + (size_t) slot * n_rows * n;
-    float * recv = recv_base + (size_t) slot * n_rows * n;
+    // Fixed stride slots (seen as cap * N): the row path alternates widths (N and LAT), so a width-relative slot
+    // would put a narrow exchange inside a wide exchange's slot at another index (chonk_ring_chunk.cuh's Pipe note,
+    // fe70646).  slot_stride == 0 keeps the legacy rows * width for the standalone ring tests.
+    const size_t sstride = slot_stride > 0 ? (size_t) slot_stride : (size_t) n_rows * n;
+    float * send = send_base + (size_t) slot * sstride;
+    float * recv = recv_base + (size_t) slot * sstride;
     unsigned * cnt = cnt_base + slot;
     unsigned * sig_o = sig_out + slot;
     const volatile unsigned * sig_i = sig_in + slot;
@@ -436,42 +441,43 @@ __global__ __launch_bounds__(THREADS) void k_push(float * __restrict__ upd, floa
 // payload width/format (see mode_from_env above), read on the host per call.
 inline void push(float * upd, float * send, float * recv, unsigned * sig_out, const volatile unsigned * sig_in,
                  unsigned * cnt, unsigned * tagw, int n_rows, int n, int stride, int blocks, int threads,
-                 cudaStream_t st, unsigned long long * rec = nullptr, int ex = 0, RingDiag * diag = nullptr) {
+                 cudaStream_t st, unsigned long long * rec = nullptr, int ex = 0, RingDiag * diag = nullptr,
+                 int slot_stride = 0) {
     const int mode = mode_from_env();
 #define RING_CHUNK_BT(B, T)                                                                                         \
     if (blocks == (B) && threads == (T)) {                                                                          \
         if (rec != nullptr) {                                                                                       \
             if (mode == RING_F16)                                                                                   \
                 k_push<B, T, true, RING_F16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
-                                                              n, stride, rec, ex, diag);                            \
+                                                              n, stride, slot_stride, rec, ex, diag);                            \
             else if (mode == RING_BF16)                                                                             \
                 k_push<B, T, true, RING_BF16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
-                                                               n, stride, rec, ex, diag);                           \
+                                                               n, stride, slot_stride, rec, ex, diag);                           \
             else if (mode == RING_F16S)                                                                             \
                 k_push<B, T, true, RING_F16S><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
-                                                               n, stride, rec, ex, diag);                           \
+                                                               n, stride, slot_stride, rec, ex, diag);                           \
             else if (mode == RING_F16LO8)                                                                           \
                 k_push<B, T, true, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,       \
-                                                                 n_rows, n, stride, rec, ex, diag);                 \
+                                                                 n_rows, n, stride, slot_stride, rec, ex, diag);                 \
             else                                                                                                    \
                 k_push<B, T, true, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,  \
-                                                              n, stride, rec, ex, diag);                            \
+                                                              n, stride, slot_stride, rec, ex, diag);                            \
         } else {                                                                                                    \
             if (mode == RING_F16)                                                                                   \
                 k_push<B, T, false, RING_F16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
-                                                               n, stride, nullptr, 0, diag);                        \
+                                                               n, stride, slot_stride, nullptr, 0, diag);                        \
             else if (mode == RING_BF16)                                                                             \
                 k_push<B, T, false, RING_BF16><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,\
-                                                                n, stride, nullptr, 0, diag);                       \
+                                                                n, stride, slot_stride, nullptr, 0, diag);                       \
             else if (mode == RING_F16S)                                                                             \
                 k_push<B, T, false, RING_F16S><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,\
-                                                                n, stride, nullptr, 0, diag);                       \
+                                                                n, stride, slot_stride, nullptr, 0, diag);                       \
             else if (mode == RING_F16LO8)                                                                           \
                 k_push<B, T, false, RING_F16LO8><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw,      \
-                                                                  n_rows, n, stride, nullptr, 0, diag);             \
+                                                                  n_rows, n, stride, slot_stride, nullptr, 0, diag);             \
             else                                                                                                    \
                 k_push<B, T, false, RING_F32><<<B, T, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, \
-                                                               n, stride, nullptr, 0, diag);                        \
+                                                               n, stride, slot_stride, nullptr, 0, diag);                        \
         }                                                                                                           \
         return;                                                                                                     \
     }
@@ -488,19 +494,374 @@ inline void push(float * upd, float * send, float * recv, unsigned * sig_out, co
 #undef RING_CHUNK_BT
     if (mode == RING_F16)
         k_push<1, 512, false, RING_F16><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
-                                                           stride, nullptr, 0, diag);
+                                                           stride, slot_stride, nullptr, 0, diag);
     else if (mode == RING_BF16)
         k_push<1, 512, false, RING_BF16><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
-                                                             n, stride, nullptr, 0, diag);
+                                                             n, stride, slot_stride, nullptr, 0, diag);
     else if (mode == RING_F16S)
         k_push<1, 512, false, RING_F16S><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
-                                                             n, stride, nullptr, 0, diag);
+                                                             n, stride, slot_stride, nullptr, 0, diag);
     else if (mode == RING_F16LO8)
         k_push<1, 512, false, RING_F16LO8><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows,
-                                                               n, stride, nullptr, 0, diag);
+                                                               n, stride, slot_stride, nullptr, 0, diag);
     else
         k_push<1, 512, false, RING_F32><<<1, 512, 0, st>>>(upd, send, recv, sig_out, sig_in, cnt, tagw, n_rows, n,
-                                                            stride, nullptr, 0, diag);
+                                                            stride, slot_stride, nullptr, 0, diag);
+}
+
+// ---- ring sum folded into the residual write and its consumer's read + norm + q8_1 quantize --------------------
+//
+// The chunk's wide exchange (width N = 3072, the mixer's and the FFN's partial) is followed by rows_hc_write (the
+// 3-stream residual mix over x and upd, in place) and, on the layers with an FFN, by rows_hc_norm_q8 over the streams
+// it just wrote; the FFN write at the end of every layer is followed by the next layer's prep read (norm or norm2)
+// in the one-chunk pass.  That sequence is three or four launches and two round trips: upd out of the add and back
+// into the write, and x out of the write and back into the norm.  This kernel is the exchange and all of it:
+//
+//   1. publish: the card's partial into its own slot (local stores, the pull direction's publish), arrival fence and
+//      tag exactly as k_push does;
+//   2. wait: tid0 of each block acquires the peer's tag, then __syncthreads, exactly as k_push does;
+//   3. consume: one block per row (256 threads, K = N / 1024 float4 passes a thread), each thread loads its float4
+//      of upd and the peer slot with __ldcg, adds upd + peer (one round-to-nearest float add a lane, k_push's own
+//      order), reads the row's three old streams, computes mix*x + wr*u in double and stores the new streams in
+//      place.  No other block reads the row, and each thread owns its float4 entirely (it loads all three old
+//      streams before writing the new ones), so the in-place store is not a race: the row's old streams are never
+//      touched after their owner has read them, and the output streams are the same floats rows_hc_write writes.
+//      The consumer's rounded weighted read m is then built from those same rounded floats in registers, staged in
+//      shared memory, and the reference's 256-thread double square sum, 8-warp tree, (m*scale)*w and q8_1 block math
+//      run unchanged.  Two sites serve the MoE pre-attention pair (shortcut norm and attention norm), one serves the
+//      FFN prep or a non-MoE next layer's attention norm, zero is the write alone.
+//
+// Everything arithmetic is the reference's expression, term for term (rows_hc_write_kernel and
+// rows_hc_norm_q8_kernel / rows_hc_norm2_q8_kernel in src/chonk_rows.cuh), and the tool tools/chonk_ring_fuse_test.cu
+// checks the fused stream, norm and q8_1 buffers against those kernels bit for bit.  The slot stride is the fixed
+// cap * N (slot_stride), the same geometry the Pipe slots use, so alternating N and LAT exchanges never overlap in a
+// slot.
+// rows_q8_store_f4's arithmetic (src/chonk_rows.cuh), kept here so the ring header is standalone.
+__device__ __forceinline__ void rc_q8_store_f4(const float4 & vv, q8_1_block & o, int g) {
+    float m = fmaxf(fmaxf(fabsf(vv.x), fabsf(vv.y)), fmaxf(fabsf(vv.z), fabsf(vv.w)));
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    }
+    const float d = m / 127.0f;
+    if (g == 0) {
+        o.d = d == 0.0f ? 1.0f : d;
+    }
+    const float inv = d == 0.0f ? 0.0f : 1.0f / d;
+    int q0 = (int) rintf(vv.x * inv);
+    int q1 = (int) rintf(vv.y * inv);
+    int q2 = (int) rintf(vv.z * inv);
+    int q3 = (int) rintf(vv.w * inv);
+    q0 = q0 > 127 ? 127 : (q0 < -127 ? -127 : q0);
+    q1 = q1 > 127 ? 127 : (q1 < -127 ? -127 : q1);
+    q2 = q2 > 127 ? 127 : (q2 < -127 ? -127 : q2);
+    q3 = q3 > 127 ? 127 : (q3 < -127 ? -127 : q3);
+    const uint32_t packed = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8) |
+                            ((uint32_t) (uint8_t) q2 << 16) | ((uint32_t) (uint8_t) q3 << 24);
+    __stcs(reinterpret_cast<uint32_t *>(o.qs + g * 4), packed);
+}
+
+template <int BLOCKS, int K, int SITES>
+__global__ __launch_bounds__(512) void k_fuse(
+        float * __restrict__ x, const float * __restrict__ mix, const float * __restrict__ wr,
+        float * __restrict__ upd, float * __restrict__ send_base, const float * __restrict__ recv_base,
+        unsigned * __restrict__ sig_out, const volatile unsigned * sig_in, unsigned * __restrict__ cnt_base,
+        unsigned * __restrict__ tagw, int n_rows, int n, int stride, int slot_stride, const float * __restrict__ r0,
+        const float * __restrict__ w0, float * __restrict__ y0, int ystride0, q8_1_block * __restrict__ xq0,
+        const float * __restrict__ r1, const float * __restrict__ w1, float * __restrict__ y1, int ystride1,
+        q8_1_block * __restrict__ xq1, float eps, unsigned long long * __restrict__ rec, int ex) {
+    constexpr int NV = K * 256;
+    constexpr int N = 4 * NV;
+    constexpr int RECSTRIDE = BLOCKS * kPhases + 2;
+    const int tid = (int) threadIdx.x;
+    const int nthreads = (int) blockDim.x;
+    const int G = nthreads >> 8;          // 256-thread row groups a block (two at 512 threads)
+    const int g = tid >> 8;
+    const int ltid = tid & 255;
+    const int lane = tid & 31;
+    const int wid = ltid >> 5;
+    unsigned long long * mine = rec != nullptr ? rec + (size_t) ex * RECSTRIDE + (size_t) blockIdx.x * kPhases
+                                               : nullptr;
+    if (rec != nullptr && tid == 0) mine[RC_T0] = rc_now();
+    const unsigned tag = tagw[0] + 1u;
+    const unsigned slot = tag & 1u;
+    const size_t sstride = slot_stride > 0 ? (size_t) slot_stride : (size_t) n_rows * n;
+    float * send = send_base + (size_t) slot * sstride;
+    const float * recv = recv_base + (size_t) slot * sstride;
+    unsigned * cnt = cnt_base + slot;
+    unsigned * sig_o = sig_out + slot;
+    const volatile unsigned * sig_i = sig_in + slot;
+
+    // 1. publish the partial into this card's slot (k_push MODE 0's flat walk)
+    {
+        const int STR = (int) gridDim.x * nthreads;
+        const int gid = (int) blockIdx.x * nthreads + tid;
+        const int tot = n_rows * NV;
+        for (int i = gid; i < tot; i += STR) {
+            const int r = i / NV;
+            const int c = i - r * NV;
+            reinterpret_cast<float4 *>(send + (size_t) r * N)[c] =
+                    reinterpret_cast<const float4 *>(upd + (size_t) r * stride)[c];
+        }
+    }
+    __syncthreads();
+    if (rec != nullptr && tid == 0) mine[RC_T1] = rc_now();
+    if (tid == 0) {
+        __threadfence_system();
+        const unsigned arrived = atomicAdd(cnt, 1u);
+        if (rec != nullptr) mine[RC_T2] = rc_now();
+        if (arrived == (unsigned) (BLOCKS - 1)) {
+            __threadfence_system();
+            *cnt = 0u;
+            ring_st_release(sig_o, tag);
+            *tagw = tag;
+            if (rec != nullptr) rec[(size_t) ex * RECSTRIDE + BLOCKS * kPhases] = rc_now();
+        }
+        ring_wait_tag_acquire(sig_i, tag);
+        if (rec != nullptr) mine[RC_T3] = rc_now();
+    }
+    __syncthreads();
+
+    // 2. consume: one block a row, K float4 passes a thread over the row
+    extern __shared__ float sm[];
+    float * smg = sm + (size_t) g * (size_t) SITES * N;
+    float * sm0 = smg;
+    float * sm1 = SITES == 2 ? smg + N : smg;
+    __shared__ double red0[64];
+    __shared__ double red1[64];
+    for (int base = (int) blockIdx.x * G; base < n_rows; base += (int) gridDim.x * G) {
+        const int r = base + g;
+        const bool has = r < n_rows;
+        if (has) {
+        float * xr = x + (size_t) r * (size_t) 3 * N;
+        float4 * x4 = reinterpret_cast<float4 *>(xr);
+        const float4 * u4 = reinterpret_cast<const float4 *>(upd + (size_t) r * stride);
+        const float4 * r4 = reinterpret_cast<const float4 *>(recv + (size_t) r * N);
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const int p = ltid + k * 256;
+            const float4 b = __ldcg(r4 + p);
+            float4 u = u4[p];
+            u.x += b.x;
+            u.y += b.y;
+            u.z += b.z;
+            u.w += b.w;
+            const float4 x0 = x4[p];
+            const float4 x1 = x4[NV + p];
+            const float4 x2 = x4[2 * NV + p];
+            float4 o0, o1, o2;
+            o0.x = (float) ((double) mix[0] * x0.x + (double) mix[1] * x1.x + (double) mix[2] * x2.x +
+                            (double) wr[0] * u.x);
+            o0.y = (float) ((double) mix[0] * x0.y + (double) mix[1] * x1.y + (double) mix[2] * x2.y +
+                            (double) wr[0] * u.y);
+            o0.z = (float) ((double) mix[0] * x0.z + (double) mix[1] * x1.z + (double) mix[2] * x2.z +
+                            (double) wr[0] * u.z);
+            o0.w = (float) ((double) mix[0] * x0.w + (double) mix[1] * x1.w + (double) mix[2] * x2.w +
+                            (double) wr[0] * u.w);
+            o1.x = (float) ((double) mix[3] * x0.x + (double) mix[4] * x1.x + (double) mix[5] * x2.x +
+                            (double) wr[1] * u.x);
+            o1.y = (float) ((double) mix[3] * x0.y + (double) mix[4] * x1.y + (double) mix[5] * x2.y +
+                            (double) wr[1] * u.y);
+            o1.z = (float) ((double) mix[3] * x0.z + (double) mix[4] * x1.z + (double) mix[5] * x2.z +
+                            (double) wr[1] * u.z);
+            o1.w = (float) ((double) mix[3] * x0.w + (double) mix[4] * x1.w + (double) mix[5] * x2.w +
+                            (double) wr[1] * u.w);
+            o2.x = (float) ((double) mix[6] * x0.x + (double) mix[7] * x1.x + (double) mix[8] * x2.x +
+                            (double) wr[2] * u.x);
+            o2.y = (float) ((double) mix[6] * x0.y + (double) mix[7] * x1.y + (double) mix[8] * x2.y +
+                            (double) wr[2] * u.y);
+            o2.z = (float) ((double) mix[6] * x0.z + (double) mix[7] * x1.z + (double) mix[8] * x2.z +
+                            (double) wr[2] * u.z);
+            o2.w = (float) ((double) mix[6] * x0.w + (double) mix[7] * x1.w + (double) mix[8] * x2.w +
+                            (double) wr[2] * u.w);
+            x4[p] = o0;
+            x4[NV + p] = o1;
+            x4[2 * NV + p] = o2;
+            if constexpr (SITES > 0) {
+                float4 m0;
+                m0.x = (float) ((double) r0[0] * o0.x + (double) r0[1] * o1.x + (double) r0[2] * o2.x);
+                m0.y = (float) ((double) r0[0] * o0.y + (double) r0[1] * o1.y + (double) r0[2] * o2.y);
+                m0.z = (float) ((double) r0[0] * o0.z + (double) r0[1] * o1.z + (double) r0[2] * o2.z);
+                m0.w = (float) ((double) r0[0] * o0.w + (double) r0[1] * o1.w + (double) r0[2] * o2.w);
+                reinterpret_cast<float4 *>(sm0)[p] = m0;
+                if constexpr (SITES == 2) {
+                    float4 m1;
+                    m1.x = (float) ((double) r1[0] * o0.x + (double) r1[1] * o1.x + (double) r1[2] * o2.x);
+                    m1.y = (float) ((double) r1[0] * o0.y + (double) r1[1] * o1.y + (double) r1[2] * o2.y);
+                    m1.z = (float) ((double) r1[0] * o0.z + (double) r1[1] * o1.z + (double) r1[2] * o2.z);
+                    m1.w = (float) ((double) r1[0] * o0.w + (double) r1[1] * o1.w + (double) r1[2] * o2.w);
+                    reinterpret_cast<float4 *>(sm1)[p] = m1;
+                }
+            }
+        }
+        }
+        if constexpr (SITES > 0) {
+            __syncthreads();
+            double s0 = 0.0, s1 = 0.0;
+            if (has)
+            for (int i = ltid; i < N; i += 256) {
+                const double v0 = (double) sm0[i];
+                s0 += v0 * v0;
+                if constexpr (SITES == 2) {
+                    const double v1 = (double) sm1[i];
+                    s1 += v1 * v1;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s0 += __shfl_down_sync(0xffffffffu, s0, off);
+                if constexpr (SITES == 2) s1 += __shfl_down_sync(0xffffffffu, s1, off);
+            }
+            if (lane == 0) {
+                red0[g * 32 + wid] = s0;
+                if constexpr (SITES == 2) red1[g * 32 + wid] = s1;
+            }
+            __syncthreads();
+            if (ltid < 32) {
+                double v0 = ltid < 8 ? red0[g * 32 + ltid] : 0.0;
+                double v1 = 0.0;
+                if constexpr (SITES == 2) v1 = ltid < 8 ? red1[g * 32 + ltid] : 0.0;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    v0 += __shfl_down_sync(0xffffffffu, v0, off);
+                    if constexpr (SITES == 2) v1 += __shfl_down_sync(0xffffffffu, v1, off);
+                }
+                if (ltid == 0) {
+                    red0[g * 32] = v0;
+                    if constexpr (SITES == 2) red1[g * 32] = v1;
+                }
+            }
+            __syncthreads();
+            const float mean0 = (float) (red0[g * 32] / (double) N);
+            const float scale0 = 1.0f / sqrtf(mean0 + eps);
+            const float mean1 = SITES == 2 ? (float) (red1[g * 32] / (double) N) : 0.0f;
+            const float scale1 = SITES == 2 ? 1.0f / sqrtf(mean1 + eps) : 0.0f;
+            const int nb = N / Q8_0_QK;
+            const int tiles = NV / 32;
+            const int g = lane & 7;
+            const int sblk = lane / 8;
+            const float4 * sm04 = reinterpret_cast<const float4 *>(sm0);
+            const float4 * w04 = reinterpret_cast<const float4 *>(w0);
+            float4 * y04 = y0 != nullptr ? reinterpret_cast<float4 *>(y0 + (size_t) r * ystride0) : nullptr;
+            q8_1_block * xq0r = xq0 + (size_t) r * nb;
+            const float4 * sm14 = reinterpret_cast<const float4 *>(sm1);
+            const float4 * w14 = SITES == 2 ? reinterpret_cast<const float4 *>(w1) : nullptr;
+            float4 * y14 = (SITES == 2 && y1 != nullptr)
+                                   ? reinterpret_cast<float4 *>(y1 + (size_t) r * ystride1)
+                                   : nullptr;
+            q8_1_block * xq1r = SITES == 2 ? xq1 + (size_t) r * nb : nullptr;
+            if (has)
+            for (int t = wid; t < tiles; t += 8) {
+                const int p = (t << 5) + lane;
+                const float4 a0 = sm04[p], b0v = w04[p];
+                float4 q0;
+                q0.x = (a0.x * scale0) * b0v.x;
+                q0.y = (a0.y * scale0) * b0v.y;
+                q0.z = (a0.z * scale0) * b0v.z;
+                q0.w = (a0.w * scale0) * b0v.w;
+                if (y04 != nullptr) y04[p] = q0;
+                rc_q8_store_f4(q0, xq0r[(t << 2) + sblk], g);
+                if constexpr (SITES == 2) {
+                    const float4 a1 = sm14[p], b1v = w14[p];
+                    float4 q1;
+                    q1.x = (a1.x * scale1) * b1v.x;
+                    q1.y = (a1.y * scale1) * b1v.y;
+                    q1.z = (a1.z * scale1) * b1v.z;
+                    q1.w = (a1.w * scale1) * b1v.w;
+                    if (y14 != nullptr) y14[p] = q1;
+                    rc_q8_store_f4(q1, xq1r[(t << 2) + sblk], g);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (rec != nullptr) {
+        __syncthreads();
+        if (tid == 0) {
+            mine[RC_T4] = rc_now();
+            rec[(size_t) ex * RECSTRIDE + BLOCKS * kPhases + 1] = (unsigned long long) n;
+        }
+    }
+}
+
+// The fused exchange's host shape and gate: only the model's wide exchange (n = 3072), aligned float4 rows, the f32
+// pull protocol and the default kernel shape take it; anything else returns false and the caller runs push + write +
+// prep as before.  SITES 0 = write only, 1 = one norm/quant site (FFN prep or non-MoE attention prep), 2 = the MoE
+// pre-attention pair.
+struct FuseSite {
+    const float * r = nullptr;
+    const float * w = nullptr;
+    float * y = nullptr;
+    int ystride = 0;
+    q8_1_block * xq = nullptr;
+};
+
+inline bool fuse_site_ok(const FuseSite & s) {
+    if (s.r == nullptr || s.w == nullptr || s.xq == nullptr) return false;
+    if ((((uintptr_t) s.r | (uintptr_t) s.w) & 15u) != 0) return false;
+    if (s.y != nullptr && (((uintptr_t) s.y & 15u) != 0 || (s.ystride & 3) != 0)) return false;
+    return true;
+}
+
+inline bool fuse_check(const void * x, const void * mix, const void * wr, const void * upd, const void * send_base,
+                       const void * recv_base, int n_rows, int n, int stride, int slot_stride, int blocks, int sites,
+                       const FuseSite & s0, const FuseSite & s1) {
+    if (n_rows <= 0 || n != 3072 || (stride & 3) != 0 || stride < n) return false;
+    if ((slot_stride & 3) != 0) return false;
+    if ((((uintptr_t) x | (uintptr_t) upd | (uintptr_t) send_base | (uintptr_t) recv_base | (uintptr_t) mix |
+          (uintptr_t) wr) & 15u) != 0)
+        return false;
+    if (sites < 0 || sites > 2) return false;
+    if (sites >= 1 && !fuse_site_ok(s0)) return false;
+    if (sites >= 2 && !fuse_site_ok(s1)) return false;
+    return blocks == 8 || blocks == 16;
+}
+
+inline bool push_fuse(float * x, const float * mix, const float * wr, float * upd, float * send_base,
+                      const float * recv_base, unsigned * sig_out, const volatile unsigned * sig_in, unsigned * cnt,
+                      unsigned * tagw, int n_rows, int n, int stride, int slot_stride, int blocks, int sites,
+                      const FuseSite & s0, const FuseSite & s1, float eps, cudaStream_t st,
+                      unsigned long long * rec = nullptr, int ex = 0) {
+    if (!fuse_check(x, mix, wr, upd, send_base, recv_base, n_rows, n, stride, slot_stride, blocks, sites, s0, s1))
+        return false;
+    // two 256-thread row groups a block: 8 blocks x 512 = the push kernel's thread count and 16 rows in flight
+    const size_t sh = (size_t) 2 * sites * 3072 * sizeof(float);
+    if (sites == 2) {
+        static bool attr_done[16] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 16 && !attr_done[dev]) {
+            const int ok8 = (int) cudaFuncSetAttribute(k_fuse<8, 3, 2>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            const int ok16 = (int) cudaFuncSetAttribute(k_fuse<16, 3, 2>,
+                                                        cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh);
+            if (ok8 != (int) cudaSuccess || ok16 != (int) cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            attr_done[dev] = true;
+        }
+    }
+#define RING_FUSE_B(B)                                                                                              \
+    if (blocks == (B)) {                                                                                            \
+        if (sites == 0)                                                                                             \
+            k_fuse<B, 3, 0><<<B, 512, 0, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw,  \
+                                               n_rows, n, stride, slot_stride, nullptr, nullptr, nullptr, 0,        \
+                                               nullptr, nullptr, nullptr, nullptr, 0, nullptr, eps, rec, ex);       \
+        else if (sites == 1)                                                                                        \
+            k_fuse<B, 3, 1><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw, \
+                                                n_rows, n, stride, slot_stride, s0.r, s0.w, s0.y, s0.ystride, s0.xq,\
+                                                nullptr, nullptr, nullptr, 0, nullptr, eps, rec, ex);               \
+        else                                                                                                        \
+            k_fuse<B, 3, 2><<<B, 512, sh, st>>>(x, mix, wr, upd, send_base, recv_base, sig_out, sig_in, cnt, tagw, \
+                                                n_rows, n, stride, slot_stride, s0.r, s0.w, s0.y, s0.ystride, s0.xq,\
+                                                s1.r, s1.w, s1.y, s1.ystride, s1.xq, eps, rec, ex);                    \
+        return true;                                                                                                \
+    }
+    RING_FUSE_B(8)
+    RING_FUSE_B(16)
+#undef RING_FUSE_B
+    return false;
 }
 
 // The exchange's launch shape, CHONK_RING_CHUNK="<blocks>x<threads>".  Eight blocks of 512, and the shape is no longer

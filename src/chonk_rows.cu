@@ -1130,7 +1130,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 float* rsend = ring_push_dir ? pb.ring_send : rb.ring_send;
                 float* rrecv = ring_push_dir ? rb.ring_send : pb.ring_send;
                 ring_chunk::push(rb.upd, rsend, rrecv, pb.ring_flag, rb.ring_flag, rb.ring_cnt,
-                                 rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream, rp, rx, dg);
+                                 rb.ring_tag, T, width, stride, ring_blocks, ring_threads, b.stream, rp, rx, dg,
+                                 cap * N);
             }
             return;
         }
@@ -1218,6 +1219,20 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
         }
 
         int attn_slot = 0;
+        // The wide exchange's fused form (chonk_ring_chunk.cuh's k_fuse): the ring sum, the residual write and the
+        // next read/norm/quant run as one kernel.  Only the default f32 pull exchange on two cards with the default
+        // ring shape uses it; CHONK_RING_FUSE=0 keeps the separate launches for the A/B.
+        auto ring_fuse_usable = [&]() -> bool {
+            if (!peer_ || nc != 2) return false;
+            if (std::getenv("CHONK_NOSUM")) return false;
+            if (const char* e = std::getenv("CHONK_RING_FUSE"); e != nullptr && e[0] == '0') return false;
+            if (ring_push_dir || ring_diag) return false;
+            if (ring_chunk::mode_from_env() != ring_chunk::RING_F32) return false;
+            if (ring_blocks != 8 && ring_blocks != 16) return false;
+            return true;
+        };
+        // A fused exchange left the next layer's prep in rb.xq_n / xq_s / sc / cur: skip its separate prep launch.
+        bool prep_fused = false;
         // One layer's work on one chunk of the pass. Every stage is the chunk pass's own; `c0` is the chunk's first
         // row of the pass, so its residual streams are the pass buffer's rows [c0, c0 + T) and its first position is
         // pos0 + c0.
@@ -1225,6 +1240,8 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
             const uint8_t kind = geo_.kinds[(size_t) l];
             const bool attn = (kind & ATTN) != 0;
             const bool moe = (kind & MOE) != 0;
+            const bool skip_prep = prep_fused;
+            prep_fused = false;
             ++prof.chunks;
             prof.tokens += T;
             // the MoE shortcut is the pre-attention read; the mixer's input is the attention read
@@ -1236,17 +1253,19 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 // Only the attention layers' DSA indexer still reads the normed floats (rows_dsa_key/index);
                 // the mixer/FFN stages quantize them and never read rb.cur.
                 const bool need_cur = attn && dsa;
-                prof.begin(b.dev, P_PREP, b.stream);
-                if (moe) {
-                    // the shortcut and the attention read see the same three streams: one read builds both
-                    rows_hc_norm2_q8(xc, 3 * N, w.moe_read, w.pre_exp_norm, rb.sc, N, rb.xq_s,
-                                     w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N, rb.xq_n,
-                                     T, N, geo_.eps, b.stream);
-                } else {
-                    rows_hc_norm_q8(xc, 3 * N, w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N,
-                                    rb.xq_n, T, N, geo_.eps, b.stream);
+                if (!skip_prep) {
+                    prof.begin(b.dev, P_PREP, b.stream);
+                    if (moe) {
+                        // the shortcut and the attention read see the same three streams: one read builds both
+                        rows_hc_norm2_q8(xc, 3 * N, w.moe_read, w.pre_exp_norm, rb.sc, N, rb.xq_s,
+                                         w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N, rb.xq_n,
+                                         T, N, geo_.eps, b.stream);
+                    } else {
+                        rows_hc_norm_q8(xc, 3 * N, w.hc_attn_read, w.attn_norm, need_cur ? rb.cur : nullptr, N,
+                                        rb.xq_n, T, N, geo_.eps, b.stream);
+                    }
+                    prof.end(b.dev, P_PREP, b.stream);
                 }
-                prof.end(b.dev, P_PREP, b.stream);
                 if (attn) {
                     rows_attn(b, w, rb, attn_slot, pos0 + c0, T, max_pos_, dsa, b.stream);
                 } else {
@@ -1255,17 +1274,79 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     prof.end(b.dev, P_GDN, b.stream);
                 }
             }
-            prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
-            sum_rows(N, T);
-            prof.end(cards_[0].dev, P_RING, cards_[0].stream);
-            for (CardState& b : cards_) {
-                RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
-                cudaSetDevice(b.dev);
-                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-                prof.begin(b.dev, P_WRITE, b.stream);
-                rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_attn_mix, w.hc_attn_write, rb.upd,
-                              rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
-                prof.end(b.dev, P_WRITE, b.stream);
+            // ring sum + residual write (+ the FFN prep read for a DENSE/MOE layer) in one launch
+            bool ffn_prep_fused = false;
+            bool fused_c = false;
+            if (ring_fuse_usable()) {
+                const bool has_ffn = (kind & (DENSE | MOE)) != 0;
+                const bool next_prep = !has_ffn && l + 1 < geo_.n_layer && P <= cap;
+                const uint8_t nk = next_prep ? geo_.kinds[(size_t) (l + 1)] : 0;
+                const bool ncur = (nk & ATTN) != 0 && dsa;
+                const int sites = has_ffn ? 1 : (next_prep ? ((nk & MOE) != 0 ? 2 : 1) : 0);
+                ring_chunk::FuseSite fs0[2], fs1[2];
+                bool ok = cards_.size() == 2;
+                for (int c = 0; ok && c < 2; ++c) {
+                    CardState& b = cards_[(size_t) c];
+                    CardState& p = cards_[(size_t) (1 - c)];
+                    RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                    RowsBuf& pb = *rows_buf(p.dev, (int) p.ld);
+                    const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                    if (has_ffn) {
+                        fs0[c] = ring_chunk::FuseSite{w.hc_ffn_read, w.ffn_norm, nullptr, N, rb.xq_n};
+                    } else if (sites > 0) {
+                        const LayerW& nw = lw_[(size_t) b.card][(size_t) (l + 1)];
+                        if (sites == 2) {
+                            fs0[c] = ring_chunk::FuseSite{nw.moe_read, nw.pre_exp_norm, rb.sc, N, rb.xq_s};
+                            fs1[c] = ring_chunk::FuseSite{nw.hc_attn_read, nw.attn_norm,
+                                                          ncur ? rb.cur : nullptr, N, rb.xq_n};
+                        } else {
+                            fs0[c] = ring_chunk::FuseSite{nw.hc_attn_read, nw.attn_norm,
+                                                          ncur ? rb.cur : nullptr, N, rb.xq_n};
+                        }
+                    }
+                    if (!ring_chunk::fuse_check(rb.x + (int64_t) c0 * 3 * N, w.hc_attn_mix, w.hc_attn_write,
+                                                rb.upd, rb.ring_send, pb.ring_send, T, N, N, cap * N, ring_blocks,
+                                                sites, fs0[c], fs1[c]))
+                        ok = false;
+                }
+                if (ok) {
+                    prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
+                    for (int c = 0; c < 2; ++c) {
+                        CardState& b = cards_[(size_t) c];
+                        CardState& p = cards_[(size_t) (1 - c)];
+                        RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                        RowsBuf& pb = *rows_buf(p.dev, (int) p.ld);
+                        const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                        cudaSetDevice(b.dev);
+                        ++rows_launches;
+                        if (ring_prof.on && ring_prof.d[b.dev] == nullptr)
+                            ring_prof.init(b.dev, ring_blocks, 8192);
+                        unsigned long long* rp = ring_prof.rec(b.dev);
+                        const int rx = rp != nullptr ? ring_prof.next(b.dev) : 0;
+                        ring_chunk::push_fuse(rb.x + (int64_t) c0 * 3 * N, w.hc_attn_mix, w.hc_attn_write,
+                                              rb.upd, rb.ring_send, pb.ring_send, pb.ring_flag, rb.ring_flag,
+                                              rb.ring_cnt, rb.ring_tag, T, N, N, cap * N, ring_blocks, sites,
+                                              fs0[c], fs1[c], geo_.eps, b.stream, rp, rx);
+                    }
+                    prof.end(cards_[0].dev, P_RING, cards_[0].stream);
+                    fused_c = true;
+                    ffn_prep_fused = has_ffn;
+                    if (next_prep && sites > 0) prep_fused = true;
+                }
+            }
+            if (!fused_c) {
+                prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
+                sum_rows(N, T);
+                prof.end(cards_[0].dev, P_RING, cards_[0].stream);
+                for (CardState& b : cards_) {
+                    RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                    cudaSetDevice(b.dev);
+                    const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                    prof.begin(b.dev, P_WRITE, b.stream);
+                    rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_attn_mix, w.hc_attn_write, rb.upd,
+                                  rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
+                    prof.end(b.dev, P_WRITE, b.stream);
+                }
             }
             if ((kind & (DENSE | MOE)) == 0) return;
 
@@ -1273,10 +1354,12 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                 RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
                 cudaSetDevice(b.dev);
                 const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-                prof.begin(b.dev, P_PREP, b.stream);
-                rows_hc_norm_q8(rb.x + (int64_t) c0 * 3 * N, 3 * N, w.hc_ffn_read, w.ffn_norm, nullptr, N,
-                                rb.xq_n, T, N, geo_.eps, b.stream);
-                prof.end(b.dev, P_PREP, b.stream);
+                if (!ffn_prep_fused) {
+                    prof.begin(b.dev, P_PREP, b.stream);
+                    rows_hc_norm_q8(rb.x + (int64_t) c0 * 3 * N, 3 * N, w.hc_ffn_read, w.ffn_norm, nullptr, N,
+                                    rb.xq_n, T, N, geo_.eps, b.stream);
+                    prof.end(b.dev, P_PREP, b.stream);
+                }
                 prof.begin(b.dev, (kind & DENSE) != 0 ? P_DENSE : P_MOE, b.stream);
                 if ((kind & DENSE) != 0) {
                     rows_mm_q8_mma(w.ffn_up, rb.xq_n, rb.gu, T, kGuMax, b.stream, true);
@@ -1422,17 +1505,75 @@ void Forward::rows_run(const int* toks, int n, SpecCtx* spec) {
                     prof.end(b.dev, P_SH, b.stream);
                 }
             }
-            prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
-            sum_rows(N, T);
-            prof.end(cards_[0].dev, P_RING, cards_[0].stream);
-            for (CardState& b : cards_) {
-                RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
-                cudaSetDevice(b.dev);
-                const LayerW& w = lw_[(size_t) b.card][(size_t) l];
-                prof.begin(b.dev, P_WRITE, b.stream);
-                rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_mix, w.hc_ffn_write, rb.upd,
-                              rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
-                prof.end(b.dev, P_WRITE, b.stream);
+            // FFN ring sum + residual write, and on a one-chunk pass the next layer's prep read of those streams
+            bool fused_h = false;
+            if (ring_fuse_usable()) {
+                const bool next_prep = l + 1 < geo_.n_layer && P <= cap;
+                int sites = 0;
+                const uint8_t nk = next_prep ? geo_.kinds[(size_t) (l + 1)] : 0;
+                const bool ncur = (nk & ATTN) != 0 && dsa;
+                if (next_prep) sites = (nk & MOE) != 0 ? 2 : 1;
+                ring_chunk::FuseSite fs0[2], fs1[2];
+                bool ok = cards_.size() == 2;
+                for (int c = 0; ok && c < 2; ++c) {
+                    CardState& b = cards_[(size_t) c];
+                    CardState& p = cards_[(size_t) (1 - c)];
+                    RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                    RowsBuf& pb = *rows_buf(p.dev, (int) p.ld);
+                    const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                    if (sites > 0) {
+                        const LayerW& nw = lw_[(size_t) b.card][(size_t) (l + 1)];
+                        if (sites == 2) {
+                            fs0[c] = ring_chunk::FuseSite{nw.moe_read, nw.pre_exp_norm, rb.sc, N, rb.xq_s};
+                            fs1[c] = ring_chunk::FuseSite{nw.hc_attn_read, nw.attn_norm,
+                                                          ncur ? rb.cur : nullptr, N, rb.xq_n};
+                        } else {
+                            fs0[c] = ring_chunk::FuseSite{nw.hc_attn_read, nw.attn_norm,
+                                                          ncur ? rb.cur : nullptr, N, rb.xq_n};
+                        }
+                    }
+                    if (!ring_chunk::fuse_check(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_mix, w.hc_ffn_write,
+                                                rb.upd, rb.ring_send, pb.ring_send, T, N, N, cap * N, ring_blocks,
+                                                sites, fs0[c], fs1[c]))
+                        ok = false;
+                }
+                if (ok) {
+                    prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
+                    for (int c = 0; c < 2; ++c) {
+                        CardState& b = cards_[(size_t) c];
+                        CardState& p = cards_[(size_t) (1 - c)];
+                        RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                        RowsBuf& pb = *rows_buf(p.dev, (int) p.ld);
+                        const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                        cudaSetDevice(b.dev);
+                        ++rows_launches;
+                        if (ring_prof.on && ring_prof.d[b.dev] == nullptr)
+                            ring_prof.init(b.dev, ring_blocks, 8192);
+                        unsigned long long* rp = ring_prof.rec(b.dev);
+                        const int rx = rp != nullptr ? ring_prof.next(b.dev) : 0;
+                        ring_chunk::push_fuse(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_mix, w.hc_ffn_write,
+                                              rb.upd, rb.ring_send, pb.ring_send, pb.ring_flag, rb.ring_flag,
+                                              rb.ring_cnt, rb.ring_tag, T, N, N, cap * N, ring_blocks, sites,
+                                              fs0[c], fs1[c], geo_.eps, b.stream, rp, rx);
+                    }
+                    prof.end(cards_[0].dev, P_RING, cards_[0].stream);
+                    fused_h = true;
+                    if (sites > 0) prep_fused = true;
+                }
+            }
+            if (!fused_h) {
+                prof.begin(cards_[0].dev, P_RING, cards_[0].stream);
+                sum_rows(N, T);
+                prof.end(cards_[0].dev, P_RING, cards_[0].stream);
+                for (CardState& b : cards_) {
+                    RowsBuf& rb = *rows_buf(b.dev, (int) b.ld);
+                    cudaSetDevice(b.dev);
+                    const LayerW& w = lw_[(size_t) b.card][(size_t) l];
+                    prof.begin(b.dev, P_WRITE, b.stream);
+                    rows_hc_write(rb.x + (int64_t) c0 * 3 * N, w.hc_ffn_mix, w.hc_ffn_write, rb.upd,
+                                  rb.x + (int64_t) c0 * 3 * N, T, N, b.stream);
+                    prof.end(b.dev, P_WRITE, b.stream);
+                }
             }
         };
 
