@@ -351,7 +351,7 @@ private:
     void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes
-    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b);
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after);
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };

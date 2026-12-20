@@ -337,6 +337,20 @@ byte for byte identical on all four prompts. Its batched windows pass, and its d
 
 ## Mistral 5 Nano
 
+To check draft prefill on idle cards, set `MODEL` and `MTP` to the main and draft GGUF paths in `serve/sfnx-nano.json`.
+`check_mtp` runs cache-only prefill and full draft windows on the same tokens, comparing every live draft K, V and
+indexer key byte on every card. Include uneven chunks, page boundaries and a second pass. For speed, sample utilization
+and power throughout and discard the first read of each run. The plain `prompt` run has no draft block attached.
+
+```sh
+export FNX_MAX_CTX=65536
+bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 2049 4095 4096 4097 5999
+bin/fnx_run "$MODEL" prompt ref/nano_long6k.bin 8192 8192 32768
+FNX_NANO_DRAFT_KV=0 bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
+FNX_NANO_DRAFT_KV=1 bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
+```
+
+
 NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`make FNX_MODEL=nano`, [docs/config.md](config.md#model)), measured
 2026-12-18 against llama.cpp 3ea58b12 (`llama.cpp-nano/`, the first with Nano and its draft block). The bar is the
 gap between llama.cpp's CPU and CUDA backends on Nano, each teacher-forced on its CUDA greedy run's tokens
