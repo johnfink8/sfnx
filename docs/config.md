@@ -157,6 +157,9 @@ its contract's programs and tests, and refuses every other program by name.
 - **Its prompt path** reads passes of two 2,048-row chunks, the second on buffers of its own, each layer's sums on the
   copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a window's or a chunk's
   stages on card 0 (chunks then run one at a time).
+- **Draft prefill** with `--mtp` fills the draft K/V and indexer keys on each chunk's stream. The two projections
+  keep the window's integer products. Only [the cache check](verification.md#mistral-5-nano) runs full draft windows
+  over the prompt to verify those values.
 - **Experts in RAM**: `FNX_EXPERT_RAM_GIB=G` (default 0: every expert in VRAM) keeps the coldest G GiB in page-locked RAM,
   ranked by `FNX_EXPERT_PROFILE` (default `data/expert-routes-nano.bin`: Nano's picks over 45 code-review requests of this
   repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache); a prompt

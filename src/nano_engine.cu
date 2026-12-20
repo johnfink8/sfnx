@@ -350,6 +350,12 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
                 if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) ck(e, "peer access");
                 cudaGetLastError();
             }
+        // With fewer prompt rows than cards a card can skip PACK and wait for its peer before its first kernel.
+        // Lazy module loading there can wait for the stream whose peer we have yet to enqueue.
+        cudaFuncAttributes attr;
+        ck(cudaFuncGetAttributes(&attr, k_pfr_pack), "load prompt ring pack");
+        ck(cudaFuncGetAttributes(&attr, k_pfr_add), "load prompt ring add");
+        ck(cudaFuncGetAttributes(&attr, k_pfr_out), "load prompt ring output");
         alloc_rows(b, w, max_ctx, c);
         b->head_logits = dalloc<float>((size_t) MAXT * (w.v1 - w.v0));
         b->best_v = dalloc<float>(MAXT);
@@ -684,8 +690,9 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     auto rows_of = [&](CardBuf& b) {
+        if (!lanes) return LaneRows{};   // a prompt chunk can exceed the lane table's MAXT rows
         const int* const* lr = b.lane_rows[(size_t) T];
-        return lanes ? LaneRows{lr, lr + MAXT} : LaneRows{};
+        return LaneRows{lr, lr + MAXT};
     };
     int pl = -1;        // the block whose write is pending
     bool pffn = false;  // its FFN's (else its mixer's)
