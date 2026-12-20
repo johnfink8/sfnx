@@ -186,7 +186,7 @@ public:
     double last_embed_ms = 0.0;  // its host embedding (token and PLE rows from the mapping)
     double last_gpu_ms = 0.0;    // its GPU time: the slowest card, from the inputs' upload to the results' download
     double last_card_ms[NCARD] = {};   // each card's (a card that starts first waits at the first ring sum for the others)
-    double last_launch_ms = 0.0; // the host time of its three graph launches
+    double last_launch_ms = 0.0; // the host time of the last window's uploads and graph launches (verify, step, verify_rows)
     double last_capture_ms = 0.0;   // the last verify_rows()'s graph capture (0: its layout's graph was cached)
 
 private:
