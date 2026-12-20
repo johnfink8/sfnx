@@ -197,9 +197,14 @@ indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide latent 
 | Prose, the model's sampling | ~189 tok/s (179–209) | ~150 tok/s |
 | Six conversations decoding at once (`serve/peak_rate.py 6`) | 456 tok/s combined | |
 | One token a window, no drafts (`fnx_run rows`) | 6.66 ms (150 tok/s) | 7.85 ms (127 tok/s) |
-| Prompt reading: 8k / 32k / 64k / 114k tokens (`fnx_run prompt`) | 3,671 / 3,698 / 3,587 / 3,432 tok/s | 3,234 / 3,230 tok/s (8k / 32k) |
+| Prompt reading with drafts, 8k / 32k (`fnx_run prompt_mtp`) | 3,613 / 3,443 tok/s | |
+| Prompt reading with drafts through the API, ~8k / 35k | 3,300 / 3,417 tok/s | |
+| Prompt reading without drafts, 8k / 32k / 64k / 114k (`fnx_run prompt`) | 3,671 / 3,698 / 3,587 / 3,432 tok/s | 3,234 / 3,230 tok/s (8k / 32k) |
 
-Every row beats Flash-Next's on three cards. Nano always thinks, and the server's thinking budget splits a request in
+Nano fills the draft cache during prefill and starts predicting drafts at decode. On three cards this cuts the time
+to read 35k tokens through the API from 13.42 s to 10.25 s. [Matched runs and settings](docs/benchmarks.md#nano-prefill).
+
+Nano always thinks, and the server's thinking budget splits a request in
 two engine calls: the new-code and prose rows are the engine's rate over both. Its logits sit within the gap between
 llama.cpp's CPU and CUDA backends on Nano (the bar) on a code edit and a 6k prompt, on three cards and on two, by
 windows and by the prompt path ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM,

@@ -1042,17 +1042,15 @@ static bool args_ok(int argc, char** argv) {
 #if FNX_NANO
 // Nano's saved state ends in whole pages through position n inclusive. Compare just the live draft cells,
 // including the indexer keys. The last page may have unused rows or even be wholly empty.
-static void check_draft_cache(fnx::Engine& e, const std::vector<int>& p, int after) {
-    using namespace fnx;
+namespace fnx {
+void check_draft_cache(Engine& e, const std::vector<int>& p, int after) {
     const int n = (int) p.size();
-    auto read = [&](const char* fast) {
-        if (setenv("FNX_NANO_DRAFT_KV", fast, 1)) throw std::runtime_error("cannot set FNX_NANO_DRAFT_KV");
-        e.reset();
-        e.prefill(p, after);
-        return e.save_state(true);
-    };
-    const auto fast = read("1");
-    const auto ref = read("0");
+    e.reset();
+    e.prefill(p, after);
+    const auto fast = e.save_state(true);
+    e.reset();
+    e.nano_prefill(p, after, true);
+    const auto ref = e.save_state(true);
     const size_t pages = (size_t) (n / NANO_PP + 1) * NANO_PAGE * sizeof(uint16_t);
     for (int c = 0; c < NCARD; ++c) {
         if (fast->bytes[c] != ref->bytes[c] || fast->bytes[c] < pages) throw std::runtime_error("check_mtp: saved state size");
@@ -1065,6 +1063,7 @@ static void check_draft_cache(fnx::Engine& e, const std::vector<int>& p, int aft
     }
     std::printf("check_mtp: %d rows on %d cards identical\n", n, NCARD);
 }
+}  // namespace fnx
 #endif
 
 extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
@@ -1449,10 +1448,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
         std::printf("bench %d windows of %d rows: wall median %.3f trimmed %.3f ms, gpu median %.3f trimmed %.3f ms\n", n - 1, T, wm, wt,
                     gm, gt);
     } else if (mode == "prompt" || mode == "prompt_mtp" || mode == "check_mtp") {   // cold reads of N tokens (REF.bin's, cycled to length), reset between
-        if (mtp_mode) {
-            e.mtp_attach(*mtp_mode);
-            if (mode == "prompt_mtp") std::printf("Nano draft prefill: %s\n", fnx::env_flag("FNX_NANO_DRAFT_KV") ? "cache only" : "full windows");
-        }
+        if (mtp_mode) e.mtp_attach(*mtp_mode);
         if (argc < 5) { std::fprintf(stderr, "prompt needs N [N...]\n"); return 2; }
         for (int i = mtp_mode ? 5 : 4; i < argc; ++i) {
             long long count;
@@ -1468,7 +1464,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
             const int after = mtp_mode ? toks[(start + n) % toks.size()] : -1;
 #if FNX_NANO
             if (mode == "check_mtp") {
-                check_draft_cache(e, p, after);
+                fnx::check_draft_cache(e, p, after);
                 continue;
             }
 #endif

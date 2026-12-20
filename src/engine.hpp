@@ -352,6 +352,9 @@ private:
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes
     void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after);
+    // Only fnx_run's cache check replays full draft windows over the same prompt chunks.
+    friend void check_draft_cache(Engine&, const std::vector<int>&, int);
+    void nano_prefill(const std::vector<int>& tokens, int after, bool reference);
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };

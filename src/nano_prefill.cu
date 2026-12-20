@@ -142,11 +142,14 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
+    nano_prefill(tokens, after, false);
+}
+
+void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool reference) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     const size_t nt = tokens.size();
     if (pos_ + (int) nt > max_ctx_) throw Refused("prefill: context full");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft block needs the token after the last row");
-    const bool cache_only = mtp_ && env_flag("FNX_NANO_DRAFT_KV");
     const int base = pos_;
     // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
     // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them
@@ -161,8 +164,8 @@ void Engine::prefill(const std::vector<int>& tokens, int after) {
         e = i + ca + cb;
         const auto at = tokens.begin() + (long) i;
         nano_prompt_pass(std::vector<int>(at, at + (long) ca), std::vector<int>(at + (long) ca, at + (long) (ca + cb)),
-                         cache_only ? (e < nt ? tokens[e] : after) : -1);
-        if (mtp_ && !cache_only)   // the draft block reads each chunk's rows (its hfin), each with the token after it, a window's at a time
+                         mtp_ && !reference ? (e < nt ? tokens[e] : after) : -1);
+        if (mtp_ && reference)   // pair each hfin with the next token, one decode window at a time
             for (int k = 0; k < (cb ? 2 : 1); ++k) {
                 const size_t c0 = i + (k ? ca : 0), c1 = k ? e : i + ca;
                 for (size_t g = c0; g < c1; g += MAXT) {

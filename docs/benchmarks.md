@@ -21,6 +21,35 @@ the request's measured acceptance: a 3-row window ~13 ms, 5 rows ~16) or up to 1
 and costs the same however many survive. Code, and edits above all, draft well; prose drafts poorly — 47% of drafts
 accepted at prod's sampling, 34% at temperature 1.0. That difference is most of the spread in the tables below.
 
+## Nano prefill
+
+Measured 2026-12-20 on three V100-32GB cards, PCIe Gen3, no NVLink. NemoChonk-Nano-95B-A7B UD-Q4_K_XL,
+all experts in VRAM, Q8_0 draft block, 524,288 context, six lanes and 2,048 MiB K/V reserve. Nano fills
+the draft K/V and indexer keys from the hidden state and next token. The full windows used for comparison also
+compute draft predictions that prefill discards. Decode uses the same draft block either way.
+
+| Prompt tokens read | Full windows (tok/s) | Cache only (tok/s) | Gain | No draft block (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| Engine, 8,192 | 2,778 | 3,613 | 30% | 3,707 |
+| Engine, 32,768 | 2,630 | 3,443 | 31% | 3,537 |
+| API, 8,171 and 8,173 | 2,592 | 3,300 | 27% | |
+| API, 35,037 | 2,610 | 3,417 | 31% | |
+
+**Engine.** Cold reads of `ref/nano_long6k.bin` cycled to length on one model load, resetting between reads and
+synchronizing all cards around prefill. After warm-up, four reads per draft mode at 8k and two at 32k, alternating
+which mode ran first. Before attaching the draft block, two reads at 8k and one at 32k. These no-draft rates are
+from this comparison. The README's longer no-draft series was a separate run. At 32k the cache-only path kept
+the cards 98–99% busy at 152–168 W per card, sampled every 500 ms. [Commands and checks](verification.md#mistral-5-nano).
+
+**API.** Two matched Python code prompts per length after warm-up, with vision enabled, three drafts and lookup
+up to 15. Each request generated 16 tokens. Rates use the server's prompt time and exclude 13 reused tokens.
+At 35,037 new tokens the mean read took 10.25 s, down from 13.42 s.
+
+**Decode.** With cache-only prefill, `serve/solo_decode.sh` measured 512 tok/s for edits (510–515), 237 for
+new code (231–242) and 176 for sampled prose (170–190), counting both engine calls when thinking split the reply.
+The five prose runs averaged less than the earlier 189 tok/s on different samples. In separate fixed-seed checks
+both paths produced identical continuations and accepted the same number of drafts.
+
 ## One request, Q4, prod's config
 
 `serve/sfnx.json`: int8 K/V and the arena, `ref/*.bin` through `front/`.
