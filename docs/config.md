@@ -213,6 +213,7 @@ The ones that change results or are worth knowing. The rest are kernel-level tun
 | `FNX_KV8=1` | K/V rows as int8 (q8_0 groups; pooled QSA keys stay f16): ~450k positions in the f16 pool's bytes |
 | `FNX_BATCH_DRAFTS=0\|lookup\|1` | what a batched window carries besides each lane's next token: one row a lane, lookup drafts only, or lookup plus the draft layer (default). The plan is `src/batch_plan.hpp` |
 | `FNX_MTP_EXPERTS=q2_0` | the draft layer's experts as Strata's Q2_0 build instead of the Q4_0 made from the BF16 checkpoint: 59% of new code's drafts accepted against 63% |
+| `FNX_DRAFT_GRAPHS=0` or `1` | the draft layer's graphs one per lane and size (1), each captured the first time its lane drafts at that size, or one per size (0, the default), captured again whenever another lane drafts at that size, as a batched window's drafts do lane after lane. On two V100-PCIE-32GB (code1, every lane decoding) 1 cut the drafting a window by 11-14% at 2, 4 and 6 lanes (6 lanes: 4.69 to 4.02 ms) for 2 MiB more a card at six lanes, out of `FNX_ARENA_RESERVE_MIB`; the drafts are byte for byte the same |
 
 **The prompt path**
 

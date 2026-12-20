@@ -91,6 +91,10 @@ struct CardBuf {
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    // FNX_DRAFT_GRAPHS=1: the draft layer's graphs one per lane and size ([lane][T], made as each lane first drafts at
+    // that size), in place of mtp_graphs: a batched window drafts lane after lane, and mtp_graphs[T] was captured again
+    // for every lane. A draft graph is one layer and the draft head, a small part of a window's (docs/config.md)
+    std::vector<std::vector<GraphSlot>> mtp_lane_graphs;
     // batch_graphs[T]'s lane rows (LaneRows): [MAXT] each row's lane's ctl, then [MAXT] its page table; written when
     // the graph is captured, read by it
     std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);

@@ -92,6 +92,7 @@ struct CardBuf {
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+    std::vector<std::vector<GraphSlot>> mtp_lane_graphs;   // FNX_DRAFT_GRAPHS=1: [lane][T] (engine_impl.hpp)
     // batch_graphs[T]'s rows (LaneRows): [MAXT] each row's position word, then [MAXT] its page table; and their
     // recurrent state then conv history per layer (GdnLanes): [NL][MAXT] S, then [NL][MAXT] hist
     std::vector<const int**> lane_rows = std::vector<const int**>(MAXT + 1, nullptr);
