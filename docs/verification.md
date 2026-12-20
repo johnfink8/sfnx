@@ -344,10 +344,10 @@ and power throughout and discard the first read of each run. The plain `prompt` 
 
 ```sh
 export FNX_MAX_CTX=65536
-bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 2049 4095 4096 4097 5999
-bin/fnx_run "$MODEL" prompt ref/nano_long6k.bin 8192 8192 32768
-FNX_NANO_DRAFT_KV=0 bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
-FNX_NANO_DRAFT_KV=1 bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
+tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 2049 4095 4096 4097 5999
+tools/s27.sh bin/fnx_run "$MODEL" prompt ref/nano_long6k.bin 8192 8192 32768
+FNX_NANO_DRAFT_KV=0 tools/s27.sh bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
+FNX_NANO_DRAFT_KV=1 tools/s27.sh bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
 ```
 
 

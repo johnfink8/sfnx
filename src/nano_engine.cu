@@ -684,8 +684,9 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         if (dumps) dump_dev(name, layer, p, T, n);
     };
     auto rows_of = [&](CardBuf& b) {
+        if (!lanes) return LaneRows{};   // a prompt chunk can exceed the lane table's MAXT rows
         const int* const* lr = b.lane_rows[(size_t) T];
-        return lanes ? LaneRows{lr, lr + MAXT} : LaneRows{};
+        return LaneRows{lr, lr + MAXT};
     };
     int pl = -1;        // the block whose write is pending
     bool pffn = false;  // its FFN's (else its mixer's)
