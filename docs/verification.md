@@ -590,12 +590,18 @@ export FNX_NANO_MIX=1 FNX_NANO_MIX_PRIORITY=1 FNX_NANO_MIX_WINDOWS=12
 export FNX_PROMPT_CHECKPOINT=1 FNX_NANO_KV_SPLIT=1
 bin/nano_contract_test
 bin/nano_top_test
+tools/s27.sh bin/fnx_run "$MODEL" check_cache ref/nano_long6k.bin "$MTP"
 tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 641 2049 4095 4096 4097 5999 8192
 tools/s27.sh bin/fnx_run "$MODEL" check_hybrid ref/nano_long6k.bin "$MTP"
 FNX_BATCH_FIXED=2 tools/s27.sh bin/fnx_run "$MODEL" check_mix ref/nano_long6k.bin "$MTP"
 tools/s27.sh bin/fnx_run "$MODEL" check_drafts ref/nano_long6k.bin "$MTP"
 FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 6 24
 ```
+
+The attention test checks the mean of distinct value tiles across 64-key
+boundaries. The cache test changes just the last prompt token and compares
+live, cloned and parked replay with a cold read, including draft candidates.
+It also checks policy 2 on parked rollbacks and extensions.
 
 The split cache holds each draft cell on one owner. Check that owner's
 live cells against full windows. Hybrid verification compares logits

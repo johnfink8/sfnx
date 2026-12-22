@@ -259,6 +259,7 @@ void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool refere
                     draft_rows(src, (int) next.size(), next, (int) g + base);
                 }
             }
+        if (mtp_) lanes_[cur_].draft_after = e < nt ? tokens[e] : after;
         if (on_prefill_chunk) on_prefill_chunk((int) e);
     }
 }

@@ -187,7 +187,10 @@ public:
     // memory costs every card VRAM): its tokens and, per card, the recurrent states, the conv and PLE
     // histories and the QSA raw-key rings (a checkpoint); with kv also its K/V rows, pooled QSA keys and the draft
     // layer's cells up to its length (a parked sequence)
+    // Nano's final prompt draft cell includes the token just beyond the saved prefix.
+    int draft_after() const { return lanes_[cur_].draft_after; }
     struct SeqState {
+        int draft_after = -1;
         std::vector<int> tokens;
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
@@ -247,6 +250,7 @@ private:
     };
 #endif
     struct LaneHost {
+        int draft_after = -1;
 #if FNX_NANO
         Replica replica;
         int attention_end = 0;

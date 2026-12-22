@@ -167,15 +167,17 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     const bool caching = cache_->budget > 0 && hints.cache;
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int after, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
         st.matched = std::max(st.matched, (int) c);
         ck = -1;
-        if (c == toks.size()) return c;
+        // The last draft cell depends on prompt[c], even when the whole prefix matches.
+        if (c == toks.size() && (after < 0 || after == prompt[c])) return c;
         size_t best = 0;
         for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
+            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best &&
+                (ckpts[i]->draft_after < 0 || ckpts[i]->draft_after == prompt[ckpts[i]->tokens.size()])) {
                 best = ckpts[i]->tokens.size();
                 ck = (int) i;
             }
@@ -183,12 +185,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     };
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
+    const size_t from_live = usable(hist, live_.ckpts, e_.draft_after(), ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].kv->draft_after, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
@@ -199,6 +201,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     auto park_live = [&] {
         if (caching) park_live_();
     };
+    const bool rollback = (from_parked > from_live ? ck_parked : ck_live) >= 0;
     if (from_parked > from_live) {
         park_live();
         Conv c = std::move(cache_->parked[(size_t) best_parked]);
@@ -303,7 +306,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         checkpoint(live_, st);
     }
     // A client may re-render just the reply. The last turn marker can be many tool calls behind it.
-    if (caching && body > at && (prompt_checkpoint == 1 || (prompt_checkpoint == 2 && at && at < hist.size())))
+    if (caching && body > at && (prompt_checkpoint == 1 || (prompt_checkpoint == 2 && rollback)))
         checkpoint(live_, st, true);
     live_.len = body;
     evict(0);

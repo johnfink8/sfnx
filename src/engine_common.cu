@@ -459,6 +459,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("save_state: a window is not committed");
     auto s = std::make_shared<SeqState>();
     s->tokens = history_;
+    s->draft_after = draft_after();
     for (const Image& im : lanes_[(size_t) cur_].images)
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
@@ -518,6 +519,7 @@ void Engine::load_state(const SeqState& s) {
         stage_copy(*cb_[c], pieces[(size_t) c], (char*) s.host[c], s.bytes[c], false);
     });
     history_ = s.tokens;
+    lanes_[cur_].draft_after = s.draft_after;
     pos_ = pos;
     set_images(s.images);
     // pages past the state's length go back to the pool
@@ -550,6 +552,7 @@ void Engine::reset() {
 #endif
     release_pages();
     history_.clear();
+    lanes_[cur_].draft_after = -1;
     pos_ = 0;
     set_images({});
 }
@@ -596,6 +599,7 @@ void Engine::commit(int n) {
     }
     history_.insert(history_.end(), pending_.begin(), pending_.begin() + n);
     pos_ += n;
+    if (n) lanes_[cur_].draft_after = -1;
     pending_.clear();
 }
 
@@ -943,6 +947,7 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         out[r] = h_.bi[best * T + r];
         LaneHost& L = lanes_[(size_t) lanes[r]];
         L.history.push_back(tokens[r]);
+        L.draft_after = -1;
         ++L.pos;
     }
     pos_ = cur.pos;
@@ -1275,6 +1280,7 @@ void Engine::commit_rows(const std::vector<int>& keep) {
         const auto from = w.tokens.begin() + sg.r0[(size_t) i];
         std::vector<int>& h = lane == cur_ ? history_ : lanes_[(size_t) lane].history;
         h.insert(h.end(), from, from + keep[i]);
+        if (keep[i]) lanes_[lane].draft_after = -1;
         (lane == cur_ ? pos_ : lanes_[(size_t) lane].pos) += keep[i];
     }
 #if FNX_NANO

@@ -85,25 +85,25 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     cache->budget = (size_t) 1 << 30;
     Session s(e, 3, 15, {2}, 3, cache, 0);
     s.prompt_checkpoint = 1;
-    auto probe = [&](Session& session, int reuse) {
+    auto probe = [&](Session& session, int reuse, const std::vector<int>& input) {
         GenStats st;
-        session.read(p, st);
+        session.read(input, st);
         if (st.reused != reuse) throw std::runtime_error("check_cache: reused " + std::to_string(st.reused) + " expected " + std::to_string(reuse));
-        const auto out = e.window({p.back()});
+        const auto out = e.window({input.back()});
         auto logits = e.last_logits(1);
         e.draft(1, true, 0, out, e.pos() - 1, nullptr, true);
         e.window(out);
         return std::make_pair(std::move(logits), e.last_draft_cands);
     };
-    const auto ref = probe(s, 0);
+    const auto ref = probe(s, 0, p);
     const int body = (int) p.size() - 1;
-    if (probe(s, body) != ref) throw std::runtime_error("check_cache: live rollback differs");
+    if (probe(s, body, p) != ref) throw std::runtime_error("check_cache: live rollback differs");
     Session other(e, 3, 15, {2}, 3, cache, e.add_lane());
     other.prompt_checkpoint = 1;
     other.clone_from(s, body);
-    if (probe(other, body) != ref) throw std::runtime_error("check_cache: cloned rollback differs");
+    if (probe(other, body, p) != ref) throw std::runtime_error("check_cache: cloned rollback differs");
     s.park();
-    if (probe(s, body) != ref) throw std::runtime_error("check_cache: parked rollback differs");
+    if (probe(s, body, p) != ref) throw std::runtime_error("check_cache: parked rollback differs");
     std::vector<int> q = e.history();
     q.push_back(p.back());
     q.push_back(p.front());
@@ -127,6 +127,44 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     GenStats last;
     s.read(q, last);
     if (s.cache_stats().bytes) throw std::runtime_error("check_cache: over budget");
-    std::puts("check_cache: live, cloned and parked logits and draft candidates identical, extension, eight rewrites and eviction ok");
+    // With no earlier message boundary, changing only the lookahead must force
+    // a cold read. Compare both distributions with a fresh lane.
+    s.park();
+    other.park();
+    cache->parked.clear();
+    cache->budget = (size_t) 1 << 30;
+    std::vector<int> x(1025, 34), y = x;
+    y.back() = 35;
+    const auto cold = probe(other, 0, y);
+    other.park();
+    cache->parked.clear();
+    const auto original = probe(s, 0, x);
+    other.clone_from(s, 1024);
+    if (probe(other, 0, y) != cold) throw std::runtime_error("check_cache: changed cloned lookahead");
+    if (probe(s, 0, y) != cold) throw std::runtime_error("check_cache: changed live lookahead");
+    s.park();
+    cache->parked.clear();
+    if (probe(s, 0, x) != original) throw std::runtime_error("check_cache: cold replay differs");
+    cache->parked.clear();
+    s.park();
+    if (probe(s, 0, y) != cold) throw std::runtime_error("check_cache: changed parked lookahead");
+
+    // A parked rollback onto an empty lane must save the new end. A parked
+    // extension replacing a longer unrelated sequence must leave it alone.
+    s.park();
+    s.prompt_checkpoint = 2;
+    auto branch = y;
+    branch.insert(branch.end(), {36, 37});
+    GenStats rollback;
+    s.read(branch, rollback);
+    if (rollback.reused != 1024 || rollback.saved != 1) throw std::runtime_error("check_cache: parked rollback policy");
+    s.park();
+    GenStats unrelated;
+    s.read(std::vector<int>(1030, 38), unrelated);
+    branch.push_back(39);
+    GenStats extension;
+    s.read(branch, extension);
+    if (extension.reused != 1026 || extension.saved) throw std::runtime_error("check_cache: parked extension policy");
+    std::puts("check_cache: live, cloned and parked replay, changed lookahead, rollback policy, rewrites and eviction ok");
 }
 }  // namespace fnx
