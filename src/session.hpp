@@ -124,16 +124,8 @@ public:
     // The copy is left at the donor's last checkpoint at or inside `upto` (the prompt's reusable part, at most its
     // length - 1 as read() counts it), where read() continues it: a lane left past it would have read() park a second
     // copy of a conversation still live on the donor's lane. No such checkpoint: an error (the clone scan asks first).
-    void clone_from(const Session& donor, size_t upto);
-    // the length of this conversation's last checkpoint at or inside `tokens` (0: none), where a clone of it lands
-    // and read() continues. A donor without one would be copied and then thrown away: read() finds nothing to
-    // continue from and re-reads the whole prompt, so the clone scan asks first.
-    size_t checkpoint_within(size_t tokens) const {
-        size_t best = 0;
-        for (const State& s : live_.ckpts)
-            if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
-        return best;
-    }
+    void clone_from(const Session& donor, size_t upto, const std::vector<int>& prompt);
+    size_t checkpoint_within(size_t tokens, const std::vector<int>& prompt) const;
     // Prompt-end checkpoints: 0 off, 1 every read, 2 after rollback. Optional spacing for deeper edits.
     int prompt_checkpoint = 0, checkpoint_step = 0;
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)

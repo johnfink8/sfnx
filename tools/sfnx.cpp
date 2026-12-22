@@ -387,7 +387,7 @@ constexpr int ADMIT_REPLY = 2048;
 // Measured on 4x RTX 3090s: the copy runs at ~100K tokens/s (153 ms for a 10K-token shared prefix, 1.34 s at 128K)
 // against ~2K tokens/s for a cold re-prefill (64.8 s at 128K). MIN keeps the copy off shared prefixes too short for
 // it to pay (~15 ms at 1K, which the read path's own checkpoint reuse serves); TAIL stops copying a donor whose
-// reply has run so far past the shared prefix that most of what would be copied is state the newcomer drops.
+// history runs so far past the usable checkpoint that most of what would be copied is state the newcomer drops.
 constexpr size_t LIVE_CLONE_MIN = 1024, LIVE_CLONE_TAIL = 4096;
 // FNX_ARENA: while experts are lent to the K/V pool, a lane idle this long has its conversation parked to host memory
 // (an agent between tool calls comes back within seconds; an ended conversation never does), so the pages free and
@@ -965,8 +965,8 @@ struct Server {
             const size_t k = std::min(shared_prefix(o.lane), r.ids.size() - 1), h = e.lane_history(o.lane).size();
             // the clone lands at the donor's last checkpoint inside the shared prefix (none: read() would throw the
             // copy away and re-read the whole prompt, the log still saying "cloned"), so that is what must pay
-            const size_t c = o.sess->checkpoint_within(k);
-            if (c >= LIVE_CLONE_MIN && h - k <= LIVE_CLONE_TAIL && c > clone_n) {
+            const size_t c = o.sess->checkpoint_within(k, r.ids);
+            if (c >= LIVE_CLONE_MIN && h - c <= LIVE_CLONE_TAIL && c > clone_n) {
                 donor = j;
                 clone_n = c;
                 donor_tokens = h;
@@ -980,7 +980,7 @@ struct Server {
             if (donor >= 0) {
                 const auto t_clone = std::chrono::steady_clock::now();
                 try {
-                    s.clone_from(*slots[(size_t) donor].sess, clone_n);
+                    s.clone_from(*slots[(size_t) donor].sess, clone_n, r.ids);
                     clone_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_clone).count();
                     std::fprintf(stderr, "sfnx: slot %d cloned %zu tokens from slot %d for a %zu-token shared prefix, kept to its checkpoint at %zu, in %.0f ms\n",
                                  i, donor_tokens, donor, donor_shared, clone_n, clone_ms);

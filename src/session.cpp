@@ -155,6 +155,25 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
+// The last draft cell depends on the next prompt token. A clone must land
+// on the same checkpoint read() would accept, before paying for the copy.
+static int usable_checkpoint(const std::vector<std::shared_ptr<Engine::SeqState>>& ckpts, size_t upto,
+                             const std::vector<int>& prompt) {
+    int best = -1;
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+        const auto& state = *ckpts[i];
+        const size_t n = state.tokens.size();
+        if (n > upto || n >= prompt.size() || (state.draft_after >= 0 && state.draft_after != prompt[n])) continue;
+        if (best < 0 || n >= ckpts[best]->tokens.size()) best = (int) i;
+    }
+    return best;
+}
+
+size_t Session::checkpoint_within(size_t tokens, const std::vector<int>& prompt) const {
+    const int i = usable_checkpoint(live_.ckpts, tokens, prompt);
+    return i < 0 ? 0 : live_.ckpts[i]->tokens.size();
+}
+
 void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints, int reply_budget) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
@@ -174,14 +193,8 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         ck = -1;
         // The last draft cell depends on prompt[c], even when the whole prefix matches.
         if (c == toks.size() && (after < 0 || after == prompt[c])) return c;
-        size_t best = 0;
-        for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best &&
-                (ckpts[i]->draft_after < 0 || ckpts[i]->draft_after == prompt[ckpts[i]->tokens.size()])) {
-                best = ckpts[i]->tokens.size();
-                ck = (int) i;
-            }
-        return best;
+        ck = usable_checkpoint(ckpts, c, prompt);
+        return ck < 0 ? 0 : ckpts[ck]->tokens.size();
     };
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
@@ -388,14 +401,13 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
-void Session::clone_from(const Session& donor, size_t upto) {
+void Session::clone_from(const Session& donor, size_t upto, const std::vector<int>& prompt) {
     if (this == &donor || lane_ == donor.lane_)
         throw std::runtime_error("session: clone_from onto its own lane");
     if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
-    const State* at = nullptr;
-    for (const State& s : donor.live_.ckpts)
-        if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;
-    if (!at) throw std::runtime_error("session: clone_from: the donor has no checkpoint inside " + std::to_string(upto) + " tokens");
+    const int i = usable_checkpoint(donor.live_.ckpts, upto, prompt);
+    if (i < 0) throw std::runtime_error("session: clone_from: no compatible checkpoint inside " + std::to_string(upto) + " tokens");
+    const State& at = donor.live_.ckpts[i];
     const int was = e_.lane();
     try {
         park();   // the target's old conversation goes to the shared cache before its lane is replaced
@@ -403,10 +415,10 @@ void Session::clone_from(const Session& donor, size_t upto) {
         std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
         e_.use_lane(lane_);
         e_.load_state(*state);
-        e_.load_state(**at);   // back to the checkpoint; the pages past it go back to the pool
+        e_.load_state(*at);   // back to the checkpoint; the pages past it go back to the pool
         live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too
         live_.kv.reset();
-        const size_t keep = (*at)->tokens.size();
+        const size_t keep = at->tokens.size();
         live_.ckpts.erase(std::remove_if(live_.ckpts.begin(), live_.ckpts.end(), [&](const State& s) { return s->tokens.size() > keep; }),
                           live_.ckpts.end());
         e_.use_lane(was);

@@ -605,7 +605,10 @@ FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 
 The attention test checks the mean of distinct value tiles across 64-key
 boundaries. The cache test changes just the last prompt token and compares
 live, cloned and parked replay with a cold read, including draft candidates.
-It also checks policy 2 on parked rollbacks and extensions.
+The donor scan rejects an incompatible prompt end. When an earlier boundary
+exists, the test checks the exact reuse count, logits and draft candidates
+against a fresh read with the same prefill boundaries. It also checks policy 2
+on parked rollbacks and extensions.
 
 The split cache holds each draft cell on one owner. Check that owner's
 live cells against full windows. Hybrid verification compares logits

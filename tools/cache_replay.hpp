@@ -85,9 +85,9 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     cache->budget = (size_t) 1 << 30;
     Session s(e, 3, 15, {2}, 3, cache, 0);
     s.prompt_checkpoint = 1;
-    auto probe = [&](Session& session, int reuse, const std::vector<int>& input) {
+    auto probe = [&](Session& session, int reuse, const std::vector<int>& input, const ReadHints& hints = {}) {
         GenStats st;
-        session.read(input, st);
+        session.read(input, st, {}, hints);
         if (st.reused != reuse) throw std::runtime_error("check_cache: reused " + std::to_string(st.reused) + " expected " + std::to_string(reuse));
         const auto out = e.window({input.back()});
         auto logits = e.last_logits(1);
@@ -100,7 +100,7 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     if (probe(s, body, p) != ref) throw std::runtime_error("check_cache: live rollback differs");
     Session other(e, 3, 15, {2}, 3, cache, e.add_lane());
     other.prompt_checkpoint = 1;
-    other.clone_from(s, body);
+    other.clone_from(s, body, p);
     if (probe(other, body, p) != ref) throw std::runtime_error("check_cache: cloned rollback differs");
     s.park();
     if (probe(s, body, p) != ref) throw std::runtime_error("check_cache: parked rollback differs");
@@ -139,7 +139,9 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     other.park();
     cache->parked.clear();
     const auto original = probe(s, 0, x);
-    other.clone_from(s, 1024);
+    if (s.checkpoint_within(1024, y) || s.checkpoint_within(1024, x) != 1024)
+        throw std::runtime_error("check_cache: clone scan ignored lookahead");
+    other.clone_from(s, 1024, x);
     if (probe(other, 0, y) != cold) throw std::runtime_error("check_cache: changed cloned lookahead");
     if (probe(s, 0, y) != cold) throw std::runtime_error("check_cache: changed live lookahead");
     s.park();
@@ -148,6 +150,26 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     cache->parked.clear();
     s.park();
     if (probe(s, 0, y) != cold) throw std::runtime_error("check_cache: changed parked lookahead");
+
+    // A mismatched end should still allow a clone from an earlier boundary.
+    other.park();
+    s.park();
+    cache->parked.clear();
+    ReadHints hints;
+    hints.keep = 512;
+    // Keep the same prefill chunk boundaries in the cold reference.
+    const auto segmented = probe(other, 0, y, hints);
+    other.park();
+    cache->parked.clear();
+    GenStats start;
+    s.read(x, start, {}, hints);
+    if (s.checkpoint_within(1024, y) != 512) throw std::runtime_error("check_cache: earlier clone boundary");
+    other.clone_from(s, 1024, y);
+    if (probe(other, 512, y) != segmented) throw std::runtime_error("check_cache: earlier cloned replay differs");
+    other.park();
+    s.park();
+    cache->parked.clear();
+    probe(s, 0, y);
 
     // A parked rollback onto an empty lane must save the new end. A parked
     // extension replacing a longer unrelated sequence must leave it alone.
