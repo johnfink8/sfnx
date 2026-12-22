@@ -833,7 +833,11 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
                 mh[h] = mn;
             }
         }
-        if (APF_COMPACT && k0 + APF_KEYS < n) positions(k0 + APF_KEYS, kpos[0]);   // every warp has fetched V
+        if (APF_COMPACT && k0 + APF_KEYS < n) {
+            // The 16-head path reads V after the score barrier. All warps share kpos.
+            if constexpr (Heads == 16) __syncthreads();
+            positions(k0 + APF_KEYS, kpos[0]);
+        }
         put(vr);
         __syncthreads();
         if (k0 + APF_KEYS < n) fetch(kpos[APF_COMPACT ? 0 : cur ^ 1], 0, kr);

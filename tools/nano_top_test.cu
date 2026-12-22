@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -100,6 +101,34 @@ T* managed(size_t n) {
     return p;
 }
 
+// Zero queries make every key equiprobable. Give successive 64-key tiles
+// different values so a premature position-buffer reuse changes the mean.
+void check_tiles() {
+    using namespace fnx;
+    const int heads = nano_split() ? 16 : 8;
+    auto pool = managed<uint16_t>(nano_page());
+    auto table = managed<int>(1);
+    auto pos = managed<int>(1);
+    auto q = managed<float>(heads * HD);
+    auto out = managed<float>(heads * HD);
+    *table = 0;
+    std::fill_n(pool, nano_page(), 0);
+    std::fill_n(q, heads * HD, 0.f);
+    for (int i = 0; i < NANO_PP; ++i)
+        std::fill_n(pool + i * NANO_KVW + HD, HD, __half_as_ushort(__float2half(float(i / 64))));
+    for (int n : {64, 65, 128, 129, 192, 255, 256}) {
+        *pos = n - 1;
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += i / 64;
+        nano_attn_pf(q, heads * HD, heads, pool, nano_storage_slot(0), pos, table, nullptr, out, 1, nullptr);
+        ok(cudaDeviceSynchronize(), "attention tiles");
+        for (int j = 0; j < heads * HD; ++j)
+            if (!(std::abs(out[j] - sum / n) < 1.e-6f))
+                throw std::runtime_error("attention tile mean at length " + std::to_string(n));
+    }
+    for (void* p : std::vector<void*>{pool, table, pos, q, out}) ok(cudaFree(p), "free");
+}
+
 void check_lanes() {
     using namespace fnx;
     constexpr int T = 16, H = nano::IDX_H, D = nano::IDX_D, K = nano::IDX_TOP;
@@ -149,6 +178,7 @@ void check_lanes() {
 
 int main() {
     try {
+        check_tiles();
         check_lanes();
         int bad = 0, cases = 0;
         const int pos[] = {fnx::nano::IDX_TOP - 3, 3000, 8190, 20000, 24570, 70001, 147456};
