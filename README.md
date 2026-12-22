@@ -185,8 +185,8 @@ build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmar
 
 ## Mistral 5 Nano
 
-On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,740 tokens/s**
-on 4,096-token prompts and generated **208.5 tokens/s** on sampled prose.
+On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,783 tokens/s**
+on 4,096-token prompts and generated **206.9 tokens/s** on sampled prose.
 These are single-lane engine measurements with the mixed profile's kernel
 settings. [Workloads, baseline and long prompts](docs/benchmarks.md#three-pcie-v100s).
 
@@ -203,8 +203,8 @@ conversion is required.
 “Mixed” refers to **prefill and decode**. When one agent submits a long tool
 result, other agents can keep generating replies as the server reads it.
 The [mixed profile](docs/config.md#nano-profiles) splits both K/V and the
-image encoder across cards. It left **1,109,504 K/V positions** free across
-six lanes at startup, up from 615,680 with the encoder on GPU 2 alone.
+image encoder across cards. It left **1,105,152 K/V positions** free across
+six lanes at startup, up from 607,488 with the encoder on GPU 2 alone.
 [Image timings and cache sizes](docs/benchmarks.md#images-with-overlapping-prefill-and-decode).
 
 ### Earlier Nano measurements

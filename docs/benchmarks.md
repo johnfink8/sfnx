@@ -39,6 +39,7 @@ on the same box, so small changes can include run-to-run variation.
 | --- | ---: | ---: |
 | Main (`a4f2eec`) | 3,854 | 194.6 |
 | Three-card Nano (`c89ee05`) | 6,740 | 208.5 |
+| All split projection slices cached (`f6f48c4`) | 6,783 | 206.9 |
 
 All five full-vocabulary follow-up snapshots and six token sequences matched
 byte for byte. Power and utilization were sampled every 300 ms including load.
@@ -61,10 +62,12 @@ after loading the encoder. The free count excludes pages used to set up the lane
 
 | Pixtral encoder | Total positions | Free at startup | First image request | Follow-up | Different image |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| GPUs 0/1/2, 9/9/12 layers (mixed default) | 1,126,144 | 1,109,504 | 2.3 s | 1.0 s | 1.7 s |
-| GPU 2 | 632,320 | 615,680 | 2.2 s | 0.9 s | 1.6 s |
-| CPU, 16 threads | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
+| GPUs 0/1/2, 9/9/12 layers (mixed default) | 1,121,792 | 1,105,152 | 2.0 s | 0.9 s | 1.7 s |
+| GPU 2 | 624,128 | 607,488 | 2.2 s | 0.9 s | 1.6 s |
+| CPU, 16 threads (earlier build) | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
 
+The GPU rows use `f6f48c4`. The CPU run predates caching the remaining
+output slices, which added 45, 45 and 30 MiB to the three cards.
 The CPU was a Xeon Gold 6134. Each time is one complete request, including
 generation. The GPU encoder warmed up at startup. The CPU encoder did not.
 The first prompt had 838 tokens including the Sphinx image. The follow-up

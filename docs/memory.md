@@ -92,7 +92,7 @@ It estimates whether the remaining reply can pay for the copies. It can start
 copying completed pages during prefill and reclaim the copies under pressure.
 
 The context limit applies to one request. The pool size printed at startup
-applies to all lanes together. On three V100s the mixed profile left 1,109,504
+applies to all lanes together. On three V100s the mixed profile left 1,105,152
 positions free with split vision, enough for two 524,288-token histories.
 Six such histories would need over 3.1 million positions. The encoder, other GPU allocations and the per-card reserve all
 affect the pool size. See [measured prompt times and capacity](benchmarks.md#shared-kv-capacity-and-prompt-time).
