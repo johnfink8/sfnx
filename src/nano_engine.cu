@@ -52,16 +52,20 @@ namespace {
 void cache_dense(CardBuf& b, const CardW& w) {
     std::vector<const DW*> matrices;
     size_t count = 0;
+    auto add = [&](const DW& m) {
+        if (!m.s.q) return;
+        if (!m.s.d || m.n_in <= 0 || m.n_in % 32 || m.n_out <= 0) throw std::runtime_error("nano: bad dense cache matrix");
+        matrices.push_back(&m);
+        count += (size_t) m.n_in * m.n_out;
+    };
     for (size_t i = 0; i < w.L.size(); ++i) {
         const auto& l = w.L[i];
-        for (const auto* m : {&l.g_in, &l.g_out, &l.a_q, &l.a_kv, &l.a_out[0], &l.idx_qb,
-                              &l.lat_dn, &l.lat_up, &l.sh_up, &l.sh_dn, &l.d_up, &l.d_dn}) {
-            if (!m->s.q) continue;
-            // Extra verification projections are never used in the prompt GEMMs.
-            if ((m == &l.a_q || m == &l.a_out[0]) && !nano_owns(nano_slot((int) i), w.dev)) continue;
-            if (!m->s.d || m->n_in <= 0 || m->n_in % 32 || m->n_out <= 0) throw std::runtime_error("nano: bad dense cache matrix");
-            matrices.push_back(m);
-            count += (size_t) m->n_in * m->n_out;
+        for (const auto* m : {&l.g_in, &l.g_out, &l.a_kv, &l.idx_qb, &l.lat_dn, &l.lat_up, &l.sh_up, &l.sh_dn, &l.d_up, &l.d_dn})
+            add(*m);
+        // Extra verification projections are never used in the prompt GEMMs.
+        if (l.a_q.s.q && nano_owns(nano_slot((int) i), w.dev)) {
+            add(l.a_q);
+            for (const auto& out : l.a_out) add(out);
         }
     }
     if (!count) throw std::runtime_error("nano: no dense matrices to cache");
@@ -79,14 +83,18 @@ void cache_dense(CardBuf& b, const CardW& w) {
 }
 
 // out[t][r] = w[r] . y[t] for a Q8_0 matrix (the loader checked every window matrix is), rows at out_stride
-void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int T, bool half_input = false) {
+void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int T, bool half_input = false,
+        int first = 0, int rows = -1) {
+    if (rows == -1) rows = w.n_out;
+    if (first < 0 || rows <= 0 || first > w.n_out - rows || (T <= MAXT && rows != w.n_out))
+        throw std::runtime_error("mv: invalid prompt projection slice");
     if (T <= MAXT) {
         q8s_gemv(w.s, w.n_out, w.n_in, y, out, out_stride, T, b.st);
         return;
     }
     // a prompt chunk: the q8_1 rows to f16, the matrix to f16 in slices of whole 128-row tiles the staging holds, a GEMM
     // each (f32 accumulation and output)
-    const int rows = w.n_out, cols = w.n_in;
+    const int cols = w.n_in;
     if (!w.s.q || cols % 32 || (size_t) cols * 128 > b.wh_n || (size_t) cols * T > b.xh_n || T > NANO_PFR)
         throw std::runtime_error("mv: a prompt chunk of " + std::to_string(T) + " rows by a matrix of " + std::to_string(rows) + " x " +
                                  std::to_string(cols) + " (split Q8_0) does not fit the staging");
@@ -98,7 +106,7 @@ void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int 
     const auto cached = b.dense.find(&w);
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
-        const size_t offset = (size_t) r0 * cols;
+        const size_t offset = (size_t) (first + r0) * cols;
         const __half* weights = b.wh;
         if (cached != b.dense.end()) weights = cached->second + offset;
         else
@@ -207,14 +215,12 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
     if (split && T > MAXT) {
         // Changing the query GEMM's row count changes cuBLAS rounding. Keep
         // the original three shapes, writing directly into one query row.
-        DW q = L.a_q;
+        // Keep the matrix identity for the dense cache. Only the input weights
+        // advance by start rows, whether cached or converted on this pass.
         int start = 0;
-        for (int i = 0; i < NCARD; ++i) {
-            q.n_out = L.a_out[i].n_in;
-            mv(b, q, b.xq, b.aq + start, cols, T, stage_enabled(HC_HALF, T));
-            start += q.n_out;
-            q.s.q += q.n_out * q.n_in;
-            q.s.d += q.n_out * q.n_in / 32;
+        for (const auto& out : L.a_out) {
+            mv(b, L.a_q, b.xq, b.aq + start, cols, T, stage_enabled(HC_HALF, T), start, out.n_in);
+            start += out.n_in;
         }
     } else mv(b, L.a_q, b.xq, b.aq, cols, T, stage_enabled(HC_HALF, T));
     mv(b, L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T, stage_enabled(HC_HALF, T));

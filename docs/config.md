@@ -186,6 +186,8 @@ the CPU explicitly, set `vision.gpu` to `false` in a copy of the profile.
 **Runtime settings.** The mixed profile enables the following options together.
 
 - `FNX_NANO_DENSE_CACHE=1` keeps dense weights converted for prompt products.
+  With split K/V the owner caches all query rows and output slices for each
+  attention layer. Verification-only copies stay in Q8_0.
   `FNX_NANO_SHARED_ROWS=1` divides full chunks of the shared FFN by token row.
 - `FNX_NANO_KV_SPLIT=1` stores each attention layer on one owner. With
   `FNX_NANO_SEGMENTS=1` the engine can copy a long lane's pages for parallel
