@@ -108,6 +108,12 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
+NANO_FAST ?= 0
+ifneq ($(NANO_FAST),0)
+ifneq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD)-$(NANO_FAST),nano-70-3-1)
+$(error NANO_FAST=1 requires FNX_MODEL=nano ARCH=70 FNX_NCARD=3)
+endif
+endif
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
 NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
@@ -143,7 +149,7 @@ bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
 NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf.cpp src/gguf.hpp build/model
 bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
-bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
+bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_index.hpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
@@ -151,7 +157,7 @@ bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
-bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
+bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/moe_schedule.hpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
@@ -169,6 +175,23 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
+# Fixed schedule and weight layout measured on three PCIe V100s.
+ifeq ($(NANO_FAST),1)
+ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
+NANO_LIB := -lcublasLt
+build/model.o: private NVFLAGS += -DFNX_ATTENTION_COSTS
+build/nano_engine.o: private NVFLAGS += -DFNX_GRAPH -DFNX_RING_PRIORITY=2 -DFNX_WINDOW_RING -DFNX_INDEX_PEER -DFNX_NANO_INDEX=1
+build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
+build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
+build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
+build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o: private NVFLAGS += -DFNX_MX_BAND=32
+build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
+build/kernels_p6.o build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_ROWS=2
+build/kernels_p6.o: private NVFLAGS += -DFNX_DENSE_PLAN
+endif
+$(call stamp,build/nano_fast,$(NANO_FAST))
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o build/kernels_p6.o: build/nano_fast
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
@@ -193,7 +216,7 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -202,10 +225,10 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the

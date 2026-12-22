@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 
+#include "env.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
 
@@ -38,7 +39,25 @@ constexpr int NANO_MQA = 8;
 constexpr int NANO_SLOTS = NANO_MQA + 1;
 constexpr int NANO_KVW = 2 * HD + nano::IDX_D;
 constexpr size_t NANO_SLOT = (size_t) NANO_PP * NANO_KVW;   // halves
-constexpr size_t NANO_PAGE = (size_t) NANO_SLOTS * NANO_SLOT;
+// Split pages keep whole attention blocks local. A slot past the replicated range
+// tells the device both its offset and the page stride, including in captured graphs.
+constexpr int NANO_LOCAL = 3;
+static_assert(NANO_SLOTS == 3 * NANO_LOCAL);
+inline bool nano_split() {
+    static const bool split = [] {
+        const auto v = env_int("FNX_NANO_KV_SPLIT", 0);
+        if (v && (v != 1 || NCARD != 3)) throw std::runtime_error("FNX_NANO_KV_SPLIT: 0 or 1 (1 requires three cards)");
+        return v == 1;
+    }();
+    return split;
+}
+bool nano_hybrid();  // loader and engine share the same decision
+inline bool nano_owns(int slot, int card) { return !nano_split() || slot % NCARD == card; }
+inline int nano_storage_slot(int slot) { return nano_split() ? NANO_SLOTS + slot / NCARD : slot; }
+inline bool nano_valid_slot(int slot) {
+    return nano_split() ? slot >= NANO_SLOTS && slot < NANO_SLOTS + NANO_LOCAL : slot >= 0 && slot < NANO_SLOTS;
+}
+inline size_t nano_page() { return (nano_split() ? NANO_LOCAL : NANO_SLOTS) * NANO_SLOT; }
 constexpr int NANO_ASPLIT = 32;    // position splits of a row's attention
 constexpr int NANO_NQ_MAX = 8;     // query heads a card at most (two cards)
 inline int nano_slot(int l) {
@@ -61,14 +80,20 @@ struct NanoRead {
 void nano_streams_init(const float* emb, float* R, int T, cudaStream_t st);
 // R [T][3][N]: with mix, the pending write first (stream_m = Σ_k mix[3 m + k] stream_k + wr[m] u, u = u1 (row stride
 // u1s) + u2 when given); then up to two reads of the streams that leaves
+// For prompt GEMMs, half_output stores the reconstructed q8_1 values directly into q (2 bytes per value).
+void nano_act_qhalf(const float* x, void* out, int n, int rows, cudaStream_t st);
 void nano_hc(float* R, const float* mix, const float* wr, const float* u1, int u1s, const float* u2, const NanoRead& r0,
-             const NanoRead& r1, int nreads, int T, float eps, cudaStream_t st);
+             const NanoRead& r1, int nreads, int T, float eps, cudaStream_t st, bool half_output = false, const __half* gathered = nullptr);
 
 // gdp_core's arithmetic over a prompt chunk (no snapshots), its rows' conv and norms in parallel and each value
 // column's delta steps apart: prep [NANO_PFR][g][GDP_PREP] and o [NANO_PFR][g * 64] scratch
 constexpr int GDP_PREP = 712;   // a row and head's q, three k, three v, exp(g), three betas (708), in float4s
+struct GdpPass {
+    cudaEvent_t history = nullptr, state = nullptr;
+    bool second = false;
+};
 void gdp_core_pf(const float* gin, float* hist, const float* convw, const float* dt, const float* a, const float* nw, float* S, void* yq,
-                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st);
+                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st, GdpPass pass = {});
 // the GDP core of a card's g heads over T rows of gin (gdp_gin(g) wide): conv (history [2][3][ch], ch = gdp_ch(g): the
 // parity ctl[1] & 1 read, the other written), SiLU, L2 norms, three delta steps a row on S [g][128][64], the output gated
 // by silu(gate), normed per head (nw: the card's g * 64), quantized into yq (q8_1 rows of g * 64, its split twin tq/td
@@ -91,13 +116,16 @@ constexpr int NANO_KV_ROWS = 2 * HD + nano::IDX_D;
 void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const float* kn_w,
                    const float* kn_b, float eps_ln, int T, cudaStream_t st);
 // attention of nq query heads (q rows at stride qs, nq * 256 a row) over each row's positions 0 .. its own, into
-// att [T][nq * 256]; part holds nano_attn_part_floats(). A row that sees more than IDX_TOP positions attends only to
-// the indexer's picks, sel [T][IDX_TOP] (nano_idx_select; null when no row can see that many)
-inline size_t nano_attn_part_floats() { return (size_t) MAXT * NANO_NQ_MAX * NANO_ASPLIT * (HD + 2); }
+// att [T][nq * 256] (split K/V: T contiguous rows per output group). Past IDX_TOP positions a row attends
+// only to the indexer's picks, sel [T][IDX_TOP] (nano_idx_select; null when no row can see that many)
+inline size_t nano_attn_part_floats() { return (size_t) MAXT * (nano_split() ? nano::NQH : NANO_NQ_MAX) * NANO_ASPLIT * (HD + 2); }
+void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, unsigned* err, cudaStream_t st);
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
                float* part, float* att, int T, cudaStream_t st);
-// the same for a prompt chunk of one sequence (rows at *pos0 + t, on page table pt; at most 8 heads) on the tensor cores:
+// the same for a prompt chunk of one sequence (rows at *pos0 + t, on page table pt; 8 or 16 heads) on the tensor cores:
 // Q, K, V and the softmax's weights as f16, the sums f32
+void nano_attn_rows(const float* q, const uint16_t* pool, int slot, const int* pos0, const int* pt, const int* sel,
+                    __half* packed, int rows, cudaStream_t st);
 void nano_attn_pf(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt, const int* sel, float* att,
                   int T, cudaStream_t st);
 
@@ -106,13 +134,14 @@ void nano_ln(const float* x, const float* w, const float* b, float* y, int n, in
 // the indexer, for the rows that see more than IDX_TOP positions (others are left alone): scores of every position a row
 // sees, Σ_h relu(iq_h · key) iw_h / sqrt(512) (iq [T][IDX_H][IDX_D], iw [T][IDX_H] as the projection gives them; the
 // keys the pool holds at slot), into scores [T][smax], then the IDX_TOP highest into sel [T][IDX_TOP] in position order
-// (ties: the lowest positions)
+// (ties: the lowest positions). For windows with split KV, scratch can borrow
+// nano_attn_part_floats() floats until attention runs. Null selects directly.
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
-                     float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {});
+                     float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {}, float* scratch = nullptr);
 // the same for rows of a prompt chunk (at *pos0 + t, page table pt; scores [T][smax]): the scores on the tensor cores
 // (the query heads as f16), so a pick near the threshold can differ from the f32 scores'
 // the selection alone, for rows at *pos0 + t (tools/nano_top_test checks it against a sort)
-void nano_idx_top(const float* scores, int smax, const int* pos0, int* sel, int T, cudaStream_t st);
+void nano_idx_top(const float* scores, int smax, const int* pos0, int* sel, int T, cudaStream_t st, float* scratch = nullptr);
 void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt, float* scores, int smax,
                         int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {});
 
@@ -148,6 +177,12 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
 // q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 
+#ifdef FNX_NANO_PACK
+// Window consumers take Q8 directly. Only the shared and dense FFN activations have a split twin.
+void nano_act_q8(const float* x, void* q, int8_t* tq, float* td, int n, int T, cudaStream_t st);
+void nano_latent_q8(const float* x, int xs, const float* w, void* q, int T, float eps, cudaStream_t st);
+void nano_experts_up_q8(const void* up, size_t stride, const char* const* ep, int ffs, const int* topi, const void* latq, void* hq, int T, cudaStream_t st);
+#endif
 // x = relu(16 tanh(x / 16))^2 in place, rows of n (stride n)
 void nano_act(float* x, int n, int rows, cudaStream_t st);
 // y = rms(x) * w over n values a row (x at stride xs, y at ys)

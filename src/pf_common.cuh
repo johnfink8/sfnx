@@ -102,7 +102,8 @@ static __global__ void k_pfr_out(const __half2* __restrict__ ag, float2* __restr
 // the same buffers and takes its sequence number and copy-engine stream from itself rather than from the caller. Nano's
 // sums are W wide in rows S apart; its ring's buffers hold rows of W.
 template <typename Ring>
-inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, int W = N, int S = N) {
+inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned seq, unsigned* err, cudaStream_t s, int W = N, int S = N,
+                        bool keep_half = false) {
     if (r.plan.empty() || r.plan.front().part != g) throw std::runtime_error("prefill: the ring's plan is not card " + std::to_string(g) + "'s");
     if (W < 2 || W % 2 || S < W || S % 2) throw std::runtime_error("prefill: a ring sum of rows " + std::to_string(W) + " wide, " + std::to_string(S) + " apart");
     const int w2 = W / 2, s2 = S / 2;
@@ -139,6 +140,7 @@ inline void pf_ring_run(const Ring& r, int dev, int g, float* x, int C, unsigned
             case PfRingOp::SIGNAL: signal(o.step); break;
             case PfRingOp::WAIT: wait(o.step); break;
             case PfRingOp::OUT:
+                if (keep_half) break;
                 k_pfr_out<<<grid_for((size_t) C * W / 2), 256, 0, s>>>((const __half2*) r.ag[set], (float2*) x, C * w2, w2, s2);
                 break;
             default: throw std::runtime_error("prefill: a ring step of unknown kind " + std::to_string((int) o.k));

@@ -58,7 +58,10 @@ struct Layout {
 Layout layout_of(const Gguf& g);
 
 // One card's share, by card_split.hpp's rule (runs of whole units, the first cards one more when they do not divide):
-// GDP heads [gh0, gh1); query heads [q0, q1) (their output projection; every card attends over its own positions);
+// The split cache owner needs the same query groups as the default head split.
+constexpr int run_lo(int total, int n, int c) { return c * (total / n) + (c < total % n ? c : total % n); }
+
+// GDP heads [gh0, gh1); query heads [q0, q1) and their output projection;
 // the experts' and the shared expert's FF width [fe0, fe1) and the dense FFN's [fd0, fd1), in 32-value blocks; the
 // vocabulary [v0, v1). bytes: the weights it holds, its slices and the copied parts (the token embeddings stay in host
 // memory)

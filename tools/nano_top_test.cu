@@ -36,7 +36,7 @@ std::vector<int> reference(const float* s, int len) {
     return idx;
 }
 
-// one case: T rows from position pos0, scores drawn by kind (0: few distinct values, 1: continuous, 2: mostly one value)
+// one case: T rows from position pos0, scores drawn by kind
 int run(int T, int pos0, int kind, unsigned seed) {
     const int top = fnx::nano::IDX_TOP, smax = std::max(pos0 + T, top + 1);
     std::mt19937 rng(seed);
@@ -46,7 +46,12 @@ int run(int T, int pos0, int kind, unsigned seed) {
             float v;
             if (kind == 0) v = (float) ((int) (rng() % 64) - 16) * 0.125f;   // ties everywhere, negatives, zeros
             else if (kind == 1) v = std::normal_distribution<float>(0.f, 3.f)(rng);
-            else v = rng() % 50 ? 1.5f : std::uniform_real_distribution<float>(-1.f, 4.f)(rng);
+            else if (kind == 2) v = rng() % 50 ? 1.5f : std::uniform_real_distribution<float>(-1.f, 4.f)(rng);
+            // Exactly top keys above the cut after digit one or two. The selected keys
+            // have different low bits, including keys exactly equal to the lower bound.
+            else if (kind == 3) v = p < top ? 1.f + (p ? rng() % 256 : 0) * 0x1p-23f : -1.f;
+            else if (kind == 4) v = p < top ? 1.f + (256 + (p ? rng() % 256 : 0)) * 0x1p-23f : 1.f;
+            else v = 1.f;
             if (v == 0.f && rng() % 2) v = -0.f;
             s[(size_t) t * smax + p] = v;
         }
@@ -58,37 +63,105 @@ int run(int T, int pos0, int kind, unsigned seed) {
     ok(cudaMemcpy(ds, s.data(), s.size() * 4, cudaMemcpyHostToDevice), "copy");
     ok(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice), "copy");
     ok(cudaMemset(dsel, 0xff, (size_t) T * top * 4), "memset");
-    fnx::nano_idx_top(ds, smax, dpos, dsel, T, nullptr);
+    float* scratch = nullptr;
+    if (fnx::nano_split() && T <= fnx::MAXT)
+        ok(cudaMalloc(&scratch, fnx::nano_attn_part_floats() * sizeof(float)), "selection scratch");
+    fnx::nano_idx_top(ds, smax, dpos, dsel, T, nullptr, scratch);
     ok(cudaDeviceSynchronize(), "run");
     std::vector<int> sel((size_t) T * top);
     ok(cudaMemcpy(sel.data(), dsel, sel.size() * 4, cudaMemcpyDeviceToHost), "copy");
     int bad = 0;
     for (int t = 0; t < T; ++t) {
         const int len = pos0 + t + 1;
-        if (len <= top) continue;   // the kernel leaves such rows alone
+        if (len <= top) {
+            const auto first = sel.begin() + (size_t) t * top;
+            if (!std::all_of(first, first + top, [](int i) { return i == -1; })) ++bad;
+            continue;
+        }
         const std::vector<int> want = reference(&s[(size_t) t * smax], len);
         if (!std::equal(want.begin(), want.end(), sel.begin() + (size_t) t * top)) {
             if (bad++ < 3) std::fprintf(stderr, "kind %d, %d rows from %d: row %d differs\n", kind, T, pos0, t);
         }
     }
+    if (scratch) ok(cudaFree(scratch), "free selection scratch");
     cudaFree(ds);
     cudaFree(dsel);
     cudaFree(dpos);
     return bad;
 }
 
+// Compare batched scores bit for bit with separate one-row launches. The
+// first lane crosses the selection threshold, others cross page and tile
+// boundaries. Nonadjacent rows can also name the same page table.
+template<class T>
+T* managed(size_t n) {
+    T* p = nullptr;
+    ok(cudaMallocManaged(&p, n * sizeof(T)), "test allocation");
+    return p;
+}
+
+void check_lanes() {
+    using namespace fnx;
+    constexpr int T = 16, H = nano::IDX_H, D = nano::IDX_D, K = nano::IDX_TOP;
+    constexpr int width = 32771, pages = (width + NANO_PP - 1) / NANO_PP;
+    const int lane[T] = {0, 0, 0, 1, 2, 2, 3, 3, 3, 3, 3, 1, 1, 0, 2, 2};
+    const int pos[T] = {2047, 2048, 2049, 4095, 8191, 8192, 32766, 32767, 32768, 32769, 32770, 4096, 4097, 2050, 8193, 8194};
+    auto pool = managed<uint16_t>(4 * pages * nano_page());
+    auto table = managed<int>(4 * pages);
+    auto positions = managed<int>(T);
+    auto pt = managed<const int*>(T);
+    auto ctl = managed<const int*>(T);
+    auto q = managed<float>(T * H * D);
+    auto w = managed<float>(T * H);
+    auto scores = managed<float>(2 * T * width);
+    auto sel = managed<int>(2 * T * K);
+    std::mt19937 rng(1703);
+    for (int i = 0; i < 4 * pages; ++i) table[i] = 4 * pages - 1 - i;
+    for (int i = 0; i < 4 * pages; ++i)
+        for (int j = 0; j < NANO_PP; ++j)
+            for (int k = 0; k < D; ++k)
+                pool[i * nano_page() + j * NANO_KVW + 2 * HD + k] =
+                    __half_as_ushort(__float2half(((int) (rng() % 257) - 128) / 128.f));
+    for (int i = 0; i < T * H * D; ++i) q[i] = ((int) (rng() % 257) - 128) / 128.f;
+    for (int i = 0; i < T * H; ++i) w[i] = (rng() % 257) / 256.f;
+    for (int i = 0; i < T; ++i) {
+        positions[i] = pos[i];
+        ctl[i] = positions + i;
+        pt[i] = table + pages * lane[i];
+    }
+    std::fill_n(scores, 2 * T * width, -1.f);
+    std::fill_n(sel, 2 * T * K, -1);
+    const int slot = nano_storage_slot(0);
+    for (int t = 0; t < T; ++t)
+        nano_idx_select(q + t * H * D, w + t * H, pool, slot, positions + t, table + pages * lane[t], {},
+                        scores + t * width, width, sel + t * K, 1, nullptr);
+    float* scratch = nano_split() ? managed<float>(nano_attn_part_floats()) : nullptr;
+    nano_idx_select(q, w, pool, slot, nullptr, nullptr, {ctl, pt}, scores + T * width, width, sel + T * K, T, nullptr, {}, scratch);
+    ok(cudaDeviceSynchronize(), "batched index");
+    if (std::memcmp(scores, scores + T * width, T * width * sizeof(float)) ||
+        std::memcmp(sel, sel + T * K, T * K * sizeof(int)))
+        throw std::runtime_error("batched scores or selections differ from separate rows");
+    if (scratch) ok(cudaFree(scratch), "free batched scratch");
+    for (void* p : std::vector<void*>{pool, table, positions, pt, ctl, q, w, scores, sel}) ok(cudaFree(p), "free");
+}
+
 }  // namespace
 
 int main() {
     try {
+        check_lanes();
         int bad = 0, cases = 0;
-        const int pos[] = {fnx::nano::IDX_TOP - 3, 3000, 20000, 70001};
-        for (int kind = 0; kind < 3; ++kind)
+        const int pos[] = {fnx::nano::IDX_TOP - 3, 3000, 8190, 20000, 24570, 70001, 147456};
+        for (int kind = 0; kind < 6; ++kind)
             for (int p0 : pos)
                 for (int T : {1, 16, 37}) {
                     bad += run(T, p0, kind, 1234u + (unsigned) (kind * 977 + p0 + T));
                     ++cases;
                 }
+        for (int kind = 0; kind < 6; ++kind) {
+            bad += run(1, 524287, kind, 899u + kind);
+            ++cases;
+        }
         std::printf("nano_top_test: %d cases, %d rows differ\n", cases, bad);
         return bad ? 1 : 0;
     } catch (const std::exception& e) {

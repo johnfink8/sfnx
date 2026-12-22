@@ -402,6 +402,8 @@ struct Server {
     std::shared_ptr<fnx::ConvCache> cache;
     std::vector<Slot> slots;
     long clock = 0;
+    bool trace_mix = false;
+    int read_lanes = 0, next_read_lane = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 
@@ -457,6 +459,10 @@ struct Server {
         cache = std::make_shared<fnx::ConvCache>();
         cache->budget = (size_t) a.cache_mib << 20;
         slots.resize((size_t) a.batch);
+        trace_mix = fnx::env_int("FNX_MIX_TRACE", 0) != 0;
+        const auto cap = fnx::env_int("FNX_READ_LANES", 0);
+        if (cap < 0 || cap > a.batch) throw std::runtime_error("FNX_READ_LANES must be 0..batch");
+        read_lanes = (int) cap;
         slots[0].lane = 0;
         slots[0].sess = std::make_unique<fnx::Session>(e, a.K, a.lookup, EOS, TURN, cache, 0);
         // every lane and every window graph now: what they take, taken before the first request
@@ -464,6 +470,24 @@ struct Server {
         if (a.batch > 1 && fnx::batch_drafts() != fnx::BatchDrafts::off)
             dec = std::make_unique<fnx::BatchDecoder>(e, a.K, a.lookup, EOS, fnx::batch_drafts());
         e.warm_graphs();
+#if FNX_NANO
+        if (fnx::env_flag("FNX_NANO_MIX")) {
+            if (!dec) throw std::runtime_error("Nano overlap requires a batched decoder");
+            e.on_prompt_flight = [this] {
+                if (reading < 0 || in.stop_now || !any_decoding() || e.free_pages() < (int) slots.size()) return false;
+                const auto seq = slots[(size_t) reading].seq;
+                if (in.bstopped(reading, seq) || in.yielded(reading, seq)) return false;
+                for (const auto& s : slots)
+                    if (s.paused || (s.decoding && s.lane == e.lane())) return false;
+                try {
+                    decode_step();
+                } catch (const fnx::Refused& ex) {
+                    throw std::runtime_error(std::string("decode during Nano prompt: ") + ex.what());
+                }
+                return true;
+            };
+        }
+#endif
     }
 
     // the slot's lane and session, made on first use (lane 0 is slot 0's from the start, but lanes move between
@@ -524,6 +548,9 @@ struct Server {
             sl.sess->reload(*sl.held);
             e.use_lane(was);
             sl.paused = false;
+#if FNX_NANO
+            e.plan_attention(sl.lane, sl.max_new - sl.produced);
+#endif
             sl.decoding = true;
             const size_t n = sl.held->tokens.size();
             sl.held.reset();
@@ -608,6 +635,15 @@ struct Server {
             }
             rows.push_back(i);
         }
+        // Rotate only at a prompt boundary. A skipped lane keeps its proposals and pages.
+        // Under memory pressure let the page scheduler see every lane. Each
+        // selected lane can cross at most one page boundary per window.
+        if (reading >= 0 && read_lanes && (int) rows.size() > read_lanes && e.free_pages() >= read_lanes) {
+            std::rotate(rows.begin(), std::lower_bound(rows.begin(), rows.end(), next_read_lane), rows.end());
+            rows.resize(read_lanes);
+            next_read_lane = (rows.back() + 1) % (int) slots.size();
+            std::sort(rows.begin(), rows.end());
+        }
         // with drafts, a lane's rows: within the window's MAXT, then their pages if idle lanes can give them, else its
         // drafts cut to the pages it holds (at least its first row, which the loop below sees to as without drafts)
         if (dec && !rows.empty()) {
@@ -676,6 +712,12 @@ struct Server {
                 say("BT " + std::to_string(rows[(size_t) r]) + " " + std::to_string(tok));
                 ++slots[(size_t) rows[(size_t) r]].produced;
             });
+            if (trace_mix) {
+                int tokens = 0;
+                for (const auto& lane : got) tokens += lane.n;
+                std::fprintf(stderr, "mix window %d %zu %d %d %.3f %.3f\n", reading, rows.size(), dec->last_rows, tokens,
+                             dec->last_ms, dec->last_draft_ms);
+            }
             for (size_t r = 0; r < rows.size(); ++r) {
                 const int i = rows[r];
                 if (got[r].eos) finish_slot(i, fnx::Finish::stop);
@@ -722,13 +764,29 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
+        return [this, slot, seq, start = std::chrono::steady_clock::now()](int done, int total) mutable {
+            if (trace_mix) {
+                int active = 0;
+                for (const auto& s : slots) active += s.decoding;
+                std::fprintf(stderr, "mix read %d %d %d %d %.3f\n", slot, active, done, total,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+            }
             say("PP " + std::to_string(done) + " " + std::to_string(total));
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
-            if (!any_decoding()) return;
+#if FNX_NANO
+            if (e.mixed_windows) {
+                if (trace_mix) start = std::chrono::steady_clock::now();
+                return;
+            }
+#endif
+            if (!any_decoding()) {
+                if (trace_mix) start = std::chrono::steady_clock::now();
+                return;
+            }
             try {
                 decode_step();
+                if (trace_mix) start = std::chrono::steady_clock::now();
             } catch (const fnx::Refused& ex) {
                 throw std::runtime_error(std::string("a decoding window during a prompt read: ") + ex.what());
             }
@@ -937,7 +995,9 @@ struct Server {
                                  i, donor_tokens, e.free_pages());
                 }
             }
-            s.read(r.ids, st, progress(i, r.seq), r.hints);
+            // Keep peer bandwidth available for active decoders. A new
+            // lane can join distributed verification after admission.
+            s.read(r.ids, st, progress(i, r.seq), r.hints, dec && !any_decoding() ? r.max_new : 0);
             st.prompt_ms += clone_ms;   // the copy is part of this request's prompt cost (0 when no clone ran)
             reading = -1;
         } catch (const Interrupted& it) {
@@ -981,6 +1041,9 @@ struct Server {
             sl.idle_since = std::chrono::steady_clock::now();
             return;
         }
+#if FNX_NANO
+        e.plan_attention(sl.lane, r.max_new - 1);
+#endif
         sl.decoding = true;
         sl.max_new = r.max_new;
         sl.produced = 1;

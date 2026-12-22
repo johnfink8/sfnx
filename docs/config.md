@@ -16,6 +16,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
+| `serve/sfnx-nano-mixed.json` | Text-only Nano on port 8080, three PCIe V100s, `NANO_FAST=1`. Six lanes, 524288 context and the draft GGUF from `serve/sfnx-nano.json`. |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -149,6 +150,27 @@ heads) and 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer k
 split, the K/V on every card), 28 with 512 experts (top 10, MXFP4, in a 768-wide latent; each expert's FF width split)
 and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision`, `bin/fnx_run`,
 its contract's programs and tests, and refuses every other program by name.
+
+For the faster three-card build on sm_70 use a separate checkout and run
+
+```sh
+PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano NANO_FAST=1 bin/sfnx bin/fnx_run bin/nano_top_test bin/nano_contract_test
+```
+
+Use `serve/sfnx-nano-mixed.json` for the measured settings. The build reads the fixed
+schedule under `src/nano_v100`. It needs cuBLASLt and uses the same GGUFs as the
+ordinary build. Changing `NANO_FAST` rebuilds the objects that share a weight layout.
+Omit the flag and use `serve/sfnx-nano.json` for the standard build with vision.
+
+- `FNX_NANO_DENSE_CACHE=1` keeps dense weights converted for prompt products.
+  `FNX_NANO_SHARED_ROWS=1` divides full chunks of the shared FFN by token row.
+- `FNX_NANO_KV_SPLIT=1` stores each attention layer on one owner. With
+  `FNX_NANO_SEGMENTS=1` the engine can copy a long lane's pages for parallel
+  verification when the reply budget justifies it. These copies are reclaimable.
+- `FNX_NANO_MIX=1` reserves separate prompt buffers so active lanes can decode
+  while another lane reads. The profile requests 12 windows per full prompt pass.
+  Use resident experts with this profile. `FNX_PROMPT_CHECKPOINT=1` keeps a
+  rolling checkpoint at the prompt boundary for the next turn.
 
 - **What it runs**: Unsloth's UD-Q4_K_XL (dense matrices Q8_0, experts MXFP4) with its draft block from
   `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8

@@ -14,6 +14,7 @@
 
 #include "../src/model.hpp"   // card_split.hpp: the supported counts
 #include "../src/pf_ring_plan.hpp"
+#include "../src/moe_schedule.hpp"
 
 using fnx::PfRingOp;
 using K = PfRingOp::Kind;
@@ -64,11 +65,21 @@ struct Slot {
 // set seq & 1, a signal writes seq into the flag (cuStreamWriteValue32) and a wait passes once the flag is >= seq
 // (CU_STREAM_WAIT_VALUE_GEQ). Each card's steps are one stream (in order); the cards interleave as the random order
 // picks, so a card may run sums ahead of a slower one as far as the flags let it. Returns false after a failure.
-static bool simulate(int n, int sums, unsigned seed) {
+static bool simulate(int n, int sums, unsigned seed, bool delay = false, bool shared = false) {
     const std::string tag = std::to_string(n) + " cards, order " + std::to_string(seed) + ": ";
     const unsigned all = (1u << n) - 1;
     std::vector<std::vector<PfRingOp>> plan(n);
     for (int g = 0; g < n; ++g) plan[g] = fnx::pf_ring_plan(n, g);
+    // Interleave the two-hop gather with full mixer and latent sums. These use the
+    // same flags, but the gather uses one separate set of routed partial buffers.
+    std::vector<std::vector<PfRingOp>> gather(n);
+    if (shared) {
+        for (int g = 0; g < n; ++g)
+            gather[g] = {op(K::PACK, g), op(K::PASS, g), op(K::SIGNAL, -1, -1, 0), op(K::WAIT, -1, -1, 0),
+                         op(K::PASS, (g + n - 1) % n), op(K::SIGNAL, -1, -1, 1), op(K::WAIT, -1, -1, 1), op(K::OUT)};
+    }
+    auto local_sum = [&](unsigned seq) { return shared && seq % 3 == 0 && seq % 12 != 0; };
+    auto program = [&](int g, unsigned seq) -> const std::vector<PfRingOp>& { return local_sum(seq) ? gather[g] : plan[g]; };
     const int steps = fnx::pf_ring_steps(n);
     struct Copied {
         bool ag;
@@ -87,7 +98,7 @@ static bool simulate(int n, int sums, unsigned seed) {
         c.flag.assign(2 * steps, 0);
         c.waited.assign(2 * steps, 0);
         c.in.assign(2 * (n - 1), {});
-        c.ag.assign(2 * n, {});
+        c.ag.assign(3 * n, {});
     }
     std::mt19937 rng(seed);
     auto readable = [&](const Card& c, const Slot& s, int set) {
@@ -109,7 +120,7 @@ static bool simulate(int n, int sums, unsigned seed) {
             const Card& c = cd[g];
             if (c.seq > (unsigned) sums) continue;
             left = true;
-            const PfRingOp& o = plan[g][c.pc];
+            const PfRingOp& o = program(g, c.seq)[c.pc];
             if (o.k == K::WAIT) {
                 if (o.step < 0 || o.step >= steps) { fail(tag + "a flag past PF_RING_STEPS"); return false; }
                 if (c.flag[(size_t) ((c.seq & 1) * steps + o.step)] < c.seq) continue;
@@ -127,15 +138,28 @@ static bool simulate(int n, int sums, unsigned seed) {
         Card& c = cd[g];
         Card& nx = cd[(g + 1) % n];
         const int set = (int) (c.seq & 1u);
-        const PfRingOp& o = plan[g][c.pc];
+        const PfRingOp& o = program(g, c.seq)[c.pc];
         const std::string at = tag + "card " + std::to_string(g) + " sum " + std::to_string(c.seq) + " op " + std::to_string(c.pc) + ": ";
         if ((o.k == K::ADD || o.k == K::SEND) && (o.hop < 0 || o.hop >= n - 1)) { fail(at + "a receive slot past n - 1 hops"); return false; }
         auto in = [&](Card& k, int hop) -> Slot& { return k.in[(size_t) (set * (n - 1) + hop)]; };
-        auto ag = [&](Card& k, int part) -> Slot& { return k.ag[(size_t) (set * n + part)]; };
+        auto ag = [&](Card& k, int part) -> Slot& { return k.ag[(size_t) ((local_sum(c.seq) ? 2 : set) * n + part)]; };
         if (o.k == K::WAIT) {
             c.waited[(size_t) (set * steps + o.step)] = c.seq;
         } else if (o.k == K::PACK) {
-            c.send = {true, c.seq, o.part, 1u << g, -1, false};
+            // Read the old gathered rows just before launching the next sum on this set.
+            // Any earlier peer overwrite would have failed writable().
+            if (delay && c.seq > 2)
+                for (int k = 0; k < n; ++k) {
+                    Slot& s = ag(c, k);
+                    if (!s.full || s.seq != c.seq - 2 || s.addends != all) { fail(at + "lost delayed result"); return false; }
+                    s.consumed = true;
+                }
+            if (local_sum(c.seq)) {
+                if (!writable(ag(c, g), c.seq, at, "local part")) return false;
+                ag(c, g) = {true, c.seq, g, all, -1, false};
+            } else {
+                c.send = {true, c.seq, o.part, 1u << g, -1, false};
+            }
         } else if (o.k == K::ADD) {
             Slot& r = in(c, o.hop);
             if (!readable(c, r, set)) { fail(at + "adds a receive slot not yet covered by a flag it waited on"); return false; }
@@ -161,6 +185,8 @@ static bool simulate(int n, int sums, unsigned seed) {
             const Slot& f = ag(c, o.part);
             if (!readable(c, f, set)) { fail(at + "passes a part not here yet"); return false; }
             if (f.addends != all) fail(at + "passes an unfinished part");
+            // Routed scratch is live through the start of the preceding latent sum.
+            if (local_sum(c.seq) && nx.seq + 1 < c.seq) { fail(at + "peer still using routed scratch"); return false; }
             if (!writable(ag(nx, o.part), c.seq, at, "the next card's gathered part")) return false;
             Slot s = f;
             s.step = -2;
@@ -179,14 +205,14 @@ static bool simulate(int n, int sums, unsigned seed) {
                     fail(at + "the sum read out without part " + std::to_string(k) + " finished and covered");
                     return false;
                 }
-                s.consumed = true;
+                if (!delay || c.seq + 2 > (unsigned) sums) s.consumed = true;
             }
             if (!c.pending.empty()) { fail(at + "copied after its last flag"); return false; }
         } else {
             fail(at + "a step of unknown kind " + std::to_string((int) o.k));
             return false;
         }
-        if (++c.pc == plan[g].size()) {
+        if (++c.pc == program(g, c.seq).size()) {
             c.pc = 0;
             ++c.seq;
         }
@@ -194,7 +220,19 @@ static bool simulate(int n, int sums, unsigned seed) {
     return true;
 }
 
+static void test_schedules() {
+    static_assert(!fnx::overlap_moe(69, 68, 16) && !fnx::overlap_moe(256, 255, 16));
+    static_assert(fnx::overlap_moe(256, 256, 16) && fnx::overlap_moe(2048, 2048, 16));
+    static_assert(!fnx::overlap_moe(1024, 16, 16) && fnx::overlap_moe(512, 0, 16));
+    // A chunk has 72 sums. After the first MoE, a split adds one
+    // per routed layer, up to 27. Exercise two consecutive chunks.
+    for (int sums : {72, 99})
+        for (unsigned seed = 0; seed < 50; ++seed)
+            if (!simulate(3, 2 * sums, seed)) break;
+}
+
 int main() {
+    test_schedules();
     for (int n : {2, 3})
         for (int g = 0; g < n; ++g)
             if (fnx::pf_ring_plan(n, g) != written(n, g))
@@ -207,11 +245,13 @@ int main() {
         }
     }
     constexpr int SUMS = 8, ORDERS = 500;
+    for (unsigned seed = 0; seed < ORDERS; ++seed)
+        if (!simulate(3, 96, seed, false, true)) break;
     int counts = 0;
     for (int n = 2; n <= fnx::NCARD_MAX; ++n)
         if (fnx::ncard_ok(n)) {
             for (unsigned seed = 0; seed < ORDERS; ++seed)
-                if (!simulate(n, SUMS, seed)) break;
+                if (!simulate(n, SUMS, seed) || !simulate(n, SUMS, seed, true)) break;
             ++counts;
         }
     if (fails) {

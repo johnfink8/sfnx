@@ -23,6 +23,35 @@ accepted at prod's sampling, 34% at temperature 1.0. That difference is most of 
 
 ## Nano prefill
 
+### Three-card fast build
+
+On infer (2026-12-22, three PCIe V100-32GB cards), compare main a4f2eec with
+`FNX_MODEL=nano NANO_FAST=1` and the mixed profile's kernel settings. Same
+UD-Q4_K_XL model and Q8_0 draft block, all experts resident. The engine harness
+allocated one lane and 16384 context. Five cold 4096-token reads from
+`ref/nano_long6k.bin`, then sampled prose at temperature 1, min-p 0.005 with
+three drafts and lookup up to 15. Exclude the first read and a 128-token warmup.
+Decode covers five 512-token runs with seeds 1 through 5. The baseline was saved
+on the same box, so small changes can include run-to-run variation.
+
+| Engine | Prefill tok/s | Sampled prose tok/s |
+| --- | ---: | ---: |
+| Main | 3854 | 194.6 |
+| Fast | 6776 | 209.1 |
+
+All five full-vocabulary follow-up snapshots and six token sequences matched
+byte for byte. Power and utilization were sampled every 300 ms including load.
+The fast build packs MXFP4 weights on load, overlaps expert work with the
+mixer reduction and retains half-precision ring outputs for the next read.
+
+With six lanes, a 524288-token context limit and a 2048 MiB reserve per card,
+the mixed profile splits K/V across cards for 1,605,120 total positions.
+A 131072-token prompt with the draft cache took 24.208 s (5414 tok/s).
+Replicating K/V (`FNX_NANO_KV_SPLIT=0`) left 544,768 positions and took
+19.933 and 20.013 s (6576 and 6549 tok/s) on the same prompt.
+
+### Draft cache only
+
 Measured 2026-12-20 on three V100-32GB cards, PCIe Gen3, no NVLink. NemoChonk-Nano-95B-A7B UD-Q4_K_XL,
 all experts in VRAM, Q8_0 draft block, 524,288 context, six lanes and 2,048 MiB K/V reserve. Nano fills
 the draft K/V and indexer keys from the hidden state and next token. The full windows used for comparison also

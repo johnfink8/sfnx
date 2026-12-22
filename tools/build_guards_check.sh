@@ -45,6 +45,10 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
+refused "NANO_FAST=1 requires" FNX_MODEL=35b NANO_FAST=1
+refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 FNX_NCARD=2
+refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 ARCH=86
+refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=2
 # the same settings padded with spaces, from the command line and from the environment
 make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"

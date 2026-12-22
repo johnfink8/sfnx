@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "expert_job.hpp"
 #include "model.hpp"
 #include "rope.hpp"  // Rope, rope_pos, rope_unit_freq
 
@@ -20,15 +21,6 @@ struct Job {
     int n;              // rows of the job
     int y[MAXT];        // activation rows (q8_1)
     int out[MAXT];      // output rows
-};
-
-// the prompt path's expert jobs: up to PF_JOB rows of one expert
-constexpr int PF_JOB = 64;
-struct BigJob {
-    int w;
-    int n;
-    int y[PF_JOB];
-    int out[PF_JOB];
 };
 
 constexpr size_t q8_1_bytes(int n) { return (size_t) (n / 32) * 36; }
@@ -45,6 +37,9 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
           float* out, int out_stride, void* st);
 // out[t][r] = W[r] . y[t] for t < T: W in the split Q8_0 layout [rows][cols], y q8_1 rows of cols
 void q8s_gemv(const Q8S& w, int rows, int cols, const void* y, float* out, int out_stride, int T, void* st);
+#ifdef FNX_SEED_ROWS
+void q8s_seed(const Q8S& w, int rows, int cols, const void* y, float* out, int tokens, cudaStream_t stream);
+#endif
 // y[t][r] = W[r] . x[t] (f32 weights [rows][n], f32 x)
 void gemv_f32(const float* W, const float* x, float* y, int rows, int n, int T, void* st);
 // y[t][r] = W[r] . x[t], W bf16 [rows][n], x f32 [T][n] (n a multiple of 8), y [T][rows]

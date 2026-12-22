@@ -574,3 +574,31 @@ For engine work the model stays loaded and each change costs seconds (`tools/lab
 
 The lab holds the model, so it and the service cannot share the box: stop `sfnx` before any GPU work, start it again
 afterwards.
+
+## Nano on three PCIe V100s
+
+Build with [NANO_FAST=1](config.md#model). Run on idle cards, with the
+same model and MTP files as the Nano checks above. The following settings match
+`serve/sfnx-nano-mixed.json`. Use the ordinary CUDA build and GGUFs.
+
+```sh
+export FNX_MAX_CTX=524288 FNX_LANES=6
+export FNX_KV_RESERVE_MIB=2048 FNX_NANO_DENSE_CACHE=1 FNX_NANO_SHARED_ROWS=1
+export FNX_NANO_DRAFT_BATCH=1 FNX_NANO_LANE_GRAPHS=1 FNX_NANO_SEGMENTS=1
+export FNX_BATCH_DRAFTS=1 CUDA_MODULE_LOADING=LAZY FNX_NANO_SAMPLE_BATCH=1
+export FNX_NANO_MIX=1 FNX_NANO_MIX_PRIORITY=1 FNX_NANO_MIX_WINDOWS=12
+export FNX_PROMPT_CHECKPOINT=1 FNX_NANO_KV_SPLIT=1
+bin/nano_contract_test
+bin/nano_top_test
+tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 641 2049 4095 4096 4097 5999 8192
+tools/s27.sh bin/fnx_run "$MODEL" check_hybrid ref/nano_long6k.bin "$MTP"
+FNX_BATCH_FIXED=2 tools/s27.sh bin/fnx_run "$MODEL" check_mix ref/nano_long6k.bin "$MTP"
+tools/s27.sh bin/fnx_run "$MODEL" check_drafts ref/nano_long6k.bin "$MTP"
+FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 6 24
+```
+
+The split cache holds each draft cell on one owner. Check that owner's
+live cells against full windows. Hybrid verification compares logits
+through restores, changes of lane layout and eviction. The mixed check
+uses a fixed proposal depth so timing cannot change the sampling sequence.
+The draft check compares the proposals as well as the resulting tokens.

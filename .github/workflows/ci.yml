@@ -52,6 +52,10 @@ jobs:
             arch: 70
             ncard: 3
             targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
+          - model: nano
+            arch: 70
+            ncard: 3
+            targets: NANO_FAST=1 bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2

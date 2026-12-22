@@ -3,6 +3,7 @@
 // card count, and against those layouts broken one way at a time, each refused with its own reason.
 //   make FNX_MODEL=nano bin/nano_contract_test && bin/nano_contract_test
 #include "../src/nano_layout.hpp"
+#include "../src/nano_index.hpp"
 #include "../src/nano_model.hpp"
 
 #include <cstdio>
@@ -57,6 +58,29 @@ void refused(const std::string& name, const Layout& m, const Layout* d, int ncar
 }  // namespace
 
 int main() {
+    if (index_begin(0) != 0 || index_begin(3) != 2048) failed("incomplete index partition");
+    for (int i = 0; i < 3; ++i) {
+        int rows = index_begin(i + 1) - index_begin(i);
+        if (index_begin(i) % 16 || (rows != 672 && rows != 688)) failed("misaligned index partition");
+    }
+    if (index_peer(2047, 65536) || index_peer(2048, 10239) || !index_peer(2048, 10240) ||
+        !index_peer(2048, 524288) || !index_narrow(65536) || index_narrow(65537)) failed("wrong index exchange boundary");
+    for (int capacity : {2049, 8193, 32768, 524287, 524288}) {
+        const int allocated = std::min(2048, (1 << 24) / capacity / 16 * 16);
+        for (int end = IDX_TOP + 1; end <= capacity; ++end) {
+            const auto batch = score_batch(end, capacity, allocated, 2048, 16);
+            if (batch.width < end || batch.width > capacity || batch.rows < allocated || batch.rows > 2048 ||
+                batch.rows % 16 || (size_t) batch.rows * batch.width > (size_t) allocated * capacity) {
+                failed("index score batch exceeds scratch or loses rows");
+                break;
+            }
+        }
+    }
+    try {
+        score_batch(4097, 4096, 32, 2048, 16);
+        failed("index score past context accepted");
+    } catch (const std::invalid_argument&) {
+    }
     try {
         const Layout us = read_layout(DIR + "unsloth-UD-Q4_K_XL.txt");
         const Layout ud = read_layout(DIR + "unsloth-mtp-Q8_0.txt");
