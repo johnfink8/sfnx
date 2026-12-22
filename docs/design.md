@@ -100,14 +100,13 @@ resumes decoding after the copy, and short shared prefixes stay on the normal re
 
 ## Pictures
 
-The `bin/sfnx-vision` process encodes pictures using mtmd and the model's mmproj.
-Nano builds [mtmd from this repository](../vision/mtmd/UPSTREAM.md). Its mixed
-profile places successive groups of Pixtral layers on GPUs 0, 1 and 2.
-Only activations cross the two layer boundaries. Other profiles use GPU 2.
-The front end can fall back to CPU encoding if GPU startup fails.
+`bin/sfnx-vision` encodes pictures using mtmd and the model's mmproj. Nano builds
+[mtmd from this repository](../vision/mtmd/UPSTREAM.md); with `SFNX_VISION_SPLIT=1` (`serve/sfnx-nano.json`), it
+places Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 so only activations cross the two layer boundaries. Other
+configs run the encoder on GPU 2, and the front end falls back to CPU encoding if GPU startup fails.
 
-The Qwen engines use interleaved M-RoPE positions. Nano uses Pixtral
-rows with image break and end tokens. The cache matches a picture by its hash.
+The Qwen engines use interleaved M-RoPE positions. Nano uses Pixtral rows with `[IMG_BREAK]` and `[IMG_END]` tokens.
+The cache matches a picture by its hash.
 
 ## Quants
 
@@ -176,7 +175,7 @@ Shorter passes get fewer opportunities. The server can skip a window when
 pages are scarce or a lane is paused. Before each window it reserves the
 remaining pages for the admitted prompt and its first reply, then checks
 that each writer can grow by a page. The limit counts windows, not tokens.
-See [Nano settings](config.md#nano-profiles) and [K/V placement](memory.md#nano-kv-placement).
+See [Nano settings](config.md#mistral-5-nano) and [K/V placement](memory.md#nano-kv-placement).
 
 ### Reusing a rewritten turn
 

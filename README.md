@@ -8,7 +8,7 @@ Three Tesla V100-32GB cards at ~$600 each, on PCIe Gen3 with no NVLink. Six conv
 full 262,144-token context, served by sFNX's own OpenAI chat and responses, Anthropic messages, tools and picture
 front end (`front/`). Unsloth's Q8_0 in prod, every expert in VRAM. sFNX was built for Qwen3.8-Flash-Next, which
 still runs on the same engine ([below](#flash-next)); the 35B is its architecture at smaller shapes.
-sFNX also runs [Mistral 5 Nano](#mistral-5-nano), with image input and optional overlap between prompt reads and replies.
+sFNX also runs [Mistral 5 Nano](#mistral-5-nano) (1,048,576 context, overlapping prompt reads and decode, split picture encoder).
 
 **Every layer is split across all three cards**, so one request reads weights from all three cards' memory at the same
 time. Splitting by layers — llama.cpp's default — passes one small activation per card boundary and works over any
@@ -185,47 +185,33 @@ build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmar
 
 ## Mistral 5 Nano
 
-On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,774 tokens/s**
-on 4,096-token prompts and generated **209.5 tokens/s** on sampled prose.
-These are single-lane engine measurements with the mixed profile's kernel
-settings. [Workloads, baseline and long prompts](docs/benchmarks.md#three-pcie-v100s).
+`make FNX_MODEL=nano` builds sFNX for Mistral's NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`serve/sfnx-nano.json`,
+port 8080, 1,048,576 context): its dense matrices Q8_0, its 14,336 experts MXFP4 as shipped, with its Q8_0 draft block.
+It runs on the shared engine (six lanes, drafts from its draft block, lookup drafts, the conversation cache, pictures
+through its Pixtral mmproj), with Nano's layers of its own: three residual streams, a gated delta rule of three updates
+a token, single-K/V-head attention with an indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide
+latent ([docs/config.md](docs/config.md#mistral-5-nano)). On three `sm_70` cards the build selects the V100 schedule in
+`src/nano_v100/` automatically; other architectures and card counts use the portable Nano kernels.
 
-`make FNX_MODEL=nano` selects the optimized kernels automatically for three
-sm_70 cards. Other targets use the general Nano kernels. Both read Unsloth's
-NemoChonk-Nano-95B-A7B UD-Q4_K_XL GGUF and its Q8_0 draft block. No model
-conversion is required.
-
-| Six-lane profile | Images | Prompt processing | Per-request limit | Port |
-| --- | --- | --- | ---: | ---: |
-| [Nano](serve/sfnx-nano.json) | Pixtral encoder on GPU 2 | Other lanes decode between passes | 131,072 | 8096 |
-| [Nano mixed](serve/sfnx-nano-mixed.json) | Pixtral layers split 9/9/12 across GPUs | Other lanes can also decode during a pass | 1,048,576 | 8080 |
-
-“Mixed” refers to **prefill and decode**. When one agent submits a long tool
-result, other agents can keep generating replies as the server reads it.
-The [mixed profile](docs/config.md#nano-profiles) splits both K/V and the
-image encoder across cards. On three V100s it left **1,096,448 K/V positions** free
-at startup. All six lanes share that pool. One request near the limit
-uses almost all of it.
-[Image timings and cache sizes](docs/benchmarks.md#images-with-overlapping-prefill-and-decode).
-
-### Earlier Nano measurements
-
-These runs predate the three-card kernel changes. The HTTP rows include the
-server's work and have different prompts from the single-lane numbers above.
-
-| Workload, through the server unless the row says otherwise | three cards | two cards |
+| Workload, through the server (`serve/sfnx-nano.json`) unless the row says otherwise | three cards | two cards |
 | --- | --- | --- |
-| Code edit, greedy | 502–517 tok/s | 490–503 tok/s |
-| New code, greedy | ~237 tok/s | |
-| Prose, the model's sampling | ~189 tok/s (179–209) | ~150 tok/s |
-| Six conversations decoding at once (`serve/peak_rate.py 6`) | 456 tok/s combined | |
-| One token a window, no drafts (`fnx_run rows`) | 6.66 ms (150 tok/s) | 7.85 ms (127 tok/s) |
-| Prompt reading with drafts, 8k / 32k (`fnx_run prompt_mtp`) | 3,613 / 3,443 tok/s | |
-| Prompt reading with drafts through the API, ~8k / 35k | 3,300 / 3,417 tok/s | |
-| Prompt reading without drafts, 8k / 32k / 64k / 114k (`fnx_run prompt`) | 3,671 / 3,698 / 3,587 / 3,432 tok/s | 3,234 / 3,230 tok/s (8k / 32k) |
+| Code edit, greedy | 548–563 tok/s | 490–503 tok/s |
+| New code, greedy | 251–260 tok/s | |
+| Prose, the model's sampling | 181–198 tok/s (209.5 on `nano_pair`, seeds 1–5) | ~150 tok/s |
+| Six conversations decoding at once (`serve/peak_rate.py 6`) | 563 tok/s combined (745 best 3 s) | |
+| One token a window, no drafts (`fnx_run rows`) | 6.37 ms (157 tok/s) | 7.85 ms (127 tok/s) |
+| Prompt reading with drafts, 8k / 32k / 64k / 114k / 131k (`fnx_run prompt_mtp`) | 6,584 / 6,202 / 5,929 / 5,531 / 5,413 tok/s | |
+| Prompt reading with drafts, replicated K/V (`FNX_NANO_KV_SPLIT=0`), 8k / 32k / 64k / 114k / 131k | 7,131 / 6,980 / 6,823 / 6,613 / 6,549 tok/s | |
+| Prompt reading with drafts through the API, ~8.6k / ~37.4k | 5,983–6,069 / 6,083–6,176 tok/s | |
+| Prompt reading without drafts, 8k / 32k (`fnx_run prompt`) | | 3,234 / 3,230 tok/s |
 
-Nano fills the draft cache during prefill and starts predicting drafts at decode. In the earlier three-card runs this cut the time
-to read 35k tokens through the API from 13.42 s to 10.25 s. [Matched runs and settings](docs/benchmarks.md#nano-prefill).
+`serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (`SFNX_VISION_SPLIT=1`, layers 9 / 9 / 12
+across GPUs 0 / 1 / 2), leaving **1,096,448 K/V positions** free at startup across all six lanes at a 1,048,576-token
+per-request limit (a cold 1,047,942-token HTTP request read in 619.2 s and generated 94 tokens in 0.87 s). With
+`FNX_NANO_MIX=1`, active lanes keep decoding during a long prompt pass (up to 12 decode windows per 4,096-token pass)
+instead of waiting for the pass to finish. Nano fills the draft cache during prefill and starts predicting drafts at
+decode; [docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano) has every run, the paired comparison against main
+(4,096-token prefill 3,854 → 6,774 tok/s, sampled prose 194.6 → 209.5 tok/s) and the image timings.
 
 Nano always thinks, and the server's thinking budget splits a request in
 two engine calls: the new-code and prose rows are the engine's rate over both. Its logits sit within the gap between
@@ -243,9 +229,10 @@ llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the 
 `pyproject.toml`; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
-For Nano, point `models` at the directory **containing** `NemoChonk-Nano-95B-A7B/`.
-The [vendored Nano encoder](vision/mtmd/UPSTREAM.md) uses llama.cpp `3ea58b12` at `llama.cpp-nano/` for llama and ggml.
-See [Nano setup and launch commands](docs/config.md#nano-profiles).
+For Nano, point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` and link llama.cpp `3ea58b12` as
+`llama.cpp-nano/` (Nano's encoder compiles [this repo's mtmd](vision/mtmd/UPSTREAM.md) against its llama and ggml
+libraries). Build with `make FNX_MODEL=nano -j32`, then `serve/run.sh serve/sfnx-nano.json` or
+`make FNX_MODEL=nano install` ([docs/config.md](docs/config.md#mistral-5-nano)).
 
 Every path in the configs and scripts is relative to the checkout. The cards' IOMMU groups must be identity domains
 and every pair of cards must be CUDA peers: the ring writes between cards, and the engine checks the cards and their
@@ -274,13 +261,14 @@ and the files they read: [docs/config.md](docs/config.md).
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
-| `vision/` | the picture encoder, including [Nano’s copy of mtmd](vision/mtmd/UPSTREAM.md) |
+| `vision/` | the picture encoder, including [Nano's copy of mtmd](vision/mtmd/UPSTREAM.md) |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
 ## Limits
 
-- Three models (the 35B, the default, at Q8_0, UD-Q6_K_XL or UD-Q4_K_XL, on two or three cards (UD-Q4_K_XL only on
-  two so far); Flash-Next as a build of its own; the 27B as a build of its own, at Q8_0 only, on two or three cards; four build and are untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
+- Four models (the 35B, the default, at Q8_0, UD-Q6_K_XL or UD-Q4_K_XL, on two or three cards (UD-Q4_K_XL only on
+  two so far); Flash-Next as a build of its own; the 27B as a build of its own, at Q8_0 only, on two or three cards;
+  Mistral 5 Nano as a build of its own, at UD-Q4_K_XL, on two or three cards; four build and are untested), measured on one box: three `sm_70` cards (or two; four, six or eight build but are untested). RTX 3090s
   (`ARCH=86`) run at a tester's, not yet checked against llama.cpp; 80, 89, 90, 100 and 120 build but have never run,
   and Turing is refused. No FP8, and no CUDA 13 (it drops `sm_70`).
 - Every pair of cards must be CUDA peers over PCIe: GeForce cards need a community driver patch and full Resizable BAR
@@ -290,7 +278,8 @@ and the files they read: [docs/config.md](docs/config.md).
   load. Each quant is held to its own exactness bar ([docs/verification.md](docs/verification.md)).
 - Flash-Next's VRAM is essentially full at idle: 238 MiB free on cards 0 and 1, 2,492 MiB on card 2 beside the
   picture encoder. The 35B Q8_0 leaves 13–15 GiB a card.
-- Prompts are read one at a time; the other lanes keep decoding between a read's chunks.
+- Prompts are read one at a time; the other lanes keep decoding between a read's chunks (and during a pass on Nano with
+  `FNX_NANO_MIX=1`).
 - Six lanes of temperature-1.0 prose decode ~5% under one-row-a-lane batching (`FNX_BATCH_DRAFTS=0`).
 - A prompt re-read on a lane that held another conversation can differ in its last bits (~1e-4 first-token KL), and
   greedy text can part at a near-tie. Not traced; two fresh engines agree exactly.

@@ -92,7 +92,7 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # the goals below)
 # Installing a shipped Nano config must never rebuild the default Qwen engine.
 ifneq ($(filter install,$(MAKECMDGOALS)),)
-ifneq ($(filter sfnx-nano.json sfnx-nano-mixed.json,$(notdir $(CONFIG))),)
+ifneq ($(filter sfnx-nano.json,$(notdir $(CONFIG))),)
 FNX_MODEL ?= nano
 ifneq ($(strip $(FNX_MODEL)),nano)
 $(error $(CONFIG) requires FNX_MODEL=nano)

@@ -21,94 +21,69 @@ the request's measured acceptance: a 3-row window ~13 ms, 5 rows ~16) or up to 1
 and costs the same however many survive. Code, and edits above all, draft well; prose drafts poorly — 47% of drafts
 accepted at prod's sampling, 34% at temperature 1.0. That difference is most of the spread in the tables below.
 
-## Nano prefill
+## Mistral 5 Nano
 
-### Three PCIe V100s
+Measured 2026-12-22 on three Tesla V100-32GB cards on PCIe Gen3, no NVLink, with `make FNX_MODEL=nano` (the three-card
+`sm_70` schedule in `src/nano_v100/`) and `serve/sfnx-nano.json`: NemoChonk-Nano-95B-A7B UD-Q4_K_XL, every expert in
+VRAM, Q8_0 draft block, 1,048,576 context, six lanes, split K/V, overlapping prefill and decode, and Pixtral split
+9 / 9 / 12 across GPUs 0 / 1 / 2 with a 2,048 MiB K/V reserve per card.
 
-Measured 2026-12-22 on three Tesla V100 32 GB cards connected over PCIe Gen3
-without NVLink. We compared main (`a4f2eec`) with the default `FNX_MODEL=nano`
-build using the mixed profile's kernel settings. Both runs used the same
-UD-Q4_K_XL model and Q8_0 draft block, with all experts in VRAM. The engine harness
-allocated one lane and a 16,384-token context. We timed five cold 4,096-token reads from
-`ref/nano_long6k.bin`, then sampled prose at temperature 1, min-p 0.005 with
-three drafts and lookup up to 15. We excluded the first read and a 128-token warmup.
-Decode covers five 512-token runs with seeds 1 through 5. The baseline was saved
-on the same box, so small changes can include run-to-run variation.
+**One request through the front end** (`serve/solo_decode.sh` on `serve/sfnx-nano.json`, port 8080; Nano always thinks,
+so the thinking budget splits new code and prose across two engine calls and the rates below are the engine's total over
+both):
 
-| Engine | Prefill tok/s | Sampled prose tok/s |
+| Workload | tok/s | Per round / notes |
+| --- | --- | --- |
+| Code edit (`ref/edit1`), greedy (3 runs) | 548–563 | 15.3–15.8 ms a round, 575–583 drafts accepted of 650–663 |
+| New code (`ref/code1`), greedy (3 runs) | 251–260 | 9.9–11.4 ms a round over both calls |
+| Prose reasoning (`ref/prose2`), model's sampling (5 runs) | 181–198 | 9.4–10.6 ms a round over both calls |
+| Six conversations decoding at once (`serve/peak_rate.py 6 1000 1000`) | 562.8 combined | 745.1 best 3 s, 775.1 best 1 s; GPUs 88%, 137–154 W |
+| One token a window, no drafts (`fnx_run rows`) | 157 | 6.37 ms median wall, 6.34 ms GPU |
+
+**Paired comparison against main** (`bin/nano_pair`, single lane, 16,384 context, `serve/sfnx-nano.json`'s kernel
+settings): five cold 4,096-token reads from `ref/nano_long6k.bin` (first read excluded) and five 512-token sampled
+prose runs (`ref/nano_prose.bin`, temperature 1.0, min-p 0.005, seeds 1–5 after a 128-token warmup). All five
+full-vocabulary follow-up logit snapshots and six token sequences matched byte for byte.
+
+| Build | 4,096-token prefill (tok/s) | Sampled prose (tok/s) |
 | --- | ---: | ---: |
 | Main (`a4f2eec`) | 3,854 | 194.6 |
-| Three-card Nano (`c89ee05`) | 6,740 | 208.5 |
-| All split projection slices cached (`f6f48c4`) | 6,783 | 206.9 |
-| Including the final draft cache update | 6,774 | 209.5 |
+| Three-card V100 schedule | 6,774 | 209.5 |
 
-All five full-vocabulary follow-up snapshots and six token sequences matched
-byte for byte. Power and utilization were sampled every 300 ms including load.
-The three-card sm_70 build packs MXFP4 weights on load, overlaps expert work with the
-mixer reduction and retains half-precision ring outputs for the next read.
+**Prompts** (`fnx_run prompt_mtp` on `ref/nano_long6k.bin` cycled to length, six lanes, 2,048 MiB reserve per card,
+no vision loaded; warm-up 8,192-token read discarded):
 
-### Shared K/V capacity and prompt time
+| Prompt length | Split K/V (default, 1,585,920 pos) | Replicated K/V (`FNX_NANO_KV_SPLIT=0`, 548,096 pos) |
+| --- | ---: | ---: |
+| 8,192 tokens | 6,584 tok/s (1.24 s) | 7,131 tok/s (1.15 s) |
+| 32,768 | 6,202 tok/s (5.28 s) | 6,980 tok/s (4.70 s) |
+| 65,536 | 5,929 tok/s (11.05 s) | 6,823 tok/s (9.61 s) |
+| 114,688 | 5,531 tok/s (20.74 s) | 6,613 tok/s (17.34 s) |
+| 131,072 | 5,413 tok/s (24.22 s) | 6,549 tok/s (20.01 s) |
 
-With six lanes, no image encoder, a 524,288-token context limit and a 2,048 MiB reserve per card,
-the mixed profile split K/V across cards for 1,605,120 total positions.
-A 131,072-token prompt with the draft cache took 24.208 s (5414 tok/s).
-Replicating K/V (`FNX_NANO_KV_SPLIT=0`) left 544,768 positions and took
-19.933 and 20.013 s (6576 and 6549 tok/s) on the same prompt.
+Through the HTTP API (`serve/sfnx-nano.json`, cold random-word prompts, 16 generated tokens, GPUs 83–87%, 167–174 W):
+~8.6k-token prompts (8,559–8,574 new tokens, three runs) read at **5,983–6,069 tok/s** in the engine (first token in
+1.47–1.50 s, 5,736–5,831 tok/s); ~37.4k-token prompts (37,343–37,396 new tokens, two runs) read at
+**6,083–6,176 tok/s** in the engine (first token in 6.22–6.33 s, 5,914–6,007 tok/s). At the full 1,048,576-token limit
+with split vision loaded, a cold HTTP request read 1,047,942 tokens in 619.2 s (1,692 tok/s) and generated 94 tokens in
+0.87 s, retrieving the planted word from the start of the prompt (one retrieval check, not a sweep across context
+length).
 
-### Images with overlapping prefill and decode
+Nano fills the draft K/V and indexer keys directly during prefill instead of running full draft windows over the prompt
+and discarding their predictions (on the portable kernels that cut 8k / 32k prefill by 30–31%, from 2,778 / 2,630 to
+3,613 / 3,443 tok/s).
 
-On the same three V100s, we enabled [vision in the mixed profile](config.md#nano-profiles)
-and ran `serve/image_test.py` over HTTP. The engine sized the shared K/V pool
-after loading the encoder. The free count excludes pages used to set up the lanes.
+**Pictures and K/V pool** (`serve/image_test.py` over HTTP, six lanes, split K/V, 2,048 MiB reserve per card; the
+engine sizes the K/V pool after loading the encoder, and the free count excludes lane setup pages):
 
-| Pixtral encoder | Total positions | Free at startup | First image request | Follow-up | Different image |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GPUs 0/1/2, 9/9/12 layers (mixed default) | 1,121,792 | 1,105,152 | 2.0 s | 0.9 s | 1.7 s |
-| GPU 2 | 624,128 | 607,488 | 2.2 s | 0.9 s | 1.6 s |
-| CPU, 16 threads (earlier build) | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
+| Pixtral encoder | Context limit | Total positions | Free at startup | First image (838 tok) | Follow-up | Different image |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GPUs 0 / 1 / 2, 9 / 9 / 12 layers (`serve/sfnx-nano.json`) | 1,048,576 | 1,113,088 | 1,096,448 | 2.0 s | 0.9 s | 1.7 s |
+| GPU 2 alone | 524,288 | 624,128 | 607,488 | 2.2 s | 0.9 s | 1.6 s |
+| CPU, 16 threads (Xeon Gold 6134) | 524,288 | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
 
-The GPU rows use `f6f48c4` with a 524,288-token limit. The CPU run predates caching the remaining
-output slices, which added 45, 45 and 30 MiB to the three cards.
-The CPU was a Xeon Gold 6134. Each time is one complete request, including
-generation. The GPU encoder warmed up at startup. The CPU encoder did not.
-The first prompt had 838 tokens including the Sphinx image. The follow-up
-reused that picture. [Checks and commands](verification.md#nano-image-requests).
-
-With the per-request limit raised to 1,048,576 and the encoder split across
-three cards, the pool held 1,113,088 positions, with 1,096,448 free at startup.
-On `dd452d6` with that limit, a single HTTP request read 1,047,942 tokens in
-619.2 s and generated 94 tokens in 0.87 s. The answer included the requested
-word from the start of the prompt. This measures one retrieval, not accuracy
-across the context range.
-
-### Draft cache only
-
-Measured 2026-12-20 on three V100-32GB cards, PCIe Gen3, no NVLink. NemoChonk-Nano-95B-A7B UD-Q4_K_XL,
-all experts in VRAM, Q8_0 draft block, 524,288 context, six lanes and 2,048 MiB K/V reserve. Nano fills
-the draft K/V and indexer keys from the hidden state and next token. The full windows used for comparison also
-compute draft predictions that prefill discards. Decode uses the same draft block either way.
-
-| Prompt tokens read | Full windows (tok/s) | Cache only (tok/s) | Gain | No draft block (tok/s) |
-| --- | ---: | ---: | ---: | ---: |
-| Engine, 8,192 | 2,778 | 3,613 | 30% | 3,707 |
-| Engine, 32,768 | 2,630 | 3,443 | 31% | 3,537 |
-| API, 8,171 and 8,173 | 2,592 | 3,300 | 27% | |
-| API, 35,037 | 2,610 | 3,417 | 31% | |
-
-**Engine.** Cold reads of `ref/nano_long6k.bin` cycled to length on one model load, resetting between reads and
-synchronizing all cards around prefill. After warm-up, four reads per draft mode at 8k and two at 32k, alternating
-which mode ran first. Before attaching the draft block, two reads at 8k and one at 32k. These no-draft rates are
-from this comparison. The README's longer no-draft series was a separate run. At 32k the cache-only path kept
-the cards 98–99% busy at 152–168 W per card, sampled every 500 ms. [Commands and checks](verification.md#mistral-5-nano).
-
-**API.** Two matched Python code prompts per length after warm-up, with vision enabled, three drafts and lookup
-up to 15. Each request generated 16 tokens. Rates use the server's prompt time and exclude 13 reused tokens.
-At 35,037 new tokens the mean read took 10.25 s, down from 13.42 s.
-
-**Decode.** With cache-only prefill, `serve/solo_decode.sh` measured 512 tok/s for edits (510–515), 237 for
-new code (231–242) and 176 for sampled prose (170–190), counting both engine calls when thinking split the reply.
-The five prose runs averaged less than the earlier 189 tok/s on different samples. In separate fixed-seed checks
-both paths produced identical continuations and accepted the same number of drafts.
+Each image time is one complete HTTP request including generation; the GPU encoder warms up at startup while the CPU
+encoder does not. The follow-up reuses the cached Sphinx image. [Checks](verification.md#nano-image-requests).
 
 ## One request, Q4, prod's config
 

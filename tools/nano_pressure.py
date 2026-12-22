@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 def main():
-    config = json.loads(Path("serve/sfnx-nano-mixed.json").read_text())
+    config = json.loads(Path("serve/sfnx-nano.json").read_text())
     args = config["args"]
     args[args.index("--max-context") + 1] = "196608"
     # Leave room for setup, a two-page writer and a 768-page prompt.
