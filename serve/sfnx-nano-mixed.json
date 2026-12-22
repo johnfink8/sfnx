@@ -6,7 +6,7 @@
     "--mtp",
     "models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
     "--max-context",
-    "524288",
+    "1048576",
     "--spec",
     "3",
     "--lookup",

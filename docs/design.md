@@ -173,7 +173,9 @@ checks its position before submitting more prompt work.
 
 The supplied settings allow up to 12 windows during a full 4,096-token pass.
 Shorter passes get fewer opportunities. The server can skip a window when
-pages are scarce or a lane is paused. The limit counts windows, not tokens.
+pages are scarce or a lane is paused. Before each window it reserves the
+remaining pages for the admitted prompt and its first reply, then checks
+that each writer can grow by a page. The limit counts windows, not tokens.
 See [Nano settings](config.md#nano-profiles) and [K/V placement](memory.md#nano-kv-placement).
 
 ### Reusing a rewritten turn
@@ -184,6 +186,9 @@ resume there. Nano seeds each draft cell with the following token, so the
 checkpoint records that token too. If it changed, the engine falls back to
 an earlier matching checkpoint or reads the prompt again. The same check
 applies to live lanes, clones and conversations restored from host memory.
+The last window fills draft cells even when generation ends there. Two parked
+histories with different following tokens stay separate. A long Nano system
+or tools prefix can resume at 4,096-token boundaries before the first user turn.
 
 ## Hardware
 

@@ -61,7 +61,7 @@ inline void cache_replay(Engine& e, const char* path, int vocab, int policy, int
                 }
             }
             j += rows;
-            if (j < m) e.draft(rows, true, 0, std::vector<int>(out.begin() + j - rows, out.begin() + j), pos);
+            e.draft(rows, true, 0, std::vector<int>(out.begin() + j - rows, out.begin() + j), pos);
         }
         const auto& held = e.history();
         if (held.size() != p.size() + out.size() - 1 || !std::equal(p.begin(), p.end(), held.begin()) ||
@@ -187,6 +187,59 @@ inline void check_cache(Engine& e, const std::vector<int>& p) {
     GenStats extension;
     s.read(branch, extension);
     if (extension.reused != 1026 || extension.saved) throw std::runtime_error("check_cache: parked extension policy");
-    std::puts("check_cache: live, cloned and parked replay, changed lookahead, rollback policy, rewrites and eviction ok");
+    s.park();
+    cache->parked.clear();
+    s.prompt_checkpoint = 1;
+    for (const auto* input : {&x, &y}) {
+        GenStats fresh;
+        s.read(*input, fresh);
+        s.park();
+    }
+    for (const auto* input : {&y, &x}) {
+        GenStats hit;
+        s.read(*input, hit);
+        if (hit.reused != 1024) throw std::runtime_error("check_cache: parked lookahead collision");
+        s.park();
+    }
+    cache->parked.clear();
+    // Exercise a real terminal window. Its final draft row must survive a
+    // continuation just as if the entire prefix had been read at once.
+    GenStats terminal;
+    s.read(x, terminal);
+    Sampling greedy;
+    greedy.temperature = 0;
+    int token = -1;
+    s.generate(1, greedy, [&](int t) { token = t; }, nullptr, terminal);
+    if (token < 0 || e.draft_after() != token) throw std::runtime_error("check_cache: terminal draft missing");
+    auto extended = x;
+    extended.push_back(token);
+    const auto continued = probe(s, 1025, extended);
+    s.park();
+    cache->parked.clear();
+    GenStats again;
+    s.read(x, again);
+    auto emitted = e.window({x.back()});
+    e.draft(1, true, 0, emitted, e.pos() - 1);
+    if (probe(s, 1025, extended) != continued) throw std::runtime_error("check_cache: terminal draft replay differs");
+    s.park();
+    cache->parked.clear();
+    if (e.max_ctx() >= 10000) {
+        for (int marker : {17, 5}) {
+            std::vector<int> system(10000, 18677);
+            system[0] = 1;
+            system[1] = marker;
+            system[9800] = marker + 1;
+            system[9801] = 3;
+            system.back() = 4;
+            GenStats before, edited;
+            s.read(system, before);
+            system[9600] = 34;
+            s.read(system, edited);
+            if (edited.matched != 9600 || edited.reused != 8192) throw std::runtime_error("check_cache: Nano system edit");
+            s.park();
+            cache->parked.clear();
+        }
+    }
+    std::puts("check_cache: live, cloned and parked replay, terminal drafts, rollback, rewrites and eviction ok");
 }
 }  // namespace fnx

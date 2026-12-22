@@ -88,5 +88,8 @@ std::vector<int> Engine::draft_batch(const std::vector<DraftRow>& rows, bool fro
             row.resize(TOPK_N);
         }
     }
+    if (from_main)
+        for (const auto& r : rows)
+            if (r.pos + 1 == lane_pos(r.lane)) lanes_[r.lane].draft_after = r.token;
     return result;
 }

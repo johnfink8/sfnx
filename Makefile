@@ -47,7 +47,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
-CONFIG ?= serve/sfnx.json
+CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
 # refuses when it starts. Its path is made absolute but a link is kept a link (repointing it then
@@ -90,6 +90,15 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
 # (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
 # the goals below)
+# Installing a shipped Nano config must never rebuild the default Qwen engine.
+ifneq ($(filter install,$(MAKECMDGOALS)),)
+ifneq ($(filter sfnx-nano.json sfnx-nano-mixed.json,$(notdir $(CONFIG))),)
+FNX_MODEL ?= nano
+ifneq ($(strip $(FNX_MODEL)),nano)
+$(error $(CONFIG) requires FNX_MODEL=nano)
+endif
+endif
+endif
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
 $(if $(filter fnx 35b 27b nano,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b or nano, not '$(FNX_MODEL)'))
@@ -109,8 +118,8 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
-NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
-$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
+NANO_GOALS := nano install bin/sample_test $(NANO_BIN) bin/nano_pair bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
 .DEFAULT_GOAL := nano
@@ -220,7 +229,7 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
-bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
+bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test bin/nano_pair: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 

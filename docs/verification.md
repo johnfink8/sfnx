@@ -586,7 +586,8 @@ same model and MTP files as the Nano checks above. The following settings match
 `serve/sfnx-nano-mixed.json`. Use the ordinary CUDA build and GGUFs.
 
 ```sh
-export FNX_MAX_CTX=524288 FNX_LANES=6
+make -j32 FNX_MODEL=nano bin/nano_pair bin/sample_test
+export FNX_MAX_CTX=1048576 FNX_LANES=6
 export FNX_KV_RESERVE_MIB=2048 FNX_NANO_DENSE_CACHE=1 FNX_NANO_SHARED_ROWS=1
 export FNX_NANO_DRAFT_BATCH=1 FNX_NANO_LANE_GRAPHS=1 FNX_NANO_SEGMENTS=1
 export FNX_BATCH_DRAFTS=1 CUDA_MODULE_LOADING=LAZY FNX_NANO_SAMPLE_BATCH=1
@@ -603,12 +604,29 @@ FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 
 ```
 
 The attention test checks the mean of distinct value tiles across 64-key
-boundaries. The cache test changes just the last prompt token and compares
+boundaries and at the native context limit. The cache test changes just the last prompt token and compares
 live, cloned and parked replay with a cold read, including draft candidates.
 The donor scan rejects an incompatible prompt end. When an earlier boundary
 exists, the test checks the exact reuse count, logits and draft candidates
 against a fresh read with the same prefill boundaries. It also checks policy 2
-on parked rollbacks and extensions.
+on parked rollbacks and extensions, the last generated draft cells, alternate
+parked endings and edits inside long system and tools prefixes.
+
+Run these separately on idle GPUs from the checkout root with the settings above.
+
+```sh
+timeout 240 .venv/bin/python tools/nano_pressure.py
+tools/s27.sh /usr/bin/env SAMPLE_TEST_LANES=6 "$PWD/bin/sample_test" "$MODEL" "$MTP" ref/nano_sample.bin 600 32
+tools/s27.sh "$PWD/bin/nano_pair" "$MODEL" "$MTP" /tmp/nano-current
+```
+
+The pressure test caps the pool at 837 pages. A 196,580-token read must
+finish while another lane generates tokens. The sampling test compares
+adaptive drafts with plain sampling over independent seeds. Omit
+`SAMPLE_TEST_LANES=6` for the full panel including mixed greedy and sampled
+lanes. The single-lane benchmark writes `.logits` and `.tokens` files.
+Run it with a different output prefix on each build and compare each pair
+with `cmp`. The first prefill and first generation warm up the engine.
 
 The split cache holds each draft cell on one owner. Check that owner's
 live cells against full windows. Hybrid verification compares logits

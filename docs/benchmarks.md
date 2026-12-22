@@ -40,6 +40,7 @@ on the same box, so small changes can include run-to-run variation.
 | Main (`a4f2eec`) | 3,854 | 194.6 |
 | Three-card Nano (`c89ee05`) | 6,740 | 208.5 |
 | All split projection slices cached (`f6f48c4`) | 6,783 | 206.9 |
+| Including the final draft cache update | 6,774 | 209.5 |
 
 All five full-vocabulary follow-up snapshots and six token sequences matched
 byte for byte. Power and utilization were sampled every 300 ms including load.
@@ -66,12 +67,19 @@ after loading the encoder. The free count excludes pages used to set up the lane
 | GPU 2 | 624,128 | 607,488 | 2.2 s | 0.9 s | 1.6 s |
 | CPU, 16 threads (earlier build) | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
 
-The GPU rows use `f6f48c4`. The CPU run predates caching the remaining
+The GPU rows use `f6f48c4` with a 524,288-token limit. The CPU run predates caching the remaining
 output slices, which added 45, 45 and 30 MiB to the three cards.
 The CPU was a Xeon Gold 6134. Each time is one complete request, including
 generation. The GPU encoder warmed up at startup. The CPU encoder did not.
 The first prompt had 838 tokens including the Sphinx image. The follow-up
 reused that picture. [Checks and commands](verification.md#nano-image-requests).
+
+With the per-request limit raised to 1,048,576 and the encoder split across
+three cards, the pool held 1,113,088 positions, with 1,096,448 free at startup.
+On `dd452d6` with that limit, a single HTTP request read 1,047,942 tokens in
+619.2 s and generated 94 tokens in 0.87 s. The answer included the requested
+word from the start of the prompt. This measures one retrieval, not accuracy
+across the context range.
 
 ### Draft cache only
 

@@ -16,9 +16,13 @@ constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
 constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
-// ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
-// first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
+// Share the system or tool prefix. Keep a first user message with its conversation
+// (copying it separately cost 2 s of a 114k read).
+#if FNX_NANO
+constexpr int BOS = 1, SYSTEM_PROMPT = 17, AVAILABLE_TOOLS = 5;
+#else
 constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
+#endif
 // a parked first message carries checkpoints this far apart inside it: a prompt whose first message changes near its
 // end (pi's system prompt ends with the AGENTS.md files) starts from the last one before the change
 constexpr size_t ROOT_STEP = 4096;
@@ -265,7 +269,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         for (size_t k = (at / checkpoint_step + 1) * checkpoint_step; k < body; k += checkpoint_step)
             cps.push_back(k);
     size_t root = 0;
-    if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
+#if FNX_NANO
+    const bool system = body > 1 && prompt[0] == BOS && (prompt[1] == SYSTEM_PROMPT || prompt[1] == AVAILABLE_TOOLS);
+#else
+    const bool system = body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER);
+#endif
+    if (caching && at == 0 && system)
         for (size_t i = 1; i < body; ++i)
             if (prompt[i] == turn_) {
                 if (i >= ROOT_MIN) {
@@ -302,7 +311,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end == body) break;
         if (end == root) {
             bool have = false;
-            for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
+            for (const Conv& p : cache_->parked)
+                if (p.kv->draft_after == e_.draft_after() && p.kv->tokens.size() == root &&
+                    std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin())) have = true;
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
@@ -363,7 +374,7 @@ void Session::park_live_() {
     const std::vector<int>& hist = e_.history();
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
-        if (p.kv->tokens == hist) return;
+        if (p.kv->draft_after == e_.draft_after() && p.kv->tokens == hist) return;
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
@@ -622,7 +633,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
+        if (done) {
+#if FNX_NANO
+            // A continuation can reuse the terminal window, including its draft cells.
+            e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p);
+#endif
+            break;
+        }
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the
         // drafts as the draft layer makes them, so verify waits only for what the last of them still needs
         const bool ahead = e_.ngram_reads_ahead();

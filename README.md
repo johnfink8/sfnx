@@ -185,8 +185,8 @@ build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmar
 
 ## Mistral 5 Nano
 
-On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,783 tokens/s**
-on 4,096-token prompts and generated **206.9 tokens/s** on sampled prose.
+On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,774 tokens/s**
+on 4,096-token prompts and generated **209.5 tokens/s** on sampled prose.
 These are single-lane engine measurements with the mixed profile's kernel
 settings. [Workloads, baseline and long prompts](docs/benchmarks.md#three-pcie-v100s).
 
@@ -198,13 +198,14 @@ conversion is required.
 | Six-lane profile | Images | Prompt processing | Per-request limit | Port |
 | --- | --- | --- | ---: | ---: |
 | [Nano](serve/sfnx-nano.json) | Pixtral encoder on GPU 2 | Other lanes decode between passes | 131,072 | 8096 |
-| [Nano mixed](serve/sfnx-nano-mixed.json) | Pixtral layers split 9/9/12 across GPUs | Other lanes can also decode during a pass | 524,288 | 8080 |
+| [Nano mixed](serve/sfnx-nano-mixed.json) | Pixtral layers split 9/9/12 across GPUs | Other lanes can also decode during a pass | 1,048,576 | 8080 |
 
 “Mixed” refers to **prefill and decode**. When one agent submits a long tool
 result, other agents can keep generating replies as the server reads it.
 The [mixed profile](docs/config.md#nano-profiles) splits both K/V and the
-image encoder across cards. It left **1,105,152 K/V positions** free across
-six lanes at startup, up from 607,488 with the encoder on GPU 2 alone.
+image encoder across cards. On three V100s it left **1,096,448 K/V positions** free
+at startup. All six lanes share that pool. One request near the limit
+uses almost all of it.
 [Image timings and cache sizes](docs/benchmarks.md#images-with-overlapping-prefill-and-decode).
 
 ### Earlier Nano measurements

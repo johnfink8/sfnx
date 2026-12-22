@@ -243,6 +243,16 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
+#if FNX_NANO
+    // Finished lanes skip draft_next but still need their committed history.
+    if (mode_ == BatchDrafts::mtp) {
+        for (int i = 0; i < n; ++i) {
+            if (!out[i].eos && keep[i] < limit[i]) continue;
+            e_.use_lane(lanes[i]->lane);
+            e_.draft(keep[i], true, r0[i], got[i], e_.pos() - keep[i]);
+        }
+    }
+#endif
     draft_next(lanes, going, r0, got);
     last_draft_ms = ms_since(td);
     e_.use_lane(was);

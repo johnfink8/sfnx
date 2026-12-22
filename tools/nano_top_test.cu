@@ -190,7 +190,8 @@ int main() {
                 }
         for (int kind = 0; kind < 6; ++kind) {
             bad += run(1, 524287, kind, 899u + kind);
-            ++cases;
+            bad += run(1, 1048575, kind, 899u + kind);
+            cases += 2;
         }
         std::printf("nano_top_test: %d cases, %d rows differ\n", cases, bad);
         return bad ? 1 : 0;

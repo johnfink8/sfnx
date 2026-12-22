@@ -404,6 +404,7 @@ struct Server {
     long clock = 0;
     bool trace_mix = false;
     int read_lanes = 0, next_read_lane = 0;
+    int read_pages = 0;
     int reading = -1;   // the slot whose prompt is being read (its lane is never parked for room)
     std::unique_ptr<fnx::BatchDecoder> dec;   // FNX_BATCH_DRAFTS: the batched windows carry drafts
 
@@ -474,7 +475,7 @@ struct Server {
         if (fnx::env_flag("FNX_NANO_MIX")) {
             if (!dec) throw std::runtime_error("Nano overlap requires a batched decoder");
             e.on_prompt_flight = [this] {
-                if (reading < 0 || in.stop_now || !any_decoding() || e.free_pages() < (int) slots.size()) return false;
+                if (reading < 0 || in.stop_now || !any_decoding() || !read_has_room()) return false;
                 const auto seq = slots[(size_t) reading].seq;
                 if (in.bstopped(reading, seq) || in.yielded(reading, seq)) return false;
                 for (const auto& s : slots)
@@ -617,7 +618,16 @@ struct Server {
         save_routes();
     }
 
-    // one window for every decoding slot: a row each
+    // A decode window can take one more page per lane. Protect the unread
+    // part of the admitted prompt and its initial reply across every pass.
+    bool read_has_room() const {
+        if (reading < 0) return true;
+        const int held = e.lane_pages(slots[reading].lane);
+        int writers = 0;
+        for (const Slot& s : slots) writers += s.decoding;
+        return e.free_pages() >= std::max(0, read_pages - held) + writers;
+    }
+
     void decode_step() {
         for (int i = 0; i < (int) slots.size(); ++i)
             if (slots[(size_t) i].paused && slot_stopped(i)) {
@@ -625,7 +635,11 @@ struct Server {
                 slots[(size_t) i].held.reset();
                 finish_slot(i, fnx::Finish::cancel);
             }
+#if FNX_NANO
+        if (reading < 0) resume_paused();
+#else
         resume_paused();
+#endif
         std::vector<int> rows;
         for (int i = 0; i < (int) slots.size(); ++i) {
             if (!slots[(size_t) i].decoding) continue;
@@ -775,7 +789,7 @@ struct Server {
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
 #if FNX_NANO
-            if (e.mixed_windows) {
+            if (e.mixed_windows || !read_has_room()) {
                 if (trace_mix) start = std::chrono::steady_clock::now();
                 return;
             }
@@ -866,6 +880,7 @@ struct Server {
         }
         fnx::GenStats st;
         try {
+            read_pages = need + e.lane_pages(slots[slot].lane);
             reading = slot;
             s.read(r.ids, st, progress(-1, r.seq), r.hints);
             reading = -1;
@@ -930,11 +945,11 @@ struct Server {
         // the prompt's pages and the first ADMIT_REPLY tokens of its reply (the lane's own count: it may restart), and
         // room for the decoding slots to grow while it reads; short of that, the decoding slots go on until enough of
         // them end
+        read_pages = pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT);
         for (;;) {
             int growing = 0;
             for (const Slot& o : slots) growing += o.decoding;
-            const int need = pages_for((int) r.ids.size() + std::min(r.max_new, ADMIT_REPLY) + fnx::MAXT) + 2 * growing -
-                             e.lane_pages(sl.lane);
+            const int need = read_pages + 2 * growing - e.lane_pages(sl.lane);
             if (make_room(need, i)) break;
             if (!any_decoding()) {
                 say("ERR BGEN: the K/V pool is full: the prompt needs " + std::to_string(need) + " more pages, " +
@@ -1031,6 +1046,14 @@ struct Server {
             if (fnx::penalizes(r.s)) pen.rows.push_back(fnx::penalty_row(sl.recent, r.s));
             tok = fnx::sample_token(e.top_tokens(1, pen)[0], r.s, sl.rng);
         }
+#if FNX_NANO
+        // step consumed the last prompt token. Seed its draft cell before
+        // another window can overwrite the hidden row.
+        if (dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp) {
+            e.use_lane(sl.lane);
+            e.draft(1, true, 0, {tok}, e.pos() - 1);
+        }
+#endif
         say("T " + std::to_string(tok));
         st.generated = 1;
         st.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();

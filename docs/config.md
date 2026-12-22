@@ -17,7 +17,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
 | [`serve/sfnx-nano.json`](../serve/sfnx-nano.json) | Nano with images, port 8096. Six lanes, 131,072 tokens per request, encoder on GPU 2. |
-| [`serve/sfnx-nano-mixed.json`](../serve/sfnx-nano-mixed.json) | Nano on three V100s, port 8080. Six lanes, 524,288 tokens per request, split K/V and overlapping prefill and decode. [Pixtral split across three GPUs](#nano-profiles). |
+| [`serve/sfnx-nano-mixed.json`](../serve/sfnx-nano-mixed.json) | Nano on three V100s, port 8080. Six lanes, 1,048,576 tokens per request, split K/V and overlapping prefill and decode. [Pixtral split across three GPUs](#nano-profiles). |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -178,6 +178,13 @@ run one of these commands. Both profiles accept images and reserve 2 GiB per car
   encoder sees all three GPUs. They hold 9, 9 and 12 Pixtral layers respectively.
 - `serve/run.sh serve/sfnx-nano.json` runs the encoder on GPU 2 and schedules
   decode between prefill passes.
+
+To install the mixed profile as a systemd service, run
+`make FNX_MODEL=nano install CONFIG=serve/sfnx-nano-mixed.json`.
+Either shipped Nano filename selects the Nano build automatically.
+For a renamed config, specify `FNX_MODEL=nano`. Without a config,
+`make FNX_MODEL=nano install` uses `serve/sfnx-nano.json`.
+The unit overrides the port to 8080 on the next restart.
 
 Both profiles specify a CPU fallback if GPU encoder startup fails. To use
 the CPU explicitly, set `vision.gpu` to `false` in a copy of the profile.

@@ -7,6 +7,9 @@
 // sfnx_probe.py. With SAMPLE_TEST_LANES=L (2..6) the speculative side runs as prod's batched windows do: L lanes on the
 // prompt at once through BatchDecoder (drafts, the row plan, its rejection sampler), each lane its own seed and run.
 //
+// Nano compares adaptive drafts at several lane counts with direct sampling.
+//   sample_test MODEL.gguf MTP.gguf ref/nano_sample.bin SEEDS N
+// Qwen:
 //   sample_test MODEL.gguf RT_DIR VOCAB.bin PROMPT.bin SEEDS N [TEMP TOP_P TOP_K PRESENCE]
 #include <cmath>
 #include <cstdio>
@@ -25,6 +28,12 @@
 // the outcome of a run that ended before a position
 constexpr int ENDED = -1;
 
+using Frequencies = std::vector<std::map<int, int>>;
+static int compare(Frequencies freq[2], int n);
+
+#if FNX_NANO
+#include "nano_sample_test.hpp"
+#else
 int main(int argc, char** argv) {
     if (argc < 7) { std::fprintf(stderr, "sample_test MODEL.gguf RT_DIR VOCAB.bin PROMPT.bin SEEDS N [TEMP TOP_P TOP_K PRESENCE]\n"); return 2; }
     fnx::Model m(argv[1]);
@@ -114,6 +123,11 @@ int main(int argc, char** argv) {
         }
         std::printf("%s: %d runs, %.1f tok/s\n", mode == 0 ? "speculative" : "plain", seeds, toks * 1000.0 / ms);
     }
+    return compare(freq, n);
+}
+#endif
+
+static int compare(Frequencies freq[2], int n) {
     bool ok = true;
     int compared = 0;
     for (int p = 0; p < n; ++p) {

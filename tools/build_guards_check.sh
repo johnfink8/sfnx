@@ -46,7 +46,14 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
 # A portable build can also pass the Nano contract. Check which kernels the server links.
+refused "requires FNX_MODEL=nano" FNX_MODEL=35b install CONFIG=serve/sfnx-nano-mixed.json
 if [ "$model" = nano ]; then
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" install CONFIG=serve/sfnx-nano-mixed.json 2>&1) ||
+        failed "cannot install the mixed Nano profile"
+    case "$plan" in
+        *build/nano_engine.o*"unit runs serve/sfnx-nano-mixed.json"*) ;;
+        *) failed "mixed install did not select the Nano engine and config" ;;
+    esac
     plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" FNX_MODEL=nano bin/sfnx 2>&1) ||
         failed "cannot inspect the Nano build"
     case "$plan" in

@@ -1299,7 +1299,11 @@ int Engine::draft(int T, bool from_main, int src_row, const std::vector<int>& to
     if (src_row < 0 || src_row + T > MAXT) throw std::runtime_error("draft: source rows out of range");
     std::vector<const float*> src;
     for (CardBuf* b : cb_) src.push_back(draft_src(*b, from_main) + (size_t) src_row * ROW_W);
-    return draft_rows(src, T, tokens, pos0, pen, cands);
+    const int token = draft_rows(src, T, tokens, pos0, pen, cands);
+#if FNX_NANO
+    if (from_main && pos0 + T == pos_) lanes_[cur_].draft_after = tokens.back();
+#endif
+    return token;
 }
 
 int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::vector<int>& tokens, int pos0,
