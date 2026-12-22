@@ -109,6 +109,7 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_FAST ?= 0
+override NANO_FAST := $(strip $(NANO_FAST))
 ifneq ($(NANO_FAST),0)
 ifneq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD)-$(NANO_FAST),nano-70-3-1)
 $(error NANO_FAST=1 requires FNX_MODEL=nano ARCH=70 FNX_NCARD=3)

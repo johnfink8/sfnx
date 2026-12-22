@@ -26,6 +26,7 @@ refused() {
     fi
 }
 arch=$(cat build/arch) ncard=$(cat build/ncard) model=$(cat build/model)
+fast=$(cat build/nano_fast) || exit 1
 mark=$(mktemp) || exit 1
 refused "ARCH: 75 (Turing)" ARCH=75
 refused "ARCH: one value, not '86 90'" "ARCH=86 90"
@@ -50,14 +51,14 @@ refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 FNX_NCARD=2
 refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 ARCH=86
 refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=2
 # the same settings padded with spaces, from the command line and from the environment
-make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
+make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " NANO_FAST=" $fast " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"
-ARCH=" $arch" FNX_NCARD="$ncard " FNX_MODEL="$model " make -n build/arch > /dev/null 2>&1 ||
+ARCH=" $arch" FNX_NCARD="$ncard " FNX_MODEL="$model " NANO_FAST="$fast " make -n build/arch > /dev/null 2>&1 ||
     failed "make with ARCH, FNX_NCARD, FNX_MODEL padded in the environment stopped"
-for s in build/arch build/ncard build/model; do
+for s in build/arch build/ncard build/model build/nano_fast; do
     [ -n "$(find "$s" -newer "$mark")" ] && failed "$s was rewritten by a refused or padded make"
 done
-[ "$(cat build/arch)" = "$arch" ] && [ "$(cat build/ncard)" = "$ncard" ] && [ "$(cat build/model)" = "$model" ] ||
+[ "$(cat build/arch)" = "$arch" ] && [ "$(cat build/ncard)" = "$ncard" ] && [ "$(cat build/model)" = "$model" ] && [ "$(cat build/nano_fast)" = "$fast" ] ||
     failed "the stamps changed: $(cat build/arch) $(cat build/ncard) $(cat build/model)"
 unlink "$mark"
 if [ $fails -gt 0 ]; then

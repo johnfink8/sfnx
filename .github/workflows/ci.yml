@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   engine:
-    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards
+    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards${{ matrix.suffix }}
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     strategy:
@@ -55,6 +55,7 @@ jobs:
           - model: nano
             arch: 70
             ncard: 3
+            suffix: " (fast)"
             targets: NANO_FAST=1 bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
