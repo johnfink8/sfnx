@@ -120,9 +120,10 @@ jobs:
           repository: ggml-org/llama.cpp
           ref: 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
           path: llama.cpp-nano
-      - name: Compile the vendored encoder against Nano's llama.cpp headers
+      - name: Patch and compile mtmd against Nano's llama.cpp checkout
         run: |
-          cmake -S vision -B build/nano-vision -DLLAMA_DIR="$PWD/llama.cpp-nano" -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          python3 vision/split/stage_mtmd.py "$PWD/llama.cpp-nano" "$PWD/build/nano-vision/mtmd"
+          cmake -S vision -B build/nano-vision -DLLAMA_DIR="$PWD/llama.cpp-nano" -DMTMD_DIR="$PWD/build/nano-vision/mtmd" -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
           cmake --build build/nano-vision --target nano-vision-objects -j"$(nproc)"
 
   front:

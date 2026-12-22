@@ -155,8 +155,9 @@ its contract's programs and tests, and refuses every other program by name.
 
 Point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` (holding the `UD-Q4_K_XL/` shards,
 `mtp-…-Q8_0.gguf` and `mmproj-F16.gguf`) and link an unmodified llama.cpp checkout at `3ea58b12` as `llama.cpp-nano/`.
-Nano's encoder compiles [this repository's mtmd](../vision/mtmd/UPSTREAM.md) against that checkout's llama and ggml
-libraries. With the defaults (`ARCH=70 FNX_NCARD=3`), `make FNX_MODEL=nano` selects the three-card V100 schedule in
+Nano's encoder stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
+[vision/split/mtmd.patch](../vision/split/README.md) and compiles it against that checkout's llama and ggml libraries
+without modifying `llama.cpp-nano/`. With the defaults (`ARCH=70 FNX_NCARD=3`), `make FNX_MODEL=nano` selects the three-card V100 schedule in
 `src/nano_v100/` and links cuBLASLt automatically; other architectures and card counts use the portable Nano kernels.
 
 ```sh

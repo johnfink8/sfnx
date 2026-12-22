@@ -264,8 +264,8 @@ build/loader_rev.$(LOADER_REV):
 build/tool_fnx_hold.o build/tool_fnx_lab.o: build/loader_rev.$(LOADER_REV)
 build/tool_fnx_hold.o build/tool_fnx_lab.o: NVFLAGS += -DFNX_LOADER_REV='"$(LOADER_REV)"'
 
-# Nano compiles its own mtmd against llama and ggml. Other models use their
-# checkout's mtmd. The reference tools continue to use the upstream libraries.
+# Nano stages a patched copy of llama.cpp-nano's mtmd into build/ (leaving llama.cpp-nano untouched)
+# and compiles it against llama and ggml. Other models link their checkout's libmtmd.so.
 LU := $(abspath $(LLAMA_REF))
 VISION_LIB := $(LU)/build/bin/$(if $(filter 1,$(FNX_NANO)),libllama,libmtmd).so
 # llama.cpp's libraries are built once (the rule below has no prerequisites), so ones built for another arch or with
@@ -299,11 +299,12 @@ llama-check: $(VISION_LIB)
 	[ -n "$$now" ] || { echo "llama-check: no version in $(NVCC) --version: '$$ver'" >&2; exit 1; }; \
 	[ "$$was" = "$$now" ] || { echo "llama-check: llama.cpp in $(LU)/build was configured with nvcc $$was ($$1), this build's $(NVCC) is $$now. CMake keeps the compiler it first found: move $(LU)/build aside and make builds it again with $(NVCC)" >&2; exit 1; }
 ifeq ($(FNX_NANO),1)
-# Ninja tracks the in-tree encoder and its llama.cpp headers. Keep its output
-# separate so switching models cannot leave another model's encoder in bin/.
+# Stage a patched copy of llama.cpp-nano's mtmd into build/ and keep its executable separate
+# so switching models cannot leave another model's encoder in bin/.
 .PHONY: nano-vision-build
 nano-vision-build: $(VISION_LIB) | llama-check
-	cmake -S vision -B build/nano-vision -G Ninja -DLLAMA_DIR="$(LU)" -DCMAKE_BUILD_TYPE=Release \
+	python3 vision/split/stage_mtmd.py "$(LU)" build/nano-vision/mtmd
+	cmake -S vision -B build/nano-vision -G Ninja -DLLAMA_DIR="$(LU)" -DMTMD_DIR="$(CURDIR)/build/nano-vision/mtmd" -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
 	cmake --build build/nano-vision --target sfnx-vision
 bin/sfnx-vision: nano-vision-build

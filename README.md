@@ -230,9 +230,10 @@ llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the 
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
 For Nano, point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` and link llama.cpp `3ea58b12` as
-`llama.cpp-nano/` (Nano's encoder compiles [this repo's mtmd](vision/mtmd/UPSTREAM.md) against its llama and ggml
-libraries). Build with `make FNX_MODEL=nano -j32`, then `serve/run.sh serve/sfnx-nano.json` or
-`make FNX_MODEL=nano install` ([docs/config.md](docs/config.md#mistral-5-nano)).
+`llama.cpp-nano/` (Nano's encoder stages a patched copy of its `tools/mtmd` into `build/` via
+[vision/split/mtmd.patch](vision/split/README.md), leaving `llama.cpp-nano/` untouched). Build with
+`make FNX_MODEL=nano -j32`, then `serve/run.sh serve/sfnx-nano.json` or `make FNX_MODEL=nano install`
+([docs/config.md](docs/config.md#mistral-5-nano)).
 
 Every path in the configs and scripts is relative to the checkout. The cards' IOMMU groups must be identity domains
 and every pair of cards must be CUDA peers: the ring writes between cards, and the engine checks the cards and their
@@ -261,7 +262,7 @@ and the files they read: [docs/config.md](docs/config.md).
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
-| `vision/` | the picture encoder, including [Nano's copy of mtmd](vision/mtmd/UPSTREAM.md) |
+| `vision/` | the picture encoder, on llama.cpp's mtmd (and Nano's [three-card split patch](vision/split/README.md)) |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
 ## Limits

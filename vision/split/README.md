@@ -9,7 +9,12 @@ split K/V and a 2,048 MiB reserve per card, `serve/sfnx-nano.json` leaves 1,096,
 ## Build and check
 
 With an unmodified llama.cpp checkout at `3ea58b12` linked as `llama.cpp-nano/`
-([docs/config.md](../../docs/config.md#mistral-5-nano)), run on three idle V100s:
+([docs/config.md](../../docs/config.md#mistral-5-nano)), `make FNX_MODEL=nano bin/sfnx-vision` runs
+`vision/split/stage_mtmd.py` to copy `llama.cpp-nano/tools/mtmd` into `build/nano-vision/mtmd`, applies
+`vision/split/mtmd.patch` to that copy (leaving `llama.cpp-nano/` untouched), and builds `bin/sfnx-vision` against
+`llama.cpp-nano`'s `libllama` and `libggml` libraries.
+
+Run on three idle V100s:
 
 ```sh
 PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano bin/sfnx bin/sfnx-vision

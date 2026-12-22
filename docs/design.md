@@ -100,10 +100,11 @@ resumes decoding after the copy, and short shared prefixes stay on the normal re
 
 ## Pictures
 
-`bin/sfnx-vision` encodes pictures using mtmd and the model's mmproj. Nano builds
-[mtmd from this repository](../vision/mtmd/UPSTREAM.md); with `SFNX_VISION_SPLIT=1` (`serve/sfnx-nano.json`), it
-places Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 so only activations cross the two layer boundaries. Other
-configs run the encoder on GPU 2, and the front end falls back to CPU encoding if GPU startup fails.
+`bin/sfnx-vision` encodes pictures using mtmd and the model's mmproj. For Nano, the build stages a patched copy of
+`llama.cpp-nano/tools/mtmd` into `build/` ([vision/split/README.md](../vision/split/README.md)); with
+`SFNX_VISION_SPLIT=1` (`serve/sfnx-nano.json`), it places Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 so
+only activations cross the two layer boundaries. Other configs run the encoder on GPU 2, and the front end falls back
+to CPU encoding if GPU startup fails.
 
 The Qwen engines use interleaved M-RoPE positions. Nano uses Pixtral rows with `[IMG_BREAK]` and `[IMG_END]` tokens.
 The cache matches a picture by its hash.
