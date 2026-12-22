@@ -25,9 +25,10 @@ accepted at prod's sampling, 34% at temperature 1.0. That difference is most of 
 
 ### Three PCIe V100s
 
-On infer (2026-12-22, three PCIe V100-32GB cards), compare main a4f2eec with
-the default `FNX_MODEL=nano` build and the mixed profile's kernel settings. Same
-UD-Q4_K_XL model and Q8_0 draft block, all experts resident. The engine harness
+Measured 2026-12-22 on three Tesla V100 32 GB cards connected over PCIe Gen3
+without NVLink. We compared main (`a4f2eec`) with the default `FNX_MODEL=nano`
+build using the mixed profile's kernel settings. Both runs used the same
+UD-Q4_K_XL model and Q8_0 draft block, with all experts in VRAM. The engine harness
 allocated one lane and 16384 context. Five cold 4096-token reads from
 `ref/nano_long6k.bin`, then sampled prose at temperature 1, min-p 0.005 with
 three drafts and lookup up to 15. Exclude the first read and a 128-token warmup.
