@@ -32,3 +32,6 @@ ref/ref_ub5.bin
 
 # the GGUFs: a link to the folder holding UD-Q4_K_XL/, Q8_0/ and mmproj-F16.gguf (see README, "Running it")
 models
+
+# The vendored vision model implementations are source files.
+!vision/mtmd/models/
