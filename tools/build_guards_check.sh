@@ -26,7 +26,6 @@ refused() {
     fi
 }
 arch=$(cat build/arch) ncard=$(cat build/ncard) model=$(cat build/model)
-fast=$(cat build/nano_fast) || exit 1
 mark=$(mktemp) || exit 1
 refused "ARCH: 75 (Turing)" ARCH=75
 refused "ARCH: one value, not '86 90'" "ARCH=86 90"
@@ -46,19 +45,24 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
-refused "NANO_FAST=1 requires" FNX_MODEL=35b NANO_FAST=1
-refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 FNX_NCARD=2
-refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=1 ARCH=86
-refused "NANO_FAST=1 requires" FNX_MODEL=nano NANO_FAST=2
+# A portable build can also pass the Nano contract. Check which kernels the server links.
+if [ "$model" = nano ]; then
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" FNX_MODEL=nano bin/sfnx 2>&1) ||
+        failed "cannot inspect the Nano build"
+    case "$plan" in
+        *build/nano_experts.o*) [ "$arch-$ncard" = 70-3 ] || failed "V100 schedule on sm_$arch with $ncard cards" ;;
+        *) [ "$arch-$ncard" != 70-3 ] || failed "missing three-card V100 schedule" ;;
+    esac
+fi
 # the same settings padded with spaces, from the command line and from the environment
-make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " NANO_FAST=" $fast " build/arch > /dev/null 2>&1 ||
+make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"
-ARCH=" $arch" FNX_NCARD="$ncard " FNX_MODEL="$model " NANO_FAST="$fast " make -n build/arch > /dev/null 2>&1 ||
+ARCH=" $arch" FNX_NCARD="$ncard " FNX_MODEL="$model " make -n build/arch > /dev/null 2>&1 ||
     failed "make with ARCH, FNX_NCARD, FNX_MODEL padded in the environment stopped"
-for s in build/arch build/ncard build/model build/nano_fast; do
+for s in build/arch build/ncard build/model; do
     [ -n "$(find "$s" -newer "$mark")" ] && failed "$s was rewritten by a refused or padded make"
 done
-[ "$(cat build/arch)" = "$arch" ] && [ "$(cat build/ncard)" = "$ncard" ] && [ "$(cat build/model)" = "$model" ] && [ "$(cat build/nano_fast)" = "$fast" ] ||
+[ "$(cat build/arch)" = "$arch" ] && [ "$(cat build/ncard)" = "$ncard" ] && [ "$(cat build/model)" = "$model" ] ||
     failed "the stamps changed: $(cat build/arch) $(cat build/ncard) $(cat build/model)"
 unlink "$mark"
 if [ $fails -gt 0 ]; then

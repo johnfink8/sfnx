@@ -559,7 +559,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             throw std::runtime_error("FNX_NANO_MIX_WINDOWS outside the compiled range");
         mix_windows_ = (int) windows;
 #else
-        throw std::runtime_error("FNX_NANO_MIX requires NANO_FAST=1");
+        throw std::runtime_error("FNX_NANO_MIX requires a three-card sm_70 Nano build");
 #endif
     }
     if (mixed && (env_flag("FNX_ROUTE_COUNT") || env_flag("FNX_NANO_STAGES") || m.cards[0].ec.n_slots))

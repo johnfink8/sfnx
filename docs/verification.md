@@ -577,7 +577,7 @@ afterwards.
 
 ## Nano on three PCIe V100s
 
-Build with [NANO_FAST=1](config.md#model). Run on idle cards, with the
+Build with [`make FNX_MODEL=nano`](config.md#model) using the default architecture and card count. Run on idle cards, with the
 same model and MTP files as the Nano checks above. The following settings match
 `serve/sfnx-nano-mixed.json`. Use the ordinary CUDA build and GGUFs.
 

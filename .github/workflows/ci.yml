@@ -1,6 +1,6 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 and two and three cards), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
 # picture encoder and the reference tools, which need llama.cpp's CUDA libraries. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   engine:
-    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards${{ matrix.suffix }}
+    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     strategy:
@@ -52,11 +52,11 @@ jobs:
             arch: 70
             ncard: 3
             targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
+          # Three cards on another architecture keep the portable Nano kernels.
           - model: nano
-            arch: 70
+            arch: 86
             ncard: 3
-            suffix: " (fast)"
-            targets: NANO_FAST=1 bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2

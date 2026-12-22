@@ -108,13 +108,6 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
-NANO_FAST ?= 0
-override NANO_FAST := $(strip $(NANO_FAST))
-ifneq ($(NANO_FAST),0)
-ifneq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD)-$(NANO_FAST),nano-70-3-1)
-$(error NANO_FAST=1 requires FNX_MODEL=nano ARCH=70 FNX_NCARD=3)
-endif
-endif
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
 NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
@@ -177,7 +170,7 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
 # Fixed schedule and weight layout measured on three PCIe V100s.
-ifeq ($(NANO_FAST),1)
+ifeq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD),nano-70-3)
 ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
 NANO_LIB := -lcublasLt
 build/model.o: private NVFLAGS += -DFNX_ATTENTION_COSTS
@@ -190,9 +183,9 @@ build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o: priva
 build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
 build/kernels_p6.o build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_ROWS=2
 build/kernels_p6.o: private NVFLAGS += -DFNX_DENSE_PLAN
+# Existing three-card builds may still have objects using the original expert layout.
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o build/kernels_p6.o: Makefile
 endif
-$(call stamp,build/nano_fast,$(NANO_FAST))
-build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o build/kernels_p6.o: build/nano_fast
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)

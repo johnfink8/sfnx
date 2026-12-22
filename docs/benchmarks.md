@@ -23,10 +23,10 @@ accepted at prod's sampling, 34% at temperature 1.0. That difference is most of 
 
 ## Nano prefill
 
-### Three-card fast build
+### Three PCIe V100s
 
 On infer (2026-12-22, three PCIe V100-32GB cards), compare main a4f2eec with
-`FNX_MODEL=nano NANO_FAST=1` and the mixed profile's kernel settings. Same
+the default `FNX_MODEL=nano` build and the mixed profile's kernel settings. Same
 UD-Q4_K_XL model and Q8_0 draft block, all experts resident. The engine harness
 allocated one lane and 16384 context. Five cold 4096-token reads from
 `ref/nano_long6k.bin`, then sampled prose at temperature 1, min-p 0.005 with
@@ -37,11 +37,11 @@ on the same box, so small changes can include run-to-run variation.
 | Engine | Prefill tok/s | Sampled prose tok/s |
 | --- | ---: | ---: |
 | Main | 3854 | 194.6 |
-| Fast | 6776 | 209.1 |
+| Three-card Nano | 6776 | 209.1 |
 
 All five full-vocabulary follow-up snapshots and six token sequences matched
 byte for byte. Power and utilization were sampled every 300 ms including load.
-The fast build packs MXFP4 weights on load, overlaps expert work with the
+The three-card sm_70 build packs MXFP4 weights on load, overlaps expert work with the
 mixer reduction and retains half-precision ring outputs for the next read.
 
 With six lanes, a 524288-token context limit and a 2048 MiB reserve per card,
