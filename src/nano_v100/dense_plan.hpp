@@ -1,0 +1,80 @@
+#pragma once
+inline int dense_rows(int rows, int cols, int window) {
+    if (rows == 512 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 640 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 768 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 1280 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 1344 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 1376 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 1536 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 512) {
+        constexpr int widths[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 768) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 1280) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 1344) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 1376) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 1536) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 1, 4, 2, 1, 1, 2, 1, 1, 1, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 4096) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 4, 4, 4, 1, 1, 4, 4, 4, 4, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 3072 && cols == 6144) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 2, 1};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 4096 && cols == 3072) {
+        constexpr int widths[] = {2, 2, 2, 1, 4, 2, 4, 2, 4, 4, 4, 4, 4, 4, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 6176 && cols == 3072) {
+        constexpr int widths[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 87380 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 2, 1, 4, 4, 1, 4, 4, 1, 4, 4, 4, 4, 1, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    if (rows == 87382 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 2, 1, 4, 4, 1, 4, 4, 1, 4, 4, 4, 4, 1, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    return 0;
+}

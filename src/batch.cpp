@@ -243,6 +243,16 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
     const int was = e_.lane();
     const auto td = std::chrono::steady_clock::now();
     last_calls = 0;
+#if FNX_NANO
+    // Finished lanes skip draft_next but still need their committed history.
+    if (mode_ == BatchDrafts::mtp) {
+        for (int i = 0; i < n; ++i) {
+            if (!out[i].eos && keep[i] < limit[i]) continue;
+            e_.use_lane(lanes[i]->lane);
+            e_.draft(keep[i], true, r0[i], got[i], e_.pos() - keep[i]);
+        }
+    }
+#endif
     draft_next(lanes, going, r0, got);
     last_draft_ms = ms_since(td);
     e_.use_lane(was);
@@ -283,6 +293,14 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
+#if FNX_NANO
+    const bool sample = samp_drafts_ && std::any_of(going.begin(), going.end(), [&](int i) {
+        return lanes[i]->s.temperature > 0.f;
+    });
+    const bool batch = mtp && ng > 1 && env_flag("FNX_NANO_DRAFT_BATCH") &&
+        (!sample || env_flag("FNX_NANO_SAMPLE_BATCH")) &&
+        std::none_of(going.begin(), going.end(), [&](int i) { return pen_drafts_ && penalizes(lanes[i]->s); });
+#endif
     const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
@@ -320,6 +338,71 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
         std::fprintf(stderr, "%s\n", s.c_str());
     }
+#if FNX_NANO
+    // Each proposal depends only on its lane’s preceding row and RNG.
+    // Keep lookups and chain lengths per lane, then launch one graph per depth.
+    if (batch) {
+        if (trace_) std::fprintf(stderr, "draft batch: %d lanes sampled=%d\n", ng, (int) sample);
+        Engine::DraftCandidates candidates;
+        auto pick = [&](BatchLane& lane, const std::vector<int>& tokens, int row, Dist& q) {
+            if (!sample || lane.s.temperature == 0.f) return tokens[row];
+            q = make_dist(candidates.at(row), lane.s);
+            std::uniform_real_distribution<double> unif(0.0, 1.0);
+            return draw(q, unif(lane.rng));
+        };
+        std::vector<Engine::DraftRow> rows;
+        std::vector<int> source(ng), remaining(ng);
+        for (int g = 0; g < ng; ++g) {
+            const int i = going[g], lane = lanes[i]->lane, used = (int) got[i].size();
+            const int p = e_.lane_pos(lane) - used;
+            for (int j = 0; j < used; ++j) rows.push_back({lane, p + j, r0[i] + j, got[i][j]});
+            source[g] = (int) rows.size() - 1;
+        }
+        const auto first = e_.draft_batch(rows, true, sample ? &candidates : nullptr);
+        ++last_calls;
+        for (int g = 0; g < ng; ++g) {
+            BatchLane& L = *lanes[going[g]];
+            Dist q;
+            const int d = plan[g], token = pick(L, first, source[g], q);
+            if (!d) {
+                L.shadow = token;
+                L.shadow_q = std::move(q);
+            }
+            if (!look[g].empty() && look[g][0] == token) {
+                L.drafts.assign(look[g].begin(), look[g].begin() + d);
+                L.qs.assign(d, Dist{});
+                if (d) L.qs[0] = std::move(q);
+            } else if (int k = std::min(d, chain_room[g])) {
+                ++L.chains;
+                L.chain = true;
+                L.drafts = {token};
+                L.qs.clear();
+                L.qs.push_back(std::move(q));
+                remaining[g] = k - 1;
+            }
+        }
+        for (int depth = 1;; ++depth) {
+            rows.clear();
+            for (int g = 0; g < ng; ++g) {
+                if (!remaining[g]) continue;
+                const auto& L = *lanes[going[g]];
+                rows.push_back({L.lane, e_.lane_pos(L.lane) - 1 + depth, source[g], L.drafts.back()});
+                source[g] = (int) rows.size() - 1;
+            }
+            if (rows.empty()) break;
+            const auto tokens = e_.draft_batch(rows, false, sample ? &candidates : nullptr);
+            ++last_calls;
+            for (int g = 0; g < ng; ++g) {
+                if (!remaining[g]) continue;
+                auto& L = *lanes[going[g]];
+                L.qs.emplace_back();
+                L.drafts.push_back(pick(L, tokens, source[g], L.qs.back()));
+                --remaining[g];
+            }
+        }
+        return;
+    }
+#endif
     for (size_t g = 0; g < going.size(); ++g) {
         const int i = going[g];
         BatchLane& L = *lanes[(size_t) i];

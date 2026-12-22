@@ -1,7 +1,7 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 and two and three cards), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
-# picture encoder and the reference tools, which need llama.cpp's CUDA libraries. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
+# picture encoder link and reference tools, which need llama.cpp's CUDA libraries. Nano's encoder objects compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
 
@@ -47,11 +47,16 @@ jobs:
           - model: nano
             arch: 70
             ncard: 2
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
           - model: nano
             arch: 70
             ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+          # Three cards on another architecture keep the portable Nano kernels.
+          - model: nano
+            arch: 86
+            ncard: 3
+            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -105,6 +110,21 @@ jobs:
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
       - run: tools/build_guards_check.sh
+
+  nano-vision:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
+          path: llama.cpp-nano
+      - name: Patch and compile mtmd against Nano's llama.cpp checkout
+        run: |
+          python3 vision/split/stage_mtmd.py "$PWD/llama.cpp-nano" "$PWD/build/nano-vision/mtmd"
+          cmake -S vision -B build/nano-vision -DLLAMA_DIR="$PWD/llama.cpp-nano" -DMTMD_DIR="$PWD/build/nano-vision/mtmd" -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build build/nano-vision --target nano-vision-objects -j"$(nproc)"
 
   front:
     runs-on: ubuntu-24.04

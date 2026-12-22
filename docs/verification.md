@@ -337,26 +337,9 @@ byte for byte identical on all four prompts. Its batched windows pass, and its d
 
 ## Mistral 5 Nano
 
-To check draft prefill on idle cards, set `MODEL` and `MTP` to the main and draft GGUF paths in `serve/sfnx-nano.json`.
-`check_mtp` runs cache-only prefill and full draft windows on the same tokens, comparing every live draft K, V and
-indexer key byte on every card. Include uneven chunks, page boundaries and a second pass. For speed, sample utilization
-and power throughout and discard the first read of each run. The plain `prompt` run has no draft block attached.
-
-```sh
-export FNX_MAX_CTX=524288 FNX_LANES=6 FNX_KV_RESERVE_MIB=2048
-tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 641 2049 4095 4096 4097 5999 8192
-tools/s27.sh bin/fnx_run "$MODEL" prompt ref/nano_long6k.bin 8192 8192 32768
-tools/s27.sh bin/fnx_run "$MODEL" prompt_mtp ref/nano_long6k.bin "$MTP" 8192 8192 32768
-```
-
-On three V100s (2026-12-20), the draft cache matched byte for byte at all 17 lengths above. With three drafts and
-lookup up to 15, the code edit and 6k prompt each gave identical 128-token continuations and draft acceptance counts
-greedy and sampled (temperature 0.7, top-p 0.95, seeds 42 and 123). The main prompt path's top-64 logits matched
-both saved sFNX prompt runs byte for byte over 64 steps. [Prefill rates](benchmarks.md#nano-prefill).
-
-NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`make FNX_MODEL=nano`, [docs/config.md](config.md#model)), measured
-2026-12-18 against llama.cpp 3ea58b12 (`llama.cpp-nano/`, the first with Nano and its draft block). The bar is the
-gap between llama.cpp's CPU and CUDA backends on Nano, each teacher-forced on its CUDA greedy run's tokens
+NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`make FNX_MODEL=nano`, [docs/config.md](config.md#mistral-5-nano)),
+checked against llama.cpp `3ea58b12` (`llama.cpp-nano/`, the first with Nano and its draft block). The bar is the gap
+between llama.cpp's CPU and CUDA backends on Nano, each teacher-forced on its CUDA greedy run's tokens
 (`ref/fnx_logref`); sFNX is held to it against both. Prompts: `ref/nano_edit1.bin` (a code edit, 641 tokens, Nano's
 chat template) and `ref/nano_long6k.bin` (5,999 tokens, past the indexer's 2,048), 64 steps each, f16 K/V, every
 expert in VRAM.
@@ -373,16 +356,73 @@ expert in VRAM.
 | | sFNX, two cards, against CPU | 98.44% / 100% | 3.53e-3 (windows), 3.59e-3 (prompt path) |
 
 The prompt path (two 2,048-row chunks a pass, the indexer's scores and attention on the tensor cores) against sFNX's own
-windows over the same prompt: KL 2.04e-3 on the edit (64 of 64 top-1) and 3.17e-3 on the 6k prompt (62 of 64).
+windows over the same prompt: KL 2.04e-3 on the edit (64 of 64 top-1) and 3.17e-3 on the 6k prompt (62 of 64). On the
+three-card V100 schedule (`src/nano_v100/`), `bin/nano_pair` matched main's five full-vocabulary follow-up logit
+snapshots and six seeded prose sequences byte for byte ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 - **Experts in RAM** (`FNX_EXPERT_RAM_GIB=16` on two cards): logits byte for byte those of every expert in VRAM, on both
   prompts, by windows and by the prompt path.
 - **Lanes** (`fnx_run lanes_greedy`, 6 lanes of `nano_long6k` rotated, 24 tokens each): every lane's tokens as alone.
 - **The indexer's top 2,048** (`bin/nano_top_test`): the selection kernel against a CPU stable sort on 36 cases with
-  ties, negatives and signed zeros, no difference.
-- **Pictures**: the encoder is llama.cpp's mtmd on the mmproj (pixtral: rows of cells, an `[IMG_BREAK]` row between
-  them, then `[IMG_END]`); checked by asking about `ref/img/cat.png` and `ref/img/sphinx.png`, both described
-  correctly. No logits reference for pictures yet.
+  ties, negatives and signed zeros, plus attention tile reads across 64-key boundaries and at the native context limit.
+
+### Three-card overlap, drafts and cache checks
+
+Build with `make -j32 FNX_MODEL=nano bin/nano_pair bin/sample_test` and run on idle cards with `MODEL` and `MTP` set to
+the paths in `serve/sfnx-nano.json` and the same runtime env:
+
+```sh
+export FNX_MAX_CTX=1048576 FNX_LANES=6 CUDA_MODULE_LOADING=LAZY
+export FNX_KV_RESERVE_MIB=2048 FNX_NANO_DENSE_CACHE=1 FNX_NANO_SHARED_ROWS=1
+export FNX_NANO_KV_SPLIT=1 FNX_NANO_SEGMENTS=1 FNX_NANO_MIX=1 FNX_NANO_MIX_PRIORITY=1 FNX_NANO_MIX_WINDOWS=12
+export FNX_NANO_DRAFT_BATCH=1 FNX_NANO_SAMPLE_BATCH=1 FNX_NANO_LANE_GRAPHS=1 FNX_PROMPT_CHECKPOINT=1
+bin/nano_contract_test
+bin/nano_top_test
+tools/s27.sh bin/fnx_run "$MODEL" check_cache ref/nano_long6k.bin "$MTP"
+tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 17 31 32 33 255 256 257 641 2049 4095 4096 4097 5999 8192
+tools/s27.sh bin/fnx_run "$MODEL" check_hybrid ref/nano_long6k.bin "$MTP"
+FNX_BATCH_FIXED=2 tools/s27.sh bin/fnx_run "$MODEL" check_mix ref/nano_long6k.bin "$MTP"
+tools/s27.sh bin/fnx_run "$MODEL" check_drafts ref/nano_long6k.bin "$MTP"
+FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 6 24
+```
+
+Run these separately on idle GPUs with the same settings:
+
+```sh
+timeout 240 .venv/bin/python tools/nano_pressure.py
+tools/s27.sh /usr/bin/env SAMPLE_TEST_LANES=6 "$PWD/bin/sample_test" "$MODEL" "$MTP" ref/nano_sample.bin 600 32
+tools/s27.sh "$PWD/bin/nano_pair" "$MODEL" "$MTP" /tmp/nano-current
+```
+
+- `check_cache`: changes the last prompt token and compares live, cloned and parked replay (including draft candidates)
+  with a cold read; checks that the donor scan rejects an incompatible prompt end, exact reuse counts and logits on
+  earlier boundaries, parked rollbacks/extensions, final draft cells, distinct parked endings and edits inside long
+  system/tools prefixes.
+- `check_mtp`: compares cache-only draft prefill against full draft windows byte for byte on each cell's owner across
+  all 17 lengths (uneven chunks, page boundaries, second pass).
+- `check_hybrid`: compares logits through restores, lane-layout changes and eviction with split K/V and segments.
+- `check_mix` and `check_drafts`: fixed proposal depth so timing cannot change sampling; compares proposals and tokens.
+- `tools/nano_pressure.py`: caps the pool at 837 pages and verifies a 196,580-token read completes while another lane
+  decodes (270 tokens alongside the read on 2026-12-22).
+- `bin/sample_test`: six-lane adaptive drafts against plain sampling over 600 seeds per mode (32 position checks passed;
+  omit `SAMPLE_TEST_LANES=6` for the full panel including mixed greedy and sampled lanes).
+- `bin/nano_pair`: writes `.logits` and `.tokens` files for `cmp` against another build.
+
+### Nano image requests
+
+On three idle V100s run [vision/split/check.sh](../vision/split/README.md) before starting the server. Both the split
+(9 / 9 / 12) and single-GPU builds matched the upstream mtmd encoder byte for byte on two passes over `ref/img/sphinx.png`
+and `ref/img/cat.png`. With `serve/run.sh serve/sfnx-nano.json` running on port 8080:
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+.venv/bin/python serve/api_smoke.py http://127.0.0.1:8080
+.venv/bin/python serve/image_test.py http://127.0.0.1:8080/v1
+```
+
+On 2026-12-22, `serve/sfnx-nano.json` passed all 10 API checks and all 6 image checks (`images: true`, Sphinx, headdress
+follow-up, cat in the same slot, and a picture alongside two text requests), as did GPU 2 alone and CPU fallback. Picture
+logits have no reference yet ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 **What the checks found on the way:** six requests at once failed with a vector's size error. The batcher counted a
 lane's page room in Flash-Next's 192-position pages, and Nano's hold 256. A Nano build's `KVP_POS` is its page now,

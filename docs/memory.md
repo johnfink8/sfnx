@@ -1,5 +1,7 @@
 # Memory: the K/V arena and experts in RAM
 
+For Mistral 5 Nano, see [Nano K/V placement](#nano-kv-placement). The arena below is for the Qwen engines that support it.
+
 Two problems with the same parts. Six conversations at 262,144 tokens need 1.57M positions of K/V, and the pool that
 fits beside every expert holds ~450k (int8). And a Q8_0 build's routed experts do not fit in VRAM at all. Both are
 solved by letting weights and K/V trade places, one expert slot at a time.
@@ -76,6 +78,23 @@ in place. Q8_0, 52 GiB in RAM, int8 K/V, a 62,793-token prompt (`fnx_run`): 496 
 MiB more a card for the recurrent layers' snapshots, at which point 52 and 55 no longer fit a first long prompt's
 buffers — int8 K/V, a 64 GiB conversation cache. Lab decode at 58 GiB with lookup drafts up to 15
 (`tools/lab.sh decode`, greedy): code edit 137.8 tok/s (130.4 with lookup capped at 7), new code 111.5.
+
+## Nano K/V placement
+
+Nano shares a pool of 256-position pages across lanes. Each position holds
+fp16 keys and values. By default each card keeps a copy. On three cards,
+`FNX_NANO_KV_SPLIT=1` assigns each attention layer to one card. This frees
+space for longer conversations but adds communication during prompt reads.
+
+With `FNX_NANO_SEGMENTS=1` and split K/V, the engine may copy a long lane's
+history to the other cards so they can verify different rows in parallel.
+It estimates whether the remaining reply can pay for the copies. It can start
+copying completed pages during prefill and reclaim the copies under pressure.
+
+The context limit applies to one request; the pool size printed at startup is shared across all lanes. On three V100s,
+`serve/sfnx-nano.json` leaves 1,096,448 positions free with split vision (1,113,088 total), so one 1,048,576-token
+history leaves at most 47,872 positions for the other lanes. The encoder, other GPU allocations and the per-card
+reserve all affect the pool size ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 ## The n-gram table on disk
 

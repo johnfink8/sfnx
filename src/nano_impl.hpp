@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 #include "kernels.hpp"
@@ -16,10 +17,12 @@
 #include "owned.hpp"
 
 namespace fnx {
+struct SharedProjection;
 
 // a lane's state on one card: its page table, the GDP states and conv histories; the engine's current-lane pointers in
 // CardBuf are a copy of the lane's (Engine::use_lane)
 struct LaneDev {
+    int* replica[2]{};
     int* pt = nullptr;
     std::vector<float*> S, chist;
     int* ctl = nullptr;               // [2]: the lane's position and tag in a batched window
@@ -44,7 +47,9 @@ struct CardBuf {
     NanoGroup grp;
     cublasHandle_t blas = nullptr;
     __half *xh = nullptr, *wh = nullptr;
+    SharedProjection* shared_up[2]{};
     size_t xh_n = 0, wh_n = 0;
+    std::unordered_map<const DW*, const __half*> dense;   // optional trunk weights shared by the two prompt chunks
     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
     float* R = nullptr;       // [MAXT][N]: the window's token embeddings as uploaded (ROW_W)
     float* Rs = nullptr;      // [MAXT][3][N]: the three streams
@@ -57,6 +62,8 @@ struct CardBuf {
     int8_t* stq = nullptr;
     float* std_ = nullptr;
     float* gin = nullptr;     // [MAXT][gdp_gin(ngh)]
+    float* parts = nullptr;
+    void* attq = nullptr;
     float *aq = nullptr, *akv = nullptr, *att = nullptr, *apart = nullptr;   // MQA: q, K | V | indexer key, output, splits
     // the indexer (contexts past IDX_TOP): the LayerNorm of the read and its q8_1 rows, the query heads, the head weights,
     // every position's score a row (iscore_w wide, iscore_rows rows), the picks [NANO_PFR][IDX_TOP]
@@ -75,6 +82,8 @@ struct CardBuf {
     void* ehq = nullptr;      // its q8_1 rows
     float* h = nullptr;       // [MAXT][max(ffs, fds)]: the shared expert's or the dense FFN's up, activated
     void* hq = nullptr;       // its q8_1 rows, with a twin
+    int8_t* htq = nullptr;
+    float* htd = nullptr;
     float* lato = nullptr;    // [MAXT][N]: the latent through latent_up (the same on every card)
     float* bo = nullptr;      // [MAXT][NANO_BO]: the mixer's partial | the routed latent's, summed across the cards
     float* hfin = nullptr;    // [MAXT][N]: the head's read (result_norm): the draft layer's source
@@ -88,7 +97,7 @@ struct CardBuf {
     unsigned long long* am_keys = nullptr;
     unsigned* err = nullptr;          // the window's error bits (ring timeouts and range, NaN logits)
     std::vector<float*> S, chist;     // the current lane's
-    __half* pool = nullptr;           // the paged K/V pool: n_pages pages of NANO_PAGE halves
+    __half* pool = nullptr;           // the paged K/V pool: n_pages pages of nano_page() halves
     int n_pages = 0;
     int* pt = nullptr;                // the current lane's page table
     std::vector<float*> snap, hsnap;  // what commit() cuts a window back to
@@ -105,13 +114,14 @@ struct CardBuf {
         std::vector<int> key;
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
-                           batch_graphs = std::vector<GraphSlot>(MAXT + 1);
+                           batch_graphs = std::vector<GraphSlot>(2 * MAXT + 1);
     // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done
     std::vector<cudaEvent_t> pass_ev;
     // a prompt chunk's sums on the copy engines (pf_common.cuh's pf_ring_run): f16 rows of NANO_BO (a card's share of
     // NANO_PFR rows), two sets by the sum's parity, a receive slot per reduce hop, flags [2][PF_RING_STEPS] set by the
     // previous card; n*: the next card's (this set's ring: the twins sum among themselves); seq: the last sum's number
     struct PfRing {
+        cudaStream_t stream = nullptr;  // prompt transfers only, separate from decode scheduling
         __half *send = nullptr, *in[NCARD - 1][2] = {}, *ag[2] = {};
         __half *nin[NCARD - 1][2] = {}, *nag[2] = {};
         unsigned *flags = nullptr, *nflags = nullptr;
@@ -131,6 +141,7 @@ struct CardBuf {
     // the draft block's (engine_common.cu's draft window)
     float *mtp_emb = nullptr, *mtp_src = nullptr, *mtp_logits = nullptr, *mtp_bv = nullptr;
     int *mtp_bi = nullptr, *mtp_ctl = nullptr;
+    const int **mtp_rows = nullptr, **host_mtp_rows = nullptr;   // per-row position and page table
     int* mtp_pen = nullptr;
     float* mtp_pen_par = nullptr;
     float* mtp_tk_v = nullptr;
@@ -144,8 +155,10 @@ struct CardBuf {
 
 // what engine_common.cu reads of this model (engine_parts.hpp says what each is)
 constexpr int ROW_W = N;
-constexpr int LANE_ROW_COLS = 2;
-inline void lane_row_extra(const int**, int, const LaneDev&) {}
+constexpr int LANE_ROW_COLS = 4;
+inline void lane_row_extra(const int** rows, int r, const LaneDev& lane) {
+    for (int i = 0; i < 2; ++i) rows[(2 + i) * MAXT + r] = lane.replica[i];
+}
 inline void card_lane(CardBuf& b, const LaneDev& L) {
     b.pt = L.pt;
     b.S = L.S;

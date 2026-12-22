@@ -257,8 +257,6 @@ void hold_to(const Layout& L, const Contract& c, const std::string& file, Errs& 
         if (!c.w.count(name)) e.add(file + ": tensor " + name + " (" + type_name(t.type) + " " + shape(t.ne) + ") is not one the engine knows");
 }
 
-int run_lo(int total, int n, int c) { return c * (total / n) + (c < total % n ? c : total % n); }
-
 size_t nbytes(const TensorDesc& t) {
     const TypeInfo ti = type_info(t.type);
     return (size_t) (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3] / ti.block) * (size_t) ti.bytes;

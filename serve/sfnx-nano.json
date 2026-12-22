@@ -6,7 +6,7 @@
   "--mtp",
   "models/NemoChonk-Nano-95B-A7B/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
   "--max-context",
-  "131072",
+  "1048576",
   "--spec",
   "3",
   "--lookup",
@@ -19,7 +19,20 @@
  ],
  "cwd": ".",
  "env": {
-  "FNX_KV_RESERVE_MIB": "2048"
+  "CUDA_MODULE_LOADING": "LAZY",
+  "FNX_KV_RESERVE_MIB": "2048",
+  "FNX_NANO_DENSE_CACHE": "1",
+  "FNX_NANO_SHARED_ROWS": "1",
+  "FNX_NANO_KV_SPLIT": "1",
+  "FNX_NANO_SEGMENTS": "1",
+  "FNX_NANO_MIX": "1",
+  "FNX_NANO_MIX_PRIORITY": "1",
+  "FNX_NANO_MIX_WINDOWS": "12",
+  "FNX_NANO_DRAFT_BATCH": "1",
+  "FNX_NANO_SAMPLE_BATCH": "1",
+  "FNX_NANO_LANE_GRAPHS": "1",
+  "FNX_PROMPT_CHECKPOINT": "1",
+  "SFNX_VISION_SPLIT": "1"
  },
  "tokenizer": "data/tokenizer-nano",
  "model_name": "nemochonk-nano-95b-a7b",
@@ -28,7 +41,7 @@
   "/usr/local/cuda/bin",
   "/usr/local/cuda/lib64"
  ],
- "port": 8096,
+ "port": 8080,
  "gpu": [
   0,
   1,
@@ -41,7 +54,6 @@
   "mmproj": "models/NemoChonk-Nano-95B-A7B/mmproj-F16.gguf",
   "model": "models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
   "gpu": true,
-  "max_tokens": 1024,
-  "cuda_device": 2
+  "max_tokens": 1024
  }
 }

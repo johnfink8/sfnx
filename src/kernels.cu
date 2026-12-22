@@ -1,6 +1,9 @@
 // fnx kernels. Quantized dot products come from ggml (vecdotq.cuh), the rest follows llama.cpp's qwen4exp graph
 // (src/models/qwen4exp.cpp) operation by operation.
 #include "kernels.hpp"
+#ifdef FNX_SEED_ROWS
+#include "nano_kernels.hpp"
+#endif
 #include "env.hpp"
 
 #include <cuda_fp16.h>
@@ -2189,7 +2192,43 @@ void swiglu_stacked_f32(const float* gu, float* h, int ffs, int T, void* st) {
 
 namespace fnx {
 #if FNX_KPART == 6
+#ifdef FNX_SEED_ROWS
 namespace {
+// Each CTA still sees one full window. Split twins have separate value and scale strides.
+template <bool Split>
+__global__ void __launch_bounds__(Q8S_THREADS) k_seed_grid(Q8Segs g, int rows, int cols, const block_q8_1* y,
+                                                          const int8_t* tq, const float* td) {
+    const int t = blockIdx.y * MAXT;
+    g.out[0] += t * rows;
+    q8s_block<MAXT, FNX_SEED_ROWS, Split, false>(g, rows, cols, y + t * (cols / 32), Split ? tq + t * cols : nullptr,
+                                                Split ? td + t * (cols / 32) : nullptr, blockIdx.x);
+}
+}  // namespace
+
+void q8s_seed(const Q8S& w, int rows, int cols, const void* input, float* out, int tokens, cudaStream_t stream) {
+    static_assert(MAXT == 16 && FNX_SEED_ROWS == 2);
+    if (rows <= 0 || cols <= 0 || cols % 32 || tokens < MAXT || tokens % MAXT || tokens > NANO_PFR)
+        throw std::runtime_error("q8s_seed: expected complete windows in a prompt chunk");
+    Q8Segs g{};
+    g.q[0] = w.q;
+    g.d[0] = w.d;
+    g.out[0] = out;
+    g.end[0] = g.stride[0] = rows;
+    int8_t* tq;
+    float* td;
+    twin_of(input, cols, tq, td);
+    const auto* y = static_cast<const block_q8_1*>(input);
+    constexpr int tile = Q8S_THREADS / 32 * FNX_SEED_ROWS;
+    const dim3 grid((rows + tile - 1) / tile, tokens / MAXT);
+    if (tq) k_seed_grid<true><<<grid, Q8S_THREADS, 0, stream>>>(g, rows, cols, y, tq, td);
+    else k_seed_grid<false><<<grid, Q8S_THREADS, 0, stream>>>(g, rows, cols, y, nullptr, nullptr);
+    ck_launch("q8s_seed");
+}
+#endif
+namespace {
+#ifdef FNX_DENSE_PLAN
+#include "dense_plan.hpp"
+#endif
 template <int R, bool SPLIT, bool SEG>
 void q8s_launch(const Q8Segs& g, int rows, int cols, const block_q8_1* y, const int8_t* tq, const float* td, int T, cudaStream_t s) {
     const dim3 grid((rows + Q8S_THREADS / 32 * R - 1) / (Q8S_THREADS / 32 * R));
@@ -2228,6 +2267,19 @@ void q8s_run(const Q8Segs& g, int rows, int cols, const void* y, int T, void* st
     if (cols % 16) throw std::runtime_error("q8s_gemv: columns must be a multiple of 16");
     const block_q8_1* yq = (const block_q8_1*) y;
     cudaStream_t s = (cudaStream_t) st;
+#ifdef FNX_DENSE_PLAN
+    if constexpr (!SEG) {
+        const int width = dense_rows(rows, cols, T);
+        if (width) {
+            if (width == 1) q8s_launch<1, false>(g, rows, cols, yq, T, s);
+            else if (width == 2) q8s_launch<2, false>(g, rows, cols, yq, T, s);
+            else if (width == 4) q8s_launch<4, false>(g, rows, cols, yq, T, s);
+            else throw std::runtime_error("q8s_gemv: unsupported rows per warp");
+            ck_launch("q8s_gemv");
+            return;
+        }
+    }
+#endif
     // rows per warp: four for big matrices (activation loads shared by more rows), one when that leaves few blocks. The
     // segmented variant only for its one use, q/k/v (8192 rows and more): fewer kernels to compile
     if constexpr (SEG) {

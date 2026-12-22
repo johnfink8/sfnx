@@ -73,6 +73,17 @@ public:
     // logits); the caller puts the prompt's last token through a window for its next token. With the draft layer
     // attached it reads the rows too, each paired with the token after it (`after`: the one after the last row)
     void prefill(const std::vector<int>& tokens, int after = -1);
+#if FNX_NANO
+    // While a prompt is queued, the server may run a window on other lanes.
+    std::function<bool()> on_prompt_flight;
+    int mixed_windows = 0;
+    void plan_attention(int lane, int budget);
+    void prefill_for_reply(const std::vector<int>& tokens, int after, int prompt, int budget) {
+        nano_prefill(tokens, after, false, prompt, budget);
+    }
+    double replica_ms = 0;  // accumulated conversion time
+    bool last_row_attention = false;
+#endif
     std::function<void(int)> on_prefill_chunk;   // after each chunk of prefill(): the rows read so far
     // images. Token ids at or above IMAGE_TOK are image cells: the caller gives each picture's cells ids made from its
     // hash, so a prefix match tells pictures apart. The PLE n-grams read them as the model's image token
@@ -98,6 +109,13 @@ public:
     // the draft head's TOPK_N highest (penalized) logits for that token into last_draft_cands as top_tokens() gives them
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
+#if FNX_NANO
+    struct DraftRow {
+        int lane, pos, source, token;
+    };
+    using DraftCandidates = std::vector<std::vector<std::pair<float, int>>>;
+    std::vector<int> draft_batch(const std::vector<DraftRow>& rows, bool from_main, DraftCandidates* candidates = nullptr);
+#endif
     std::vector<std::pair<float, int>> last_draft_cands;
     double last_draft_ms = 0.0;       // wall time of the last draft()
     double last_draft_gpu_ms = 0.0;   // its graph's GPU time (the slowest card)
@@ -122,7 +140,13 @@ public:
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
     // pages a lane can still take: the free ones, and with FNX_ARENA the ones the experts' slots can still lend
-    int free_pages() const { return (int) free_pages_.size() + (arena_cap_ - arena_w_); }
+    int free_pages() const {
+        int available = (int) free_pages_.size() + (arena_cap_ - arena_w_);
+#if FNX_NANO
+        for (const auto& lane : lanes_) available += 2 * (int) lane.replica.pages[0].size();
+#endif
+        return available;
+    }
     // when set: called when lane `lane` needs `pages` more pages than the pool has free (after any arena lend), before
     // the call is refused, to free them by parking other lanes (it may switch lanes, but must leave the current lane
     // current, its state untouched). Not called again from inside itself, nor while a window is uncommitted (lanes
@@ -163,7 +187,10 @@ public:
     // memory costs every card VRAM): its tokens and, per card, the recurrent states, the conv and PLE
     // histories and the QSA raw-key rings (a checkpoint); with kv also its K/V rows, pooled QSA keys and the draft
     // layer's cells up to its length (a parked sequence)
+    // Nano's final prompt draft cell includes the token just beyond the saved prefix.
+    int draft_after() const { return lanes_[cur_].draft_after; }
     struct SeqState {
+        int draft_after = -1;
         std::vector<int> tokens;
         std::vector<Image> images;    // its images (rows null)
         bool kv = false;
@@ -215,7 +242,19 @@ private:
     // well under 2^20 of them). FNX_PF_SEQ_START sets the first start (a test)
     static constexpr unsigned PF_SEQ_RESET = 1u << 31;
     void pf_seq_reset(unsigned start);
+#if FNX_NANO
+    struct Replica {
+        int valid = 0;
+        bool tables_ready = false;  // prefill copies pages before verification uploads their mappings
+        std::vector<int> pages[2];
+    };
+#endif
     struct LaneHost {
+        int draft_after = -1;
+#if FNX_NANO
+        Replica replica;
+        int attention_end = 0;
+#endif
         int pos = 0;
         unsigned tag = 1;
         std::vector<int> history, pages;   // pages: logical -> physical
@@ -225,6 +264,17 @@ private:
     std::vector<LaneHost> lanes_;
     int cur_ = 0;
     std::vector<int> free_pages_;
+#if FNX_NANO
+    bool hybrid_ = false, row_attention_ = false;
+    bool replica_tables_[MAXT+1]{};
+    void drop_replica(int lane = -1);
+    void copy_replica(int lane, int end);
+    void finish_replica(int lane, int end);
+    int prefill_replica(int prompt, int budget, int rows);
+    bool use_replica(const std::vector<int>& lanes, int rows) const;
+    void prepare_replicas(const std::vector<int>& lanes, const std::vector<int>& counts);
+    void prepare_replica(int lane, int rows);
+#endif
     bool in_pool_short_ = false;   // on_pool_short is running
     // FNX_ARENA: pages [0, arena_base_) are the K/V pool's own, [arena_base_, arena_w_) borrowed from the arena pool's
     // slots (the coldest first), up to arena_cap_ (the pool keeps 2 MAXT TOPK slots on every card); all 0 without one
@@ -304,7 +354,11 @@ private:
     struct RowsWindow {          // verify_rows()'s window until its commit_rows()
         std::vector<int> lanes, counts, tokens;
     } rows_pending_;
+#if FNX_NANO
+    void mtp_enqueue(int T, bool batch = false);
+#else
     void mtp_enqueue(int T);
+#endif
     const Mtp* mtp_ = nullptr;
     std::vector<Pf*> pf_;
     // the prompt path's rows per chunk (FNX_PF_ROWS, a multiple of MAXT up to 8192, default 4096: prompts over 1k tokens
@@ -351,10 +405,13 @@ private:
     void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes
-    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after);
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget);
+    friend void check_hybrid(Engine&, const Mtp&, const std::vector<int>&);
     // Only fnx_run's cache check replays full draft windows over the same prompt chunks.
     friend void check_draft_cache(Engine&, const std::vector<int>&, int);
-    void nano_prefill(const std::vector<int>& tokens, int after, bool reference);
+    void nano_prefill(const std::vector<int>& tokens, int after, bool reference, int prompt = 0, int budget = 0);
+    int mix_windows_ = 0;
+    std::vector<CardBuf*> cbp_;   // optional first prompt stream, disjoint from decode scratch
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
 #endif
 };

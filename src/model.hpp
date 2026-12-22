@@ -172,8 +172,8 @@ struct LayerW {
     float* dt_bias = nullptr;            // [ngh]
     float* ssm_a = nullptr;              // [ngh]
     float* ssm_norm = nullptr;           // [ngh * 64]
-    // MQA (this card's query heads [q0, q0 + nq); the K/V head and the indexer copied)
-    DW a_q, a_kv, a_out;                 // a_q: [nq * 256][N]; a_kv: k (256) | v (256) | indexer k (128); a_out: [N][nq * 256]
+    // Split cache: the owner projects all queries together. The output keeps the head groups for ring rounding.
+    DW a_q, a_kv, a_out[NCARD];          // a_q: [heads * HD][N]; a_kv: K | V | indexer K; a_out: [N][group heads * HD]
     float* idx_proj = nullptr;           // f32 [4][N]: the indexer's head weights
     DW idx_qb;                           // [4 * 128][N], on the indexer's own LayerNorm of the input
     float *idx_kn_w = nullptr, *idx_kn_b = nullptr;   // [128]

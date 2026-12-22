@@ -53,6 +53,8 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1);
 
 struct GenStats {
     int prompt_tokens = 0, reused = 0, generated = 0;
+    int matched = 0, saved = 0;
+    double save_ms = 0, restore_ms = 0;
     double prompt_ms = 0, decode_ms = 0;
     long drafts_accepted = 0, drafts_offered = 0;
     int rounds = 0, lookup_rounds = 0;
@@ -80,6 +82,7 @@ struct CacheStats {
 struct CachedConv {
     std::shared_ptr<Engine::SeqState> kv;
     std::vector<std::shared_ptr<Engine::SeqState>> ckpts;
+    std::weak_ptr<Engine::SeqState> rolling;  // prompt-end checkpoint among ckpts; replaced independently of message boundaries
     size_t len = 0;   // its tokens
     long used = 0;    // last use, for eviction
 };
@@ -105,7 +108,7 @@ public:
     // of a parked one); the last goes through generate()'s first window. progress(done, total) after each read chunk.
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
     void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
-              const ReadHints& hints = {});
+              const ReadHints& hints = {}, int reply_budget = 0);
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
     // pages go back to the pool
@@ -121,16 +124,10 @@ public:
     // The copy is left at the donor's last checkpoint at or inside `upto` (the prompt's reusable part, at most its
     // length - 1 as read() counts it), where read() continues it: a lane left past it would have read() park a second
     // copy of a conversation still live on the donor's lane. No such checkpoint: an error (the clone scan asks first).
-    void clone_from(const Session& donor, size_t upto);
-    // the length of this conversation's last checkpoint at or inside `tokens` (0: none), where a clone of it lands
-    // and read() continues. A donor without one would be copied and then thrown away: read() finds nothing to
-    // continue from and re-reads the whole prompt, so the clone scan asks first.
-    size_t checkpoint_within(size_t tokens) const {
-        size_t best = 0;
-        for (const State& s : live_.ckpts)
-            if (s->tokens.size() <= tokens) best = std::max(best, s->tokens.size());
-        return best;
-    }
+    void clone_from(const Session& donor, size_t upto, const std::vector<int>& prompt);
+    size_t checkpoint_within(size_t tokens, const std::vector<int>& prompt) const;
+    // Prompt-end checkpoints: 0 off, 1 every read, 2 after rollback. Optional spacing for deeper edits.
+    int prompt_checkpoint = 0, checkpoint_step = 0;
     bool speculate = true;   // false: one row a window, no drafts (the reference the speculative sampler must match)
     // up to max_new tokens after the prompt; emit(token) for each, in order (the stopping token included); stop: checked
     // between windows. The engine keeps every emitted token but the last
@@ -150,7 +147,7 @@ private:
     size_t bytes_held() const;
     void evict(size_t need);
     void park_live_();
-    void checkpoint(Conv& c);
+    void checkpoint(Conv& c, GenStats& st, bool rolling = false);
     std::vector<int> prompt_;   // the prompt being answered (its last token not yet in the engine)
     GenStats* timing_ = nullptr;   // generate()'s stats while it runs
     bool is_eos(int t) const;

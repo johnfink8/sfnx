@@ -16,9 +16,13 @@ constexpr int LOOKUP_N = 3;   // n-gram length of the lookup drafts
 constexpr int LOOKUP_MIN = 3;   // the fewest lookup drafts a round offers (Session::lookup)
 constexpr size_t PARK_MIN = 1024;   // a conversation shorter than this is read again rather than parked
 constexpr size_t ROOT_MIN = 1024;   // a first message (system prompt and tools) this long is parked on its own
-// ... when it is a system or developer message (the role token after <|im_start|>): what other conversations share. A
-// first user message stays with its conversation (copying it on its own cost 2 s of a 114k read)
+// Share the system or tool prefix. Keep a first user message with its conversation
+// (copying it separately cost 2 s of a 114k read).
+#if FNX_NANO
+constexpr int BOS = 1, SYSTEM_PROMPT = 17, AVAILABLE_TOOLS = 5;
+#else
 constexpr int ROLE_SYSTEM = 8678, ROLE_DEVELOPER = 33259;
+#endif
 // a parked first message carries checkpoints this far apart inside it: a prompt whose first message changes near its
 // end (pi's system prompt ends with the AGENTS.md files) starts from the last one before the change
 constexpr size_t ROOT_STEP = 4096;
@@ -140,6 +144,11 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
     : e_(e), K_(K), LK_(lookup_k), eos_(std::move(eos)), turn_(turn), lane_(lane), cache_(std::move(cache)) {
     if (K_ < 1 || K_ + 1 > MAXT) throw std::runtime_error("session: K must be 1.." + std::to_string(MAXT - 1));
     if (LK_ < 0 || LK_ + 1 > MAXT) throw std::runtime_error("session: lookup drafts must be 0.." + std::to_string(MAXT - 1));
+    const long long policy = env_int("FNX_PROMPT_CHECKPOINT", 0), step = env_int("FNX_CHECKPOINT_STEP", 0);
+    if (policy < 0 || policy > 2) throw std::runtime_error("FNX_PROMPT_CHECKPOINT must be 0, 1 or 2");
+    if (step && (step < 1024 || step > 1048576)) throw std::runtime_error("FNX_CHECKPOINT_STEP must be 0 or 1024..1048576");
+    prompt_checkpoint = (int) policy;
+    checkpoint_step = (int) step;
     if (!cache_) throw std::runtime_error("session: no cache");
 }
 
@@ -150,37 +159,55 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
-void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+// The last draft cell depends on the next prompt token. A clone must land
+// on the same checkpoint read() would accept, before paying for the copy.
+static int usable_checkpoint(const std::vector<std::shared_ptr<Engine::SeqState>>& ckpts, size_t upto,
+                             const std::vector<int>& prompt) {
+    int best = -1;
+    for (size_t i = 0; i < ckpts.size(); ++i) {
+        const auto& state = *ckpts[i];
+        const size_t n = state.tokens.size();
+        if (n > upto || n >= prompt.size() || (state.draft_after >= 0 && state.draft_after != prompt[n])) continue;
+        if (best < 0 || n >= ckpts[best]->tokens.size()) best = (int) i;
+    }
+    return best;
+}
+
+size_t Session::checkpoint_within(size_t tokens, const std::vector<int>& prompt) const {
+    const int i = usable_checkpoint(live_.ckpts, tokens, prompt);
+    return i < 0 ? 0 : live_.ckpts[i]->tokens.size();
+}
+
+void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints, int reply_budget) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
     const auto t0 = std::chrono::steady_clock::now();
     const int n = (int) prompt.size();
     const size_t body = (size_t) n - 1;   // the tokens the engine is to hold before generate()
+    st.matched = st.saved = 0;
+    st.save_ms = st.restore_ms = 0;
     const bool caching = cache_->budget > 0 && hints.cache;
     // how much of a conversation the prompt can start from: all of it when the prompt extends it, else its longest
     // checkpoint inside the shared prefix (ck: that checkpoint, -1 for all)
-    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int& ck) -> size_t {
+    auto usable = [&](const std::vector<int>& toks, const std::vector<State>& ckpts, int after, int& ck) -> size_t {
         size_t c = 0;
         while (c < toks.size() && c < body && toks[c] == prompt[c]) ++c;
+        st.matched = std::max(st.matched, (int) c);
         ck = -1;
-        if (c == toks.size()) return c;
-        size_t best = 0;
-        for (size_t i = 0; i < ckpts.size(); ++i)
-            if (ckpts[i]->tokens.size() <= c && ckpts[i]->tokens.size() >= best) {
-                best = ckpts[i]->tokens.size();
-                ck = (int) i;
-            }
-        return best;
+        // The last draft cell depends on prompt[c], even when the whole prefix matches.
+        if (c == toks.size() && (after < 0 || after == prompt[c])) return c;
+        ck = usable_checkpoint(ckpts, c, prompt);
+        return ck < 0 ? 0 : ckpts[ck]->tokens.size();
     };
     const std::vector<int> hist = e_.history();
     int ck_live = -1;
-    const size_t from_live = usable(hist, live_.ckpts, ck_live);
+    const size_t from_live = usable(hist, live_.ckpts, e_.draft_after(), ck_live);
     int best_parked = -1, ck_parked = -1;
     size_t from_parked = 0;
     for (size_t i = 0; i < cache_->parked.size(); ++i) {
         int ck = -1;
-        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, ck);
+        const size_t u = usable(cache_->parked[i].kv->tokens, cache_->parked[i].ckpts, cache_->parked[i].kv->draft_after, ck);
         if (u > from_parked) {
             from_parked = u;
             best_parked = (int) i;
@@ -191,6 +218,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     auto park_live = [&] {
         if (caching) park_live_();
     };
+    const bool rollback = (from_parked > from_live ? ck_parked : ck_live) >= 0;
     if (from_parked > from_live) {
         park_live();
         Conv c = std::move(cache_->parked[(size_t) best_parked]);
@@ -203,6 +231,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             throw;
         }
         if (ck_parked >= 0) e_.load_state(*c.ckpts[(size_t) ck_parked]);
+        st.restore_ms += ms_since(t_load);
         c.kv.reset();
         live_ = std::move(c);
         std::fprintf(stderr, "conversation cache: restored %zu tokens in %.0f ms, parked=%zu bytes=%zu\n", from_parked, ms_since(t_load),
@@ -210,7 +239,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
     } else if (from_live < hist.size()) {
         if (from_live * 2 < hist.size() || hist.size() - from_live >= DROP_PARK_MIN) park_live();
         if (ck_live >= 0) {
+            const auto begin = std::chrono::steady_clock::now();
             e_.load_state(*live_.ckpts[(size_t) ck_live]);
+            st.restore_ms += ms_since(begin);
         } else {
             e_.reset();
             live_ = Conv{};
@@ -234,8 +265,16 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
             }
         if (hints.keep > (int) at && (size_t) hints.keep < body) cps.push_back((size_t) hints.keep);
     }
+    if (caching && checkpoint_step)
+        for (size_t k = (at / checkpoint_step + 1) * checkpoint_step; k < body; k += checkpoint_step)
+            cps.push_back(k);
     size_t root = 0;
-    if (caching && at == 0 && body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER))
+#if FNX_NANO
+    const bool system = body > 1 && prompt[0] == BOS && (prompt[1] == SYSTEM_PROMPT || prompt[1] == AVAILABLE_TOOLS);
+#else
+    const bool system = body > 1 && prompt[0] == turn_ && (prompt[1] == ROLE_SYSTEM || prompt[1] == ROLE_DEVELOPER);
+#endif
+    if (caching && at == 0 && system)
         for (size_t i = 1; i < body; ++i)
             if (prompt[i] == turn_) {
                 if (i >= ROOT_MIN) {
@@ -256,7 +295,12 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                 if (progress) progress((int) pos + done, n);
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
+#if FNX_NANO
+                e_.prefill_for_reply(seg, prompt[end], n, reply_budget);
+#else
+                (void) reply_budget;
                 e_.prefill(seg, prompt[end]);
+#endif
             } catch (...) {
                 e_.on_prefill_chunk = nullptr;
                 throw;
@@ -267,7 +311,9 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end == body) break;
         if (end == root) {
             bool have = false;
-            for (const Conv& p : cache_->parked) have = have || (p.kv->tokens.size() == root && std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin()));
+            for (const Conv& p : cache_->parked)
+                if (p.kv->draft_after == e_.draft_after() && p.kv->tokens.size() == root &&
+                    std::equal(p.kv->tokens.begin(), p.kv->tokens.end(), prompt.begin())) have = true;
             if (!have) {
                 const auto t_root = std::chrono::steady_clock::now();
                 Conv c;
@@ -281,17 +327,36 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
                              root, cache_->parked.back().ckpts.size(), ms_since(t_root));
             }
         }
-        checkpoint(live_);
+        checkpoint(live_, st);
     }
+    // A client may re-render just the reply. The last turn marker can be many tool calls behind it.
+    if (caching && body > at && (prompt_checkpoint == 1 || (prompt_checkpoint == 2 && rollback)))
+        checkpoint(live_, st, true);
     live_.len = body;
     evict(0);
     prompt_ = prompt;
     st.prompt_ms = ms_since(t0);
+    if (st.matched > st.reused || env_flag("FNX_CACHE_TRACE"))
+        std::fprintf(stderr, "conversation cache: lane %d prompt %d matched %d reused %d reread %d saved %d in %.2f ms restored in %.2f ms\n",
+                     lane_, n, st.matched, st.reused, st.matched - st.reused, st.saved, st.save_ms, st.restore_ms);
 }
 
-void Session::checkpoint(Conv& c) {
-    c.ckpts.push_back(e_.save_state(false));
-    while (c.ckpts.size() > MAX_CKPTS) c.ckpts.erase(c.ckpts.begin());
+void Session::checkpoint(Conv& c, GenStats& st, bool rolling) {
+    const auto begin = std::chrono::steady_clock::now();
+    State next = e_.save_state(false);
+    if (rolling) {
+        auto old = std::find(c.ckpts.begin(), c.ckpts.end(), c.rolling.lock());
+        if (old != c.ckpts.end()) c.ckpts.erase(old);
+        c.rolling = next;
+    }
+    c.ckpts.push_back(std::move(next));
+    const auto extra = c.rolling.lock();
+    if (c.ckpts.size() > MAX_CKPTS && (!extra || std::find(c.ckpts.begin(), c.ckpts.end(), extra) == c.ckpts.end()))
+        c.ckpts.erase(c.ckpts.begin());
+    if (c.ckpts.size() > MAX_CKPTS + 1)
+        c.ckpts.erase(c.ckpts.begin() + (c.ckpts.front() == extra ? 1 : 0));
+    ++st.saved;
+    st.save_ms += ms_since(begin);
 }
 
 size_t Session::bytes_held() const {
@@ -309,11 +374,12 @@ void Session::park_live_() {
     const std::vector<int>& hist = e_.history();
     if (cache_->budget == 0 || hist.size() < PARK_MIN) return;
     for (const Conv& p : cache_->parked)   // already parked as it is (a conversation brought back and left unchanged)
-        if (p.kv->tokens == hist) return;
+        if (p.kv->draft_after == e_.draft_after() && p.kv->tokens == hist) return;
     Conv c;
     const auto t_park = std::chrono::steady_clock::now();
     c.kv = e_.save_state(true);
     c.ckpts = live_.ckpts;
+    c.rolling = live_.rolling;
     c.len = hist.size();
     c.used = live_.used;
     cache_->parked.push_back(std::move(c));
@@ -346,14 +412,13 @@ void Session::reload(const Engine::SeqState& s) {
     live_.used = ++cache_->clock;
 }
 
-void Session::clone_from(const Session& donor, size_t upto) {
+void Session::clone_from(const Session& donor, size_t upto, const std::vector<int>& prompt) {
     if (this == &donor || lane_ == donor.lane_)
         throw std::runtime_error("session: clone_from onto its own lane");
     if (cache_ != donor.cache_) throw std::runtime_error("session: clone_from across different conversation caches");
-    const State* at = nullptr;
-    for (const State& s : donor.live_.ckpts)
-        if (s->tokens.size() <= upto && (!at || s->tokens.size() > (*at)->tokens.size())) at = &s;
-    if (!at) throw std::runtime_error("session: clone_from: the donor has no checkpoint inside " + std::to_string(upto) + " tokens");
+    const int i = usable_checkpoint(donor.live_.ckpts, upto, prompt);
+    if (i < 0) throw std::runtime_error("session: clone_from: no compatible checkpoint inside " + std::to_string(upto) + " tokens");
+    const State& at = donor.live_.ckpts[i];
     const int was = e_.lane();
     try {
         park();   // the target's old conversation goes to the shared cache before its lane is replaced
@@ -361,10 +426,10 @@ void Session::clone_from(const Session& donor, size_t upto) {
         std::shared_ptr<Engine::SeqState> state = e_.save_state(true);
         e_.use_lane(lane_);
         e_.load_state(*state);
-        e_.load_state(**at);   // back to the checkpoint; the pages past it go back to the pool
+        e_.load_state(*at);   // back to the checkpoint; the pages past it go back to the pool
         live_ = donor.live_;   // the checkpoints are immutable and apply to the copied K/V too
         live_.kv.reset();
-        const size_t keep = (*at)->tokens.size();
+        const size_t keep = at->tokens.size();
         live_.ckpts.erase(std::remove_if(live_.ckpts.begin(), live_.ckpts.end(), [&](const State& s) { return s->tokens.size() > keep; }),
                           live_.ckpts.end());
         e_.use_lane(was);
@@ -568,7 +633,13 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         st.drafts_accepted += used - 1;
         ctx.insert(ctx.end(), o.begin(), o.begin() + used);
         x = o[used - 1];
-        if (done) break;
+        if (done) {
+#if FNX_NANO
+            // A continuation can reuse the terminal window, including its draft cells.
+            e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p);
+#endif
+            break;
+        }
         // the next window's rows read ahead as its tokens become known (FNX_NGRAM=disk; nothing otherwise): x now, the
         // drafts as the draft layer makes them, so verify waits only for what the last of them still needs
         const bool ahead = e_.ngram_reads_ahead();

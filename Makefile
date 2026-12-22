@@ -47,7 +47,7 @@ MAKEFLAGS += --no-builtin-rules
 build: bin/sfnx bin/sfnx-vision
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
-CONFIG ?= serve/sfnx.json
+CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
 # refuses when it starts. Its path is made absolute but a link is kept a link (repointing it then
@@ -90,6 +90,15 @@ NVFLAGS += -DFNX_NCARD=$(FNX_NCARD) -DFNX_ARCH=$(ARCH)
 # bin/s27_run). build/model holds it as build/ncard holds the count; the 27B is built for two, three or four cards
 # (src/s27_attn.cuh: every card reads as many KV heads), other counts refused. nano (Mistral 5 Nano: src/nano_*,
 # the goals below)
+# Installing a shipped Nano config must never rebuild the default Qwen engine.
+ifneq ($(filter install,$(MAKECMDGOALS)),)
+ifneq ($(filter sfnx-nano.json,$(notdir $(CONFIG))),)
+FNX_MODEL ?= nano
+ifneq ($(strip $(FNX_MODEL)),nano)
+$(error $(CONFIG) requires FNX_MODEL=nano)
+endif
+endif
+endif
 FNX_MODEL ?= 35b
 override FNX_MODEL := $(strip $(FNX_MODEL))
 $(if $(filter fnx 35b 27b nano,$(FNX_MODEL)),,$(error FNX_MODEL: fnx, 35b, 27b or nano, not '$(FNX_MODEL)'))
@@ -109,8 +118,8 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
-NANO_GOALS := nano $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
-$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN),$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN),$(MAKECMDGOALS)): make FNX_MODEL=nano))
+NANO_GOALS := nano install bin/sample_test $(NANO_BIN) bin/nano_pair bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
 .DEFAULT_GOAL := nano
@@ -143,7 +152,7 @@ bin/stage_test: tools/stage_test.cpp src/gguf.cpp src/gguf.hpp build/model
 NANO_SRC := src/nano_model.cpp src/nano_model.hpp src/gguf.cpp src/gguf.hpp build/model
 bin/nano_probe: tools/nano_probe.cpp $(NANO_SRC) build/ncard
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_NCARD=$(FNX_NCARD) -o $@ tools/nano_probe.cpp src/nano_model.cpp src/gguf.cpp
-bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
+bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_index.hpp src/nano_layout.hpp $(NANO_SRC) $(wildcard data/nano-layout/*.txt)
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
@@ -151,7 +160,7 @@ bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
-bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
+bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/moe_schedule.hpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
 # YaRN's band, angles and magnitude against ggml's, on the CPU alone
 bin/rope_test: tools/rope_test.cpp src/rope.hpp
@@ -169,6 +178,23 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
+# Fixed schedule and weight layout measured on three PCIe V100s.
+ifeq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD),nano-70-3)
+ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
+NANO_LIB := -lcublasLt
+build/model.o: private NVFLAGS += -DFNX_ATTENTION_COSTS
+build/nano_engine.o: private NVFLAGS += -DFNX_GRAPH -DFNX_RING_PRIORITY=2 -DFNX_WINDOW_RING -DFNX_INDEX_PEER -DFNX_NANO_INDEX=1
+build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
+build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
+build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
+build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o: private NVFLAGS += -DFNX_MX_BAND=32
+build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
+build/kernels_p6.o build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_ROWS=2
+build/kernels_p6.o: private NVFLAGS += -DFNX_DENSE_PLAN
+# Existing three-card builds may still have objects using the original expert layout.
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o build/kernels_p6.o: Makefile
+endif
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC
 build/kernels_p%.o: src/kernels.cu $(STAMPS)
@@ -193,7 +219,7 @@ bin/load_probe: build/tool_load_probe.o build/gguf.o build/model.o build/ple_io.
 	$(NVCC) $(NVFLAGS) -o $@ $^ -lcuda
 bin/s27_run: build/tool_s27_run.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 bin/s27_bw_probe: build/tool_s27_bw_probe.o
 	@mkdir -p bin
 	$(NVCC) $(NVFLAGS) -o $@ $^
@@ -202,10 +228,10 @@ bin/kbench bin/s27_probe bin/s27_ring_test bin/moe_mma_bench bin/topk_test: bin/
 	$(NVCC) $(NVFLAGS) -o $@ $^
 bin/sfnx: build/tool_sfnx.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
-bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test: bin/%: build/tool_%.o $(ENG_OBJ)
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
+bin/fnx_run bin/sample_test bin/cache_test bin/lanes_test bin/batch_test bin/nano_top_test bin/nano_pair: bin/%: build/tool_%.o $(ENG_OBJ)
 	@mkdir -p bin
-	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas -lcuda -lpthread
+	$(NVCC) $(NVFLAGS) -o $@ $^ -lcublas $(NANO_LIB) -lcuda -lpthread
 
 # the lab (tools/fnx_lab.cpp): bin/fnx_lab keeps the model loaded and runs fnx_run's commands from build/libfnx_lab.so,
 # which holds the engine and is reloaded after a rebuild; both use the shared CUDA runtime, and the lab exports the
@@ -238,8 +264,10 @@ build/loader_rev.$(LOADER_REV):
 build/tool_fnx_hold.o build/tool_fnx_lab.o: build/loader_rev.$(LOADER_REV)
 build/tool_fnx_hold.o build/tool_fnx_lab.o: NVFLAGS += -DFNX_LOADER_REV='"$(LOADER_REV)"'
 
-# the image encoder (vision/): llama.cpp's mtmd, built there with CUDA for ARCH
-LU := $(LLAMA_REF)
+# Nano stages a patched copy of llama.cpp-nano's mtmd into build/ (leaving llama.cpp-nano untouched)
+# and compiles it against llama and ggml. Other models link their checkout's libmtmd.so.
+LU := $(abspath $(LLAMA_REF))
+VISION_LIB := $(LU)/build/bin/$(if $(filter 1,$(FNX_NANO)),libllama,libmtmd).so
 # llama.cpp's libraries are built once (the rule below has no prerequisites), so ones built for another arch or with
 # another nvcc stop here, not at the first picture ("no kernel image") or as kernels the driver compiles from PTX at
 # load. The arch is the cubins' in libggml-cuda.so itself; nvcc is the one CMake found when it configured, by its path
@@ -248,13 +276,13 @@ LU := $(LLAMA_REF)
 # says so by name rather than as a mismatch. A second worktree's llama.cpp is the main checkout's: one arch and
 # toolkit a box. The encoder is rebuilt with the engine's arch (build/arch)
 .PHONY: llama-check
-llama-check: $(LU)/build/bin/libmtmd.so
+llama-check: $(VISION_LIB)
 	@lib=$(LU)/build/bin/libggml-cuda.so; dump=$(CUDA)/bin/cuobjdump; \
 	[ -x "$$dump" ] || { echo "llama-check: no cuobjdump at $$dump: CUDA=$(CUDA) is not a CUDA toolkit" >&2; exit 1; }; \
 	[ -f "$$lib" ] || { echo "llama-check: no $$lib: llama.cpp in $(LU)/build was built without CUDA (GGML_CUDA=ON)" >&2; exit 1; }; \
 	elf=$$("$$dump" --list-elf "$$lib") || { echo "llama-check: $$dump --list-elf $$lib failed" >&2; exit 1; }; \
 	got=$$(printf '%s\n' "$$elf" | sed -n 's/.*\.\(sm_[0-9a-z]*\)\.cubin$$/\1/p' | sort -u | tr '\n' ' '); \
-	[ "$$got" = "sm_$(ARCH) " ] || { echo "llama-check: $$lib holds kernels for '$$got', this build is for sm_$(ARCH): reconfigure llama.cpp with -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) and rebuild it (cmake --build $(LU)/build --target mtmd llama)" >&2; exit 1; }; \
+	[ "$$got" = "sm_$(ARCH) " ] || { echo "llama-check: $$lib holds kernels for '$$got', this build is for sm_$(ARCH): reconfigure llama.cpp with -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) and rebuild it (cmake --build $(LU)/build --target $(if $(filter 1,$(FNX_NANO)),llama,mtmd llama))" >&2; exit 1; }; \
 	set -- $(LU)/build/CMakeFiles/*/CMakeCUDACompiler.cmake; \
 	[ -f "$$1" ] || { echo "llama-check: no $(LU)/build/CMakeFiles/*/CMakeCUDACompiler.cmake: CMake never configured CUDA there" >&2; exit 1; }; \
 	[ $$# = 1 ] || { echo "llama-check: $$# CMake versions configured $(LU)/build ($$*): which nvcc built it is unknown; move it aside and make builds it again" >&2; exit 1; }; \
@@ -270,13 +298,26 @@ llama-check: $(LU)/build/bin/libmtmd.so
 	now=$$(printf '%s\n' "$$ver" | sed -n 's/.*, V\([0-9.]*\)$$/\1/p'); \
 	[ -n "$$now" ] || { echo "llama-check: no version in $(NVCC) --version: '$$ver'" >&2; exit 1; }; \
 	[ "$$was" = "$$now" ] || { echo "llama-check: llama.cpp in $(LU)/build was configured with nvcc $$was ($$1), this build's $(NVCC) is $$now. CMake keeps the compiler it first found: move $(LU)/build aside and make builds it again with $(NVCC)" >&2; exit 1; }
+ifeq ($(FNX_NANO),1)
+# Stage a patched copy of llama.cpp-nano's mtmd into build/ and keep its executable separate
+# so switching models cannot leave another model's encoder in bin/.
+.PHONY: nano-vision-build
+nano-vision-build: $(VISION_LIB) | llama-check
+	python3 vision/split/stage_mtmd.py "$(LU)" build/nano-vision/mtmd
+	cmake -S vision -B build/nano-vision -G Ninja -DLLAMA_DIR="$(LU)" -DMTMD_DIR="$(CURDIR)/build/nano-vision/mtmd" -DCMAKE_BUILD_TYPE=Release \
+	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+	cmake --build build/nano-vision --target sfnx-vision
+bin/sfnx-vision: nano-vision-build
+	mkdir -p bin && cmake -E copy_if_different build/nano-vision/sfnx-vision $@
+else
 bin/sfnx-vision: vision/sfnx_vision.cpp vision/*.h $(LU)/build/bin/libmtmd.so build/arch build/model | llama-check
 	mkdir -p bin && g++-14 -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -I$(LU)/tools/mtmd -o $@ vision/sfnx_vision.cpp \
 	    -L$(LU)/build/bin -lmtmd -lllama -lggml -lggml-base -lggml-cpu -Wl,-rpath,$(LU)/build/bin -lpthread
+endif
 
 # the llama.cpp reference tools (ref/): logits and tensor dumps the exactness checks compare against
 LLFLAGS = -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin
-ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
+ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(VISION_LIB) build/model | llama-check
 	g++-14 $(LLFLAGS) -o $@ $< -lllama -lggml -lggml-base
 ref/img_logref: ref/img_logref.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	g++-14 $(LLFLAGS) -I$(LU)/tools/mtmd -o $@ $< -lmtmd -lllama -lggml -lggml-base
@@ -289,9 +330,9 @@ bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(
 	    -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
-$(LU)/build/bin/libmtmd.so:
-	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
+$(VISION_LIB):
+	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)
-	cmake --build $(LU)/build --target mtmd llama
+	cmake --build $(LU)/build --target $(if $(filter 1,$(FNX_NANO)),llama,mtmd llama)

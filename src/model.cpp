@@ -33,7 +33,22 @@
 #include <stdexcept>
 #include <thread>
 
+#ifdef FNX_MX_BAND
+#include "mx_layout.cuh"
+#endif
+
 namespace fnx {
+
+#if FNX_NANO
+bool nano_hybrid() {
+#ifdef FNX_ATTENTION_COSTS
+    static const bool enabled = nano_split() && env_flag("FNX_NANO_SEGMENTS");
+    return enabled;
+#else
+    return false;
+#endif
+}
+#endif
 
 namespace {
 
@@ -227,12 +242,20 @@ struct Up {
     }
     // routed experts (h from expert_buf: every expert's matrix, stride bytes apart): to VRAM at p, or with an
     // ExpertCache each one's address in host_of (the layer's row of the card's host addresses)
-    void place(DW& w, const uint8_t* h, size_t bytes, size_t stride, const char** host_of) {
+    void place(DW& w, uint8_t* h, size_t bytes, size_t stride, const char** host_of) {
         if (!host_of) {
             w.p = put<uint8_t>(h, bytes);
+#ifdef FNX_MX_BAND
+            if (w.type == T_MXFP4)
+                mx::pack_device(w.p, w.n_in / 32, mx::bands(w.p, w.n_in, w.n_out, stride, bytes));
+#endif
             return;
         }
         void* dp = nullptr;
+#ifdef FNX_MX_BAND
+        if (w.type == T_MXFP4)
+            mx::pack_host(h, w.n_in / 32, mx::bands(h, w.n_in, w.n_out, stride, bytes));
+#endif
         if (store) dp = (void*) h;   // the shared host memory has one address for the CPU and the cards
         else ck(cudaHostGetDevicePointer(&dp, (void*) h, 0), "place: mapped pointer");
         for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = (const char*) dp + e * stride;
@@ -815,7 +838,6 @@ std::vector<Stager::Group> nano_groups(const Gguf& g) {
 // the rows and columns of the file's tensors one card reads
 struct NanoSlices {
     std::vector<int> heads, qr, kr, vr, gr, br, conv_r, ob;   // GDP: its heads' q, k, v, gate, beta rows; conv channels; output blocks
-    std::vector<int> aq, aob;                                 // MQA: its query heads' rows, their output blocks
     std::vector<int> kv_r, ik_r, iq_r, lat_r, out_r, fe_r, fd_r, fe_b, fd_b;
     int ffs = 0, fds = 0;
 };
@@ -841,10 +863,6 @@ NanoSlices nano_slices(const CardW& c) {
     for (int r : s.vr) s.conv_r.push_back(GH * GK_ * (1 + GR) + r);
     for (int h : s.heads)
         for (int b = 0; b < GV / 32; ++b) s.ob.push_back(h * GV / 32 + b);
-    for (int h = c.q0; h < c.q0 + c.nq; ++h) {
-        for (int i = 0; i < HD; ++i) s.aq.push_back(h * HD + i);
-        for (int b = 0; b < HD / 32; ++b) s.aob.push_back(h * HD / 32 + b);
-    }
     s.kv_r = range(0, HD), s.ik_r = range(0, nano::IDX_D), s.iq_r = range(0, nano::IDX_H * nano::IDX_D);
     s.lat_r = range(0, LAT), s.out_r = range(0, N), s.fe_r = range(c.ff0, c.ff1), s.fd_r = range(c.fd0, c.fd1);
     s.fe_b = range(c.ff0 / 32, c.ff1 / 32), s.fd_b = range(c.fd0 / 32, c.fd1 / 32);
@@ -897,7 +915,7 @@ float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx)
 // one block's tensors (T: its tensor by name after "blk.L."): a GDP or an MQA mixer and an FFN of the given kind; with
 // streams, its residual streams' reads, writes and mixes (the draft block has none)
 void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
-                     bool mqa, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
+                     int slot, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
                      const char** host_dn = nullptr) {
     const int g = c.ngh, GH = nano::GH;
     if (streams) {
@@ -918,19 +936,26 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         w.hc = up.put<float>(hc.data(), hc.size() * 4);
     }
     w.attn_norm = up.f32(T("attn_norm.weight"), N);
-    if (mqa) {
-        w.a_q = up.dense(up.rows(T("attn_q.weight"), s.aq));
+    if (slot >= 0) {
+        if (nano_owns(slot, c.dev) || (slot < NANO_MQA && nano_hybrid())) {
+            const int q0 = nano_split() ? 0 : c.q0, nq = nano_split() ? nano::NQH : c.nq;
+            w.a_q = up.dense(up.rows(T("attn_q.weight"), range(q0 * HD, (q0 + nq) * HD)));
+            nano_q8(w.a_q, nq * HD, N, at + "attn_q rows");
+            for (int i = 0; i < (nano_split() ? NCARD : 1); ++i) {
+                const int a = nano_split() ? nano::run_lo(nano::NQH, NCARD, i) : c.q0;
+                const int b = nano_split() ? nano::run_lo(nano::NQH, NCARD, i + 1) : c.q0 + c.nq;
+                w.a_out[i] = up.dense(up.cols(T("attn_output.weight"), range(a * HD / 32, b * HD / 32)));
+                nano_q8(w.a_out[i], N, (b - a) * HD, at + "attn_output columns");
+            }
+        }
         w.a_kv = nano_stack(up, {{&T("attn_k.weight"), &s.kv_r}, {&T("attn_v.weight"), &s.kv_r}, {&T("indexer.attn_k.weight"), &s.ik_r}});
-        w.a_out = up.dense(up.cols(T("attn_output.weight"), s.aob));
         w.idx_proj = up.f32_rows(T("indexer.proj.weight"), range(0, nano::IDX_H), N);
         w.idx_qb = up.dense(up.rows(T("indexer.attn_q_b.weight"), s.iq_r));
         w.idx_kn_w = up.f32(T("indexer.k_norm.weight"), nano::IDX_D);
         w.idx_kn_b = up.f32(T("indexer.k_norm.bias"), nano::IDX_D);
         w.idx_qn_w = up.f32(T("indexer.q_norm.weight"), N);
         w.idx_qn_b = up.f32(T("indexer.q_norm.bias"), N);
-        nano_q8(w.a_q, c.nq * HD, N, at + "attn_q rows");
         nano_q8(w.a_kv, NANO_KV_ROWS, N, at + "K | V | indexer key");
-        nano_q8(w.a_out, N, c.nq * HD, at + "attn_output columns");
         nano_q8(w.idx_qb, nano::IDX_H * nano::IDX_D, N, at + "indexer.attn_q_b");
     } else {
         w.g_in = nano_stack(up, {{&T("attn_q.weight"), &s.qr},
@@ -991,7 +1016,7 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
     for (int l = 0; l < NL; ++l) {
         const std::string blk = "blk." + std::to_string(l) + ".";
         const bool host = !resident.empty() && nano_moe(l);
-        nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l),
+        nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l) ? nano_slot(l) : -1,
                         nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
                         "block " + std::to_string(l) + "'s ", host ? &c.ec_host_gu[(size_t) l * NEXP] : nullptr,
                         host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr);
@@ -1207,7 +1232,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
                 sink.L.clear();
                 Up up{sink, nullptr, &mc.allocs};
                 auto T = [&](const std::string& n) -> const Tensor& { return src->t(blk + n); };
-                nano_load_block(up, T, cw, nano_slices(cw), mc.L, true, nano::Ffn::MOE, false, "the draft block's ");
+                nano_load_block(up, T, cw, nano_slices(cw), mc.L, NANO_SLOTS - 1, nano::Ffn::MOE, false, "the draft block's ");
                 mc.eh = up.dense(up.rows(T("nextn.eh_proj.weight"), range(0, N)));
                 nano_q8(mc.eh, N, 2 * N, "the draft block's nextn.eh_proj");
                 mc.enorm = up.f32(T("nextn.enorm.weight"), N);

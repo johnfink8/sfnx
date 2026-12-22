@@ -45,6 +45,22 @@ refused "FNX_MODEL=nano builds" FNX_MODEL=nano lab
 refused "FNX_MODEL=nano builds" FNX_MODEL=nano test-bin
 refused "make FNX_MODEL=nano" FNX_MODEL=35b bin/nano_probe
 refused "make FNX_MODEL=nano" FNX_MODEL=fnx bin/nano_top_test
+# A portable build can also pass the Nano contract. Check which kernels the server links.
+refused "requires FNX_MODEL=nano" FNX_MODEL=35b install CONFIG=serve/sfnx-nano.json
+if [ "$model" = nano ]; then
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" install CONFIG=serve/sfnx-nano.json 2>&1) ||
+        failed "cannot install the Nano config"
+    case "$plan" in
+        *build/nano_engine.o*"unit runs serve/sfnx-nano.json"*) ;;
+        *) failed "Nano install did not select the Nano engine and config" ;;
+    esac
+    plan=$(make -Bn ARCH="$arch" FNX_NCARD="$ncard" FNX_MODEL=nano bin/sfnx 2>&1) ||
+        failed "cannot inspect the Nano build"
+    case "$plan" in
+        *build/nano_experts.o*) [ "$arch-$ncard" = 70-3 ] || failed "V100 schedule on sm_$arch with $ncard cards" ;;
+        *) [ "$arch-$ncard" != 70-3 ] || failed "missing three-card V100 schedule" ;;
+    esac
+fi
 # the same settings padded with spaces, from the command line and from the environment
 make -n ARCH=" $arch " FNX_NCARD=" $ncard" FNX_MODEL=" $model " build/arch > /dev/null 2>&1 ||
     failed "make with ARCH=' $arch ' FNX_NCARD=' $ncard' FNX_MODEL=' $model ' stopped"
