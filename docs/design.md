@@ -100,9 +100,14 @@ resumes decoding after the copy, and short shared prefixes stay on the normal re
 
 ## Pictures
 
-`bin/sfnx-vision` (llama.cpp's mtmd and the model's mmproj) encodes them on GPU2, or the CPU if that card cannot take
-it. A picture's cells get the encoder's rows and llama.cpp's interleaved M-RoPE positions. The cache matches a picture
-by its hash.
+The `bin/sfnx-vision` process encodes pictures using mtmd and the model's mmproj.
+Nano builds [mtmd from this repository](../vision/mtmd/UPSTREAM.md). Its mixed
+profile places successive groups of Pixtral layers on GPUs 0, 1 and 2.
+Only activations cross the two layer boundaries. Other profiles use GPU 2.
+The front end can fall back to CPU encoding if GPU startup fails.
+
+The Qwen engines use interleaved M-RoPE positions. Nano uses Pixtral
+rows with image break and end tokens. The cache matches a picture by its hash.
 
 ## Quants
 
@@ -148,6 +153,37 @@ decode is ~3x slower a row than Flash-Next's and the drafts carry it the same wa
   with cuBLAS on the tensor cores, the recurrent layers through Flash-Next's `gdn_prompt`, attention per head as two
   cuBLAS products around a causal softmax (the scores in blocks of queries that fit 256 MiB), the sums on the copy
   engines with each half's sum crossing the links while the pass's other chunk computes.
+
+## Mistral 5 Nano
+
+On three V100s the build selects the schedule in `src/nano_v100/`. The loader
+repacks MXFP4 experts once from the original GGUF. During prefill, expert
+computation can run alongside the reduction of the mixer outputs across PCIe.
+The draft block stores the cells needed for the first reply without predicting
+tokens the client already supplied.
+
+### Overlapping prompt reads and replies
+
+Suppose one lane starts a long tool result while two others are writing replies.
+Normally the two writers get a decode window between prompt passes. With
+`FNX_NANO_MIX=1`, the reader has separate buffers and the server can also
+submit decode windows between layers of the same pass. The writers share each
+window and keep their own drafts. The server returns to the reader's lane and
+checks its position before submitting more prompt work.
+
+The supplied settings allow up to 12 windows during a full 4,096-token pass.
+Shorter passes get fewer opportunities. The server can skip a window when
+pages are scarce or a lane is paused. The limit counts windows, not tokens.
+See [Nano settings](config.md#nano-profiles) and [K/V placement](memory.md#nano-kv-placement).
+
+### Reusing a rewritten turn
+
+With `FNX_PROMPT_CHECKPOINT=1`, a lane keeps a checkpoint just before the
+prompt's final token. If the client rewrites a tool call, the next request can
+resume there. Nano seeds each draft cell with the following token, so the
+checkpoint records that token too. If it changed, the engine falls back to
+an earlier matching checkpoint or reads the prompt again. The same check
+applies to live lanes, clones and conversations restored from host memory.
 
 ## Hardware
 

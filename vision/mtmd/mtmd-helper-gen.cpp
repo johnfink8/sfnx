@@ -3,7 +3,7 @@
 #include "mtmd-helper-common.h"
 #include "mtmd-helper-impl.h"
 #include "llama.h"
-#include "../src/llama-ext.h"
+#include "llama-ext.h"
 
 #include <algorithm>
 #include <cctype>

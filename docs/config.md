@@ -16,7 +16,8 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
-| `serve/sfnx-nano-mixed.json` | Text-only Nano on port 8080, three PCIe V100s. Six lanes, 524288 context and the draft GGUF from `serve/sfnx-nano.json`. |
+| [`serve/sfnx-nano.json`](../serve/sfnx-nano.json) | Nano with images, port 8096. Six lanes, 131,072 tokens per request, encoder on GPU 2. |
+| [`serve/sfnx-nano-mixed.json`](../serve/sfnx-nano-mixed.json) | Nano on three V100s, port 8080. Six lanes, 524,288 tokens per request, split K/V and overlapping prefill and decode. [Pixtral split across three GPUs](#nano-profiles). |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -151,19 +152,38 @@ split, the K/V on every card by default), 28 with 512 experts (top 10, MXFP4, in
 and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision`, `bin/fnx_run`,
 its contract's programs and tests, and refuses every other program by name.
 
+### Nano profiles
+
+Both profiles use the same engine, tokenizer and GGUFs. Point `models` at the
+parent directory of `NemoChonk-Nano-95B-A7B/`. That subdirectory holds the
+`UD-Q4_K_XL/` shards, the `mtp-…-Q8_0.gguf` draft block and, for images,
+`mmproj-F16.gguf`. The [vision profile](../serve/sfnx-nano.json) lists the exact filenames.
+
 With the defaults (`ARCH=70 FNX_NCARD=3`), Nano automatically uses the
 schedule in `src/nano_v100` and links cuBLASLt. Other architectures and card
 counts use the general Nano kernels. Both paths read the same GGUFs.
-To build the text engine and checks, run
+For both profiles, link an unmodified llama.cpp checkout at `3ea58b12` as
+`llama.cpp-nano/`. The build compiles [our copy of mtmd](../vision/mtmd/UPSTREAM.md)
+into the encoder and uses that checkout for llama, ggml and support files.
 
 ```sh
-PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano bin/sfnx bin/fnx_run bin/nano_top_test bin/nano_contract_test
+PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano bin/sfnx bin/sfnx-vision bin/fnx_run bin/nano_top_test bin/nano_contract_test
 ```
 
-Use `serve/sfnx-nano-mixed.json` for the measured text-only settings on three
-V100s. For vision, build `bin/sfnx-vision` too and use `serve/sfnx-nano.json`.
-Both profiles use the same engine binary. KV placement and prompt overlap are
-runtime settings.
+With the [front end installed](../README.md#running-it) and the cards idle,
+run one of these commands. Both profiles accept images and reserve 2 GiB per card.
+
+- `serve/run.sh serve/sfnx-nano-mixed.json` overlaps prefill and decode.
+  It sets `SFNX_VISION_SPLIT=1` and leaves `vision.cuda_device` unset so the
+  encoder sees all three GPUs. They hold 9, 9 and 12 Pixtral layers respectively.
+- `serve/run.sh serve/sfnx-nano.json` runs the encoder on GPU 2 and schedules
+  decode between prefill passes.
+
+Both profiles specify a CPU fallback if GPU encoder startup fails. To use
+the CPU explicitly, set `vision.gpu` to `false` in a copy of the profile.
+[Image timings and cache sizes](benchmarks.md#images-with-overlapping-prefill-and-decode).
+
+**Runtime settings.** The mixed profile enables the following options together.
 
 - `FNX_NANO_DENSE_CACHE=1` keeps dense weights converted for prompt products.
   `FNX_NANO_SHARED_ROWS=1` divides full chunks of the shared FFN by token row.
@@ -171,9 +191,16 @@ runtime settings.
   `FNX_NANO_SEGMENTS=1` the engine can copy a long lane's pages for parallel
   verification when the reply budget justifies it. These copies are reclaimable.
 - `FNX_NANO_MIX=1` reserves separate prompt buffers so active lanes can decode
-  while another lane reads. The profile requests 12 windows per full prompt pass.
+  while another lane reads. `FNX_NANO_MIX_WINDOWS=12` allows up to 12 decode
+  windows per full prompt pass. `FNX_NANO_MIX_PRIORITY=1` gives decode priority.
   Use resident experts with this profile. `FNX_PROMPT_CHECKPOINT=1` keeps a
   rolling checkpoint at the prompt boundary for the next turn.
+- `FNX_BATCH_DRAFTS=1` enables speculative decoding across lanes.
+  `FNX_NANO_DRAFT_BATCH=1` batches draft predictions by depth and
+  `FNX_NANO_SAMPLE_BATCH=1` includes sampled proposals. `FNX_NANO_LANE_GRAPHS=1`
+  lets additional lanes use captured CUDA graphs.
+
+### Nano model details
 
 - **What it runs**: Unsloth's UD-Q4_K_XL (dense matrices Q8_0, experts MXFP4) with its draft block from
   `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8

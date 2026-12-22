@@ -1611,7 +1611,35 @@ struct mtmd_model_loader {
             throw std::runtime_error(mtmd_format("%s: failed to init ggml context\n", __func__));
         }
 
-        // helper function
+        const char * setting = std::getenv("SFNX_VISION_SPLIT");
+        const bool split = setting && std::strcmp(setting, "0") && !ggml_backend_buft_is_host(buft);
+        ggml_backend_buffer_type_t types[3] = {buft};
+        if (split) {
+            if (std::strcmp(setting, "1") || no_alloc ||
+                model.proj_type != PROJECTOR_TYPE_PIXTRAL || hparams.n_layer != 30 ||
+                ggml_backend_buft_get_device(buft) != ggml_backend_dev_by_name("CUDA0")) {
+                throw std::runtime_error("SFNX_VISION_SPLIT=1 needs 30 Pixtral layers starting on CUDA0");
+            }
+            for (int i = 1; i < 3; i++) {
+                model.split_ctx[i-1].reset(ggml_init(params));
+                if (!model.split_ctx[i-1]) throw std::runtime_error("vision context allocation failed");
+                auto dev = ggml_backend_dev_by_name(i == 1 ? "CUDA1" : "CUDA2");
+                if (!dev) throw std::runtime_error("vision requires three GPUs");
+                types[i] = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        auto owner = [&](const std::string & name) {
+            if (!split) return 0;
+            // The text engine leaves about 380 MiB more on the last card.
+            // Give it two extra layers and the projection after patch merging.
+            if (name.rfind("v.blk.", 0) == 0) {
+                const int layer = std::stoi(name.substr(6));
+                if (layer < 0 || layer >= hparams.n_layer) throw std::runtime_error("bad Pixtral layer " + name);
+                return layer < 9 ? 0 : layer < 18 ? 1 : 2;
+            }
+            return name.rfind("mm.", 0) == 0 || name == "v.token_embd.img_break" ? 2 : 0;
+        };
+        auto ctx_for = [&](int i) { return i ? model.split_ctx[i-1].get() : model.ctx_data.get(); };
         std::unordered_set<std::string> loaded_tensor_names;
         auto get_tensor = [&](const std::string & name, bool required = true) {
             // Each tensor should only be loaded once; duplicates indicate a bug
@@ -1624,12 +1652,13 @@ struct mtmd_model_loader {
             }
             if (cur) {
                 tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
+                const int card = owner(name);
+                ggml_tensor * data_tensor = ggml_dup_tensor(ctx_for(card), cur);
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                model.mem_weights[ggml_backend_buft_get_device(types[card])] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -4733,13 +4762,20 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (int i = 0; i < (split ? 3 : 1); ++i) {
+                auto & buf = i ? model.split_buf[i-1] : model.buf;
+                buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_for(i), types[i]));
+                if (!buf) throw std::runtime_error("vision buffer allocation failed");
+                ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                if (split) {
+                    fprintf(stderr, "vision card %d weights %zu bytes\n", i, ggml_backend_buffer_get_size(buf.get()));
+                }
+            }
             // read the weight from file
             if (!no_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
-                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
+                    ggml_tensor * cur = ggml_get_tensor(ctx_for(owner(t->name)), t->name);
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
                     auto it_off = tensor_offset.find(t->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");

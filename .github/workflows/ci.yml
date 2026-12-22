@@ -1,7 +1,7 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
 # card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
-# picture encoder and the reference tools, which need llama.cpp's CUDA libraries. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
+# picture encoder link and reference tools, which need llama.cpp's CUDA libraries. Nano's encoder objects compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
 
@@ -110,6 +110,20 @@ jobs:
       - run: bin/nano_contract_test
         if: matrix.model == 'nano'
       - run: tools/build_guards_check.sh
+
+  nano-vision:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
+          path: llama.cpp-nano
+      - name: Compile the vendored encoder against Nano's llama.cpp headers
+        run: |
+          cmake -S vision -B build/nano-vision -DLLAMA_DIR="$PWD/llama.cpp-nano" -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build build/nano-vision --target nano-vision-objects -j"$(nproc)"
 
   front:
     runs-on: ubuntu-24.04

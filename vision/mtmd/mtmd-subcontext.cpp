@@ -67,7 +67,7 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
     return dev ? dev : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
 }
 
-mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes, bool split,
                              ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
     threadpool = mtmd_threadpool_init(n_threads);
 
@@ -95,6 +95,16 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
         ptrs.push_back(backend);
         bufts.push_back(ggml_backend_get_default_buffer_type(backend));
+        if (split) {
+            for (const char * name : {"CUDA1", "CUDA2"}) {
+                auto dev = ggml_backend_dev_by_name(name);
+                auto extra = dev ? ggml_backend_dev_init(dev, nullptr) : nullptr;
+                if (!extra) throw std::runtime_error("vision requires three GPUs");
+                split_backends.emplace_back(extra);
+                ptrs.push_back(extra);
+                bufts.push_back(ggml_backend_get_default_buffer_type(extra));
+            }
+        }
     } else {
         backend = backend_cpu;
         LOG_INF("%s: using CPU backend\n", __func__);

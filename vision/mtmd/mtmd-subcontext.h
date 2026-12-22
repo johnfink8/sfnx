@@ -38,6 +38,8 @@ struct mtmd_backends {
     ggml_backend_t backend     = nullptr; // backend_cpu if no accelerator
     ggml_backend_t backend_cpu = nullptr;
 
+    std::vector<ggml_backend_ptr> split_backends;
+
     // for ggml_backend_sched_new(), backend_cpu last
     std::vector<ggml_backend_t>             ptrs;
     std::vector<ggml_backend_buffer_type_t> bufts;
@@ -60,7 +62,7 @@ struct mtmd_backends {
     ggml_cgraph * alloc_graph(const std::function<ggml_cgraph * ()> & build);
 
     // device nullptr means CPU
-    mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
+    mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes, bool split,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
 

@@ -255,8 +255,10 @@ build/loader_rev.$(LOADER_REV):
 build/tool_fnx_hold.o build/tool_fnx_lab.o: build/loader_rev.$(LOADER_REV)
 build/tool_fnx_hold.o build/tool_fnx_lab.o: NVFLAGS += -DFNX_LOADER_REV='"$(LOADER_REV)"'
 
-# the image encoder (vision/): llama.cpp's mtmd, built there with CUDA for ARCH
-LU := $(LLAMA_REF)
+# Nano compiles its own mtmd against llama and ggml. Other models use their
+# checkout's mtmd. The reference tools continue to use the upstream libraries.
+LU := $(abspath $(LLAMA_REF))
+VISION_LIB := $(LU)/build/bin/$(if $(filter 1,$(FNX_NANO)),libllama,libmtmd).so
 # llama.cpp's libraries are built once (the rule below has no prerequisites), so ones built for another arch or with
 # another nvcc stop here, not at the first picture ("no kernel image") or as kernels the driver compiles from PTX at
 # load. The arch is the cubins' in libggml-cuda.so itself; nvcc is the one CMake found when it configured, by its path
@@ -265,13 +267,13 @@ LU := $(LLAMA_REF)
 # says so by name rather than as a mismatch. A second worktree's llama.cpp is the main checkout's: one arch and
 # toolkit a box. The encoder is rebuilt with the engine's arch (build/arch)
 .PHONY: llama-check
-llama-check: $(LU)/build/bin/libmtmd.so
+llama-check: $(VISION_LIB)
 	@lib=$(LU)/build/bin/libggml-cuda.so; dump=$(CUDA)/bin/cuobjdump; \
 	[ -x "$$dump" ] || { echo "llama-check: no cuobjdump at $$dump: CUDA=$(CUDA) is not a CUDA toolkit" >&2; exit 1; }; \
 	[ -f "$$lib" ] || { echo "llama-check: no $$lib: llama.cpp in $(LU)/build was built without CUDA (GGML_CUDA=ON)" >&2; exit 1; }; \
 	elf=$$("$$dump" --list-elf "$$lib") || { echo "llama-check: $$dump --list-elf $$lib failed" >&2; exit 1; }; \
 	got=$$(printf '%s\n' "$$elf" | sed -n 's/.*\.\(sm_[0-9a-z]*\)\.cubin$$/\1/p' | sort -u | tr '\n' ' '); \
-	[ "$$got" = "sm_$(ARCH) " ] || { echo "llama-check: $$lib holds kernels for '$$got', this build is for sm_$(ARCH): reconfigure llama.cpp with -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) and rebuild it (cmake --build $(LU)/build --target mtmd llama)" >&2; exit 1; }; \
+	[ "$$got" = "sm_$(ARCH) " ] || { echo "llama-check: $$lib holds kernels for '$$got', this build is for sm_$(ARCH): reconfigure llama.cpp with -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) and rebuild it (cmake --build $(LU)/build --target $(if $(filter 1,$(FNX_NANO)),llama,mtmd llama))" >&2; exit 1; }; \
 	set -- $(LU)/build/CMakeFiles/*/CMakeCUDACompiler.cmake; \
 	[ -f "$$1" ] || { echo "llama-check: no $(LU)/build/CMakeFiles/*/CMakeCUDACompiler.cmake: CMake never configured CUDA there" >&2; exit 1; }; \
 	[ $$# = 1 ] || { echo "llama-check: $$# CMake versions configured $(LU)/build ($$*): which nvcc built it is unknown; move it aside and make builds it again" >&2; exit 1; }; \
@@ -287,13 +289,25 @@ llama-check: $(LU)/build/bin/libmtmd.so
 	now=$$(printf '%s\n' "$$ver" | sed -n 's/.*, V\([0-9.]*\)$$/\1/p'); \
 	[ -n "$$now" ] || { echo "llama-check: no version in $(NVCC) --version: '$$ver'" >&2; exit 1; }; \
 	[ "$$was" = "$$now" ] || { echo "llama-check: llama.cpp in $(LU)/build was configured with nvcc $$was ($$1), this build's $(NVCC) is $$now. CMake keeps the compiler it first found: move $(LU)/build aside and make builds it again with $(NVCC)" >&2; exit 1; }
+ifeq ($(FNX_NANO),1)
+# Ninja tracks the in-tree encoder and its llama.cpp headers. Keep its output
+# separate so switching models cannot leave another model's encoder in bin/.
+.PHONY: nano-vision-build
+nano-vision-build: $(VISION_LIB) | llama-check
+	cmake -S vision -B build/nano-vision -G Ninja -DLLAMA_DIR="$(LU)" -DCMAKE_BUILD_TYPE=Release \
+	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14
+	cmake --build build/nano-vision --target sfnx-vision
+bin/sfnx-vision: nano-vision-build
+	mkdir -p bin && cmake -E copy_if_different build/nano-vision/sfnx-vision $@
+else
 bin/sfnx-vision: vision/sfnx_vision.cpp vision/*.h $(LU)/build/bin/libmtmd.so build/arch build/model | llama-check
 	mkdir -p bin && g++-14 -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -I$(LU)/tools/mtmd -o $@ vision/sfnx_vision.cpp \
 	    -L$(LU)/build/bin -lmtmd -lllama -lggml -lggml-base -lggml-cpu -Wl,-rpath,$(LU)/build/bin -lpthread
+endif
 
 # the llama.cpp reference tools (ref/): logits and tensor dumps the exactness checks compare against
 LLFLAGS = -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin
-ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
+ref/fnx_ref ref/fnx_logref: ref/%: ref/%.cpp ref/logref_yarn.hpp src/env.hpp $(VISION_LIB) build/model | llama-check
 	g++-14 $(LLFLAGS) -o $@ $< -lllama -lggml -lggml-base
 ref/img_logref: ref/img_logref.cpp ref/logref_yarn.hpp src/env.hpp $(LU)/build/bin/libmtmd.so build/model | llama-check
 	g++-14 $(LLFLAGS) -I$(LU)/tools/mtmd -o $@ $< -lmtmd -lllama -lggml -lggml-base
@@ -306,9 +320,9 @@ bin/ks_check: tools/ks_check.cpp src/quant_host.hpp src/gguf.cpp src/gguf.hpp $(
 	    -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base
 
 # llama.cpp's libraries, built in its own tree with CUDA for ARCH
-$(LU)/build/bin/libmtmd.so:
-	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 or later for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
+$(VISION_LIB):
+	test -e $(LU)/.git || { echo "clone llama.cpp into $(LU) first (a37cc46; a274a3948 or later for FNX_MODEL=35b; 3ea58b12 for FNX_MODEL=nano), or make LLAMA=path / LLAMA_REF=path" >&2; exit 1; }
 	cmake -S $(LU) -B $(LU)/build -G Ninja -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$(ARCH) -DCMAKE_BUILD_TYPE=Release \
 	    -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST_COMPILER=g++-14 \
 	    -DCMAKE_CUDA_COMPILER=$(NVCC)
-	cmake --build $(LU)/build --target mtmd llama
+	cmake --build $(LU)/build --target $(if $(filter 1,$(FNX_NANO)),llama,mtmd llama)

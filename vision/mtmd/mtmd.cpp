@@ -9,7 +9,7 @@
 
 #include "llama.h"
 #include "llama-cpp.h"
-#include "../src/llama-ext.h"
+#include "llama-ext.h"
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -961,6 +961,7 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
+                                                   models.v && models.v->split_ctx[0],
                                                    ctx_params.cb_eval, ctx_params.cb_eval_user_data);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler

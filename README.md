@@ -8,6 +8,7 @@ Three Tesla V100-32GB cards at ~$600 each, on PCIe Gen3 with no NVLink. Six conv
 full 262,144-token context, served by sFNX's own OpenAI chat and responses, Anthropic messages, tools and picture
 front end (`front/`). Unsloth's Q8_0 in prod, every expert in VRAM. sFNX was built for Qwen3.8-Flash-Next, which
 still runs on the same engine ([below](#flash-next)); the 35B is its architecture at smaller shapes.
+sFNX also runs [Mistral 5 Nano](#mistral-5-nano), with image input and optional overlap between prompt reads and replies.
 
 **Every layer is split across all three cards**, so one request reads weights from all three cards' memory at the same
 time. Splitting by layers — llama.cpp's default — passes one small activation per card boundary and works over any
@@ -184,11 +185,32 @@ build does; Q8_0 has not run on two. Details: [docs/benchmarks.md](docs/benchmar
 
 ## Mistral 5 Nano
 
-`make FNX_MODEL=nano` builds sFNX for Mistral's NemoChonk-Nano-95B-A7B at Unsloth's UD-Q4_K_XL (`serve/sfnx-nano.json`,
-port 8096): its dense matrices Q8_0, its 14,336 experts MXFP4 as shipped. It runs on the shared engine (lanes, drafts
-from its draft block, lookup drafts, the conversation cache, pictures through its pixtral mmproj), with Nano's layers
-of its own: three residual streams, a gated delta rule of three updates a token, single-K/V-head attention with an
-indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide latent ([docs/config.md](docs/config.md#model)).
+On three Tesla V100 32 GB cards over PCIe Gen3, Nano read **6,740 tokens/s**
+on 4,096-token prompts and generated **208.5 tokens/s** on sampled prose.
+These are single-lane engine measurements with the mixed profile's kernel
+settings. [Workloads, baseline and long prompts](docs/benchmarks.md#three-pcie-v100s).
+
+`make FNX_MODEL=nano` selects the optimized kernels automatically for three
+sm_70 cards. Other targets use the general Nano kernels. Both read Unsloth's
+NemoChonk-Nano-95B-A7B UD-Q4_K_XL GGUF and its Q8_0 draft block. No model
+conversion is required.
+
+| Six-lane profile | Images | Prompt processing | Per-request limit | Port |
+| --- | --- | --- | ---: | ---: |
+| [Nano](serve/sfnx-nano.json) | Pixtral encoder on GPU 2 | Other lanes decode between passes | 131,072 | 8096 |
+| [Nano mixed](serve/sfnx-nano-mixed.json) | Pixtral layers split 9/9/12 across GPUs | Other lanes can also decode during a pass | 524,288 | 8080 |
+
+“Mixed” refers to **prefill and decode**. When one agent submits a long tool
+result, other agents can keep generating replies as the server reads it.
+The [mixed profile](docs/config.md#nano-profiles) splits both K/V and the
+image encoder across cards. It left **1,109,504 K/V positions** free across
+six lanes at startup, up from 615,680 with the encoder on GPU 2 alone.
+[Image timings and cache sizes](docs/benchmarks.md#images-with-overlapping-prefill-and-decode).
+
+### Earlier Nano measurements
+
+These runs predate the three-card kernel changes. The HTTP rows include the
+server's work and have different prompts from the single-lane numbers above.
 
 | Workload, through the server unless the row says otherwise | three cards | two cards |
 | --- | --- | --- |
@@ -201,7 +223,7 @@ indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide latent 
 | Prompt reading with drafts through the API, ~8k / 35k | 3,300 / 3,417 tok/s | |
 | Prompt reading without drafts, 8k / 32k / 64k / 114k (`fnx_run prompt`) | 3,671 / 3,698 / 3,587 / 3,432 tok/s | 3,234 / 3,230 tok/s (8k / 32k) |
 
-Nano fills the draft cache during prefill and starts predicting drafts at decode. On three cards this cuts the time
+Nano fills the draft cache during prefill and starts predicting drafts at decode. In the earlier three-card runs this cut the time
 to read 35k tokens through the API from 13.42 s to 10.25 s. [Matched runs and settings](docs/benchmarks.md#nano-prefill).
 
 Nano always thinks, and the server's thinking budget splits a request in
@@ -220,6 +242,10 @@ llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the 
 `pyproject.toml`; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
+For Nano, point `models` at the directory **containing** `NemoChonk-Nano-95B-A7B/`.
+The [vendored Nano encoder](vision/mtmd/UPSTREAM.md) uses llama.cpp `3ea58b12` at `llama.cpp-nano/` for llama and ggml.
+See [Nano setup and launch commands](docs/config.md#nano-profiles).
+
 Every path in the configs and scripts is relative to the checkout. The cards' IOMMU groups must be identity domains
 and every pair of cards must be CUDA peers: the ring writes between cards, and the engine checks the cards and their
 links at start and refuses to run otherwise ([docs/config.md](docs/config.md#boot-requirement)).
@@ -243,11 +269,11 @@ and the files they read: [docs/config.md](docs/config.md).
 
 | | |
 | --- | --- |
-| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
+| `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B, `nano_engine.cu` and `nano_prefill.cu` for Nano), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
-| `vision/` | the picture encoder, on llama.cpp's mtmd |
+| `vision/` | the picture encoder, including [Nano’s copy of mtmd](vision/mtmd/UPSTREAM.md) |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
 ## Limits

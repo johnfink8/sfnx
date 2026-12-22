@@ -337,6 +337,10 @@ byte for byte identical on all four prompts. Its batched windows pass, and its d
 
 ## Mistral 5 Nano
 
+For the current three-card build, see [overlap, drafts and cache checks](#nano-on-three-pcie-v100s)
+and [image requests](#nano-image-requests). The December 18 and 20 results
+below cover earlier builds.
+
 To check draft prefill on idle cards, set `MODEL` and `MTP` to the main and draft GGUF paths in `serve/sfnx-nano.json`.
 `check_mtp` runs cache-only prefill and full draft windows on the same tokens, comparing every live draft K, V and
 indexer key byte on every card. Include uneven chunks, page boundaries and a second pass. For speed, sample utilization
@@ -608,3 +612,26 @@ live cells against full windows. Hybrid verification compares logits
 through restores, changes of lane layout and eviction. The mixed check
 uses a fixed proposal depth so timing cannot change the sampling sequence.
 The draft check compares the proposals as well as the resulting tokens.
+
+### Nano image requests
+
+On three idle V100s run [vision/split/check.sh](../vision/split/README.md)
+before starting the [mixed server](config.md#nano-profiles). The split and
+single-GPU builds matched the upstream encoder byte for byte on two passes
+over the Sphinx and cat pictures. The mixed server passed all six HTTP checks
+before and after six concurrent text requests generating 768 tokens each.
+
+With the profile's port and the default loopback bind, run
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+.venv/bin/python serve/image_test.py http://127.0.0.1:8080/v1
+```
+
+On 2026-12-22, both GPU 2 and CPU encoding passed all six checks on three
+V100s with split K/V and prompt overlap enabled. The health endpoint reported
+`images: true`. The server identified the Sphinx, answered a follow-up about
+its headdress, recognized a cat in the same prompt position, and answered a
+picture request and two text requests submitted together. The test checks
+answer content. Picture logits have no reference yet.
+[Timings and K/V capacity](benchmarks.md#images-with-overlapping-prefill-and-decode).

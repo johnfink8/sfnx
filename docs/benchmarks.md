@@ -29,27 +29,46 @@ Measured 2026-12-22 on three Tesla V100 32 GB cards connected over PCIe Gen3
 without NVLink. We compared main (`a4f2eec`) with the default `FNX_MODEL=nano`
 build using the mixed profile's kernel settings. Both runs used the same
 UD-Q4_K_XL model and Q8_0 draft block, with all experts in VRAM. The engine harness
-allocated one lane and 16384 context. Five cold 4096-token reads from
+allocated one lane and a 16,384-token context. We timed five cold 4,096-token reads from
 `ref/nano_long6k.bin`, then sampled prose at temperature 1, min-p 0.005 with
-three drafts and lookup up to 15. Exclude the first read and a 128-token warmup.
+three drafts and lookup up to 15. We excluded the first read and a 128-token warmup.
 Decode covers five 512-token runs with seeds 1 through 5. The baseline was saved
 on the same box, so small changes can include run-to-run variation.
 
 | Engine | Prefill tok/s | Sampled prose tok/s |
 | --- | ---: | ---: |
-| Main | 3854 | 194.6 |
-| Three-card Nano | 6776 | 209.1 |
+| Main (`a4f2eec`) | 3,854 | 194.6 |
+| Three-card Nano (`c89ee05`) | 6,740 | 208.5 |
 
 All five full-vocabulary follow-up snapshots and six token sequences matched
 byte for byte. Power and utilization were sampled every 300 ms including load.
 The three-card sm_70 build packs MXFP4 weights on load, overlaps expert work with the
 mixer reduction and retains half-precision ring outputs for the next read.
 
-With six lanes, a 524288-token context limit and a 2048 MiB reserve per card,
-the mixed profile splits K/V across cards for 1,605,120 total positions.
-A 131072-token prompt with the draft cache took 24.208 s (5414 tok/s).
+### Shared K/V capacity and prompt time
+
+With six lanes, no image encoder, a 524,288-token context limit and a 2,048 MiB reserve per card,
+the mixed profile split K/V across cards for 1,605,120 total positions.
+A 131,072-token prompt with the draft cache took 24.208 s (5414 tok/s).
 Replicating K/V (`FNX_NANO_KV_SPLIT=0`) left 544,768 positions and took
 19.933 and 20.013 s (6576 and 6549 tok/s) on the same prompt.
+
+### Images with overlapping prefill and decode
+
+On the same three V100s, we enabled [vision in the mixed profile](config.md#nano-profiles)
+and ran `serve/image_test.py` over HTTP. The engine sized the shared K/V pool
+after loading the encoder. The free count excludes pages used to set up the lanes.
+
+| Pixtral encoder | Total positions | Free at startup | First image request | Follow-up | Different image |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GPUs 0/1/2, 9/9/12 layers (mixed default) | 1,126,144 | 1,109,504 | 2.3 s | 1.0 s | 1.7 s |
+| GPU 2 | 632,320 | 615,680 | 2.2 s | 0.9 s | 1.6 s |
+| CPU, 16 threads | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
+
+The CPU was a Xeon Gold 6134. Each time is one complete request, including
+generation. The GPU encoder warmed up at startup. The CPU encoder did not.
+The first prompt had 838 tokens including the Sphinx image. The follow-up
+reused that picture. [Checks and commands](verification.md#nano-image-requests).
 
 ### Draft cache only
 

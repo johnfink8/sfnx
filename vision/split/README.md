@@ -1,50 +1,35 @@
-# Three-card Pixtral experiment
+# Three-card Pixtral encoder
 
 Nano's 30 vision layers run in order. Card 0 holds layers 0–8, card 1 holds
 9–17 and card 2 holds 18–29 plus the projector. The text engine leaves about
 380 MiB more room on the last card. ggml's scheduler transfers activations
 between cards. The aim is to free space for K/V on the most constrained card.
 
-## Reproduce
+## Build and check
 
-Use a working [Nano checkout](../../docs/config.md#model) with llama.cpp
-`3ea58b12` at `llama.cpp-nano/`. Build the regular engine and vision encoder
-first. Apply the patch to a separate llama.cpp tree to preserve the reference
-encoder. From the sFNX root on Linux:
+Follow the [Nano setup](../../docs/config.md#nano-profiles) with an unmodified
+llama.cpp checkout at `3ea58b12`. From the sFNX root on Linux, run the check
+on three idle V100s before starting the server.
 
 ```sh
-export PATH=/usr/local/cuda/bin:$PATH
-make -j32 FNX_MODEL=nano bin/sfnx bin/sfnx-vision
-split="$PWD/build/llama-nano-split"
-git -C llama.cpp-nano worktree add --detach "$split" 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
-git -C "$split" apply < vision/split/mtmd.patch
-cmake -S "$split" -B "$split/build" -G Ninja -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES=70 -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
-  -DCMAKE_CUDA_HOST_COMPILER=g++-14 -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
-cmake --build "$split/build" --target mtmd llama -j32
-vision/split/check.sh "$split/build/bin"
+PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano bin/sfnx bin/sfnx-vision
+vision/split/check.sh
+serve/run.sh serve/sfnx-nano-mixed.json
 ```
 
-Run the check on idle GPUs. It requires weight allocations on all three cards
-and compares complete embedding files to the single-GPU encoder on two passes
-over the Sphinx and cat images. The encoder reports milliseconds.
+The check verifies weight allocations on all three cards and compares the
+single-card and split embeddings byte for byte, including their shape headers.
+It encodes the Sphinx and cat twice each. To include an independent comparison,
+pass the path of an sFNX vision executable built against upstream mtmd as the
+only argument to the script.
 
-## Serve with images and overlapping prefill and decode
+The mixed profile sets `SFNX_VISION_SPLIT=1` and exposes all three GPUs.
+Check the server log for three `vision card` weight counts. The health
+endpoint also reports image support when the CPU fallback is active.
+Run the [HTTP checks](../../docs/verification.md#nano-image-requests) to
+verify the running server.
 
-Use a local copy of `serve/sfnx-nano-mixed.json`. Append `--vision` to
-`args` and copy the `vision` object from `serve/sfnx-nano.json`. Remove
-`vision.cuda_device` so the encoder sees all three cards. Remove
-`vision.cpu_exe` to disable CPU fallback during testing. Add
-`"SFNX_VISION_SPLIT": "1"` to `env` and put the absolute path of
-`$split/build/bin` first in `lib_dirs`. Start with `serve/run.sh` and
-the path to your copy.
-
-Check the server log for three `vision card` weight counts. An unpatched
-library ignores the experiment setting. Check `/health` for image support
-and run `.venv/bin/python serve/image_test.py http://127.0.0.1:8080/v1`.
-
-## Measurements
+## Earlier prototype measurements
 
 Three Tesla V100 32 GB cards, PCIe Gen3 without NVLink, Nano UD-Q4_K_XL
 with Q8_0 draft block, split K/V and 524,288 tokens per request. Free
