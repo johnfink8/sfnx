@@ -276,7 +276,11 @@ the same run, on three cards:
 | | llama.cpp cuBLAS | 97.00% | 6.90e-3 |
 
 Windows of 1, 2, 3, 11 and 16 rows give the 5-row windows' logits byte for byte, and the batched windows (1, 2, 3 and 6
-lanes, with drafts) give each lane its tokens alone. Not run on Q8_0: two cards, the sampler test.
+lanes, with drafts) give each lane its tokens alone. Two cards have not run Q8_0.
+
+On three V100s with fused Q8_0 experts, all four prompts matched the b41a229 base byte for byte and the same
+batched windows passed. The speculative sampler matched plain sampling on all 24
+positions of `ref/open1.bin` (three lanes, 600 seeds per mode, lowest p = 0.043, 2026-12-23).
 
 **UD-Q6_K_XL: within its bar but for the code edit.** Its experts are Q6_K throughout, everything else Q8_0. Decode
 dots its gate and up as llama.cpp's mmvq does (`vec_dot_q6_K_q8_1`); the prompt path dequantizes them to f16 as

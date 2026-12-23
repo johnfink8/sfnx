@@ -37,7 +37,11 @@ row says otherwise. Every run behind these numbers, with its method:
 | New code, greedy | 239–242 tok/s |
 | Prose, prod's sampling | 184–191 tok/s |
 | Six conversations decoding at once, with drafts (`tools/lab.sh batch`) | 387 tok/s combined |
-| Prompt reading: 8k / 32k / 62k tokens (`tools/lab.sh read`) | 5,994 / 5,941 / 5,695 tok/s |
+| Prompt reading with drafts, 8k / 32k / 62k tokens (lab, `prompt_mtp`) | 6,249 / 6,133 / 5,960 tok/s |
+
+On three V100s the 35B automatically fuses the Q8_0 experts’ gate and up products with SwiGLU during prefill.
+With the draft layer attached, the 62,794-token read fell from 11.10 to 10.54 seconds. All four verification
+prompts gave byte-identical logits.
 
 llama.cpp decodes the 35B at 76 tok/s on these cards (UD-Q4_K_XL, its layer split, no drafts). Q8_0's logits are
 within the widest gap between llama.cpp's own ways of running it on every prompt of the checks
@@ -165,7 +169,7 @@ own draft layer from the GGUF and every expert in VRAM ([docs/config.md](docs/co
 | New code, greedy | 240–264 tok/s | 252 tok/s | 250 tok/s | 242 tok/s |
 | Prose, prod's sampling | 195–200 tok/s | 193 tok/s | 191 tok/s | 187 tok/s |
 | Six conversations decoding at once (`tools/lab.sh batch`), with drafts | 408 tok/s combined | | 403 tok/s combined | 387 tok/s combined |
-| Prompt reading: 8k / 32k / 62k tokens | 6,400 / 6,336 / 6,064 tok/s | 5,483 / 5,396 / 5,185 tok/s | 6,074 / 5,922 / 5,684 tok/s | 5,994 / 5,941 / 5,695 tok/s |
+| Prompt reading without drafts, 8k / 32k / 62k tokens (before Q8_0 fusion) | 6,400 / 6,336 / 6,064 tok/s | 5,483 / 5,396 / 5,185 tok/s | 6,074 / 5,922 / 5,684 tok/s | 5,994 / 5,941 / 5,695 tok/s |
 
 Flash-Next measured the same day on the same cards: 378, 203 and 139 tok/s; llama.cpp decodes the 35B UD-Q4_K_XL at
 76 tok/s there (its layer split, no drafts). Its logits are held to the widest gap between llama.cpp's own ways of

@@ -376,11 +376,29 @@ of VRAM left at 262k context with the arena). GPUs 90–94% busy.
 | New code (`ref/code1`), greedy | 242.1, 2.5 tokens and 10.5 ms a round | 240–264 |
 | Prose reasoning (`ref/prose2`), prod's sampling | 187.4, 1.8 tokens and 9.4 ms a round | 195–200 |
 | Six lanes with drafts (`tools/lab.sh batch`) | 387.1 combined | 408 |
-| Prompt: 8,192 / 32,768 / 62,794 tokens | 5,994 / 5,941 / 5,695 | 6,400 / 6,336 / 6,064 |
+| Prompt without drafts, 8,192 / 32,768 / 62,794 tokens (before fusion) | 5,994 / 5,941 / 5,695 | 6,400 / 6,336 / 6,064 |
 | Through the front end: new code, greedy, 1,024 tokens | 236–240 | 244–255 |
 
 On prod since 2026-12-04 (release e7cf2b8, `serve/sfnx.json`, `serve/solo_decode.sh`, three runs each, prose five):
 code edit 491–497 tok/s, new code 239–242, prose at prod's sampling 184–191, the first token after 0.25–0.40 s.
+
+**Q8_0 prompt reads with the draft layer attached** (2026-12-23, three V100-32GB cards on PCIe Gen3, no NVLink).
+One lane, every expert in VRAM, 65,536 context, 4,096 rows per chunk. Each row ran
+`tools/lab.sh cmd "prompt_mtp ref/long64.bin 4096 8192 32768 62794 8192 32768"` on a fresh worker with
+`FNX_MAX_CTX=65536`. The engine resets between prompts. Rates use total tokens divided by total elapsed time
+at each length, excluding the 4,096-token warm-up. The cards averaged 86–91% utilization and 159–171 W
+including setup.
+
+| Prompt path | 8,192 tok/s | 32,768 tok/s | 62,794 tok/s |
+| --- | ---: | ---: | ---: |
+| Separate gate/up and SwiGLU | 5,851 | 5,816 | 5,656 |
+| Fused Q8_0 experts | 6,249 | 6,133 | 5,960 |
+
+On three V100s the 35B uses the fused path automatically when every routed expert is Q8_0 and the prompt
+uses FP16 activations. It reads 34-byte blocks in aligned words, pairs 32 gate rows with their 32 up rows
+and writes the activated FP16 rows directly. The kernels specialize the products for the cards' 192 / 160 / 160
+columns. In a separate trial, keeping FP16 copies of dense weights saved another 183 ms on the 62,794-token
+read at a cost of 1,830 / 1,805 / 1,730 MiB. The engine still converts those weights as needed.
 
 **UD-Q6_K_XL** (the same runs, three cards, every expert in VRAM; its experts Q6_K throughout, the rest Q8_0; 16–18 GB
 of VRAM left a card at 262k context with the arena). GPUs 88–93% busy.

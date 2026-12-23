@@ -1016,7 +1016,9 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits" || mode == "lanes_greedy" || mode == "prompt";
-#if FNX_NANO
+#if FNX_35B
+    if (mode == "prompt_mtp" && argc >= 5) return true;
+#elif FNX_NANO
     if ((mode == "prompt_mtp" || mode == "check_mtp") && argc >= 6) return true;
     if (mode == "cache_replay" && (argc == 5 || (argc == 6 && (std::string(argv[5]) == "pair" || std::string(argv[5]) == "compare")))) return true;
     if (mode == "check_cache" && argc == 5) return true;
@@ -1035,7 +1037,9 @@ static bool args_ok(int argc, char** argv) {
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
                "  lanes_greedy REF.bin L N | prompt REF.bin N [N...]\n"
-#if FNX_NANO
+#if FNX_35B
+               "  prompt_mtp REF.bin N [N...]\n"
+#elif FNX_NANO
                "  cache_replay TRACE MTP.gguf [pair|compare] | check_cache REF.bin MTP.gguf\n"
                "  kv_probe REF.bin MTP.gguf OUT | check_drafts REF.bin MTP.gguf | check_hybrid REF.bin MTP.gguf | check_mix REF.bin MTP.gguf\n"
                "  prompt_mtp REF.bin MTP.gguf N [N...] | check_mtp REF.bin MTP.gguf N [N...]\n"
@@ -1087,7 +1091,9 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     // FNX_MAX_CTX: the context the engine allocates for (default 4096); FNX_LANES: lanes the K/V pool has room for
     std::optional<fnx::Mtp> mtp_mode;   // the draft layer, made before the engine
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
-#if FNX_NANO
+#if FNX_35B
+    if (mode == "prompt_mtp") mtp_mode.emplace(m, MTP_RT, FNX_DIR "/data/draft_vocab_en.bin");
+#elif FNX_NANO
     if (mode == "prompt_mtp" || mode == "check_mtp" || mode == "check_drafts" || mode == "check_mix" || mode == "check_hybrid" || mode == "kv_probe" ||
         mode == "check_cache" || mode == "cache_replay") mtp_mode.emplace(m, argv[4], "");
 #endif
@@ -1557,7 +1563,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     } else if (mode == "prompt" || mode == "prompt_mtp" || mode == "check_mtp") {   // cold reads of N tokens (REF.bin's, cycled to length), reset between
         if (mtp_mode) e.mtp_attach(*mtp_mode);
         if (argc < 5) { std::fprintf(stderr, "prompt needs N [N...]\n"); return 2; }
-        for (int i = mtp_mode ? 5 : 4; i < argc; ++i) {
+        for (int i = FNX_NANO && mtp_mode ? 5 : 4; i < argc; ++i) {
             long long count;
             if (!fnx::parse_whole(argv[i], count) || count < 1 || count >= e.max_ctx()) {
                 std::fprintf(stderr, "prompt: N in 1..%d (FNX_MAX_CTX sets the context)\n", e.max_ctx() - 1);
