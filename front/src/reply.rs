@@ -55,12 +55,13 @@ pub fn stop_strings(req: &J) -> Result<Vec<String>> {
         let one = |(i, x): (usize, &J)| x.str().map(str::to_owned).ok_or_else(|| wrong(&format!("{key}[{i}]"), "a string", x));
         l.iter().enumerate().map(one).collect::<Result<Vec<_>>>()
     };
+    let anthropics = strings("stop_sequences", array(req, "stop_sequences", "")?.unwrap_or(&[]))?;
     let stops = match given(req, "stop") {
         Some(J::Str(s)) => vec![s.clone()],
         Some(J::List(l)) if l.len() > STOP_MAX => return Err(refuse("stop", format!("stop takes at most {STOP_MAX} strings"))),
         Some(J::List(l)) => strings("stop", l)?,
         Some(v) => return Err(wrong("stop", "a string or an array of strings", v)),
-        None => strings("stop_sequences", array(req, "stop_sequences", "")?.unwrap_or(&[]))?,
+        None => anthropics,
     };
     Ok(stops.into_iter().filter(|s| !s.is_empty()).collect())
 }

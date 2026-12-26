@@ -1,7 +1,7 @@
 //! One request from its messages to its events: the prompt planned, the engine run, the reply read.
 use crate::config::{PENALTY_LAST_N_MAX, SEED_MAX};
 use crate::contract::{Cancel, Encoded, Engine, Event, Figures, Flow, GenRequest, ImageSource, Parser, Step, Vision, still_here};
-use crate::convert::{Calls, Chat, LATE_NOTE, images_of};
+use crate::convert::{Calls, Chat, LATE_NOTE, OWN_BUDGETS, images_of};
 use crate::error::{Error, Result};
 use crate::fields::{self, given, number, refuse, unsupported, whole};
 use crate::json;
@@ -280,6 +280,8 @@ fn check_sampling(req: &mut J) -> Result<()> {
     if whole(req, "top_logprobs", "")?.is_some_and(|n| n != 0) {
         return Err(unsupported("top_logprobs", "top_logprobs are not supported"));
     }
+    number(req, "repeat_penalty", "")?;
+    whole(req, "repeat_last_n", "")?;
     for (theirs, ours) in [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "penalty_last_n")] {
         if let (Some(v), None) = (given(req, theirs).cloned(), given(req, ours)) {
             req.set(ours, v);
@@ -294,10 +296,11 @@ fn check_sampling(req: &mut J) -> Result<()> {
     if let Some(n) = number(req, "repetition_penalty", "")?.filter(|n| *n <= 0.0 || !n.is_finite()) {
         return Err(refuse("repetition_penalty", format!("repetition_penalty must be above 0, not {n}")));
     }
-    // -1 is llama.cpp's and vLLM's word for the default
-    for (key, high) in [("top_k", i128::MAX), ("penalty_last_n", PENALTY_LAST_N_MAX), ("seed", SEED_MAX)] {
-        if let Some(n) = whole(req, key, "")?.filter(|n| !(-1..=high).contains(n)) {
-            return Err(refuse(key, if n < 0 { format!("{key} must be at least -1, not {n}") } else { format!("{key} must be at most {high}, not {n}") }));
+    // -1 is no limit to vLLM's top_k and a random seed to llama.cpp; its -1 for the window is the whole context, more
+    // than the engine keeps
+    for (key, low, high) in [("top_k", -1, i128::MAX), ("penalty_last_n", 0, PENALTY_LAST_N_MAX), ("seed", -1, SEED_MAX)] {
+        if let Some(n) = whole(req, key, "")?.filter(|n| !(low..=high).contains(n)) {
+            return Err(refuse(key, if n < low { format!("{key} must be at least {low}, not {n}") } else { format!("{key} must be at most {high}, not {n}") }));
         }
     }
     Ok(())
@@ -492,14 +495,24 @@ impl Service {
 
     /// The most tokens a request may think (None: no budget): its own field, else the config's; 0 or less turns it off.
     fn reasoning_budget(&self, req: &J) -> Result<Option<usize>> {
-        let own = [whole(req, "reasoning_budget_tokens", "")?, whole(req, "thinking_budget_tokens", "")?];
-        let n = own.into_iter().flatten().next().unwrap_or(self.parts.settings.reasoning_budget_tokens);
+        let n = whole(req, "reasoning_budget_tokens", "")?.unwrap_or(self.parts.settings.reasoning_budget_tokens);
         Ok((n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX)))
     }
 
     /// Refuses a bad budget, stop string or sampling field; returns the request with llama.cpp's names resolved.
     pub fn check_request(&self, mut req: J) -> Result<J> {
-        self.reasoning_budget(&req)?;
+        for key in ["model", "user"] {
+            fields::text(&req, key, "")?;
+        }
+        fields::object(&req, "metadata", "")?;
+        fields::flag(&req, "store", "")?;
+        for key in OWN_BUDGETS {
+            whole(&req, key, "")?;
+        }
+        // one name for it, or the shared settings' own would come first
+        if let (Some(n), None) = (given(&req, OWN_BUDGETS[1]).cloned(), given(&req, OWN_BUDGETS[0])) {
+            req.set(OWN_BUDGETS[0], n);
+        }
         stop_strings(&req)?;
         check_sampling(&mut req)?;
         Ok(req)

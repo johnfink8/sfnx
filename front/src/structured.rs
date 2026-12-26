@@ -2,6 +2,7 @@
 //! The engine has no grammar decoder: a failed generation is an error, never retried or returned as a success.
 use crate::convert::LATE_NOTE;
 use crate::error::{Error, Result};
+use crate::fields::{flag, missing, name, object, refuse, text, wrong};
 use crate::json;
 use crate::value::J;
 use jsonschema::{Draft, Keyword, ValidationError};
@@ -36,24 +37,19 @@ const STACK: usize = 512 << 20;
 pub fn prepare_format(format: Option<&J>, messages: Vec<J>, with_tools: bool) -> Result<(Vec<J>, Option<Validator>)> {
     let Some(format) = format.filter(|f| !f.is_null()) else { return Ok((messages, None)) };
     if format.map().is_none() {
-        return Err(Error::invalid("response_format must be an object"));
+        return Err(wrong("response_format", "an object", format));
     }
-    let object = J::obj([("type", J::from("object"))]);
-    let (schema, validator) = match format.get("type").and_then(J::str) {
-        Some("text") => return Ok((messages, None)),
-        Some("json_object") => (&object, Validator(None)),
-        Some("json_schema") => {
-            let spec = format.get("json_schema");
-            let Some(schema) = spec.and_then(|s| s.get("schema")).filter(|s| s.map().is_some()) else {
-                return Err(Error::invalid("response_format.json_schema needs a schema object"));
-            };
-            let of = |key: &str| spec.and_then(|s| s.get(key));
-            if of("name").and_then(J::str).is_none_or(str::is_empty) {
-                return Err(Error::invalid("response_format.json_schema needs a name"));
-            }
-            if of("strict").is_some_and(|s| !matches!(s, J::Bool(_))) {
-                return Err(Error::invalid("response_format.json_schema.strict must be boolean"));
-            }
+    let any = J::obj([("type", J::from("object"))]);
+    let (schema, validator) = match name(format, "type", "response_format")? {
+        "text" => return Ok((messages, None)),
+        "json_object" => (&any, Validator(None)),
+        "json_schema" => {
+            const HERE: &str = "response_format.json_schema";
+            let spec = object(format, "json_schema", "response_format")?.ok_or_else(|| missing(HERE))?;
+            name(spec, "name", HERE)?;
+            text(spec, "description", HERE)?;
+            flag(spec, "strict", HERE)?;
+            let schema = object(spec, "schema", HERE)?.ok_or_else(|| missing("response_format.json_schema.schema"))?;
             if !deep(|| only_objects(schema, schema, &mut vec![], &mut 0))?? {
                 // a reference that leads nowhere has a reason of its own
                 local_refs(schema)?;
@@ -65,7 +61,7 @@ pub fn prepare_format(format: Option<&J>, messages: Vec<J>, with_tools: bool) ->
             local_refs(schema)?;
             (schema, compile(schema)?)
         }
-        _ => return Err(Error::invalid("response_format.type must be text, json_object or json_schema")),
+        kind => return Err(refuse("response_format.type", format!("response_format.type must be text, json_object or json_schema, not {kind:?}"))),
     };
     let lead = if with_tools { "If you answer instead of calling a tool, your answer must be" } else { "Return" };
     let mut directive = format!(
@@ -225,7 +221,7 @@ fn only_objects<'a>(node: &'a J, root: &'a J, refs: &mut Vec<&'a str>, steps: &m
 fn local_refs(node: &J) -> Result<()> {
     match node {
         J::Map(m) => m.iter().try_for_each(|(k, v)| {
-            if matches!(k.as_str(), "$ref" | "$dynamicRef") && v.str().is_some_and(|r| !r.starts_with('#')) {
+            if matches!(k.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") && v.str().is_some_and(|r| !r.starts_with('#')) {
                 return Err(Error::invalid("response_format supports only local schema references (#...)"));
             }
             local_refs(v)

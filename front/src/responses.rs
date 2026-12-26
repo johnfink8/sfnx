@@ -50,6 +50,10 @@ pub fn read(req: &J, effort: Option<&str>, max_tokens: Option<i128>) -> Result<R
     let (messages, validator) =
         text_format(req).and_then(|format| prepare_format(format.as_ref(), messages, !given_tools.tools.is_empty())).map_err(|e| match e {
             Error::Invalid(m) => refuse("text.format", m.replace("response_format", "text.format")),
+            Error::Param { message, param, code } => {
+                let ours = |s: String| s.replace("response_format.json_schema", "text.format").replace("response_format", "text.format");
+                Error::Param { message: ours(message), param: param.map(ours), code }
+            }
             e => e,
         })?;
     let mut req = req.clone();
@@ -290,6 +294,9 @@ fn order_tool_results(r: &mut Reading) {
     }
 }
 
+/// The tools OpenAI runs itself, by the start of their type: this server cannot, so they are left out.
+const HOSTED: [&str; 6] = ["web_search", "file_search", "code_interpreter", "image_generation", "mcp", "tool_search"];
+
 /// The request's tools as they are read.
 #[derive(Default)]
 struct Given {
@@ -327,7 +334,11 @@ impl Given {
                         }
                     }
                 }
-                kind => self.skipped.push(kind.to_owned()), // the model cannot run hosted tools: left out
+                kind if HOSTED.iter().any(|h| kind.starts_with(h)) => self.skipped.push(kind.to_owned()),
+                kind => {
+                    let why = format!("tools of type {kind:?} are not supported: function, custom and namespace are");
+                    return Err(unsupported(&under(&at, "type"), why));
+                }
             }
         }
         Ok(())
@@ -343,9 +354,15 @@ impl Given {
         let params = if custom {
             // free-form text, maybe in a grammar the model reads
             let here = under(at, "format");
-            if let Some(format) = object(tool, "format", at)?.filter(|f| field(f, "type").str() == Some("grammar")) {
-                let (syntax, definition) = (name(format, "syntax", &here)?, name(format, "definition", &here)?);
-                description.push_str(&format!("\n\nThe input must follow this {syntax} grammar:\n{definition}"));
+            if let Some(format) = object(tool, "format", at)? {
+                match name(format, "type", &here)? {
+                    "text" => {}
+                    "grammar" => {
+                        let (syntax, definition) = (name(format, "syntax", &here)?, name(format, "definition", &here)?);
+                        description.push_str(&format!("\n\nThe input must follow this {syntax} grammar:\n{definition}"));
+                    }
+                    kind => return Err(refuse(&under(&here, "type"), format!("a custom tool's format is text or grammar, not {kind:?}"))),
+                }
             }
             let input = J::obj([("type", J::from("string")), ("description", J::from("the raw input"))]);
             J::obj([("type", J::from("object")), ("properties", J::obj([("input", input)])), ("required", J::List(vec![J::from("input")]))])
@@ -355,7 +372,7 @@ impl Given {
         };
         if !custom && field(tool, "strict") == &J::Bool(true) {
             let here = under(at, "parameters");
-            let check = Validator::of_schema(&params).map_err(|e| refuse(&here, format!("{here}: {e}")))?;
+            let check = Validator::of_schema(&params).map_err(|e| refuse(&here, format!("{here}: {}", e.to_string().replace("response_format schema", "a strict tool's schema"))))?;
             self.strict.insert(flat.clone(), check);
         }
         self.tools.push(J::obj([("name", J::from(flat.as_str())), ("description", J::from(description)), ("parameters", params)]));
@@ -398,8 +415,15 @@ fn check_request(req: &J) -> Result<()> {
     if let Some((key, why)) = refused.into_iter().find(|(key, _)| field(req, key).truthy()) {
         return Err(unsupported(key, why));
     }
-    if array(req, "include", "")?.unwrap_or(&[]).iter().any(|i| i.str() == Some("message.output_text.logprobs")) {
-        return Err(unsupported("include", "logprobs are not supported"));
+    for (i, what) in array(req, "include", "")?.unwrap_or(&[]).iter().enumerate() {
+        match what.str() {
+            Some("message.output_text.logprobs") => return Err(unsupported("include", "logprobs are not supported")),
+            Some(_) => {}
+            None => return Err(wrong(&format!("include[{i}]"), "a string", what)),
+        }
+    }
+    if let Some(t) = text(req, "truncation", "")?.filter(|t| !["auto", "disabled"].contains(t)) {
+        return Err(refuse("truncation", format!("truncation must be auto or disabled, not {t:?}")));
     }
     token_limit(req, &["max_output_tokens"]).map(drop)
 }

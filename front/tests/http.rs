@@ -94,13 +94,21 @@ fn bad_requests_are_told_in_the_apis_own_shape() {
         ("/v1/responses", r#"{"input": "hi", "temperature": "hot"}"#, "\"param\": \"temperature\""),
         ("/v1/responses", r#"{"input": "hi", "stop": 5}"#, "\"param\": \"stop\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"stream\": \"true\"}}"), "stream must be true or false, not a string"),
-        ("/v1/chat/completions", &format!("{{{HI}, \"response_format\": {{\"type\": \"xml\"}}}}"), "\"param\": \"response_format\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"response_format\": {{\"type\": \"xml\"}}}}"), "\"param\": \"response_format.type\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"n\": 2}}"), "\"param\": \"n\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"logprobs\": true}}"), "\"param\": \"logprobs\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"temperature\": 2.5}}"), "\"param\": \"temperature\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"tool_choice\": \"required\"}}"), "\"param\": \"tool_choice\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"temperature\": 1, \"temperature\": 0}}"), "temperature"),
         ("/v1/messages", &format!("{{{HI}, \"tool_choice\": {{\"type\": \"any\"}}}}"), "{\"type\": \"error\", \"error\": {\"type\": \"invalid_request_error\""),
+        ("/v1/messages", r#"{"messages": [{"role": "robot", "content": "u"}]}"#, "messages[0].role: unknown message role"),
+        ("/v1/chat/completions", &format!("{{{HI}, \"model\": 5}}"), "\"param\": \"model\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"repeat_penalty\": \"x\", \"repetition_penalty\": 1.1}}"), "\"param\": \"repeat_penalty\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"repeat_last_n\": -1}}"), "\"param\": \"penalty_last_n\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"stop\": \"a\", \"stop_sequences\": 5}}"), "\"param\": \"stop_sequences\""),
+        ("/v1/responses", r#"{"input": "hi", "metadata": 5}"#, "\"param\": \"metadata\""),
+        ("/v1/responses", r#"{"input": "hi", "truncation": 7}"#, "\"param\": \"truncation\""),
+        ("/v1/responses", r#"{"input": "hi", "tools": [{"type": "fucntion", "name": "f"}]}"#, "\"param\": \"tools[0].type\""),
         ("/v1/responses", r#"{"input": "hi", "tool_choice": "required"}"#, "\"param\": \"tool_choice\""),
         ("/v1/responses", r#"{"input": "hi", "max_output_tokens": 0}"#, "\"param\": \"max_output_tokens\""),
     ] {
@@ -110,6 +118,16 @@ fn bad_requests_are_told_in_the_apis_own_shape() {
     let (code, answer) = s.ask("POST", "/v1/chat/completions", "Origin: http://localhost:3000\r\nContent-Type: application/json\r\n",
         r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "/etc/hosts"}}]}]}"#);
     assert!(code == 400 && answer.contains("a web page of another origin"), "{answer}");
+}
+
+#[test]
+fn a_requests_own_budget_comes_before_the_shared_one() {
+    let s = Server::start(&["--script-cycle", "--script", &format!("{}</think>\n\nfine", "word ".repeat(60))]);
+    assert_eq!(s.ask("POST", "/settings", "Content-Type: application/json\r\n", r#"{"defaults": {"reasoning_budget_tokens": 200}}"#).0, 200);
+    for key in ["reasoning_budget_tokens", "thinking_budget_tokens"] {
+        let (code, body) = s.ask("POST", "/v1/chat/completions", "", &format!("{{{HI}, \"{key}\": 3}}"));
+        assert!(code == 200 && body.contains("thought about this long enough"), "{key}: {body}");
+    }
 }
 
 const TOOL: &str = r#"{"name": "f", "parameters": {"type": "object", "properties": {"s": {"type": ["string", "null"]}, "n": {"type": "integer"}}}}"#;

@@ -8,6 +8,9 @@ use std::sync::{Mutex, PoisonError};
 /// The message key of a note added after the conversation, which the next turn's prompt may not carry.
 pub const LATE_NOTE: &str = "strata_late_note";
 
+/// A thinking budget's names in a request, the first before the second.
+pub const OWN_BUDGETS: [&str; 2] = ["reasoning_budget_tokens", "thinking_budget_tokens"];
+
 /// What the template renders: the messages, the flat tools (J::Null: none), and the template kwargs (a J::Map) in the
 /// client's thinking levels.
 #[derive(Clone, Debug)]
@@ -209,7 +212,9 @@ fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
     };
     let here = under(at, "content");
     let content = match m.get("content") {
-        None | Some(J::Null) if role == "assistant" => "".into(),
+        // null is what a reply without words says of itself, and clients send it back
+        Some(J::Null) if role == "assistant" => "".into(),
+        None if role == "assistant" && ["tool_calls", "refusal"].iter().any(|k| given(m, k).is_some()) => "".into(),
         None => return Err(missing(&here)),
         Some(J::Str(s)) => s.as_str().into(),
         Some(J::List(l)) => {
@@ -221,15 +226,26 @@ fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
         }
         Some(v) => return Err(wrong(&here, "a string or an array of content parts", v)),
     };
+    let refusal = text(m, "refusal", at)?.filter(|r| role == "assistant" && !r.is_empty());
+    let content = match refusal {
+        Some(r) if !content.truthy() => r.into(),
+        _ => content,
+    };
     let mut out = J::obj([("role", role.into()), ("content", content)]);
-    if let Some(id) = text(m, "tool_call_id", at)?.filter(|_| role == "tool") {
-        out.set("tool_call_id", id.into());
+    if role == "tool" {
+        out.set("tool_call_id", name(m, "tool_call_id", at)?.into());
+    }
+    if given(m, "function_call").is_some() {
+        return Err(unsupported(&under(at, "function_call"), "function_call is not supported: tool_calls are"));
     }
     if let Some(r) = text(m, "reasoning_content", at)?.filter(|r| !r.is_empty()) {
         out.set("reasoning_content", r.into());
     }
     let calls = array(m, "tool_calls", at)?.unwrap_or(&[]);
     if !calls.is_empty() {
+        if role != "assistant" {
+            return Err(refuse(&under(at, "tool_calls"), "only an assistant message has tool_calls"));
+        }
         let one = |(at, c): &(String, &J)| {
             let here = under(at, "function");
             let function = object(c, "function", at)?.ok_or_else(|| missing(&here))?;
@@ -266,6 +282,14 @@ pub(crate) fn check_tool(tool: &J, schema: &str, at: &str) -> Result<()> {
 }
 
 pub fn openai_to_messages(req: &J) -> Result<Chat> {
+    for key in ["functions", "function_call"] {
+        if given(req, key).is_some_and(J::truthy) {
+            return Err(unsupported(key, format!("{key} is not supported: tools and tool_choice are")));
+        }
+    }
+    if array(req, "modalities", "")?.unwrap_or(&[]).iter().any(|m| m.str() != Some("text")) {
+        return Err(unsupported("modalities", "the model answers in text only"));
+    }
     let messages = messages_of(req)?;
     let mut messages = messages.iter().enumerate().map(|(i, (at, m))| chat_message(m, at, i == 0)).collect::<Result<Vec<_>>>()?;
     let tools = none_if_empty(stable_tool_order(chat_tools(req)?, &tool_name));
@@ -274,28 +298,26 @@ pub fn openai_to_messages(req: &J) -> Result<Chat> {
     Ok(Chat { messages, tools, kwargs, deferred: vec![], skipped: vec![] })
 }
 
-/// The thinking an OpenAI request asks for: `reasoning_effort`, or `reasoning.effort`, or else `default`; and vLLM's and
-/// llama.cpp's `chat_template_kwargs`, whose enable_thinking turns it off whatever the level.
+/// The thinking an OpenAI request asks for: `reasoning_effort`, or `reasoning.effort`, or vLLM's and llama.cpp's
+/// `chat_template_kwargs`, whose enable_thinking turns it off whatever the level; `default` when it names none of them.
 pub(crate) fn thinking_kwargs(req: &J, default: Option<&str>) -> Result<J> {
-    let nested = object(req, "reasoning", "")?.map(|r| text(r, "effort", "reasoning")).transpose()?.flatten();
-    let mut kwargs = match (text(req, "reasoning_effort", "")?, nested, default) {
-        (Some(level), ..) => effort_kwargs(level, "reasoning_effort")?,
-        (_, Some(level), _) => effort_kwargs(level, "reasoning.effort")?,
-        (.., Some(level)) => effort_kwargs(level, "reasoning_effort")?,
-        _ => J::Map(vec![]),
-    };
-    const HERE: &str = "chat_template_kwargs";
-    if let Some(more) = object(req, HERE, "")? {
-        if let Some(level) = text(more, "reasoning_effort", HERE)?
-            && kwargs.get("enable_thinking").is_none()
-        {
-            kwargs = effort_kwargs(level, "chat_template_kwargs.reasoning_effort")?;
-        }
-        if flag(more, "enable_thinking", HERE)? == Some(false) {
-            kwargs = J::obj([("enable_thinking", false.into())]);
-        }
+    let inside = |key: &str| object(req, key, "").map(|v| v.unwrap_or(&J::Null));
+    let (reasoning, more) = (inside("reasoning")?, inside("chat_template_kwargs")?);
+    let level = |v: &J, key: &str, at: &str| text(v, key, at)?.map(|l| effort_kwargs(l, &under(at, key))).transpose();
+    let levels = [
+        level(req, "reasoning_effort", "")?,
+        level(reasoning, "effort", "reasoning")?,
+        level(more, "reasoning_effort", "chat_template_kwargs")?,
+    ];
+    let on = flag(more, "enable_thinking", "chat_template_kwargs")?;
+    if on == Some(false) {
+        return Ok(J::obj([("enable_thinking", false.into())]));
     }
-    Ok(kwargs)
+    match (levels.into_iter().flatten().next(), default) {
+        (Some(kwargs), _) => Ok(kwargs),
+        (None, Some(level)) if on.is_none() => effort_kwargs(level, "reasoning_effort"),
+        _ => Ok(J::Map(vec![])),
+    }
 }
 
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
@@ -421,7 +443,7 @@ pub fn anthropic_to_messages(req: &J, think_unasked: bool) -> Result<Chat> {
         return Err(unsupported("output_config.format", "output_config.format is not supported on this endpoint: /v1/chat/completions takes a response_format"));
     }
     let effort = config.map(|c| text(c, "effort", "output_config")).transpose()?.flatten();
-    let own_budget = whole(req, "reasoning_budget_tokens", "")?.is_some_and(|n| n > 0);
+    let own_budget = OWN_BUDGETS.iter().map(|k| whole(req, k, "")).collect::<Result<Vec<_>>>()?.into_iter().flatten().next().is_some_and(|n| n > 0);
     let thinking = given(req, "thinking");
     let off = || J::obj([("enable_thinking", false.into())]);
     let kwargs = if thinking.and_then(|t| t.get("type")).and_then(J::str) == Some("disabled") {
@@ -541,18 +563,23 @@ fn anthropic_message(m: &J, at: &str, tools: &[&J], messages: &mut Vec<J>) -> Re
     let (mut parts, mut reasoning, mut calls, mut results) = (vec![], String::new(), vec![], 0);
     for (at, block) in &blocks {
         match name(block, "type", at)? {
-            "thinking" => reasoning.push_str(text(block, "thinking", at)?.unwrap_or("")),
+            kind @ ("thinking" | "tool_use") if role != "assistant" => {
+                return Err(refuse(&under(at, "type"), format!("only an assistant message has {kind} blocks")));
+            }
+            "tool_result" if role != "user" => return Err(refuse(&under(at, "type"), "only a user message has tool_result blocks")),
+            "thinking" => reasoning.push_str(text(block, "thinking", at)?.ok_or_else(|| missing(&under(at, "thinking")))?),
             "tool_use" => {
                 let input = object(block, "input", at)?.ok_or_else(|| missing(&under(at, "input")))?;
                 calls.push(call_of(name(block, "name", at)?, input.clone(), text(block, "id", at)?));
             }
             "tool_result" => {
                 let mut inside = vec![];
+                if flag(block, "is_error", at)? == Some(true) {
+                    inside.push(Part::Note("[this tool call failed]".to_owned()));
+                }
                 inner_blocks(block, at, tools, &mut inside)?;
                 let mut result = J::obj([("role", "tool".into()), ("content", content_of(inside))]);
-                if let Some(id) = text(block, "tool_use_id", at)? {
-                    result.set("tool_call_id", id.into());
-                }
+                result.set("tool_call_id", name(block, "tool_use_id", at)?.into());
                 messages.push(result);
                 results += 1;
             }
@@ -575,12 +602,16 @@ fn anthropic_message(m: &J, at: &str, tools: &[&J], messages: &mut Vec<J>) -> Re
 
 /// The most tokens a request's answer may have, by the first of `keys` it gives.
 pub fn token_limit(req: &J, keys: &[&str]) -> Result<Option<i128>> {
+    let mut limit = None;
     for key in keys {
         if let Some(n) = whole(req, key, "")? {
-            return if n > 0 { Ok(Some(n)) } else { Err(refuse(key, format!("{key} must be at least 1, not {n}"))) };
+            if n < 1 {
+                return Err(refuse(key, format!("{key} must be at least 1, not {n}")));
+            }
+            limit = limit.or(Some(n));
         }
     }
-    Ok(None)
+    Ok(limit)
 }
 
 /// A thinking level of either API as template kwargs (a J::Map); an unknown one is refused.

@@ -340,7 +340,14 @@ fn child_env(cfg: &J, mut env: Env, gpus: &[u32]) -> Result<Env, String> {
         }
         Some(v) => return Err(format!("config \"env\" must be an object, not {}", dumps(v))),
     }
-    let mut dirs: Vec<String> = strings(cfg, "lib_dirs")?.into_iter().filter(|d| Path::new(d).is_dir()).collect();
+    let mut dirs: Vec<String> = strings(cfg, "lib_dirs")?;
+    dirs.retain(|d| {
+        let there = Path::new(d).is_dir();
+        if !there {
+            say(&format!("[sfnx] lib_dirs: {d} is not a folder here: left out"));
+        }
+        there
+    });
     if !dirs.is_empty() {
         dirs.extend(env.iter().find(|(k, v)| k == "LD_LIBRARY_PATH" && !v.is_empty()).map(|(_, v)| v.clone()));
         put(&mut env, "LD_LIBRARY_PATH", dirs.join(":"));
@@ -373,6 +380,12 @@ fn reader_args(v: &J) -> Result<Vec<String>, String> {
             args.extend([flag.into(), n.to_string()]);
         }
     }
+    let limit = |k: &str| v.get(k).and_then(whole);
+    if let (Some(low), Some(high)) = (limit("min_tokens"), limit("max_tokens"))
+        && low > high
+    {
+        return Err(format!("\"min_tokens\" of \"vision\" ({low}) is above \"max_tokens\" ({high})"));
+    }
     Ok(args)
 }
 
@@ -388,7 +401,7 @@ fn picture_cache_bytes(cfg: &J) -> Result<u64, String> {
 }
 
 fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<Option<vision::Spawn>, String> {
-    let Some(mut v) = cfg.get("vision").filter(|v| v.truthy()).cloned() else { return Ok(None) };
+    let Some(mut v) = cfg.get("vision").filter(|v| !v.is_null()).cloned() else { return Ok(None) };
     for k in VISION_FILES {
         if let Some(p) = string(&v, k)? {
             let p = text(&absolute(&cwd.join(p)));
@@ -706,7 +719,7 @@ fn values(cfg: &J) -> Result<Values, String> {
         return Err(format!("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {}", dumps(&repeat)));
     };
     let budget = cfg.get("reasoning_budget_tokens").filter(|b| !b.is_null()).cloned().unwrap_or(J::Int(0));
-    let budget = whole(&budget).ok_or_else(|| format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", dumps(&budget)))?;
+    let budget = whole(&budget).filter(|n| *n >= 0).ok_or_else(|| format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", dumps(&budget)))?;
     Ok(Values {
         silence_s: engine_silence_s(cfg)?,
         picture_cache_bytes: picture_cache_bytes(cfg)?,
@@ -849,7 +862,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         settings: Settings {
             sampling,
             reasoning_effort: own.effort,
-            reasoning_budget_tokens: own.budget.max(0),
+            reasoning_budget_tokens: own.budget,
             reasoning_close_retry: own.close_retry,
             answer_room: own.answer_room,
             fit_max_tokens: a.fit || (!a.no_fit && own.fit),
@@ -1093,7 +1106,10 @@ mod tests {
         let cpu = j(r#"{"vision": {"exe": "v", "cpu_exe": "c", "mmproj": "m", "model": "t", "threads": 6}}"#);
         let s = vision_spawn(&cpu, Path::new("/w"), &vec![], None).unwrap().unwrap();
         assert_eq!((&s.args[5..], s.fallback), (&["--threads".to_owned(), "6".to_owned()][..], None));
-        assert!(vision_spawn(&j(r#"{"vision": {}}"#), Path::new("/"), &vec![], None).unwrap().is_none());
+        assert!(vision_spawn(&j(r#"{"vision": null}"#), Path::new("/"), &vec![], None).unwrap().is_none());
+        assert!(vision_spawn(&j(r#"{"vision": {}}"#), Path::new("/"), &vec![], None).err().unwrap().contains("needs \"exe\""));
+        let swapped = j(r#"{"vision": {"exe": "v", "mmproj": "m", "model": "t", "min_tokens": 9, "max_tokens": 8}}"#);
+        assert!(vision_spawn(&swapped, Path::new("/"), &vec![], None).err().unwrap().contains("is above"));
         assert!(vision_spawn(&j(r#"{"vision": {"exe": "v", "model": "m"}}"#), Path::new("/"), &vec![], None).err().unwrap().contains("mmproj"));
     }
 
@@ -1260,6 +1276,7 @@ mod tests {
             ("\"on_request\"", "\"never\"", "anthropic_thinking must be"),
             ("\"repeat_stop_tokens\": 0", "\"repeat_stop_tokens\": -1", "repeat_stop_tokens"),
             ("\"reasoning_budget_tokens\": 100", "\"reasoning_budget_tokens\": 100.0", "reasoning_budget_tokens"),
+            ("\"reasoning_budget_tokens\": 100", "\"reasoning_budget_tokens\": -5", "reasoning_budget_tokens"),
             ("\"high\"", "\"max\"", "reasoning_effort: none, low"),
             ("\"port\": 0", "\"port\": 70000", "0..65535"),
             ("\"port\": 0", "\"port\": 0, \"api_monitor\": 1", "\"api_monitor\" must be true or false, not 1"),

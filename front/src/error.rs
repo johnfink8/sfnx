@@ -6,7 +6,7 @@ use std::fmt;
 pub enum Error {
     /// The request is wrong: 400.
     Invalid(String),
-    /// The Responses API's 400, which names the field.
+    /// The same, of the field `param`.
     Param { message: String, param: Option<String>, code: Option<String> },
     /// A body that cannot be read (malformed, too large): its status.
     Body(u16, String),
@@ -33,6 +33,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn invalid(m: impl Into<String>) -> Error {
         Error::Invalid(m.into())
+    }
+
+    /// Its words with the field in them, for where nothing else names it.
+    pub fn named(&self) -> String {
+        match self {
+            Error::Param { message, param: Some(at), .. } if !message.contains(at.as_str()) => format!("{at}: {message}"),
+            e => e.to_string(),
+        }
     }
 }
 

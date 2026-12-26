@@ -52,6 +52,7 @@ fn messages_are_a_list_of_messages() {
         (r#"[{"content": "u"}]"#, "messages[0].role"),
         (r#"[{"role": "robot", "content": "u"}]"#, "messages[0].role"),
         (r#"[{"role": "user"}]"#, "messages[0].content"),
+        (r#"[{"role": "assistant"}]"#, "messages[0].content"),
         (r#"[{"role": "user", "content": null}]"#, "messages[0].content"),
         (r#"[{"role": "user", "content": 5}]"#, "messages[0].content"),
         (r#"[{"role": "user", "content": {"type": "text", "text": "u"}}]"#, "messages[0].content"),
@@ -67,6 +68,41 @@ fn messages_are_a_list_of_messages() {
     assert_eq!(anthropic_refusal(&said(r#"[{"type": "text"}]"#)).0, "messages[0].content[0].text");
     assert_eq!(contents(&openai(&said(r#"[{"type": "text", "text": null}]"#))), [""]);
     assert_eq!(chat_refusal(&said(r#"[{"type": "input_text", "text": "u"}]"#)).0, "messages[0].content[0].type");
+}
+
+#[test]
+fn what_a_role_does_not_have_is_refused() {
+    let call = r#"[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]"#;
+    for (m, at) in [
+        (format!(r#"{{"role": "user", "content": "u", "tool_calls": {call}}}"#), "messages[0].tool_calls"),
+        (r#"{"role": "tool", "content": "r"}"#.to_owned(), "messages[0].tool_call_id"),
+        (r#"{"role": "assistant", "content": null, "function_call": {"name": "f"}}"#.to_owned(), "messages[0].function_call"),
+    ] {
+        assert_eq!(chat_refusal(&format!(r#"{{"messages": [{m}]}}"#)).0, at);
+    }
+    for (role, block, at) in [
+        ("user", r#"{"type": "tool_use", "id": "t", "name": "f", "input": {}}"#, "messages[0].content[0].type"),
+        ("user", r#"{"type": "thinking", "thinking": "x"}"#, "messages[0].content[0].type"),
+        ("assistant", r#"{"type": "tool_result", "tool_use_id": "t"}"#, "messages[0].content[0].type"),
+        ("assistant", r#"{"type": "thinking"}"#, "messages[0].content[0].thinking"),
+        ("user", r#"{"type": "tool_result", "content": "x"}"#, "messages[0].content[0].tool_use_id"),
+        ("user", r#"{"type": "tool_result", "tool_use_id": "t", "is_error": "yes"}"#, "messages[0].content[0].is_error"),
+    ] {
+        assert_eq!(anthropic_refusal(&format!(r#"{{"messages": [{{"role": "{role}", "content": [{block}]}}]}}"#)).0, at, "{block}");
+    }
+    for (key, value) in [("functions", r#"[{"name": "f"}]"#), ("function_call", r#""auto""#), ("modalities", r#"["text", "audio"]"#)] {
+        assert_eq!(chat_refusal(&with(key, value)).0, key);
+    }
+    assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "content": null, "refusal": "I will not"}]}"#)), ["I will not"]);
+    assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "content": null}]}"#)), [""]);
+}
+
+#[test]
+fn a_failed_tool_call_says_so() {
+    let of = |more: &str| anthropic(&said(&format!(r#"[{{"type": "tool_result", "tool_use_id": "t"{more}}}]"#)));
+    assert_eq!(contents(&of(r#", "is_error": true"#)), ["[this tool call failed]"]);
+    assert_eq!(contents(&of(r#", "is_error": true, "content": "no such file""#)), ["[this tool call failed]\nno such file"]);
+    assert_eq!(contents(&of(r#", "is_error": false, "content": "ok""#)), ["ok"]);
 }
 
 #[test]
@@ -247,6 +283,12 @@ fn thinking_levels() {
     assert_eq!(kw(r#""reasoning": {"effort": "high"}"#), level("high"));
     assert_eq!(kw(r#""reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}"#), off);
     assert_eq!(kw(r#""chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}"#), level("low"));
+    // a default is for a request that says nothing of its own
+    let by_default = |more: &str, default: &str| dumps(&thinking_kwargs(&j(&format!("{{{more}}}")), Some(default)).unwrap());
+    assert_eq!(by_default("", "none"), off);
+    assert_eq!(by_default(r#""chat_template_kwargs": {"enable_thinking": true}"#, "none"), "{}");
+    assert_eq!(by_default(r#""chat_template_kwargs": {"reasoning_effort": "high"}"#, "none"), level("high"));
+    assert_eq!(chat_refusal(&with("reasoning_effort", r#""low", "reasoning": {"effort": "banana"}"#)).0, "reasoning.effort");
     assert_eq!(chat_refusal(&with("chat_template_kwargs", r#"{"enable_thinking": "false"}"#)).0, "chat_template_kwargs.enable_thinking");
 }
 
@@ -293,6 +335,7 @@ fn token_limits() {
     }
     for bad in ["0", "-1", "true", "1.9", "20.0", r#""12""#, "[1]"] {
         assert_eq!(refusal(of(&format!(r#"{{"max_tokens": {bad}}}"#))).0, "max_tokens", "{bad}");
+        assert_eq!(refusal(of(&format!(r#"{{"max_completion_tokens": 5, "max_tokens": {bad}}}"#))).0, "max_tokens", "{bad}");
     }
 }
 

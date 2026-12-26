@@ -577,9 +577,14 @@ fn malformed_formats_and_schemas_are_refused() {
         r#"{"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}"#,
         r#"{"type": "json_schema", "json_schema": {"name": "x", "strict": "true", "schema": {"type": "object"}}}"#,
     ] {
-        assert!(matches!(prepare_format(Some(&j(format)), vec![], false), Err(Error::Invalid(_))), "{format}");
+        assert!(matches!(prepare_format(Some(&j(format)), vec![], false), Err(Error::Param { .. })), "{format}");
     }
+    let nullable = r#"{"type": "json_schema", "json_schema": {"name": "x", "strict": null, "schema": {"type": "object"}}}"#;
+    assert!(prepare_format(Some(&j(nullable)), vec![], false).is_ok());
+    let e = refused(read(r#"{"input": "x", "text": {"format": {"type": "json_schema", "name": "n", "strict": 5, "schema": {"type": "object"}}}}"#));
+    assert_eq!((e.to_string().as_str(), param(e.clone()).as_deref()), ("text.format.strict must be true or false, not a number", Some("text.format.strict")));
     for of in [
+        r#"{"$schema": "https://json-schema.org/draft/2019-09/schema", "type": "object", "properties": {"x": {"$recursiveRef": ""}}}"#,
         r#"{"type": "object", "properties": {"x": {"type": "invalid"}}}"#,
         r#"{"type": "object", "$ref": "https://other.example/schema"}"#,
     ] {

@@ -1,7 +1,7 @@
 //! The endpoints: who may call them, which part answers, and how each failure is told.
 use crate::config::{clean_shared, pairs};
 use crate::contract::{Cancel, Flow};
-use crate::convert::{Calls, Chat, Choice, anthropic_budget, anthropic_choice, anthropic_to_messages, chat_choice, images_of, openai_to_messages, responses_choice, token_limit};
+use crate::convert::{Calls, Chat, Choice, OWN_BUDGETS, anthropic_budget, anthropic_choice, anthropic_to_messages, chat_choice, images_of, openai_to_messages, responses_choice, token_limit};
 use crate::error::{Error, Result, error_body};
 use crate::fields::{flag, given, object, refuse};
 use crate::http::{self, Conn, Request};
@@ -433,7 +433,7 @@ fn told(path: &str, kind: &str, text: &str, param: Option<&str>, code: Option<&s
 
 /// The status and body of a failure before the answer began, and the Retry-After. None: there is no client to tell.
 fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
-    let text = e.to_string();
+    let text = if is_messages(path) { e.named() } else { e.to_string() };
     let bad = |param: Option<&str>, code: Option<&str>| told(path, "invalid_request_error", &text, param, code);
     let server = |m: &str| told(path, "server_error", m, None, None);
     Some(match e {
@@ -455,7 +455,7 @@ fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
 
 fn refused(conn: &mut Conn, path: &str, e: Error) -> io::Result<()> {
     if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::EngineRefused(_)) {
-        say(&format!("[sfnx] 400 invalid request: {e}"));
+        say(&format!("[sfnx] 400 invalid request: {}", e.named()));
     }
     let Some((status, body, after)) = failure(path, &e) else { return Ok(()) };
     let retry: Vec<(&str, String)> = after.iter().map(|s| ("Retry-After", s.to_string())).collect();
@@ -634,7 +634,7 @@ impl Noted {
 
 /// An Anthropic request with its thinking.budget_tokens under the name every API's budget has.
 fn with_budget(mut req: J) -> Result<J> {
-    if let Some(n) = anthropic_budget(&req)?.filter(|_| given(&req, "reasoning_budget_tokens").is_none()) {
+    if let Some(n) = anthropic_budget(&req)?.filter(|_| OWN_BUDGETS.iter().all(|k| given(&req, k).is_none())) {
         req.set("reasoning_budget_tokens", J::Int(n));
     }
     Ok(req)
@@ -1377,7 +1377,7 @@ mod tests {
         assert_eq!(of(CHAT, e).unwrap().1, r#"{"error": {"message": "é", "type": "structured_output_failed", "param": null, "code": "structured_output_failed"}}"#);
         let e = refuse("top_k", "no");
         assert_eq!(of(CHAT, e.clone()).unwrap().1, r#"{"error": {"message": "no", "type": "invalid_request_error", "param": "top_k", "code": null}}"#);
-        assert_eq!(of("/v1/messages", e).unwrap().1, anthropic(BAD, "no"));
+        assert_eq!(of("/v1/messages", e).unwrap().1, anthropic(BAD, "top_k: no"));
     }
 
     #[test]

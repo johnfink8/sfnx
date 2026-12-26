@@ -44,8 +44,8 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`. Each has one type, as in the shipped configs: a value of another one (`"true"` for `true`, `100.0`
-for a count, a number in `env`) stops the start too. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, `cache_mib`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+for a count, a number in `env`) stops the start too. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`,
+`gpu`, `threads`, `max_tokens`, `min_tokens`, `cuda_device`, `cache_mib`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
 
 `vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
 engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
@@ -57,21 +57,23 @@ on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says s
 
 A field of the wrong type or out of its range is a 400 that names it, on every API: nothing is converted (`"5"` is no
 number, `"false"` no boolean). So are the things the server has no way to do: `n` above 1, `logprobs`, a `tool_choice` no
-tool answers, stored responses, a picture in the system message, Anthropic's `output_config.format` and its own client
+tool answers, `functions`, audio answers, `previous_response_id` and stored prompts, a picture in the system message, Anthropic's `output_config.format` and its own client
 tools (`bash_…`, `text_editor_…`: send them with an `input_schema`). A field no API knows is ignored. What differs from
 OpenAI's and Anthropic's servers without a refusal:
 
 - files, PDFs and audio aren't read: the prompt says in their place that they were left out;
 - `strict` on a chat completions tool is accepted and not enforced; the Responses API checks a strict tool's arguments;
+- `store: true` is accepted and nothing is kept: the answer says `store: false`;
+- `/v1/messages` works without `max_tokens`: the reply may then fill the context;
+- a tool result with `is_error` says to the model that the call failed;
 - hosted tools (web search and the like) are left out of the prompt, and the journal says so;
 - `parallel_tool_calls: false` ends the reply after its first call;
 - a JSON answer that fails its schema is a 502; one cut off by the token limit comes back as it is, `finish_reason`
   `length`;
 - Anthropic's deferred tools are shown to the model where a tool result refers to them.
 
-An engine that has said nothing for
-`STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch` too; `engine_silence_s` counts only
-without it. A client that takes or sends nothing for 5 minutes is let go.
+An engine that has said nothing for `STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch`
+too; `engine_silence_s` counts only without it. A client that takes or sends nothing for 5 minutes is let go.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
