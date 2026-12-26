@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A tokenizer pack (data/tokenizer*/) against llama.cpp's own tokenizer on the same model: the front end's ids
-(front/vendor/strata_tokenizer.py) must equal llama-tokenize's on every text, plain and with special tokens parsed.
+(rust/src/tokenizer.rs, through its tokenize example: needs cargo) must equal llama-tokenize's on every text, plain and with special tokens parsed.
 
     .venv/bin/python tools/tokenizer_check.py LLAMA_TOKENIZE MODEL.gguf PACK_DIR [FILE ...]
 
@@ -18,8 +18,6 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "front" / "vendor"))
-import strata_tokenizer as ST  # noqa: E402
 
 EDGES = [
     "café naïve résumé coöperate", "é à́ _j́ ẍy", "你好，世界。日本語のテキスト、한국어 문장",
@@ -56,20 +54,32 @@ def llama_ids(exe: str, model: str, text: str, parse_special: bool) -> list[int]
     return json.loads(out[-1])
 
 
+class Tokenizer:
+    """The server's own, in a process of its own."""
+
+    def __init__(self, pack: Path):
+        cmd = ["cargo", "run", "-q", "--release", "--locked", "--manifest-path", str(ROOT / "rust" / "Cargo.toml"),
+               "--target-dir", str(ROOT / "build" / "front"), "--example", "tokenize", "--", str(pack)]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def encode(self, text: str, parse_special: bool) -> list[int]:
+        self.p.stdin.write(json.dumps([text, parse_special]) + "\n")
+        self.p.stdin.flush()
+        line = self.p.stdout.readline()
+        if not line:
+            raise SystemExit(f"tokenizer_check: the server's tokenizer ended (exit {self.p.wait()})")
+        return json.loads(line)
+
+
 def main() -> int:
     if len(sys.argv) < 4:
         print(__doc__, file=sys.stderr)
         return 2
     exe, model, pack = sys.argv[1], sys.argv[2], Path(sys.argv[3])
-    vocab = json.loads((pack / "vocab.json").read_text(encoding="utf-8"))
-    tokens = [None] * len(vocab)
-    for t, i in vocab.items():
-        tokens[i] = t
-    tok = ST.Tokenizer(tokens, (pack / "merges.txt").read_text(encoding="utf-8").split("\n"),
-                       json.loads((pack / "token_type.json").read_text()),
-                       pre=json.loads((pack / "tokenizer.json").read_text(encoding="utf-8"))["pre"])
+    pre = json.loads((pack / "tokenizer.json").read_text(encoding="utf-8"))["pre"]
+    tok = Tokenizer(pack)
     files = [Path(p) for p in sys.argv[4:]] or [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "src" / "model.cpp",
-                                                 ROOT / "front" / "server.py", pack / "chat_template.jinja"]
+                                                 ROOT / "tools" / "tokenizer_pack.py", pack / "chat_template.jinja"]
     texts = [(str(p), p.read_text(encoding="utf-8")) for p in files] + [(f"edge {i}", s) for i, s in enumerate(EDGES)]
     bad = 0
     for name, text in texts:
@@ -87,7 +97,7 @@ def main() -> int:
             print(f"MISMATCH {name} (special {'parsed' if special else 'plain'}): {len(got)} ids against llama.cpp's "
                   f"{len(want)}; first at {where}")
     print(f"tokenizer_check: {len(texts)} texts, plain and special: {'all equal' if not bad else f'{bad} MISMATCH'} "
-          f"(pack {pack}, pre {tok.pre})")
+          f"(pack {pack}, pre {pre})")
     return 1 if bad else 0
 
 

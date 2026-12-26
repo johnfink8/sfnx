@@ -6,13 +6,18 @@ token_type.json, chat_template.jinja and tokenizer.json (the summary the front e
 
 GGUF_PY_DIR is a llama.cpp checkout's gguf-py (llama.cpp/gguf-py). Only the metadata is read. Made for
 Flash-Next it gives data/tokenizer byte for byte; the 35B's is data/tokenizer-35b. A pre-tokenizer the front end does
-not implement (front/vendor/strata_tokenizer.py PRE) is refused here, not at the first request.
+not implement (rust/src/tokenizer.rs, Tokenizer::load) is refused here, not at the first request.
 """
 import json
 import sys
 from pathlib import Path
 
-# the pre-tokenizers strata_tokenizer implements, with where llama.cpp defines them
+# the pre-tokenizers the front end implements: what each splits on, and where llama.cpp defines it
+PATTERN = {
+    "qwen35": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "qwen4": "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "tekken-num3": '[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+',
+}
 PRE_SOURCE = {
     "qwen35": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     "qwen4": "llama.cpp a274a3948 src/llama-vocab.cpp (\"qwen4\": LLAMA_VOCAB_PRE_TYPE_QWEN35 with ignore_merges)",
@@ -27,9 +32,6 @@ def main() -> int:
         return 2
     sys.path.insert(0, sys.argv[1])
     import gguf  # noqa: E402  (from the given checkout)
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "front" / "vendor"))
-    import strata_tokenizer as ST  # noqa: E402
 
     r = gguf.GGUFReader(sys.argv[2])
     f = r.fields
@@ -48,8 +50,8 @@ def main() -> int:
     model, pre = one("tokenizer.ggml.model"), one("tokenizer.ggml.pre")
     if model != "gpt2":
         raise SystemExit(f"tokenizer_pack: tokenizer.ggml.model is {model!r}; the front end reads byte-level BPE (gpt2) only")
-    if pre not in PRE_SOURCE or pre not in ST.PRE:
-        raise SystemExit(f"tokenizer_pack: pre-tokenizer {pre!r} is not one the front end implements ({sorted(ST.PRE)})")
+    if pre not in PATTERN:
+        raise SystemExit(f"tokenizer_pack: pre-tokenizer {pre!r} is not one the front end implements ({sorted(PATTERN)})")
     tokens = strs("tokenizer.ggml.tokens")
     merges = strs("tokenizer.ggml.merges")
     types = [int(f["tokenizer.ggml.token_type"].parts[i][0]) for i in f["tokenizer.ggml.token_type"].data]
@@ -71,7 +73,7 @@ def main() -> int:
         "n_merges": len(merges),
         "special_ids": special,
         "add_bos_token": bool(add_bos),
-        "pre_pattern": ST.PRE[pre][0],
+        "pre_pattern": PATTERN[pre],
         "pre_pattern_source": PRE_SOURCE[pre],
     }
     out = Path(sys.argv[3])
