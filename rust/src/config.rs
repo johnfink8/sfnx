@@ -49,7 +49,8 @@ const KEYS: [&str; 24] = [
     "sampling",
     "tokenizer",
 ];
-const VISION_KEYS: [&str; 9] = ["exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens", "cuda_device"];
+const VISION_KEYS: [&str; 10] = ["exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens", "cuda_device", "cache_mib"];
+const PICTURE_CACHE_MIB: i128 = 256;
 const VISION_FILES: [&str; 4] = ["exe", "cpu_exe", "mmproj", "model"];
 
 /// Everything `main` needs, checked.
@@ -67,6 +68,7 @@ pub struct Config {
     pub engine_env: Vec<(String, String)>,
     pub silence_s: f64,
     pub vision: Option<vision::Spawn>,
+    pub picture_cache_bytes: u64,
     pub gpus: Vec<u32>,
     pub requested_slots: usize,
     pub keys: Vec<String>,
@@ -442,6 +444,13 @@ fn reader_args(v: &J) -> Result<Vec<String>, String> {
         }
     }
     Ok(args)
+}
+
+/// What the prompts' pictures kept for the next turn may hold ("cache_mib" of "vision", 0: none are kept).
+fn picture_cache_bytes(cfg: &J) -> Result<u64, String> {
+    let n = cfg.get("vision").and_then(|v| v.get("cache_mib")).cloned().unwrap_or(J::Int(PICTURE_CACHE_MIB));
+    let bytes = if let J::Int(n) = &n { u64::try_from(*n).ok().and_then(|n| n.checked_mul(1 << 20)) } else { None };
+    bytes.ok_or_else(|| format!("config: \"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", py_repr(&n)))
 }
 
 fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<Option<vision::Spawn>, String> {
@@ -820,6 +829,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         slots = requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
     }
     let silence_s = engine_silence_s(&cfg).map_err(config)?;
+    let picture_cache_bytes = picture_cache_bytes(&cfg).map_err(stop)?;
     numbers(env).map_err(stop)?;
     let (close_retry, answer_room, fit) = switches(&cfg).map_err(config)?;
     let effort = J::obj([("reasoning_effort", cfg.get("reasoning_effort").cloned().unwrap_or_default())]);
@@ -860,6 +870,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         engine_env,
         silence_s,
         vision: spawn,
+        picture_cache_bytes,
         gpus,
         requested_slots: slots,
         keys,
@@ -1076,6 +1087,18 @@ mod tests {
         assert_eq!([get("A"), get("B"), get("C"), get("LD_LIBRARY_PATH")], [Some("2"), Some("True"), Some("1.5"), Some("/:/old")]);
         assert_eq!([get("CUDA_VISIBLE_DEVICES"), get("CUDA_DEVICE_ORDER")], [Some("2,0"), Some("PCI_BUS_ID")]);
         assert_eq!(child_env(&j("{}"), env.clone(), &[]).unwrap(), env);
+    }
+
+    #[test]
+    fn the_picture_cache() {
+        let of = |s: &str| picture_cache_bytes(&j(s));
+        assert_eq!(of("{}"), Ok(256 << 20));
+        assert_eq!(of(r#"{"vision": {"exe": "v"}}"#), Ok(256 << 20));
+        assert_eq!(of(r#"{"vision": {"cache_mib": 0}}"#), Ok(0));
+        assert_eq!(of(r#"{"vision": {"cache_mib": 1024}}"#), Ok(1 << 30));
+        for bad in ["-1", "1.5", "\"64\"", "true", "null", "99999999999999999999"] {
+            assert!(of(&format!(r#"{{"vision": {{"cache_mib": {bad}}}}}"#)).unwrap_err().contains("cache_mib"), "{bad}");
+        }
     }
 
     #[test]

@@ -90,19 +90,24 @@ struct Pictures {
     bytes: u64,
 }
 
-/// What the files kept for a conversation's next turn may hold in all.
-const JOINED_BYTES: u64 = 1 << 30;
-/// And how many they may be: each is an open file, of the 1,024 a process usually gets.
+/// How many files may be kept for a conversation's next turn: each is an open file, of the 1,024 a process usually gets.
 const JOINED_FILES: usize = 64;
 
 /// The last prompts' pictures: every turn of a conversation names the same ones again, at ~12 MB each.
-#[derive(Default)]
-struct Joined(Mutex<VecDeque<Arc<Pictures>>>);
+struct Joined {
+    kept: Mutex<VecDeque<Arc<Pictures>>>,
+    /// What they may hold in all.
+    room: u64,
+}
 
 impl Joined {
+    fn new(room: u64) -> Joined {
+        Joined { kept: Mutex::default(), room }
+    }
+
     fn get(&self, dir: &Path, encoded: &[Encoded]) -> io::Result<Arc<Pictures>> {
         let keys = picture_keys(encoded);
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         let at = kept.iter().position(|p| p.keys == keys);
         if let Some(had) = at.and_then(|i| kept.remove(i)).filter(|p| p.path.is_file()) {
             kept.push_back(had.clone());
@@ -110,18 +115,21 @@ impl Joined {
         }
         drop(kept);
         let new = Arc::new(join_pictures(dir, encoded, keys)?);
-        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if new.bytes > self.room {
+            return Ok(new);
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         // a conversation's next turn has the pictures of this one: the shorter file is not asked for again
         kept.retain(|p| !new.keys.starts_with(&p.keys));
         kept.push_back(new.clone());
-        while kept.len() > JOINED_FILES || kept.iter().map(|p| p.bytes).sum::<u64>() > JOINED_BYTES {
+        while kept.len() > JOINED_FILES || kept.iter().map(|p| p.bytes).sum::<u64>() > self.room {
             kept.pop_front();
         }
         Ok(new)
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -201,6 +209,8 @@ impl Drop for Queued<'_> {
 pub struct Parts {
     pub engine: Arc<dyn Engine>,
     pub vision: Option<Arc<dyn Vision>>,
+    /// What the prompts' pictures kept for the next turn may hold; 0: none are kept.
+    pub picture_cache_bytes: u64,
     pub tok: Arc<Tokenizer>,
     pub template: Template,
     pub profile: &'static Profile,
@@ -375,7 +385,7 @@ impl Service {
             state: Mutex::new(State::new(parts.shared.clone())),
             kept: Kept::default(),
             turn: Gate::default(),
-            joined: Joined::default(),
+            joined: Joined::new(parts.picture_cache_bytes),
             stops,
             keep_empty: env_is("STRATA_KEEP_EMPTY_TURNS", "1"),
             literal_stops: if env_is("STRATA_LITERAL_STOP", "0") { 0 } else { LITERAL_STOPS_PER_REPLY },
@@ -1530,7 +1540,7 @@ mod tests {
         for ((p, _), text) in encoded.iter().zip(["one", "two"]) {
             fs::write(p, text).unwrap();
         }
-        let joined = Joined::default();
+        let joined = Joined::new(1 << 20);
         let first = joined.get(&dir, &encoded).unwrap();
         logged_out();
         // another process, as the engine is
@@ -1550,7 +1560,15 @@ mod tests {
             fs::write(&p, "x").unwrap();
             joined.get(&dir, &[(p, 1)]).unwrap();
         }
-        assert_eq!(joined.0.lock().unwrap().len(), JOINED_FILES);
+        assert_eq!(joined.kept.lock().unwrap().len(), JOINED_FILES);
+        // six bytes a prompt: the room decides what stays, and a prompt without room is joined all the same
+        let turned = [encoded[1].clone(), encoded[0].clone()];
+        for (room, stays) in [(0, 0), (5, 0), (6, 1), (12, 2)] {
+            let joined = Joined::new(room);
+            joined.get(&dir, &encoded).unwrap();
+            assert_eq!(read(&joined.get(&dir, &turned).unwrap().path), b"twoone");
+            assert_eq!(joined.kept.lock().unwrap().len(), stays, "{room}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

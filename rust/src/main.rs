@@ -202,6 +202,7 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
     let svc = Service::new(Parts {
         engine: engine.clone(),
         vision,
+        picture_cache_bytes: cfg.picture_cache_bytes,
         tok,
         template,
         profile,

@@ -44,7 +44,11 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+`min_tokens`, `cuda_device`, `cache_mib`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
+engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
+put together again; its pictures aren't encoded again.
 
 What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested at most 400
 deep; pictures as JPEG, PNG, WebP, GIF, BMP or TIFF; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
