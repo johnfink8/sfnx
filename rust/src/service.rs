@@ -7,7 +7,7 @@ use crate::literals::Literals;
 use crate::monitor::Bounded;
 use crate::profile::{Output, Profile};
 use crate::reply::{Detokenizer, StopMatcher, in_open_code, stop_strings};
-use crate::state::{Field, Live, Record, State, now, py_round};
+use crate::state::{RECORDS, Field, Live, Record, State, now, py_round};
 use crate::telemetry::Telemetry;
 use crate::template::Template;
 use crate::tokenizer::{Kept, Tokenizer};
@@ -909,7 +909,7 @@ impl Service {
         ];
         let mut st = self.state();
         st.records.push_back(Record { id: id.clone(), clock: Instant::now(), fields });
-        if st.records.len() > 100 {
+        if st.records.len() > RECORDS {
             st.records.pop_front();
         }
         Some(id)

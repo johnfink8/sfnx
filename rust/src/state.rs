@@ -12,6 +12,8 @@ pub const RATE_MIN_SPAN_S: f64 = 0.25;
 /// New prompt tokens a read needs for its time to be a reading rate, not a turn's setup.
 const READ_RATE_MIN: f64 = 1000.0;
 const TAIL_CHARS: usize = 600;
+/// The requests the API monitor keeps.
+pub const RECORDS: usize = 100;
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
@@ -404,7 +406,12 @@ impl Service {
         let mut st = self.state();
         match id {
             Some(id) => st.record(id).map(|r| r.whole()),
-            None => Some(J::List(st.records.iter().rev().map(Record::row).collect())),
+            None => Some(J::obj([
+                ("requests", J::List(st.records.iter().rev().map(Record::row).collect())),
+                ("retention", J::from(RECORDS)),
+                ("persistent", J::from(false)),
+                ("loaded", J::from(self.parts.engine.alive())),
+            ])),
         }
     }
 

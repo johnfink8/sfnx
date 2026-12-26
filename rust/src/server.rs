@@ -1,7 +1,7 @@
 //! The endpoints: who may call them, which part answers, and how each failure is told.
 use crate::config::{clean_shared, pairs, py_quote, py_repr};
 use crate::contract::{Cancel, Flow};
-use crate::convert::{anthropic_to_messages, images_of, openai_to_messages, tool_choice_of};
+use crate::convert::{anthropic_budget, anthropic_to_messages, images_of, openai_to_messages, tool_choice_of};
 use crate::error::{Error, Result, error_body};
 use crate::http::{Conn, Request, py_int};
 use crate::json;
@@ -572,12 +572,11 @@ impl Api {
         }
     }
 
-    /// How a failure ends a stream that has begun: the monitor's error and the last piece. None: it is told as if the
-    /// stream had not begun.
+    /// How a failure ends a stream that has begun: the monitor's error and the last piece. None: the client has left.
     fn broken(self, e: &Error) -> Option<(J, String)> {
         let text = match e {
             Error::EngineDied(m) => format!("{m}; the next request restarts it"),
-            Error::Busy(..) | Error::EngineStarting(_) | Error::EngineStuck(_) | Error::ClientGone => return None,
+            Error::ClientGone => return None,
             e => e.to_string(),
         };
         let err = match (self, e) {
@@ -687,6 +686,14 @@ struct Front {
     svc: Arc<Service>,
     /// The hosted tools already said to be left out.
     noted: Mutex<HashSet<String>>,
+}
+
+/// An Anthropic request with its thinking.budget_tokens under the name every API's budget has.
+fn with_budget(mut req: J) -> J {
+    if let Some(n) = anthropic_budget(&req) {
+        req.set("reasoning_budget_tokens", J::Int(n));
+    }
+    req
 }
 
 /// Python's int(x or 0) of a max tokens field.
@@ -901,7 +908,7 @@ impl Asked<'_> {
         }
         let force = svc.parts.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
         let max_new = token_count(&req, &["max_tokens"])?;
-        let req = svc.check_request(req)?;
+        let req = svc.check_request(with_budget(req))?;
         let cancel = Cancel::default();
         let _watch = self.conn.watch(&cancel);
         let debug = Debug::new("anthropic", &req, &chat.messages, &chat.tools);
@@ -918,7 +925,7 @@ impl Asked<'_> {
     fn count_tokens(&mut self, req: J) -> std::result::Result<(), Stop> {
         let req = self.svc.with_shared(req, true);
         let chat = anthropic_to_messages(&req, self.svc.parts.settings.anthropic_think_unasked)?;
-        self.svc.check_request(req)?;
+        self.svc.check_request(with_budget(req))?;
         let n = self.svc.count_tokens(chat)?;
         self.json(200, &J::obj([("input_tokens", n.into())]))
     }
@@ -978,7 +985,7 @@ impl Asked<'_> {
         let ran = self.reply(Api::Responses, streamed, plan, &cancel, start, &mut push, responses::collect);
         let (text, code, status) = match &ran {
             Err(Stop::Failed(e)) => match e {
-                Error::Busy(..) | Error::EngineStarting(_) | Error::EngineStuck(_) => return ran,
+                Error::Busy(..) | Error::EngineStarting(_) | Error::EngineStuck(_) if !streamed => return ran,
                 Error::EngineDied(m) => (format!("{m}; the next request restarts it"), "server_error", 503),
                 Error::Structured(m) => (m.clone(), "structured_output_failed", 502),
                 e => (e.to_string(), "server_error", 500),
@@ -1025,7 +1032,7 @@ impl Front {
             "/v1/models" | "/models" => svc.models(),
             "/slots" => svc.slots(),
             "/v1/status" => svc.v1_status(),
-            "/api/requests" => match svc.request_records(conn.request.query("id").as_deref()) {
+            "/api/requests" => match svc.request_records(conn.request.query("id").as_deref().filter(|id| !id.is_empty())) {
                 Some(records) => records,
                 None => return conn.json(404, &message("request no longer retained"), &[]),
             },
@@ -1461,10 +1468,12 @@ mod tests {
         assert_eq!(of(Api::OpenAi, died.clone()).unwrap(), "data: {\"error\": {\"type\": \"server_error\", \"message\": \"\\u00e9\\ud83d\\ude00; the next request restarts it\"}}\n\ndata: [DONE]\n\n");
         assert_eq!(of(Api::Anthropic, died).unwrap(), "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"api_error\", \"message\": \"\\u00e9\\ud83d\\ude00; the next request restarts it\"}}\n\n");
         assert!(of(Api::OpenAi, Error::Structured("x".into())).unwrap().contains("\"code\": \"structured_output_failed\""));
-        for e in [Error::EngineRefused("x".into()), Error::SlotLost("x".into()), Error::Invalid("x".into())] {
+        let refused = [Error::EngineRefused("x".into()), Error::SlotLost("x".into()), Error::Invalid("x".into())];
+        let busy = [Error::Busy("x".into(), Some(3)), Error::EngineStarting("x".into()), Error::EngineStuck("x".into())];
+        for e in refused.into_iter().chain(busy) {
             assert_eq!(of(Api::OpenAi, e).unwrap(), "data: {\"error\": {\"type\": \"server_error\", \"message\": \"x\"}}\n\ndata: [DONE]\n\n");
         }
-        assert!(of(Api::OpenAi, Error::Busy("x".into(), None)).is_none() && of(Api::Anthropic, Error::ClientGone).is_none());
+        assert!(of(Api::Anthropic, Error::ClientGone).is_none());
     }
 
     #[test]
