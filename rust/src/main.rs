@@ -19,6 +19,7 @@ use std::sync::{Arc, OnceLock, Weak};
 struct Started {
     engine: OnceLock<Arc<dyn Engine>>,
     vision: OnceLock<Arc<dyn Vision>>,
+    service: Arc<OnceLock<Weak<Service>>>,
     signals: AtomicUsize,
 }
 
@@ -45,6 +46,9 @@ impl Started {
         }
         if let Some(v) = self.vision.get() {
             v.shutdown(); // and its folder of pictures
+        }
+        if let Some(s) = self.service.get().and_then(Weak::upgrade) {
+            s.close();
         }
         closed.is_ok()
     }
@@ -102,7 +106,7 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
     config::check_pack_ids(&tok, profile).map_err(|e| usage_error(&format!("the tokenizer's {}: {e}", dir.display())))?;
     let tok = Arc::new(tok);
 
-    let service: Arc<OnceLock<Weak<Service>>> = Arc::default();
+    let service = started.service.clone();
     let rates = service.clone();
     let telemetry = Telemetry::start(
         cfg.gpus.clone(),

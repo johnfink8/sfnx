@@ -13,6 +13,7 @@ use crate::template::Template;
 use crate::tokenizer::{Kept, Tokenizer};
 use crate::value::{J, py_repr, py_strip};
 use rustc_hash::FxHashMap;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -79,10 +80,48 @@ pub struct Done {
     pub stop_sequence: Option<String>,
 }
 
-/// A request's pictures in one file, deleted with the request.
+/// The pictures of a prompt in one file, deleted once no request and no later turn needs it.
 struct Pictures {
     path: PathBuf,
     keys: Vec<String>,
+    bytes: u64,
+}
+
+/// What the files kept for a conversation's next turn may hold in all.
+const JOINED_BYTES: u64 = 1 << 30;
+
+/// The last prompts' pictures: every turn of a conversation names the same ones again, at ~12 MB each.
+#[derive(Default)]
+struct Joined(Mutex<VecDeque<Arc<Pictures>>>);
+
+impl Joined {
+    fn get(&self, dir: &Path, encoded: &[Encoded]) -> io::Result<Arc<Pictures>> {
+        let keys = picture_keys(encoded);
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let at = kept.iter().position(|p| p.keys == keys);
+        if let Some(had) = at.and_then(|i| kept.remove(i)).filter(|p| p.path.is_file()) {
+            kept.push_back(had.clone());
+            return Ok(had);
+        }
+        drop(kept);
+        let new = Arc::new(join_pictures(dir, encoded, keys)?);
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // a conversation's next turn has the pictures of this one: the shorter file is not asked for again
+        kept.retain(|p| !new.keys.starts_with(&p.keys));
+        kept.push_back(new.clone());
+        while kept.iter().map(|p| p.bytes).sum::<u64>() > JOINED_BYTES {
+            kept.pop_front();
+        }
+        Ok(new)
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn picture_keys(encoded: &[Encoded]) -> Vec<String> {
+    encoded.iter().map(|(p, _)| p.file_stem().unwrap_or_default().to_string_lossy().chars().take(16).collect()).collect()
 }
 
 impl Drop for Pictures {
@@ -95,7 +134,7 @@ impl Drop for Pictures {
     }
 }
 
-/// A request ready to run. Dropping it deletes its pictures' file.
+/// A request ready to run.
 pub struct Plan {
     pub ids: Vec<u32>,
     pub thinking: bool,
@@ -106,7 +145,7 @@ pub struct Plan {
     /// The opening of the call the reply must make.
     pub force: Option<String>,
     keep: Option<usize>,
-    pictures: Option<Pictures>,
+    pictures: Option<Arc<Pictures>>,
 }
 
 /// One holder at a time: a request alone on the engine, a picture being encoded, an engine being started.
@@ -178,6 +217,7 @@ pub struct Service {
     literals: Literals,
     kept: Kept,
     turn: Gate,
+    joined: Joined,
     /// The stop tokens, and each one's spelling as plain text.
     stops: FxHashMap<u32, Vec<u32>>,
     keep_empty: bool,
@@ -258,28 +298,41 @@ fn check_sampling(req: &mut J) -> Result<()> {
     Ok(())
 }
 
-/// A file for one request's pictures: in memory when that has room, as it is read back at once, else in `dir`.
+const SHM_NAME: &str = "sfnx-vision-";
+
+/// The files a server that was killed left in memory.
+fn clear_leftovers() {
+    let Ok(all) = fs::read_dir("/dev/shm") else { return };
+    for f in all.flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        let pid = name.strip_prefix(SHM_NAME).and_then(|r| r.split_once("-req-")).and_then(|(pid, _)| pid.parse::<i32>().ok());
+        let ended = pid.is_some_and(|p| unsafe { libc::kill(p, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
+        // another user's cannot be deleted, and is that user's
+        if ended && fs::remove_file(f.path()).is_ok() {
+            say!("deleted {}, left by a server that was killed", f.path().display());
+        }
+    }
+}
+
+/// A file for a prompt's pictures: in memory when that has room, as it is read back at once, else in `dir`.
 fn pictures_path(dir: &Path, bytes: u64) -> PathBuf {
     let name = format!("req-{}.sve", hex_id(12));
     let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
     let shm = c"/dev/shm";
     let room = unsafe { libc::access(shm.as_ptr(), libc::W_OK) == 0 && libc::statvfs(shm.as_ptr(), &mut fs) == 0 };
     if room && fs.f_bavail as u64 * fs.f_frsize as u64 > 2 * bytes + (16 << 20) {
-        return PathBuf::from(format!("/dev/shm/sfnx-vision-{}-{name}", std::process::id()));
+        return PathBuf::from(format!("/dev/shm/{SHM_NAME}{}-{name}", std::process::id()));
     }
     dir.join(name)
 }
 
-fn join_pictures(dir: &Path, encoded: &[Encoded]) -> io::Result<Pictures> {
+fn join_pictures(dir: &Path, encoded: &[Encoded], keys: Vec<String>) -> io::Result<Pictures> {
     let mut bytes = 0;
     for (p, _) in encoded {
         bytes += fs::metadata(p)?.len();
     }
     // made first, so a file written half way is deleted as well
-    let out = Pictures {
-        path: pictures_path(dir, bytes),
-        keys: encoded.iter().map(|(p, _)| p.file_stem().unwrap_or_default().to_string_lossy().chars().take(16).collect()).collect(),
-    };
+    let out = Pictures { path: pictures_path(dir, bytes), keys, bytes };
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&out.path)?;
     for (p, _) in encoded {
         io::copy(&mut fs::File::open(p)?, &mut f)?;
@@ -293,7 +346,13 @@ fn is_url(source: &str) -> bool {
 }
 
 impl Service {
+    /// Deletes the pictures kept for later turns: the server ends.
+    pub fn close(&self) {
+        self.joined.clear();
+    }
+
     pub fn new(parts: Parts) -> std::result::Result<Arc<Service>, String> {
+        clear_leftovers();
         let mut stops = FxHashMap::default();
         for t in parts.profile.stop_tokens {
             let (id, text) = (encode(&parts.tok, t), encode_plain(&parts.tok, t));
@@ -306,6 +365,7 @@ impl Service {
             state: Mutex::new(State::new(parts.shared.clone())),
             kept: Kept::default(),
             turn: Gate::default(),
+            joined: Joined::default(),
             stops,
             keep_empty: env_is("STRATA_KEEP_EMPTY_TURNS", "1"),
             literal_stops: if env_is("STRATA_LITERAL_STOP", "0") { 0 } else { LITERAL_STOPS_PER_REPLY },
@@ -635,7 +695,7 @@ impl Service {
         // written once nothing above can refuse the request
         let pictures = match (&self.parts.vision, encoded.is_empty()) {
             (Some(v), false) => {
-                Some(join_pictures(&v.dir(), &encoded).map_err(|e| Error::Invalid(format!("the pictures could not be handed to the engine: {e}")))?)
+                Some(self.joined.get(&v.dir(), &encoded).map_err(|e| Error::Invalid(format!("the pictures could not be handed to the engine: {e}")))?)
             }
             _ => None,
         };
