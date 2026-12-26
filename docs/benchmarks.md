@@ -87,9 +87,30 @@ encoder does not. The follow-up reuses the cached Sphinx image. [Checks](verific
 
 ### Cached follow-ups and the server's own time
 
-Measured 2026-12-26 with `serve/sfnx-nano.json`, one request at a time: a conversation of short tool results is read
-once, then each turn adds a few tokens. The time to first token is the median of the turns after that first read: nine
-for the Python server, which `rust/` replaced, and seven for the Rust one. `rust/replay.py follow` repeats it, with nine.
+**What a client waits for.** Time to the first token as a Mac on the box's Wi-Fi sees it, sending the request included:
+the text of a desktop agent's conversations, replayed on `serve/sfnx-nano.json` without its system prompt and tools, one
+request at a time, each adding under 100 tokens to a cached conversation. Sizes are the Rust runs'; the Python ones are
+within 2%. The pictures are sent again with every request, as a client has to, and were encoded earlier. Both servers
+were measured on 2026-12-26, the Rust one at `ca2d629`. Medians of five runs, four for the Python server's 119k and 312k
+plain text; in no row do the two servers' runs overlap.
+
+| Conversation | Python server | Rust server |
+| --- | ---: | ---: |
+| 42k tokens, text | 0.32 s | 0.20 s |
+| 119k, text | 0.64 s | 0.29 s* |
+| 312k, text | 1.33 s | 0.58 s* |
+| 119k, text that quotes control tokens | 1.46 s | 0.29 s |
+| 312k, text that quotes control tokens | 3.31 s | 0.58 s |
+| 57k, 14 pictures | 3.25 s | 1.64 s |
+| 328k, 14 pictures, text that quotes control tokens | 6.26 s | 2.04 s |
+
+\* Not run on plain text: these are the Rust server's times for the text that quotes control tokens, the row the Python
+server was slow on.
+
+**On the box itself.** Measured 2026-12-26 with `serve/sfnx-nano.json`, one request at a time: a conversation of short
+tool results is read once, then each turn adds a few tokens. The time to first token is the median of the turns after
+that first read: nine for the Python server, which `rust/` replaced, and seven for the Rust one. `rust/replay.py follow`
+repeats it, with nine.
 
 | Conversation | First token, Python server | First token, Rust server | Cold read, Rust server |
 | ---: | ---: | ---: | ---: |
@@ -127,8 +148,9 @@ ends when the request is handed to the engine:
 The two samples are not like for like: the Rust one has shorter prompts and several requests at once, which wait for each
 other in the engine, so its first tokens do not compare with the rows above it.
 
-**Pictures** gain little: a new one costs 1.4 s in the encoder (1,007 tokens), ~2.2 s while the engine is busy, and they
-are encoded one at a time. A request whose pictures are all encoded already still waits for its turn behind those.
+**A new picture** gains little: it costs 1.4 s in the encoder (1,007 tokens), ~2.2 s while the engine is busy, and
+pictures are encoded one at a time. A request whose pictures are all encoded already still waits for its turn behind
+those.
 
 ## One request, Q4, prod's config
 
