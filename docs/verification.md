@@ -581,7 +581,7 @@ card of another arch than the build's (`src/card_check.hpp`).
 | The server's own tests (CPU) | `cargo test --manifest-path rust/Cargo.toml -- --include-ignored`; `node --test front/web_sampling.test.mjs` |
 | The server's queue, slots, cancels, crashes and hangs, on a scripted engine (CPU, ~1 min) | `python3 rust/fake/stress.py OUT --pack data/tokenizer-nano -- bin/sfnx-front` |
 | Two servers' answers to the same 1,300 requests, and the ids each sends the engine (CPU, scripted engine) | `python3 rust/fake/compare.py run A --pack data/tokenizer-nano -- OLD/bin/sfnx-front`, the same with `B` and the new one, then `compare.py diff A B` |
-| A recorded set of requests on the real engine, and the time to first token of long conversations | `python3 rust/replay.py record URL OUT.json --long`, then `replay.py diff rust/baseline/nano-python.json OUT.json`; the times alone, at any size: `replay.py follow URL SIZE...` |
+| A recorded set of requests on the real engine, and the time to first token of long conversations | `python3 rust/replay.py record URL A.json --long` with the old build, the same into `B.json` with the new one, then `replay.py diff A.json B.json`; the times alone, at any size: `replay.py follow URL SIZE...` |
 
 Bases for the exactness runs live in `/tmp/fnx-lab-$UID`, which a reboot empties: regenerate them with the previous
 build before judging a new one (`tools/lab.sh exact base` writes one only when every prompt passes).
