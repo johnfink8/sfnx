@@ -1,5 +1,5 @@
 //! The endpoints: who may call them, which part answers, and how each failure is told.
-use crate::config::{clean_shared, pairs, py_quote, py_repr};
+use crate::config::{clean_shared, pairs};
 use crate::contract::{Cancel, Flow};
 use crate::convert::{anthropic_budget, anthropic_to_messages, images_of, openai_to_messages, tool_choice_of};
 use crate::error::{Error, Result, error_body};
@@ -8,7 +8,7 @@ use crate::json;
 use crate::monitor::say;
 use crate::service::{Out, Plan, Service};
 use crate::structured::prepare_format;
-use crate::value::{J, py_space, py_strip};
+use crate::value::{J, py_quote, py_repr, py_space, py_strip};
 use crate::{anthropic, openai, responses};
 use std::any::Any;
 use std::collections::{BTreeSet, HashSet};
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-/// JSON may nest 400 deep, and the template and the schema checker recurse over it too.
+/// The template and the schema checker recurse over a request's JSON, which may nest 128 deep.
 const STACK: usize = 8 << 20;
 /// Codex's idle timeout counts events, not comments: during a long prompt it gets one this often.
 const IN_PROGRESS: Duration = Duration::from_secs(15);
@@ -409,57 +409,16 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
 /// The body as a JSON object; an empty one is {}.
 fn object(body: &[u8]) -> Result<J> {
     let text = decode(body).map_err(Error::Invalid)?;
-    let req = json::loads(if body.is_empty() { "{}" } else { &text }).map_err(Error::Invalid)?;
+    let req = json::loads(if body.is_empty() { "{}" } else { text }).map_err(Error::Invalid)?;
     if req.map().is_none() {
         return Err(Error::invalid("send a JSON object"));
     }
     Ok(req)
 }
 
-/// A JSON body's text as json.loads reads bytes: UTF-8, or UTF-16 or UTF-32 by its byte order mark or its zeros.
-pub fn decode(b: &[u8]) -> std::result::Result<String, String> {
-    let zero = |i: usize| b.get(i) == Some(&0);
-    let wide = |skip: usize, size: usize, big: bool| -> std::result::Result<String, String> {
-        let name = format!("utf-{}-{}", size * 8, if big { "be" } else { "le" });
-        let bad = || format!("'{name}' codec can't decode the request body");
-        let units = b[skip..].chunks(size);
-        let n = |c: &[u8]| {
-            let fold = |n: u32, x: &u8| n << 8 | u32::from(*x);
-            if big { c.iter().fold(0, fold) } else { c.iter().rev().fold(0, fold) }
-        };
-        if !(b.len() - skip).is_multiple_of(size) {
-            return Err(bad());
-        }
-        if size == 4 {
-            return units.map(|c| char::from_u32(n(c))).collect::<Option<String>>().ok_or_else(bad);
-        }
-        String::from_utf16(&units.map(|c| n(c) as u16).collect::<Vec<_>>()).map_err(|_| bad())
-    };
-    match b {
-        [0, 0, 0xfe, 0xff, ..] => wide(4, 4, true),
-        [0xff, 0xfe, 0, 0, ..] => wide(4, 4, false),
-        [0xfe, 0xff, ..] => wide(2, 2, true),
-        [0xff, 0xfe, ..] => wide(2, 2, false),
-        [_, _, _, _, ..] if zero(0) => wide(0, if zero(1) { 4 } else { 2 }, true),
-        [_, _, _, _, ..] if zero(1) => wide(0, if zero(2) && zero(3) { 4 } else { 2 }, false),
-        [_, _] if zero(0) => wide(0, 2, true),
-        [_, _] if zero(1) => wide(0, 2, false),
-        _ => {
-            let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b);
-            std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
-                let at = e.valid_up_to();
-                let what = match e.error_len() {
-                    None => "unexpected end of data",
-                    Some(1) if !(0xc2..0xf5).contains(&b[at]) => "invalid start byte",
-                    Some(_) => "invalid continuation byte",
-                };
-                match e.error_len().unwrap_or(b.len() - at) {
-                    0 | 1 => format!("'utf-8' codec can't decode byte 0x{:02x} in position {at}: {what}", b[at]),
-                    n => format!("'utf-8' codec can't decode bytes in position {at}-{}: {what}", at + n - 1),
-                }
-            })
-        }
-    }
+/// A JSON body: UTF-8, as RFC 8259 has it.
+fn decode(b: &[u8]) -> std::result::Result<&str, String> {
+    std::str::from_utf8(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b)).map_err(|e| format!("the request body is not UTF-8 text: {e}"))
 }
 
 /// They change what every client gets, so only the app's own page may set them: JSON, which no form or "simple" cross-site
@@ -472,7 +431,7 @@ fn settings(conn: &mut Conn, body: &[u8], answer: Answer) -> io::Result<()> {
         return conn.json(403, &message("settings can be changed only from this server's own page"), &[]);
     }
     let bad = |e: &str| error_body("invalid_request_error", e);
-    let text = match decode(body).and_then(|t| if body.is_empty() { Ok(J::Null) } else { json::loads(&t) }) {
+    let text = match decode(body).and_then(|t| if body.is_empty() { Ok(J::Null) } else { json::loads(t) }) {
         Ok(t) => t,
         Err(e) => return conn.json(400, &bad(&e), &[]),
     };
@@ -1314,7 +1273,7 @@ mod tests {
         for proxy in ["X-Forwarded-Host", "CF-Ray", "X-Forwarded-For", "CF-Connecting-IP"] {
             assert_eq!(set(&[JSON, ("Origin", "https://proxy.example.com"), (proxy, "proxy.example.com")], good).0, 403);
         }
-        for (bad, why) in [("", "defaults"), ("{}", "defaults"), ("[1]", "defaults"), (r#"{"temperature": 0.9}"#, "defaults"), (r#"{"defaults": {"temperature": 9}}"#, "temperature"), (r#"{"defaults": {"seed": NaN}}"#, "seed"), ("{nope", "Expecting")] {
+        for (bad, why) in [("", "defaults"), ("{}", "defaults"), ("[1]", "defaults"), (r#"{"temperature": 0.9}"#, "defaults"), (r#"{"defaults": {"temperature": 9}}"#, "temperature"), (r#"{"defaults": {"seed": NaN}}"#, "line 1 column"), ("{nope", "line 1 column")] {
             let (code, body) = set(&[JSON], bad);
             assert!(code == 400 && json::dumps(&body).contains(why), "{bad}: {}", json::dumps(&body));
         }
@@ -1386,11 +1345,11 @@ mod tests {
     fn json_nested_as_deep_as_it_may_be() {
         let port = start(access(&[], &[]));
         let nest = |n: usize| format!("{{\"a\": {}{}}}", "[".repeat(n), "]".repeat(n));
-        assert_eq!(ask(port, "POST", CHAT, &[JSON], &nest(399)).0, 200);
+        assert_eq!(ask(port, "POST", CHAT, &[JSON], &nest(126)).0, 200);
         let (code, body) = ask(port, "POST", CHAT, &[JSON], &nest(100_000));
-        assert!(code == 400 && json::dumps(&body).contains("Nested too deeply"));
+        assert!(code == 400 && json::dumps(&body).contains("recursion limit"));
         let (code, body) = ask(port, "POST", CHAT, &[JSON], &format!("{{\"a\": [{}0]}}", "0,".repeat(5_000_000)));
-        assert!(code == 400 && json::dumps(&body).contains("Too many values"));
+        assert!(code == 400 && json::dumps(&body).contains("too many values"));
         // every key of a request is copied on the way, which must not take the square of their number
         let mut v = J::obj([("k7", J::Null)]);
         let t = std::time::Instant::now();
@@ -1398,13 +1357,13 @@ mod tests {
         assert!(v.map().unwrap().len() == 300_000 && v.map().unwrap()[0].1 == J::from(7i64) && t.elapsed().as_secs() < 5);
         // the connection thread's stack also holds the template and the schema checker over a value that deep
         let run = std::thread::Builder::new().stack_size(STACK).spawn(move || {
-            let v = json::loads(&nest(399)).unwrap();
+            let v = json::loads(&nest(126)).unwrap();
             let schema = J::obj([("x", v.clone())]);
-            assert!(json::dumps_indent(&schema, 2).len() > 399);
+            assert!(json::pretty(&schema).len() > 126);
             let t = crate::template::Template::new("{{ messages | tojson }}").unwrap();
             t.render(vec![v], J::Null, vec![], true).unwrap().len()
         });
-        assert!(run.unwrap().join().unwrap() > 800);
+        assert!(run.unwrap().join().unwrap() > 250);
     }
 
     #[test]
@@ -1421,24 +1380,8 @@ mod tests {
 
     #[test]
     fn bodies_as_text() {
-        let t = "{\"a\": \"é日😀\"}";
-        let utf16 = |f: fn(u16) -> [u8; 2], mark: bool| -> Vec<u8> { mark.then_some(0xfeff).into_iter().chain(t.encode_utf16()).flat_map(f).collect() };
-        let utf32 = |f: fn(u32) -> [u8; 4], mark: bool| -> Vec<u8> { mark.then_some(0xfeff).into_iter().chain(t.chars().map(u32::from)).flat_map(f).collect() };
-        for mark in [true, false] {
-            for b in [utf16(u16::to_le_bytes, mark), utf16(u16::to_be_bytes, mark), utf32(u32::to_le_bytes, mark), utf32(u32::to_be_bytes, mark)] {
-                assert_eq!(decode(&b).unwrap(), t);
-            }
-        }
-        assert_eq!(decode(&[b"\xef\xbb\xbf", t.as_bytes()].concat()).unwrap(), t);
-        for (b, want) in [
-            (&b"{\"\xff"[..], "'utf-8' codec can't decode byte 0xff in position 2: invalid start byte"),
-            (b"a\xc3(", "'utf-8' codec can't decode byte 0xc3 in position 1: invalid continuation byte"),
-            (b"ab\xe6\x97", "'utf-8' codec can't decode bytes in position 2-3: unexpected end of data"),
-            (b"ab\xe6", "'utf-8' codec can't decode byte 0xe6 in position 2: unexpected end of data"),
-        ] {
-            assert_eq!(decode(b).unwrap_err(), want);
-        }
-        assert!(decode(b"\xff\xfea").is_err());
+        assert_eq!(decode("\u{feff}{\"a\": \"é日😀\"}".as_bytes()).unwrap(), "{\"a\": \"é日😀\"}");
+        assert!(decode(b"{\"\xff").unwrap_err().contains("index 2") && decode(b"\xff\xfe{\0}\0").is_err());
     }
 
     #[test]
@@ -1517,7 +1460,7 @@ mod tests {
         for (s, n) in [("{}", 0), (r#"{"max_tokens": 5}"#, 5), (r#"{"max_tokens": 5, "max_completion_tokens": 7}"#, 7), (r#"{"max_tokens": 5, "max_completion_tokens": 0}"#, 5), (r#"{"max_tokens": "12"}"#, 12), (r#"{"max_tokens": 5.9}"#, 5), (r#"{"max_tokens": -1}"#, -1), (r#"{"max_tokens": true}"#, 1)] {
             assert_eq!(count(s), Some(n), "{s}");
         }
-        for bad in [r#"{"max_tokens": "x"}"#, r#"{"max_tokens": [1]}"#, r#"{"max_tokens": NaN}"#, r#"{"max_tokens": Infinity}"#] {
+        for bad in [r#"{"max_tokens": "x"}"#, r#"{"max_tokens": [1]}"#] {
             assert_eq!(count(bad), None, "{bad}");
         }
         for (m, p) in [("top_k: an integer", "top_k"), ("reasoning_budget_tokens='a:b': expected", "reasoning_budget_tokens"), ("stop must be a string or a list of strings", "stop"), ("stop_sequences must be a list of strings", "stop"), ("logit_bias: not supported by sfnx", "logit_bias")] {

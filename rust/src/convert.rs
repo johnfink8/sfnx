@@ -1,9 +1,8 @@
 //! A request's messages and tools in the template's shape.
 use crate::error::{Error, Result};
 use crate::json::{dumps, loads};
-use crate::value::{J, py_float, py_space, py_strip};
+use crate::value::{J, py_repr, py_space, py_str, py_strip};
 use std::sync::{Mutex, PoisonError};
-use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 /// The message key of a note added after the conversation, which the next turn's prompt may not carry.
 pub const LATE_NOTE: &str = "strata_late_note";
@@ -38,69 +37,6 @@ fn type_name(v: &J) -> &'static str {
 
 fn no_attribute(v: &J, name: &str) -> Error {
     malformed("AttributeError", format!("'{}' object has no attribute '{name}'", type_name(v)))
-}
-
-/// repr(v)
-pub fn py_repr(v: &J) -> String {
-    let mut out = String::new();
-    repr(v, &mut out);
-    out
-}
-
-fn repr(v: &J, out: &mut String) {
-    match v {
-        J::Null => out.push_str("None"),
-        J::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
-        J::Int(i) => out.push_str(&i.to_string()),
-        J::Float(f) if f.is_nan() => out.push_str("nan"),
-        J::Float(f) if f.is_infinite() => out.push_str(if *f > 0.0 { "inf" } else { "-inf" }),
-        J::Float(f) => py_float(*f, out),
-        J::Str(s) => repr_str(s, out),
-        J::List(l) => {
-            out.push('[');
-            for (i, x) in l.iter().enumerate() {
-                out.push_str(if i > 0 { ", " } else { "" });
-                repr(x, out);
-            }
-            out.push(']');
-        }
-        J::Map(m) => {
-            out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                out.push_str(if i > 0 { ", " } else { "" });
-                repr_str(k, out);
-                out.push_str(": ");
-                repr(x, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn repr_str(s: &str, out: &mut String) {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    out.push(quote);
-    for c in s.chars() {
-        let hidden = || matches!(c.general_category_group(), GeneralCategoryGroup::Other | GeneralCategoryGroup::Separator);
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\\' => out.push_str("\\\\"),
-            c if c == quote => out.extend(['\\', c]),
-            ' '..='~' => out.push(c),
-            c if !hidden() => out.push(c),
-            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push(quote);
-}
-
-/// str(v)
-fn py_str(v: &J) -> String {
-    v.str().map_or_else(|| py_repr(v), str::to_owned)
 }
 
 /// json.dumps(v), which escapes everything outside printable ASCII.

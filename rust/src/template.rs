@@ -1,5 +1,6 @@
 //! The pack's own chat_template.jinja, run by minijinja with the settings transformers gives Jinja.
-use crate::value::{J, py_json, py_strip};
+use crate::json;
+use crate::value::{J, py_strip};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};
 
@@ -19,9 +20,11 @@ impl Template {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", |m: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
         env.add_filter("tojson", |v: Value| -> Result<String, Error> {
-            let mut out = String::new();
-            py_json(&v, &mut out)?;
-            Ok(out)
+            let bad = |m: String| Error::new(ErrorKind::InvalidOperation, m);
+            if v.is_undefined() {
+                return Err(bad("tojson of a value that is not there".into()));
+            }
+            json::dumps_value(&v).map_err(|e| bad(e.to_string()))
         });
         env.add_filter("trim", |v: Value| match v.as_str() {
             Some(s) => Value::from(py_strip(s)),

@@ -4,7 +4,7 @@ use super::{Announced, Tools, call_id, find, hold, resume, skip_space};
 use crate::contract::{Event, ToolCall};
 use crate::convert;
 use crate::json::{dumps, loads};
-use crate::value::{J, py_space, py_string, py_strip};
+use crate::value::{J, py_space, py_strip};
 
 pub const CALL_START: &str = "<tool_call>";
 pub const CALL_END: &str = "</tool_call>";
@@ -152,8 +152,7 @@ impl CallEnd {
 
 /// json.dumps(s) without its quotes: everything outside printable ASCII is escaped.
 fn ascii(s: &str) -> String {
-    let mut json = String::with_capacity(s.len() + 2);
-    py_string(s, &mut json);
+    let json = dumps(&J::from(s));
     convert::ascii(&json[1..json.len() - 1])
 }
 

@@ -7,11 +7,10 @@ use crate::json;
 use crate::openai::{now, random_hex};
 use crate::service::{Done, Out};
 use crate::structured::{Validator, prepare_format};
-use crate::value::{J, py_float, py_strip};
+use crate::value::{J, py_repr, py_str, py_strip};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rustc_hash::FxHashMap;
-use unicode_properties::{GeneralCategory as Gc, UnicodeGeneralCategory};
 
 /// Our own reasoning replay strings; others' are ignored. Base64, not encrypted: the client already holds the text.
 pub const ENCRYPTED_PREFIX: &str = "strata.r1:";
@@ -103,61 +102,6 @@ fn py_type(v: &J) -> &'static str {
         J::List(_) => "list",
         J::Map(_) => "dict",
     }
-}
-
-/// repr(v)
-pub(crate) fn py_repr(v: &J) -> String {
-    let join = |items: Vec<String>| items.join(", ");
-    match v {
-        J::Null => "None".into(),
-        J::Bool(b) => if *b { "True" } else { "False" }.into(),
-        J::Int(i) => i.to_string(),
-        J::Float(f) if f.is_nan() => "nan".into(),
-        J::Float(f) if f.is_infinite() => if *f > 0.0 { "inf" } else { "-inf" }.into(),
-        J::Float(f) => {
-            let mut s = String::new();
-            py_float(*f, &mut s);
-            s
-        }
-        J::Str(s) => {
-            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-            let mut out = String::from(quote);
-            for c in s.chars() {
-                let hidden = matches!(
-                    c.general_category(),
-                    Gc::Control
-                        | Gc::Format
-                        | Gc::Surrogate
-                        | Gc::PrivateUse
-                        | Gc::Unassigned
-                        | Gc::LineSeparator
-                        | Gc::ParagraphSeparator
-                        | Gc::SpaceSeparator
-                );
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => out.extend(['\\', c]),
-                    ' ' => out.push(' '),
-                    c if hidden && (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
-                    c if hidden && (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c if hidden => out.push_str(&format!("\\U{:08x}", c as u32)),
-                    c => out.push(c),
-                }
-            }
-            out.push(quote);
-            out
-        }
-        J::List(l) => format!("[{}]", join(l.iter().map(py_repr).collect())),
-        J::Map(m) => format!("{{{}}}", join(m.iter().map(|(k, v)| format!("{}: {}", py_repr(&J::from(k.as_str())), py_repr(v))).collect())),
-    }
-}
-
-/// str(v)
-fn py_str(v: &J) -> String {
-    v.str().map_or_else(|| py_repr(v), str::to_owned)
 }
 
 /// `for x in v or []`: a string's characters and an object's keys are no objects, so they only count.

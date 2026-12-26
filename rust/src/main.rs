@@ -1,5 +1,5 @@
 //! `sfnx-front --engine sfnx --config serve/sfnx.json`
-use sfnx_front::config::{self, Config, pairs, py_repr, usage_error};
+use sfnx_front::config::{self, Config, pairs, usage_error};
 use sfnx_front::contract::{Engine, Vision};
 use sfnx_front::monitor::say;
 use sfnx_front::profile::{Output, Profile};
@@ -8,7 +8,7 @@ use sfnx_front::service::{Parts, Service};
 use sfnx_front::telemetry::Telemetry;
 use sfnx_front::template::Template;
 use sfnx_front::tokenizer::Tokenizer;
-use sfnx_front::value::J;
+use sfnx_front::value::{J, py_repr};
 use sfnx_front::{engine, mock, process, vision};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};

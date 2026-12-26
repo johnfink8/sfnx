@@ -1,11 +1,10 @@
 //! HTTP/1.x as the server speaks it: one request a connection, bodies bounded, the client's hang-up noticed.
 //! What is accepted and refused, and in which words, is Python's http.server.
-use crate::config::py_quote;
 use crate::contract::Cancel;
 use crate::error::{Error, Result};
 use crate::json;
 use crate::monitor::{say, unix_now};
-use crate::value::{J, py_space};
+use crate::value::{J, py_quote, py_space};
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};

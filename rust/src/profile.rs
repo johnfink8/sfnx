@@ -1,9 +1,9 @@
 //! What the server writes around a chat template's thinking and how it reads the model's reply: one profile per format.
 use crate::contract::Parser;
-use crate::convert::{py_ascii, py_repr, tool_choice_of};
+use crate::convert::{py_ascii, tool_choice_of};
 use crate::error::{Error, Result};
 use crate::template::Template;
-use crate::value::J;
+use crate::value::{J, py_repr};
 use crate::{json, parser};
 use regex::Regex;
 use std::io::Write;

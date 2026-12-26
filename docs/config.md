@@ -50,8 +50,8 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
 put together again; its pictures aren't encoded again while the encoder has them (its last 64).
 
-What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested at most 400
-deep; pictures as JPEG, PNG, WebP, GIF, BMP or TIFF; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
+What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
+deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
 on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says so. An engine that has said nothing for
 `STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch` too; `engine_silence_s` counts only
 without it. A client that takes or sends nothing for 5 minutes is let go.

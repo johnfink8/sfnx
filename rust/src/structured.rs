@@ -3,10 +3,10 @@
 use crate::convert::LATE_NOTE;
 use crate::error::{Error, Result};
 use crate::json;
-use crate::value::{J, py_float, py_string, py_strip};
+use crate::value::{J, py_repr, py_strip};
 use jsonschema::{Draft, Keyword, ValidationError};
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -75,7 +75,7 @@ pub fn prepare_format(format: Option<&J>, messages: Vec<J>, with_tools: bool) ->
          Use every required field, correct types, and only allowed fields. \
          Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n"
     );
-    compact(schema, &mut directive).map_err(Error::Invalid)?;
+    directive.push_str(&json::compact(schema));
     // In the system message, ~30k tokens back, the model ignored it and fenced its JSON. A message of its own, not part
     // of the user's: the next turn's history has that user message without it, and must match this prompt.
     let mut messages = messages;
@@ -98,8 +98,7 @@ impl Validator {
         if finish != "stop" {
             return fail(format!("structured output was incomplete (finish_reason={finish}); increase the output budget"));
         }
-        let mut canonical = String::new();
-        let value = match strict_loads(extract_json(text)).and_then(|v| compact(&v, &mut canonical).map(|()| v)) {
+        let value = match json::loads_unique(extract_json(text)) {
             Ok(v) => v,
             Err(e) => return fail(format!("model did not return valid JSON: {e}")),
         };
@@ -113,7 +112,7 @@ impl Validator {
         };
         match wrong {
             Some((path, message)) => fail(format!("model output failed the JSON Schema at {path}: {message}")),
-            None => Ok(canonical),
+            None => Ok(json::compact(&value)),
         }
     }
 }
@@ -237,40 +236,6 @@ fn local_refs(node: &J) -> Result<()> {
     }
 }
 
-/// json.dumps(v, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-fn compact(v: &J, out: &mut String) -> std::result::Result<(), String> {
-    match v {
-        J::Float(f) if !f.is_finite() => {
-            let name = if f.is_nan() { "nan" } else if *f > 0.0 { "inf" } else { "-inf" };
-            return Err(format!("Out of range float values are not JSON compliant: {name}"));
-        }
-        J::List(l) => {
-            out.push('[');
-            for (i, x) in l.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                compact(x, out)?;
-            }
-            out.push(']');
-        }
-        J::Map(m) => {
-            out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                py_string(k, out);
-                out.push(':');
-                compact(x, out)?;
-            }
-            out.push('}');
-        }
-        _ => out.push_str(&json::dumps(v)),
-    }
-    Ok(())
-}
-
 /// The first JSON object in the answer: out of a code fence, or the prose around it.
 fn extract_json(text: &str) -> &str {
     let mut s = py_strip(text);
@@ -300,114 +265,12 @@ fn extract_json(text: &str) -> &str {
     &s[start..]
 }
 
-/// json::loads, but a repeated key and the constants JSON does not have are errors.
-fn strict_loads(s: &str) -> std::result::Result<J, String> {
-    let mut scan = Scan { s, at: 0 };
-    match scan.value(0) {
-        Err(Some(e)) => Err(e),
-        _ => json::loads(s), // the syntax errors are its to tell
-    }
-}
-
-struct Scan<'a> {
-    s: &'a str,
-    at: usize,
-}
-
-impl Scan<'_> {
-    fn space(&mut self) -> Option<u8> {
-        let rest = &self.s.as_bytes()[self.at..];
-        self.at += rest.iter().take_while(|b| b" \t\n\r".contains(b)).count();
-        self.s.as_bytes().get(self.at).copied()
-    }
-
-    fn token(&mut self, len: usize) -> std::result::Result<J, Option<String>> {
-        let text = &self.s[self.at..self.at + len];
-        self.at += len;
-        json::loads(text).map_err(|_| None)
-    }
-
-    fn string(&mut self) -> std::result::Result<J, Option<String>> {
-        let mut esc = false;
-        let end = self.s.as_bytes()[self.at + 1..].iter().position(|b| {
-            let end = *b == b'"' && !esc;
-            esc = *b == b'\\' && !esc;
-            end
-        });
-        self.token(end.ok_or(None)? + 2)
-    }
-
-    /// Err(None): a syntax error.
-    fn value(&mut self, depth: usize) -> std::result::Result<(), Option<String>> {
-        let first = self.space().ok_or(None)?;
-        for word in ["NaN", "Infinity", "-Infinity"] {
-            if self.s[self.at..].starts_with(word) {
-                return Err(Some(format!("invalid JSON constant: {word}")));
-            }
-        }
-        let close = match first {
-            b'"' => return self.string().map(drop),
-            b'{' => b'}',
-            b'[' => b']',
-            _ => {
-                let n = self.s.as_bytes()[self.at..].iter().take_while(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b)).count();
-                return self.token(n).map(drop);
-            }
-        };
-        if depth > 400 {
-            return Err(None); // json::loads refuses it too
-        }
-        self.at += 1;
-        let mut keys = vec![];
-        let mut next = self.space().ok_or(None)?;
-        while next != close || !keys.is_empty() {
-            if close == b'}' {
-                if next != b'"' {
-                    return Err(None);
-                }
-                keys.push(self.string()?);
-                if self.space() != Some(b':') {
-                    return Err(None);
-                }
-                self.at += 1;
-            } else {
-                keys.push(J::Null);
-            }
-            self.value(depth + 1)?;
-            next = self.space().ok_or(None)?;
-            if next == close {
-                break;
-            }
-            if next != b',' {
-                return Err(None);
-            }
-            self.at += 1;
-            next = self.space().ok_or(None)?;
-        }
-        self.at += 1;
-        let mut seen = FxHashSet::default();
-        match keys.iter().filter_map(J::str).find(|k| !seen.insert(*k)) {
-            Some(k) => Err(Some(format!("duplicate JSON key: {k}"))),
-            None => Ok(()),
-        }
-    }
-}
-
-fn number(v: &J) -> Number {
-    let mut text = String::new();
-    match v {
-        J::Float(f) => py_float(*f, &mut text),
-        _ => text = json::dumps(v),
-    }
-    serde_json::from_str(&text).expect("a finite number's spelling is JSON")
-}
-
-/// The value as the checker takes it. NaN and the infinities were refused before.
+/// The value as the checker takes it.
 fn plain(v: &J) -> Value {
     match v {
         J::Null => Value::Null,
         J::Bool(b) => Value::Bool(*b),
-        J::Int(_) | J::Float(_) => Value::Number(number(v)),
+        J::Int(_) | J::Float(_) => Value::Number(serde_json::from_str(&json::dumps(v)).expect("a finite number's spelling is JSON")),
         J::Str(s) => Value::String(s.clone()),
         J::List(l) => Value::Array(l.iter().map(plain).collect()),
         J::Map(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), plain(v))).collect()),
@@ -438,7 +301,6 @@ fn draft_of(schema: &J) -> Result<Draft> {
 fn compile(schema: &J) -> Result<Validator> {
     let bad = |m: String| Error::invalid(format!("invalid response_format schema: {m}"));
     let draft = draft_of(schema)?;
-    compact(schema, &mut String::new()).map_err(Error::Invalid)?;
     let compiled = deep(|| {
         let judged = for_meta(schema);
         let meta = match draft {
@@ -927,7 +789,7 @@ impl<'a> Walk<'a> {
             match bad {
                 // draft 4 says nothing of these names
                 Some((p, _)) if known && (k == "pattern" || self.draft != Draft::Draft4) => {
-                    return Err(format!("{} is not a 'regex'", crate::responses::py_repr(&J::from(p.as_str()))));
+                    return Err(format!("{} is not a 'regex'", py_repr(&J::from(p.as_str()))));
                 }
                 Some((_, e)) => drop(out.insert(LOST.into(), Value::String(e))),
                 None => drop(out.insert(k.clone(), v)),

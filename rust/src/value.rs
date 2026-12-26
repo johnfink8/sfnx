@@ -1,5 +1,5 @@
 //! A JSON value and Python's spelling of it.
-use minijinja::value::{Value, ValueKind};
+use minijinja::Value;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -164,13 +164,10 @@ pub fn py_strip(s: &str) -> &str {
     s.trim_matches(py_space)
 }
 
-/// repr(float), which json.dumps writes.
+/// repr(float), which json.dumps writes too.
 pub fn py_float(f: f64, out: &mut String) {
-    if f.is_nan() {
-        return out.push_str("NaN");
-    }
-    if f.is_infinite() {
-        return out.push_str(if f > 0.0 { "Infinity" } else { "-Infinity" });
+    if !f.is_finite() {
+        return out.push_str(if f.is_nan() { "nan" } else if f > 0.0 { "inf" } else { "-inf" });
     }
     let mut sci = format!("{:e}", f.abs());
     // halfway between two shortest spellings Python takes the even digit, as rounding to that many digits does
@@ -210,116 +207,51 @@ pub fn py_float(f: f64, out: &mut String) {
     }
 }
 
-pub fn py_string(s: &str, out: &mut String) {
-    out.push('"');
+/// repr(v), as error messages quote a request's value.
+pub fn py_repr(v: &J) -> String {
+    match v {
+        J::Null => "None".into(),
+        J::Bool(b) => if *b { "True" } else { "False" }.into(),
+        J::Int(i) => i.to_string(),
+        J::Float(f) => {
+            let mut out = String::new();
+            py_float(*f, &mut out);
+            out
+        }
+        J::Str(s) => py_quote(s),
+        J::List(l) => format!("[{}]", l.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        J::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", py_quote(k), py_repr(v))).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// str(v)
+pub fn py_str(v: &J) -> String {
+    v.str().map_or_else(|| py_repr(v), str::to_owned)
+}
+
+/// repr() of a string.
+pub fn py_quote(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let mut out = String::from(quote);
     for c in s.chars() {
         match c {
-            '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            c if c == quote => out.extend(['\\', c]),
+            c if printable(c) => out.push(c),
+            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
         }
     }
-    out.push('"');
-}
-
-/// repr(v), as error messages quote a request's value.
-pub fn py_repr(v: &J) -> String {
-    let mut out = String::new();
-    repr(v, &mut out);
+    out.push(quote);
     out
-}
-
-fn repr(v: &J, out: &mut String) {
-    match v {
-        J::Null => out.push_str("None"),
-        J::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
-        J::Int(i) => out.push_str(&i.to_string()),
-        J::Float(f) if f.is_nan() => out.push_str("nan"),
-        J::Float(f) if f.is_infinite() => out.push_str(if *f > 0.0 { "inf" } else { "-inf" }),
-        J::Float(f) => py_float(*f, out),
-        J::Str(s) => {
-            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-            out.push(quote);
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c == quote => out.extend(['\\', c]),
-                    c if printable(c) => out.push(c),
-                    c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
-                    c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                    c => out.push_str(&format!("\\U{:08x}", c as u32)),
-                }
-            }
-            out.push(quote);
-        }
-        J::List(l) => {
-            out.push('[');
-            for (i, x) in l.iter().enumerate() {
-                out.push_str(if i > 0 { ", " } else { "" });
-                repr(x, out);
-            }
-            out.push(']');
-        }
-        J::Map(m) => {
-            out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                out.push_str(if i > 0 { ", " } else { "" });
-                repr(&J::from(k.as_str()), out);
-                out.push_str(": ");
-                repr(x, out);
-            }
-            out.push('}');
-        }
-    }
 }
 
 /// str.isprintable() for one character.
 fn printable(c: char) -> bool {
     use unicode_properties::{GeneralCategoryGroup as G, UnicodeGeneralCategory};
     c == ' ' || !matches!(c.general_category_group(), G::Other | G::Separator)
-}
-
-/// json.dumps(v, ensure_ascii=False).
-pub fn py_json(v: &Value, out: &mut String) -> Result<(), minijinja::Error> {
-    let bad = |m: String| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, m);
-    match v.kind() {
-        ValueKind::None => out.push_str("null"),
-        ValueKind::Bool => out.push_str(if v.is_true() { "true" } else { "false" }),
-        ValueKind::Number if v.is_integer() => out.push_str(&v.to_string()),
-        ValueKind::Number => py_float(f64::try_from(v.clone())?, out),
-        ValueKind::String => py_string(v.as_str().ok_or_else(|| bad("a string that is not text".into()))?, out),
-        ValueKind::Seq | ValueKind::Iterable => {
-            out.push('[');
-            for (i, x) in v.try_iter()?.enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                py_json(&x, out)?;
-            }
-            out.push(']');
-        }
-        ValueKind::Map => {
-            out.push('{');
-            for (i, k) in v.try_iter()?.enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                py_string(k.as_str().ok_or_else(|| bad("an object's key is not a string".into()))?, out);
-                out.push_str(": ");
-                py_json(&v.get_item(&k)?, out)?;
-            }
-            out.push('}');
-        }
-        k => return Err(bad(format!("Object of type {k} is not JSON serializable"))),
-    }
-    Ok(())
 }

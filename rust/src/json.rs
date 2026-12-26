@@ -1,294 +1,217 @@
-//! JSON as Python's json module reads and writes it: NaN and the infinities, whole numbers kept whole, a repeated key's
-//! last value in its first place, ", " and ": " between items, characters outside ASCII as they are.
-use crate::value::{J, py_float, py_string};
+//! JSON in and out: serde_json's, but numbers kept as they were sent, and written with Python's spacing and floats where a
+//! model reads it: the chat templates were trained on json.dumps' text.
+use crate::value::{J, py_float};
 use rustc_hash::FxHashMap;
+use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::ser::{Formatter, PrettyFormatter};
+use std::cell::Cell;
+use std::fmt;
+use std::io;
 
-/// Deeper than any request; well inside a connection thread's stack.
-const DEPTH_MAX: usize = 400;
 /// One takes 32 bytes and more, and a request body may hold a hundred million.
 const VALUES_MAX: usize = 5_000_000;
+/// How serde_json hands a number over as its text (its arbitrary_precision feature).
+const NUMBER: &str = "$serde_json::private::Number";
 
-struct Reader<'a> {
-    s: &'a str,
-    b: &'a [u8],
-    at: usize,
-    values: usize,
+pub fn loads(s: &str) -> Result<J, String> {
+    read(s, false)
 }
 
-/// json.loads, with its messages.
-pub fn loads(s: &str) -> Result<J, String> {
-    let mut r = Reader { s, b: s.as_bytes(), at: 0, values: 0 };
-    r.space();
-    let v = r.value(0)?;
-    r.space();
-    if r.at < r.b.len() {
-        return Err(r.bad("Extra data", r.at));
-    }
+/// `loads`, but a repeated key is an error, not replaced by its last value.
+pub fn loads_unique(s: &str) -> Result<J, String> {
+    read(s, true)
+}
+
+fn read(s: &str, unique: bool) -> Result<J, String> {
+    let mut d = serde_json::Deserializer::from_str(s);
+    let v = Reader { unique, left: &Cell::new(VALUES_MAX) }.deserialize(&mut d).map_err(|e| e.to_string())?;
+    d.end().map_err(|e| e.to_string())?;
     Ok(v)
 }
 
-impl Reader<'_> {
-    fn bad(&self, what: &str, at: usize) -> String {
-        let before = &self.s[..self.s.floor_char_boundary(at)];
-        let line = before.matches('\n').count() + 1;
-        let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-        format!("{what}: line {line} column {col} (char {})", before.chars().count())
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    unique: bool,
+    /// How many more values there may be.
+    left: &'a Cell<usize>,
+}
+
+impl<'de> DeserializeSeed<'de> for Reader<'_> {
+    type Value = J;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<J, D::Error> {
+        self.left.set(self.left.get().checked_sub(1).ok_or_else(|| D::Error::custom("too many values"))?);
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Reader<'_> {
+    type Value = J;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("JSON")
     }
 
-    fn space(&mut self) {
-        while matches!(self.b.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-        }
+    fn visit_unit<E>(self) -> Result<J, E> {
+        Ok(J::Null)
     }
 
-    fn word(&mut self, w: &str) -> bool {
-        let hit = self.b[self.at..].starts_with(w.as_bytes());
-        if hit {
-            self.at += w.len();
-        }
-        hit
+    fn visit_bool<E>(self, b: bool) -> Result<J, E> {
+        Ok(J::Bool(b))
     }
 
-    fn value(&mut self, depth: usize) -> Result<J, String> {
-        if depth > DEPTH_MAX {
-            return Err(self.bad("Nested too deeply", self.at));
-        }
-        self.values += 1;
-        if self.values > VALUES_MAX {
-            return Err(self.bad("Too many values", self.at));
-        }
-        match self.b.get(self.at) {
-            Some(b'"') => self.string().map(J::Str),
-            Some(b'{') => self.object(depth),
-            Some(b'[') => self.array(depth),
-            Some(b'n') if self.word("null") => Ok(J::Null),
-            Some(b't') if self.word("true") => Ok(J::Bool(true)),
-            Some(b'f') if self.word("false") => Ok(J::Bool(false)),
-            Some(b'N') if self.word("NaN") => Ok(J::Float(f64::NAN)),
-            Some(b'I') if self.word("Infinity") => Ok(J::Float(f64::INFINITY)),
-            Some(b'-') if self.word("-Infinity") => Ok(J::Float(f64::NEG_INFINITY)),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err(self.bad("Expecting value", self.at)),
-        }
+    fn visit_i64<E>(self, n: i64) -> Result<J, E> {
+        Ok(J::Int(n.into()))
     }
 
-    fn digits(&self, mut at: usize) -> usize {
-        while matches!(self.b.get(at), Some(b'0'..=b'9')) {
-            at += 1;
-        }
-        at
+    fn visit_u64<E>(self, n: u64) -> Result<J, E> {
+        Ok(J::Int(n.into()))
     }
 
-    fn number(&mut self) -> Result<J, String> {
-        let start = self.at;
-        let first = start + (self.b[start] == b'-') as usize;
-        let mut end = if self.b.get(first) == Some(&b'0') { first + 1 } else { self.digits(first) };
-        if end == first {
-            return Err(self.bad("Expecting value", start));
-        }
-        let mut whole = true;
-        if self.b.get(end) == Some(&b'.') && self.digits(end + 1) > end + 1 {
-            end = self.digits(end + 1);
-            whole = false;
-        }
-        if matches!(self.b.get(end), Some(b'e' | b'E')) {
-            let sign = end + 1 + matches!(self.b.get(end + 1), Some(b'+' | b'-')) as usize;
-            if self.digits(sign) > sign {
-                end = self.digits(sign);
-                whole = false;
-            }
-        }
-        self.at = end;
-        let text = &self.s[start..end];
-        if whole {
-            return text.parse().map(J::Int).map_err(|_| self.bad("A whole number wider than 128 bits", start));
-        }
-        Ok(J::Float(text.parse().expect("the number's grammar was checked")))
+    fn visit_f64<E: serde::de::Error>(self, f: f64) -> Result<J, E> {
+        if f.is_finite() { Ok(J::Float(f)) } else { Err(E::custom("number out of range")) }
     }
 
-    fn hex4(&self, at: usize) -> Result<u32, String> {
-        let h = self.b.get(at..at + 4).filter(|h| h.iter().all(u8::is_ascii_hexdigit));
-        h.map(|h| h.iter().fold(0, |n, c| n * 16 + (*c as char).to_digit(16).expect("checked above")))
-            .ok_or_else(|| self.bad("Invalid \\uXXXX escape", at - 1))
+    fn visit_str<E>(self, s: &str) -> Result<J, E> {
+        Ok(J::from(s))
     }
 
-    fn string(&mut self) -> Result<String, String> {
-        let open = self.at;
-        self.at += 1;
-        let mut out = String::new();
-        loop {
-            let from = self.at;
-            while self.b.get(self.at).is_some_and(|c| *c != b'"' && *c != b'\\' && *c >= 0x20) {
-                self.at += 1;
-            }
-            out.push_str(&self.s[from..self.at]);
-            match self.b.get(self.at) {
-                None => return Err(self.bad("Unterminated string starting at", open)),
-                Some(b'"') => {
-                    self.at += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    let esc = self.at;
-                    let Some(c) = self.b.get(esc + 1) else { return Err(self.bad("Unterminated string starting at", open)) };
-                    self.at += 2;
-                    match c {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let mut n = self.hex4(self.at)?;
-                            self.at += 4;
-                            if (0xd800..0xdc00).contains(&n) && self.b[self.at..].starts_with(b"\\u") {
-                                let low = self.hex4(self.at + 2)?;
-                                if (0xdc00..0xe000).contains(&low) {
-                                    self.at += 6;
-                                    n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00);
-                                }
-                            }
-                            // Python keeps half a surrogate pair and fails once the text is encoded
-                            out.push(char::from_u32(n).ok_or_else(|| self.bad("Half a surrogate pair, which is no text", esc))?);
-                        }
-                        _ => return Err(self.bad("Invalid \\escape", esc)),
-                    }
-                }
-                Some(_) => return Err(self.bad("Invalid control character at", self.at)),
-            }
-        }
+    fn visit_string<E>(self, s: String) -> Result<J, E> {
+        Ok(J::Str(s))
     }
 
-    fn array(&mut self, depth: usize) -> Result<J, String> {
-        self.at += 1;
-        self.space();
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<J, A::Error> {
         let mut out = vec![];
-        if self.word("]") {
-            return Ok(J::List(out));
+        while let Some(v) = items.next_element_seed(self)? {
+            out.push(v);
         }
-        loop {
-            out.push(self.value(depth + 1)?);
-            self.space();
-            if self.word("]") {
-                return Ok(J::List(out));
-            }
-            let comma = self.at;
-            if !self.word(",") {
-                return Err(self.bad("Expecting ',' delimiter", self.at));
-            }
-            self.space();
-            if self.b.get(self.at) == Some(&b']') {
-                return Err(self.bad("Illegal trailing comma before end of array", comma));
-            }
-        }
+        Ok(J::List(out))
     }
 
-    fn object(&mut self, depth: usize) -> Result<J, String> {
-        self.at += 1;
-        self.space();
+    fn visit_map<A: MapAccess<'de>>(self, mut items: A) -> Result<J, A::Error> {
         let mut out: Vec<(String, J)> = vec![];
-        let mut seen: FxHashMap<String, usize> = FxHashMap::default();
-        if self.word("}") {
-            return Ok(J::Map(out));
-        }
-        loop {
-            if self.b.get(self.at) != Some(&b'"') {
-                return Err(self.bad("Expecting property name enclosed in double quotes", self.at));
+        let mut at: FxHashMap<String, usize> = FxHashMap::default();
+        while let Some(k) = items.next_key::<String>()? {
+            if k == NUMBER {
+                return number(&items.next_value::<String>()?).map_err(A::Error::custom);
             }
-            let k = self.string()?;
-            self.space();
-            if !self.word(":") {
-                return Err(self.bad("Expecting ':' delimiter", self.at));
-            }
-            self.space();
-            let v = self.value(depth + 1)?;
-            if out.len() == 16 {
-                seen = out.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
-            }
-            let had = if out.len() < 16 { out.iter().position(|(x, _)| *x == k) } else { seen.get(&k).copied() };
-            match had {
-                Some(i) => out[i].1 = v,
+            let v = items.next_value_seed(self)?;
+            match at.get(&k) {
+                Some(_) if self.unique => return Err(A::Error::custom(format!("duplicate JSON key: {k}"))),
+                Some(i) => out[*i].1 = v,
                 None => {
-                    if out.len() >= 16 {
-                        seen.insert(k.clone(), out.len());
-                    }
+                    at.insert(k.clone(), out.len());
                     out.push((k, v));
                 }
             }
-            self.space();
-            if self.word("}") {
-                return Ok(J::Map(out));
-            }
-            let comma = self.at;
-            if !self.word(",") {
-                return Err(self.bad("Expecting ',' delimiter", self.at));
-            }
-            self.space();
-            if self.b.get(self.at) == Some(&b'}') {
-                return Err(self.bad("Illegal trailing comma before end of object", comma));
+        }
+        Ok(J::Map(out))
+    }
+}
+
+fn number(text: &str) -> Result<J, &'static str> {
+    if text.bytes().all(|c| c == b'-' || c.is_ascii_digit()) {
+        return text.parse().map(J::Int).map_err(|_| "a whole number wider than 128 bits");
+    }
+    let f: f64 = text.parse().map_err(|_| "a number that is none")?;
+    if f.is_finite() { Ok(J::Float(f)) } else { Err("number out of range") }
+}
+
+impl Serialize for J {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            J::Null => s.serialize_unit(),
+            J::Bool(b) => s.serialize_bool(*b),
+            J::Int(n) => s.serialize_i128(*n),
+            J::Float(f) => s.serialize_f64(*f),
+            J::Str(t) => s.serialize_str(t),
+            J::List(l) => l.serialize(s),
+            J::Map(m) => {
+                let mut out = s.serialize_map(Some(m.len()))?;
+                m.iter().try_for_each(|(k, v)| out.serialize_entry(k, v))?;
+                out.end()
             }
         }
     }
 }
 
-/// json.dumps(v, ensure_ascii=False).
+/// Python's floats, with these between items and after a key.
+struct Python(&'static str, &'static str);
+
+impl Formatter for Python {
+    fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, f: f64) -> io::Result<()> {
+        let mut text = String::new();
+        py_float(f, &mut text);
+        w.write_all(text.as_bytes())
+    }
+    fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        if first { Ok(()) } else { w.write_all(self.0.as_bytes()) }
+    }
+    fn begin_object_key<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        self.begin_array_value(w, first)
+    }
+    fn begin_object_value<W: ?Sized + io::Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(self.1.as_bytes())
+    }
+}
+
+fn write(v: &(impl Serialize + ?Sized), how: impl Formatter) -> serde_json::Result<String> {
+    let mut out = vec![];
+    v.serialize(&mut serde_json::Serializer::with_formatter(&mut out, how))?;
+    Ok(String::from_utf8(out).expect("serde_json writes UTF-8"))
+}
+
+const ALWAYS: &str = "the server's own values have only strings as keys";
+
+/// As Python's json.dumps writes it: `{"a": [1, 2.0]}`.
 pub fn dumps(v: &J) -> String {
-    let mut out = String::new();
-    write(v, None, 0, &mut out);
-    out
+    write(v, Python(", ", ": ")).expect(ALWAYS)
 }
 
-/// json.dumps(v, ensure_ascii=False, indent=n).
-pub fn dumps_indent(v: &J, n: usize) -> String {
-    let mut out = String::new();
-    write(v, Some(n), 0, &mut out);
-    out
+/// The same without the spaces.
+pub fn compact(v: &J) -> String {
+    write(v, Python(",", ":")).expect(ALWAYS)
 }
 
-fn write(v: &J, indent: Option<usize>, level: usize, out: &mut String) {
-    let line = |level: usize, out: &mut String| {
-        if let Some(n) = indent {
-            out.push('\n');
-            out.extend(std::iter::repeat_n(' ', n * level));
+/// Over several lines, for people.
+pub fn pretty(v: &J) -> String {
+    write(v, PrettyFormatter::new()).expect(ALWAYS)
+}
+
+/// A template's value as `dumps` writes it.
+pub fn dumps_value(v: &minijinja::Value) -> serde_json::Result<String> {
+    write(v, Python(", ", ": "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_come_back_as_they_were_sent() {
+        for s in ["0", "-7", "18446744073709551616", "-170141183460469231731687303715884105728", "1.0", "0.1", "1e-05", "1e+16", "-0.0", "123456789012345.6"] {
+            assert_eq!(dumps(&loads(s).unwrap()), s);
         }
-    };
-    let comma = if indent.is_some() { "," } else { ", " };
-    match v {
-        J::Null => out.push_str("null"),
-        J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        J::Int(i) => out.push_str(&i.to_string()),
-        J::Float(f) => py_float(*f, out),
-        J::Str(s) => py_string(s, out),
-        J::List(l) if l.is_empty() => out.push_str("[]"),
-        J::Map(m) if m.is_empty() => out.push_str("{}"),
-        J::List(l) => {
-            out.push('[');
-            for (i, x) in l.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(comma);
-                }
-                line(level + 1, out);
-                write(x, indent, level + 1, out);
-            }
-            line(level, out);
-            out.push(']');
+        assert_eq!((loads("1").unwrap(), loads("1.0").unwrap(), loads("1E2").unwrap()), (J::Int(1), J::Float(1.0), J::Float(100.0)));
+        for bad in ["NaN", "Infinity", "-Infinity", "1e999", "01", "1.", &"9".repeat(60)] {
+            assert!(loads(bad).is_err(), "{bad}");
         }
-        J::Map(m) => {
-            out.push('{');
-            for (i, (k, x)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(comma);
-                }
-                line(level + 1, out);
-                py_string(k, out);
-                out.push_str(": ");
-                write(x, indent, level + 1, out);
-            }
-            line(level, out);
-            out.push('}');
+    }
+
+    #[test]
+    fn text_and_objects() {
+        let s = r#"{"b": "é\"\\\n\t\b\f\u0001\u007f😀/", "a": [], "c": {}, "d": [null, true, {"x": 1}]}"#;
+        let same = s.replace("\\u007f", "\u{7f}");
+        assert_eq!(dumps(&loads(s).unwrap()), same);
+        assert_eq!(compact(&loads(r#"{"a": [1, 2.0], "b": {"c": null}}"#).unwrap()), r#"{"a":[1,2.0],"b":{"c":null}}"#);
+        assert_eq!(pretty(&loads(r#"{"a": [1], "b": {}}"#).unwrap()), "{\n  \"a\": [\n    1\n  ],\n  \"b\": {}\n}");
+        // a repeated key: its last value in its first place
+        assert_eq!(dumps(&loads(r#"{"a": 1, "b": 2, "a": 3}"#).unwrap()), r#"{"a": 3, "b": 2}"#);
+        assert!(loads_unique(r#"{"x": {"a": 1, "a": 1}}"#).unwrap_err().starts_with("duplicate JSON key: a"));
+        for bad in ["", "{", "[1,]", "{} x", r#""\ud800""#, "\"a\nb\""] {
+            assert!(loads(bad).is_err(), "{bad}");
         }
+        assert!(loads(&"[".repeat(100_000)).unwrap_err().contains("recursion limit"));
+        assert!(loads(&format!("[{}0]", "0,".repeat(VALUES_MAX))).unwrap_err().contains("too many values"));
     }
 }

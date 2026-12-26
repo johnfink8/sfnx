@@ -1,6 +1,6 @@
 //! The engine's line protocol (tools/sfnx.cpp): the request lines written, and the lines read back.
 use crate::contract::{Figures, GenRequest};
-use crate::value::{J, py_float};
+use crate::value::{J, py_float, py_quote};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
@@ -30,25 +30,6 @@ pub struct SlotDone {
     pub rounds: u64,
 }
 
-/// Python's repr of a string, for messages.
-fn repr(s: &str) -> String {
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(q);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == q => out.extend(['\\', c]),
-            c if c < ' ' || ('\u{7f}'..'\u{a1}').contains(&c) => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push(q);
-    out
-}
-
 struct Fields<'a> {
     line: &'a str,
     words: Vec<&'a str>,
@@ -64,7 +45,7 @@ impl<'a> Fields<'a> {
         Ok(Fields { line, words })
     }
     fn bad(&self, i: usize, name: &str) -> String {
-        format!("the engine's {} line has {name}={}: {}", self.words[0], repr(self.words[i]), shown(self.line))
+        format!("the engine's {} line has {name}={}: {}", self.words[0], py_quote(self.words[i]), shown(self.line))
     }
     fn whole(&self, i: usize, name: &str) -> Result<u64, String> {
         let w = self.words[i];
@@ -80,7 +61,7 @@ impl<'a> Fields<'a> {
 }
 
 fn shown(line: &str) -> String {
-    repr(&line.trim().chars().take(200).collect::<String>())
+    py_quote(&line.trim().chars().take(200).collect::<String>())
 }
 
 /// `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>`; the
@@ -115,12 +96,7 @@ pub fn parse_bdone(line: &str) -> Result<SlotDone, String> {
 /// ` name=repr(v)`
 fn float(keys: &mut String, name: &str, v: f64) {
     keys.push_str(&format!(" {name}="));
-    match v {
-        f64::INFINITY => keys.push_str("inf"),
-        f64::NEG_INFINITY => keys.push_str("-inf"),
-        v if v.is_nan() => keys.push_str("nan"),
-        v => py_float(v, keys),
-    }
+    py_float(v, keys);
 }
 
 /// The request line's sampling keys, each with a space before it. An absent temperature keeps the engine's default,

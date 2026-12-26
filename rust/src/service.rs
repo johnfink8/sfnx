@@ -963,7 +963,7 @@ impl Service {
             return None;
         }
         let mut input = Bounded::default();
-        input.push(&json::dumps_indent(req, 2));
+        input.push(&json::pretty(req));
         let id = hex_id(12);
         let model = req.get("model").filter(|m| m.truthy()).cloned().unwrap_or_else(|| J::from(self.parts.model.as_str()));
         let format = req.get("response_format").and_then(|f| f.get("type")).cloned().unwrap_or(J::Null);
@@ -998,7 +998,7 @@ impl Service {
             for (k, v) in fields {
                 if k == "response" {
                     let mut text = Bounded::default();
-                    text.push(&json::dumps_indent(&v, 2));
+                    text.push(&json::pretty(&v));
                     r.put(k, Field::Text(text));
                 } else {
                     r.set(k, v);
@@ -1046,7 +1046,7 @@ impl Service {
     pub fn set_shared(&self, defaults: J) {
         if let Some(path) = &self.parts.shared_path {
             let kept = if defaults.truthy() {
-                fs::write(path, json::dumps_indent(&defaults, 1))
+                fs::write(path, json::pretty(&defaults))
             } else {
                 fs::remove_file(path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
             };

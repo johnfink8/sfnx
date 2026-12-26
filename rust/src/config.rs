@@ -7,10 +7,9 @@ use crate::profile::Profile;
 use crate::service::Settings;
 use crate::template::Template;
 use crate::tokenizer::Tokenizer;
-use crate::value::{J, py_float, py_strip};
+use crate::value::{J, py_quote, py_repr, py_str, py_strip};
 use crate::vision;
 use std::path::{Component, Path, PathBuf};
-use unicode_properties::{GeneralCategory as G, UnicodeGeneralCategory};
 
 /// The engine's limits: tools/sfnx_input.hpp MAX_SLOTS, src/kernels.hpp TOPK_N, src/engine.hpp Engine::PEN_CAP and
 /// src/session.hpp Sampling::seed.
@@ -129,57 +128,6 @@ sFNX's OpenAI, Anthropic and Responses endpoints over an engine that maps token 
   --script-cycle         repeat the scripts by position instead of staying on the last one
   --script-delay S       seconds to wait between the mock engine's tokens";
 
-/// repr() of a string.
-pub fn py_quote(s: &str) -> String {
-    let q = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(q);
-    for c in s.chars() {
-        let hidden = matches!(
-            c.general_category(),
-            G::Control | G::Format | G::Surrogate | G::PrivateUse | G::Unassigned | G::LineSeparator | G::ParagraphSeparator | G::SpaceSeparator
-        );
-        match (c, c as u32) {
-            ('\n', _) => out.push_str("\\n"),
-            ('\r', _) => out.push_str("\\r"),
-            ('\t', _) => out.push_str("\\t"),
-            ('\\', _) => out.push_str("\\\\"),
-            (' ', _) => out.push(' '),
-            _ if c == q => out.extend(['\\', c]),
-            (_, n) if hidden && n < 0x100 => out.push_str(&format!("\\x{n:02x}")),
-            (_, n) if hidden && n < 0x10000 => out.push_str(&format!("\\u{n:04x}")),
-            (_, n) if hidden => out.push_str(&format!("\\U{n:08x}")),
-            _ => out.push(c),
-        }
-    }
-    out.push(q);
-    out
-}
-
-/// repr() of a JSON value.
-pub fn py_repr(v: &J) -> String {
-    let join = |l: Vec<String>| l.join(", ");
-    match v {
-        J::Null => "None".into(),
-        J::Bool(b) => if *b { "True" } else { "False" }.into(),
-        J::Int(i) => i.to_string(),
-        J::Float(f) if f.is_nan() => "nan".into(),
-        J::Float(f) if f.is_infinite() => if *f > 0.0 { "inf" } else { "-inf" }.into(),
-        J::Float(f) => {
-            let mut out = String::new();
-            py_float(*f, &mut out);
-            out
-        }
-        J::Str(s) => py_quote(s),
-        J::List(l) => format!("[{}]", join(l.iter().map(py_repr).collect())),
-        J::Map(m) => format!("{{{}}}", join(m.iter().map(|(k, v)| format!("{}: {}", py_quote(k), py_repr(v))).collect())),
-    }
-}
-
-/// str() of a JSON value.
-pub fn py_str(v: &J) -> String {
-    v.str().map_or_else(|| py_repr(v), str::to_owned)
-}
-
 /// "temperature=0.7, top_k=20", as the start-up lines have it.
 pub fn pairs(m: &J) -> String {
     m.map().unwrap_or_default().iter().map(|(k, v)| format!("{k}={}", py_str(v))).collect::<Vec<_>>().join(", ")
@@ -251,13 +199,8 @@ fn read(path: &Path) -> Result<J, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
     let s = String::from_utf8(bytes).map_err(|e| format!("{name} is not UTF-8 text: {e}"))?;
     let cfg = json::loads(s.strip_prefix('\u{feff}').unwrap_or(&s)).map_err(|e| {
-        let place = e.rsplit_once(": line ").and_then(|(m, at)| Some((m, at.split_once(" column ")?)));
-        let what = match place {
-            Some((m, (line, rest))) => format!("{m} at line {line}, column {}", rest.split(' ').next().unwrap_or("")),
-            None => e,
-        };
         format!(
-            "{name} is not valid JSON: {what}. Check the commas between the entries of \"args\" (each option and each value is its own quoted entry, e.g. \"--ple-io\", \"mmap\",) and that no entry is followed by a comma at the end of a list."
+            "{name} is not valid JSON: {e}. Check the commas between the entries of \"args\" (each option and each value is its own quoted entry, e.g. \"--ple-io\", \"mmap\",) and that no entry is followed by a comma at the end of a list."
         )
     })?;
     let kind = match &cfg {
@@ -1070,7 +1013,7 @@ mod tests {
         let d = Folder::new("json");
         let p = d.put("c.json", "{\"args\": [\"--ple-io\" \"mmap\"]}");
         let e = read(Path::new(&p)).unwrap_err();
-        assert!(e.contains("is not valid JSON: Expecting ',' delimiter at line 1, column 22. Check"), "{e}");
+        assert!(e.contains("is not valid JSON: expected `,` or `]` at line 1 column 22. Check"), "{e}");
         d.put("c.json", "\u{feff}{\"args\": [\"--ple-io\", \"mmap\"]}");
         assert_eq!(read(Path::new(&p)).unwrap(), j(r#"{"args": ["--ple-io", "mmap"]}"#));
         d.put("c.json", "[]");
@@ -1121,7 +1064,7 @@ mod tests {
         for (cfg, want) in [("{}", 300.0), (r#"{"engine_silence_s": 0}"#, 0.0), (r#"{"engine_silence_s": 900}"#, 900.0)] {
             assert_eq!(engine_silence_s(&j(cfg)), Ok(want));
         }
-        for bad in ["-1", "\"300\"", "true", "NaN"] {
+        for bad in ["-1", "\"300\"", "true"] {
             assert!(engine_silence_s(&j(&format!("{{\"engine_silence_s\": {bad}}}"))).is_err());
         }
     }
@@ -1175,7 +1118,7 @@ mod tests {
         assert_eq!(get(r#"{"temperature": 1, "top_k": 20.0, "min_p": null, "seed": 18446744073709551615}"#).unwrap(), j(r#"{"temperature": 1.0, "top_k": 20, "seed": 18446744073709551615}"#));
         assert_eq!(get("null").unwrap(), J::Map(vec![]));
         for key in ["temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n", "seed"] {
-            for v in ["NaN", "Infinity", "-Infinity", "\"hot\"", "true", "-1"] {
+            for v in ["\"hot\"", "true", "-1"] {
                 assert!(get(&format!("{{\"{key}\": {v}}}")).unwrap_err().contains(key), "{key} {v}");
             }
         }
@@ -1192,7 +1135,7 @@ mod tests {
         assert_eq!(clean_shared(&J::Null).unwrap(), J::Map(vec![]));
         assert_eq!(clean_shared(&j(r#"{"top_p": null, "seed": ""}"#)).unwrap(), J::Map(vec![]));
         for key in ["temperature", "top_p", "top_k", "seed", "max_tokens", "reasoning_budget_tokens"] {
-            for v in ["NaN", "Infinity", "-Infinity", "-1", "\"x\"", "true"] {
+            for v in ["-1", "\"x\"", "true"] {
                 assert!(clean_shared(&j(&format!("{{\"{key}\": {v}}}"))).unwrap_err().contains(key), "{key} {v}");
             }
         }
@@ -1200,7 +1143,6 @@ mod tests {
             (r#"{"seed": 18446744073709551616}"#, "seed: an integer 0..18446744073709551615"),
             (r#"{"seed": 1.5}"#, "seed"),
             (r#"{"temperature": 9}"#, "temperature: 0..2"),
-            (r#"{"temperature": NaN}"#, "temperature: a finite number, not nan"),
             (r#"{"max_tokens": 0}"#, "max_tokens: a positive integer"),
             (r#"{"reasoning_effort": "max"}"#, "none, low"),
             (r#"{"min_p": 0.1}"#, "unknown setting 'min_p'"),
@@ -1463,7 +1405,7 @@ mod tests {
         for (s, want) in [("a'b", "\"a'b\""), ("a'\"b", "'a\\'\"b'"), ("é\u{a0}\u{ad}\n\\", "'é\\xa0\\xad\\n\\\\'"), ("\u{200b}\u{e0001}日", "'\\u200b\\U000e0001日'")] {
             assert_eq!(py_quote(s), want);
         }
-        assert_eq!(py_repr(&j(r#"{"a": [1, 2.0, null, true, "x"], "b": -Infinity}"#)), "{'a': [1, 2.0, None, True, 'x'], 'b': -inf}");
+        assert_eq!(py_repr(&j(r#"{"a": [1, 2.0, null, true, "x"], "b": 1e-7}"#)), "{'a': [1, 2.0, None, True, 'x'], 'b': 1e-07}");
         assert_eq!([to_float(" 1e3 "), to_float("1_0.5"), to_float("_1"), to_float("1x"), to_float("")], [Some(1000.0), Some(10.5), None, None, None]);
     }
 

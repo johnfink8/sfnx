@@ -634,7 +634,7 @@ fn deep_schemas_and_answers_end_in_an_answer() {
     assert_eq!(e.to_string(), "could not validate structured output: maximum recursion depth exceeded");
     assert!(schema(&row(20_000)).is_err());
     let v = schema(r##"{"type": "object", "properties": {"a": {"$ref": "#"}}}"##).expect("a schema");
-    let nested = |leaf: &str| format!("{}{leaf}{}", r#"{"a":"#.repeat(390), "}".repeat(390));
+    let nested = |leaf: &str| format!("{}{leaf}{}", r#"{"a":"#.repeat(120), "}".repeat(120));
     assert!(v.check(&nested("{}"), "stop").is_ok());
     assert!(v.check(&nested("1"), "stop").is_err());
 }
