@@ -49,7 +49,7 @@ impl Rig {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("engine-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         std::fs::create_dir_all(&dir).unwrap();
-        let args = format!("{args} --log DIR/requests").replace("DIR", dir.to_str().unwrap());
+        let args = format!("{args} --log DIR/requests --hold DIR/hold").replace("DIR", dir.to_str().unwrap());
         let mut spawn = Spawn {
             exe: example("fake_engine"),
             args: args.split_whitespace().map(str::to_owned).collect(),
@@ -216,16 +216,21 @@ fn send(rig: &Rig, r: Req, cancel: &Cancel) -> impl FnOnce() -> Got + use<> {
     spawn(move || r.run(&*e, &c))
 }
 
-/// Request `n` decodes in a slot, beside another (`n` + 1) which does too; both end when their cancels are set.
+/// Request `n` and `n` + 1 on their way into two slots: the first is held on the solo path until the second waits. The one
+/// with the odd number has the flag. Both end when their cancels are set.
 fn two_in_slots(rig: &Rig, n: u32, flag: u32) -> [(Cancel, Box<dyn FnOnce() -> Got>); 2] {
-    [n, n + 1].map(|n| {
+    std::fs::write(rig.file("hold"), "").unwrap();
+    let start = |n: u32| {
         let c = Cancel::default();
         let got = send(rig, Req { flag: if n % 2 == 1 { flag } else { 0 }, ..req(n, 990) }, &c);
-        until("a request decoding", || {
-            rig.engine.slots_view().iter().filter(|s| s.get("state") == Some(&J::from("decoding"))).count() >= 1 || rig.logged("GEN").len() == 1
-        });
         (c, Box::new(got) as Box<dyn FnOnce() -> Got>)
-    })
+    };
+    let first = start(n);
+    until("the first at the engine", || rig.logged("GEN").iter().any(|l| l.contains(&format!(" n={n} "))));
+    let second = start(n + 1);
+    until("the second waiting", || rig.engine.waiting() == 1);
+    std::fs::remove_file(rig.file("hold")).unwrap();
+    [first, second]
 }
 
 fn decoding(rig: &Rig) -> usize {
@@ -579,6 +584,7 @@ fn a_slot_given_to_another_request_ends_with_an_error() {
     let rig = Rig::new("--batch 2 --step-us 1000");
     let [(_, a), (cb, b)] = two_in_slots(&rig, 11, SLOT_GIVEN_AWAY);
     let got = a();
+    assert_eq!(rig.logged("GIVEN AWAY"), ["GIVEN AWAY 11"]);
     assert!(matches!(&got.end.result, Err(Error::SlotLost(m)) if m.contains("given to another request")), "{:?}", got.end.result);
     assert!(rig.engine.alive());
     cb.set();
@@ -1158,6 +1164,7 @@ fn stress(args: &str, seed: u64, deaths: bool) -> (usize, usize) {
         (l.poll, l.bdone, l.park) = (ms(20), ms(30), ms(20));
     });
     let (whole, ended) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let lost = Arc::new(AtomicUsize::new(0));
     let turn = Arc::new(Mutex::new(())); // as the server's: one request starts a dead engine again
     let over = Arc::new(AtomicBool::new(false));
     let killer = deaths.then(|| {
@@ -1176,6 +1183,7 @@ fn stress(args: &str, seed: u64, deaths: bool) -> (usize, usize) {
     let clients: Vec<_> = (0..24u32)
         .map(|c| {
             let (e, whole, ended, turn) = (rig.engine.clone(), whole.clone(), ended.clone(), turn.clone());
+            let (lost, log) = (lost.clone(), rig.file("requests"));
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9).wrapping_add(c as u64 * 7919 + 1));
             spawn(move || {
                 for i in 0..25u32 {
@@ -1197,7 +1205,7 @@ fn stress(args: &str, seed: u64, deaths: bool) -> (usize, usize) {
                         _ => {}
                     }
                     if rng.below(12) == 0 {
-                        r.flag = [LATE_BDONE, SLOT_REFUSED_ONCE][rng.below(2) as usize];
+                        r.flag = [LATE_BDONE, SLOT_REFUSED_ONCE, SLOT_GIVEN_AWAY][rng.below(3) as usize];
                     }
                     let cancel = Cancel::default();
                     let canceller = (rng.below(4) == 0).then(|| {
@@ -1208,16 +1216,22 @@ fn stress(args: &str, seed: u64, deaths: bool) -> (usize, usize) {
                         })
                     });
                     let got = r.run(&*e, &cancel);
+                    let given = || {
+                        let line = format!("GIVEN AWAY {}", r.n);
+                        std::fs::read_to_string(&log).unwrap().lines().any(|l| l == line)
+                    };
                     match &got.end.result {
                         Ok(()) if !cancel.is_set() => {
                             let all = (r.reply as usize + 1).min(r.max_new).min(r.leave);
                             assert_eq!(got.tokens.len(), all, "request {}", r.n);
+                            assert!(got.tokens.len() == r.leave || r.flag != SLOT_GIVEN_AWAY || !given(), "request {} kept a lost slot", r.n);
                             if got.tokens.len() < r.leave {
                                 got.whole(r);
                             }
                             whole.fetch_add(1, Ordering::SeqCst);
                         }
                         Ok(()) => {}
+                        Err(Error::SlotLost(_)) if r.flag == SLOT_GIVEN_AWAY && given() => _ = lost.fetch_add(1, Ordering::SeqCst),
                         Err(Error::EngineDied(_)) if deaths => _ = ended.fetch_add(1, Ordering::SeqCst),
                         Err(e) => panic!("request {}: {e:?}", r.n),
                     }
@@ -1243,6 +1257,7 @@ fn stress(args: &str, seed: u64, deaths: bool) -> (usize, usize) {
     let last = req(99_999, 9);
     rig.go(last).whole(last);
     rig.clean();
+    println!("{} whole, {} ended, {} lost their slot", whole.load(Ordering::SeqCst), ended.load(Ordering::SeqCst), lost.load(Ordering::SeqCst));
     (whole.load(Ordering::SeqCst), ended.load(Ordering::SeqCst))
 }
 
