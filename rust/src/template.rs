@@ -1,4 +1,4 @@
-//! The pack's own chat_template.jinja, run by minijinja with the Jinja settings front/frontend.py's ChatTemplate has.
+//! The pack's own chat_template.jinja, run by minijinja with the settings transformers gives Jinja.
 use crate::value::{J, py_json, py_strip};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};

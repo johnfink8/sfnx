@@ -33,7 +33,7 @@ pub struct Profile {
     pub output: Output,
     pub stop_tokens: &'static [&'static str],
     pub turn_token: &'static str,
-    /// The engine's own numbers for those (engine_limits.ENGINE_IDS).
+    /// The engine's own numbers for those (tools/sfnx.cpp EOS and TURN).
     pub eos_ids: &'static [u32],
     pub turn_id: u32,
     pub specials: &'static [(&'static str, &'static str)],

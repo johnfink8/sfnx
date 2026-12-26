@@ -25,6 +25,3 @@ pub mod template;
 pub mod tokenizer;
 pub mod value;
 pub mod vision;
-
-#[cfg(feature = "python")]
-mod python;

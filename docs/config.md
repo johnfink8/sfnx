@@ -30,7 +30,7 @@ user can read), starting from a copy of `serve/sfnx.json`: its relative paths st
 wherever the file lives, so a pull never conflicts with it. `serve/run.sh /etc/sfnx/sfnx.json` tries it;
 `make install CONFIG=/etc/sfnx/sfnx.json` makes it the service's from its next restart
 (`sudo systemctl restart sfnx`), after checking it as a start would before touching the cards: its JSON and keys, the
-sampling values, and the tokenizer, engine and vision files it names (`python -m front.check_config FILE` runs the same
+sampling values, and the tokenizer, engine and vision files it names (`bin/sfnx-front --check-config FILE` runs the same
 check alone). A link stays a link, so repointing it switches configs at the next restart. The path may hold letters,
 digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repository's configs are this
 box's prod and the checks'.
@@ -45,6 +45,12 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
 `min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested at most 400
+deep; pictures as JPEG, PNG, WebP, GIF, BMP or TIFF; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
+on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says so. An engine that has said nothing for
+`STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch` too; `engine_silence_s` counts only
+without it. A client that takes or sends nothing for 5 minutes is let go.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token

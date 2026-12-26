@@ -176,7 +176,7 @@ fn typed_arguments() {
 // ------------------------------------------------------------------ calls in the thinking
 #[test]
 fn every_specimen() {
-    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../front/fixtures/rcall_specimens.json");
+    let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/parser/rcall_specimens.json");
     let all = j(&std::fs::read_to_string(file).unwrap());
     let specimens = all.get("specimens").unwrap().list().unwrap();
     let mut acts = 0;

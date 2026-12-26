@@ -578,7 +578,10 @@ card of another arch than the build's (`src/card_check.hpp`).
 | The top-k ties | `bin/topk_test` |
 | The engine's stdin handling | `bin/sfnx_input_test` |
 | The conversation cache where prompts share much: two conversations alternating on a lane, a system prompt changed near its end | `tools/lab.sh cmd cache2` |
-| The front end's own tests | `.venv/bin/python -m pytest -q front/` (591 passed, 3 skipped without the anthropic SDK, ~4 min; against fake engines, no `bin/sfnx`) |
+| The server's own tests (CPU) | `cargo test --manifest-path rust/Cargo.toml -- --include-ignored`; `node --test front/web_sampling.test.mjs` |
+| The server's queue, slots, cancels, crashes and hangs, on a scripted engine (CPU, ~1 min) | `python3 rust/fake/stress.py OUT --pack data/tokenizer-nano -- bin/sfnx-front` |
+| Two servers' answers to the same 1,300 requests, and the ids each sends the engine (CPU, scripted engine) | `python3 rust/fake/compare.py run A --pack data/tokenizer-nano -- OLD/bin/sfnx-front`, the same with `B` and the new one, then `compare.py diff A B` |
+| A recorded set of requests on the real engine, and the time to first token of long conversations | `python3 rust/replay.py record URL OUT.json --long`, then `replay.py diff rust/baseline/nano-python.json OUT.json` |
 
 Bases for the exactness runs live in `/tmp/fnx-lab-$UID`, which a reboot empties: regenerate them with the previous
 build before judging a new one (`tools/lab.sh exact base` writes one only when every prompt passes).

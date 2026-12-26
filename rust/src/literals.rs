@@ -1,4 +1,4 @@
-//! The control tags a message's text may quote (front/frontend.py, mark_think_literals): swapped for private-use
+//! The control tags a message's text may quote: swapped for private-use
 //! marks before the template runs, and back after it, with the spans they take in the prompt.
 use crate::value::{J, py_space, py_strip};
 use aho_corasick::{AhoCorasick, MatchKind};

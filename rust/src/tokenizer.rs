@@ -1,4 +1,4 @@
-//! The pack's tokenizer (front/vendor/strata_tokenizer.py): byte-level BPE behind hand-written pre-tokenizers, and the
+//! The pack's tokenizer: byte-level BPE behind hand-written pre-tokenizers, and the
 //! kept prompts whose ids the next turn of a conversation starts with.
 use aho_corasick::{AhoCorasick, MatchKind};
 use rustc_hash::FxHashMap;
@@ -375,7 +375,7 @@ struct Entry {
     marks: Vec<(usize, usize)>,
 }
 
-/// The ids of a few recent prompts (PromptEncoder): one that starts like a kept prompt is encoded from the last special
+/// The ids of a few recent prompts: one that starts like a kept prompt is encoded from the last special
 /// token both share.
 #[derive(Default)]
 pub struct Kept(Mutex<Vec<Arc<Entry>>>);
