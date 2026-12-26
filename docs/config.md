@@ -48,7 +48,7 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 
 `vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
 engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
-put together again; its pictures aren't encoded again.
+put together again; its pictures aren't encoded again while the encoder has them (its last 64).
 
 What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested at most 400
 deep; pictures as JPEG, PNG, WebP, GIF, BMP or TIFF; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`

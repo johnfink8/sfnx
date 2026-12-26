@@ -450,7 +450,7 @@ fn reader_args(v: &J) -> Result<Vec<String>, String> {
 fn picture_cache_bytes(cfg: &J) -> Result<u64, String> {
     let n = cfg.get("vision").and_then(|v| v.get("cache_mib")).cloned().unwrap_or(J::Int(PICTURE_CACHE_MIB));
     let bytes = if let J::Int(n) = &n { u64::try_from(*n).ok().and_then(|n| n.checked_mul(1 << 20)) } else { None };
-    bytes.ok_or_else(|| format!("config: \"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", py_repr(&n)))
+    bytes.ok_or_else(|| format!("\"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", py_repr(&n)))
 }
 
 fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<Option<vision::Spawn>, String> {
@@ -752,6 +752,74 @@ pub fn from_args(args: Vec<String>) -> Result<Config, (i32, String)> {
     build(parse(&args)?, &env)
 }
 
+/// The config's own values: a start takes them, `check` refuses the same ones.
+struct Values {
+    silence_s: f64,
+    picture_cache_bytes: u64,
+    close_retry: bool,
+    answer_room: bool,
+    fit: bool,
+    effort: Option<String>,
+    think_unasked: bool,
+    repeat_stop: i128,
+    budget: i128,
+}
+
+fn values(cfg: &J) -> Result<Values, String> {
+    let (close_retry, answer_room, fit) = switches(cfg)?;
+    let effort = J::obj([("reasoning_effort", cfg.get("reasoning_effort").cloned().unwrap_or_default())]);
+    let effort = clean_shared(&effort)?.get("reasoning_effort").and_then(J::str).map(str::to_owned);
+    let mode = cfg.get("anthropic_thinking").filter(|m| m.truthy()).map_or("model".to_owned(), py_str);
+    if mode != "model" && mode != "on_request" {
+        return Err(format!("anthropic_thinking must be \"model\" or \"on_request\", not {}", py_quote(&mode)));
+    }
+    let repeat = cfg.get("repeat_stop_tokens").cloned().unwrap_or(J::Int(REPEAT_STOP_TOKENS));
+    let J::Int(repeat_stop @ 0..) = repeat else {
+        return Err(format!("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {}", py_repr(&repeat)));
+    };
+    let budget = cfg.get("reasoning_budget_tokens").filter(|b| !b.is_null()).cloned().unwrap_or(J::Int(0));
+    let budget = whole(&budget).ok_or_else(|| format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(&budget)))?;
+    Ok(Values {
+        silence_s: engine_silence_s(cfg)?,
+        picture_cache_bytes: picture_cache_bytes(cfg)?,
+        close_retry,
+        answer_room,
+        fit,
+        effort,
+        think_unasked: mode == "model",
+        repeat_stop,
+        budget,
+    })
+}
+
+/// `given`: the command line's.
+fn port_of(given: Option<i128>, cfg: &J) -> Result<u16, String> {
+    let port = given.map(J::Int).or_else(|| cfg.get("port").cloned()).unwrap_or(J::Int(8095));
+    whole(&port).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("the port must be a number 0..65535, not {}", py_repr(&port)))
+}
+
+fn api_monitor(given: Option<bool>, cfg: &J) -> Result<bool, String> {
+    match (given.as_ref(), cfg.get("api_monitor")) {
+        (Some(b), _) | (None, Some(J::Bool(b))) => Ok(*b),
+        (None, None) => Ok(true),
+        (None, Some(v)) => Err(format!("\"api_monitor\" must be true or false, not {}", py_repr(v))),
+    }
+}
+
+/// The value of --batch in the config's engine arguments.
+fn own_batch(cfg: &J) -> Result<Option<String>, String> {
+    Ok(strings(cfg, "args")?.windows(2).find(|w| w[0] == "--batch").map(|w| w[1].clone()))
+}
+
+fn slots(cfg: &J) -> Result<usize, String> {
+    let requested = match (cfg.get("parallel"), own_batch(cfg)?) {
+        (Some(J::Int(n)), _) => Some(*n),
+        (_, Some(n)) => Some(py_int(&n, 10).ok_or_else(|| format!("config: --batch {} is not a number of slots", py_quote(&n)))?),
+        _ => None,
+    };
+    Ok(requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1))
+}
+
 fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusal> {
     let mut cfg = J::Map(vec![]);
     if let Some(path) = &a.config {
@@ -762,12 +830,11 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         }
     }
     let config = |e: String| stop(format!("config {e}"));
-    let own_batch = strings(&cfg, "args").map_err(stop)?.windows(2).find(|w| w[0] == "--batch").map(|w| w[1].clone());
     if let Some(n) = a.parallel {
         if !(1..=PARALLEL_MAX).contains(&n) {
             return Err(usage_error(&format!("--parallel must be in 1..{PARALLEL_MAX} (the engine's batch slots)")));
         }
-        if own_batch.is_some() {
+        if own_batch(&cfg).map_err(stop)?.is_some() {
             return Err(usage_error("--parallel conflicts with an explicit --batch in the config's engine args"));
         }
         cfg.set("parallel", J::Int(n));
@@ -779,8 +846,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         Some(h) => h,
         None => string(&cfg, "host").map_err(stop)?.unwrap_or("127.0.0.1").to_owned(),
     };
-    let port = a.port.map(J::Int).or_else(|| cfg.get("port").cloned()).unwrap_or(J::Int(8095));
-    let port = whole(&port).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| stop(format!("the port must be a number 0..65535, not {}", py_repr(&port))))?;
+    let port = port_of(a.port, &cfg).map_err(stop)?;
 
     let given = a.api_key.clone().or_else(|| env("STRATA_API_KEY"));
     let blank = |k: &Option<String>| k.as_ref().is_some_and(|k| py_strip(k).is_empty());
@@ -813,7 +879,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
     let gpus = gpu_list(&cfg).map_err(stop)?;
     let cwd = PathBuf::from(string(&cfg, "cwd").map_err(stop)?.unwrap_or("."));
     let log = string(&cfg, "log").map_err(stop)?.map(PathBuf::from);
-    let (mut exe, mut engine, mut engine_env, mut spawn, mut sampling, mut slots) = (String::new(), vec![], vec![], None, J::Map(vec![]), 1);
+    let (mut exe, mut engine, mut engine_env, mut spawn, mut sampling, mut requested_slots) = (String::new(), vec![], vec![], None, J::Map(vec![]), 1);
     if a.sfnx {
         let program = string(&cfg, "exe").map_err(stop)?.ok_or_else(|| stop("config: no \"exe\" (the engine to run)"))?;
         exe = text(&absolute(&cwd.join(program)));
@@ -821,36 +887,12 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         sampling = sampling_defaults(&cfg).map_err(stop)?;
         spawn = vision_spawn(&cfg, &cwd, &engine_env, log.clone()).map_err(stop)?;
         engine = engine_args(&cfg).map_err(stop)?;
-        let requested = match (cfg.get("parallel"), &own_batch) {
-            (Some(J::Int(n)), _) => Some(*n),
-            (_, Some(n)) => Some(py_int(n, 10).ok_or_else(|| stop(format!("config: --batch {} is not a number of slots", py_quote(n))))?),
-            _ => None,
-        };
-        slots = requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
+        requested_slots = slots(&cfg).map_err(stop)?;
     }
-    let silence_s = engine_silence_s(&cfg).map_err(config)?;
-    let picture_cache_bytes = picture_cache_bytes(&cfg).map_err(stop)?;
+    let own = values(&cfg).map_err(config)?;
     numbers(env).map_err(stop)?;
-    let (close_retry, answer_room, fit) = switches(&cfg).map_err(config)?;
-    let effort = J::obj([("reasoning_effort", cfg.get("reasoning_effort").cloned().unwrap_or_default())]);
-    let effort = clean_shared(&effort).map_err(config)?.get("reasoning_effort").and_then(J::str).map(str::to_owned);
     let allowed_hosts = allowed_hosts(cfg.get("allowed_hosts"), &env("STRATA_ALLOWED_HOSTS").unwrap_or_default()).map_err(config)?;
-    let api_monitor = match (a.api_monitor.as_ref(), cfg.get("api_monitor")) {
-        (Some(b), _) | (None, Some(J::Bool(b))) => *b,
-        (None, None) => true,
-        (None, Some(v)) => return Err(config(format!("\"api_monitor\" must be true or false, not {}", py_repr(v)))),
-    };
-    let mode = cfg.get("anthropic_thinking").filter(|m| m.truthy()).map_or("model".to_owned(), py_str);
-    if mode != "model" && mode != "on_request" {
-        return Err(config(format!("anthropic_thinking must be \"model\" or \"on_request\", not {}", py_quote(&mode))));
-    }
-    let repeat = cfg.get("repeat_stop_tokens").cloned().unwrap_or(J::Int(REPEAT_STOP_TOKENS));
-    let J::Int(repeat_stop @ 0..) = repeat else {
-        return Err(config(format!("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {}", py_repr(&repeat))));
-    };
-    let budget = cfg.get("reasoning_budget_tokens").filter(|b| !b.is_null()).cloned().unwrap_or(J::Int(0));
-    let budget = whole(&budget)
-        .ok_or_else(|| config(format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(&budget))))?;
+    let api_monitor = api_monitor(a.api_monitor, &cfg).map_err(config)?;
 
     let shared_path = a.config.as_ref().map(|c| PathBuf::from(format!("{}.shared-settings.json", c.with_extension("").display())));
     let shared = match &shared_path {
@@ -868,22 +910,22 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         cwd,
         log,
         engine_env,
-        silence_s,
+        silence_s: own.silence_s,
         vision: spawn,
-        picture_cache_bytes,
+        picture_cache_bytes: own.picture_cache_bytes,
         gpus,
-        requested_slots: slots,
+        requested_slots,
         keys,
         allowed_hosts,
         settings: Settings {
             sampling,
-            reasoning_effort: effort,
-            reasoning_budget_tokens: budget.max(0),
-            reasoning_close_retry: close_retry,
-            answer_room,
-            fit_max_tokens: a.fit || (!a.no_fit && fit),
-            repeat_stop_tokens: usize::try_from(repeat_stop).unwrap_or(usize::MAX),
-            anthropic_think_unasked: mode == "model",
+            reasoning_effort: own.effort,
+            reasoning_budget_tokens: own.budget.max(0),
+            reasoning_close_retry: own.close_retry,
+            answer_room: own.answer_room,
+            fit_max_tokens: a.fit || (!a.no_fit && own.fit),
+            repeat_stop_tokens: usize::try_from(own.repeat_stop).unwrap_or(usize::MAX),
+            anthropic_think_unasked: own.think_unasked,
         },
         api_monitor,
         shared_path,
@@ -918,9 +960,17 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     }
     let args = engine_args(&cfg)?;
     sampling_defaults(&cfg)?;
-    engine_silence_s(&cfg).map_err(at)?;
-    switches(&cfg).map_err(at)?;
-    child_env(&cfg, vec![], &[]).map_err(at)?;
+    values(&cfg).map_err(at)?;
+    child_env(&cfg, vec![], &gpu_list(&cfg).map_err(at)?).map_err(at)?;
+    string(&cfg, "host").map_err(at)?;
+    string(&cfg, "log").map_err(at)?;
+    port_of(None, &cfg).map_err(at)?;
+    slots(&cfg).map_err(at)?;
+    api_monitor(None, &cfg).map_err(at)?;
+    allowed_hosts(cfg.get("allowed_hosts"), "").map_err(at)?;
+    if let Some(k) = cfg.get("api_key").filter(|k| !no_key(k)) {
+        key_list(k).map_err(at)?;
+    }
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
 
     if let Some(ctx) = arg("--max-context").filter(|c| py_int(c, 10).is_none_or(|n| n <= 0) || !c.bytes().all(|b| b.is_ascii_digit())) {
@@ -942,6 +992,7 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     }
 
     let cwd = PathBuf::from(string(&cfg, "cwd")?.unwrap_or("."));
+    vision_spawn(&cfg, &cwd, &vec![], None).map_err(at)?;
     let tok = PathBuf::from(string(&cfg, "tokenizer").map_err(at)?.unwrap_or(""));
     let mut files: Vec<(String, PathBuf)> = ["vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"]
         .map(|n| (format!("tokenizer's {n}"), join(&tok, n)))
@@ -1353,11 +1404,30 @@ mod tests {
         };
         let list = |l: &[&str]| J::List(l.iter().map(|s| J::from(*s)).collect());
         refused("unknown config key", &[("modle_name", "x".into())]);
+        for (k, v) in [
+            ("port", J::Int(70000)),
+            ("api_monitor", J::Int(1)),
+            ("anthropic_thinking", "never".into()),
+            ("repeat_stop_tokens", J::Int(-1)),
+            ("reasoning_budget_tokens", "x".into()),
+            ("reasoning_effort", "max".into()),
+            ("engine_silence_s", "x".into()),
+            ("host", J::Int(1)),
+            ("log", J::Int(1)),
+            ("api_key", " ".into()),
+            ("allowed_hosts", J::Int(1)),
+            ("gpu", "a".into()),
+        ] {
+            assert!(checked(&d, &[(k, v)]).is_err(), "{k}");
+        }
+        refused("--batch", &[("args", args(&d, &["--batch", "x"]))]);
         refused("missing exe", &[("exe", d.path("nope").into())]);
         refused("vocab.json", &[("tokenizer", d.path("none").into())]);
         refused("--native", &[("args", list(&["--native", &d.path("gone.gguf")]))]);
         refused("--mtp", &[("args", list(&["--mtp", &d.path("engine")]))]);
         refused("--draft-vocab", &[("args", list(&["--draft-vocab", &d.path("gone.bin")]))]);
+        let vision = J::obj([("exe", d.path("engine").into()), ("cache_mib", J::Int(-1))]);
+        refused("cache_mib", &[("args", list(&["--vision"])), ("vision", vision)]);
         refused("needs \"--vision\"", &[("vision", J::obj([("exe", d.path("engine").into())]))]);
         refused("temperature", &[("sampling", j(r#"{"temperature": "hot"}"#))]);
         refused("\"env\" must be an object", &[("env", "x".into())]);

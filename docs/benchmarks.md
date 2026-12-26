@@ -89,7 +89,7 @@ encoder does not. The follow-up reuses the cached Sphinx image. [Checks](verific
 
 Measured 2026-12-26 with `serve/sfnx-nano.json`, one request at a time: a conversation of short tool results is read
 once, then each turn adds a few tokens. The time to first token is the median of the turns after that first read: nine
-for the Python server, which `rust/` replaced, and seven for the Rust one (`rust/replay.py follow`).
+for the Python server, which `rust/` replaced, and seven for the Rust one. `rust/replay.py follow` repeats it, with nine.
 
 | Conversation | First token, Python server | First token, Rust server | Cold read, Rust server |
 | ---: | ---: | ---: | ---: |
