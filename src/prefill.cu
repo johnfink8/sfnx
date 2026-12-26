@@ -320,6 +320,7 @@ struct Engine::Pf {
     __half* lo16;
     void* xq;                         // mixed as q8_1 (with a twin), for the experts through the decode kernels
     uint16_t* h16;                    // the experts' swiglu rows as f16, for the tensor-core down product
+    bool fused = false;               // the 35B Q8_0 path writes h16 without a gate|up buffer
     bool moe_q8 = false;              // FNX_PF_MOE_Q8=1: the experts through the decode kernels' q8_1 arithmetic
     float *logits, *topw, *gu, *part, *shg;
     __half* shh;
@@ -624,12 +625,19 @@ void Engine::prefill_alloc() {
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
+        p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
+#if FNX_35B && FNX_NCARD == 3 && FNX_ARCH == 70
+        // All layers share the scratch below. Keep the gate|up buffer if any layer needs the general path.
+        p->fused = !p->moe_q8;
+        for (int l = 0; l < NL; ++l)
+            if (w.L[l].gu_e.type != T_Q8_0 || w.L[l].down_e.type != T_Q8_0) p->fused = false;
+#endif
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
         // one region for the buffers of each phase of a layer: they never live at once (the FFN half's are read last
         // by the chunk sum's addend, on the stream before the next half starts)
         auto ffn_set = [&](Arena& a) {
-            p->gu = a.take<float>((size_t) pf_c_ * TOPK * 2 * ffs);
+            p->gu = p->fused ? nullptr : a.take<float>((size_t) pf_c_ * TOPK * 2 * ffs);
             p->part = a.take<float>((size_t) (pf_c_ * TOPK + pf_c_) * N);
             p->shg = a.take<float>((size_t) pf_c_ * 2 * ffs);
             p->shh = a.take<__half>((size_t) pf_c_ * ffs);
@@ -698,7 +706,6 @@ void Engine::prefill_alloc() {
         p->bo_f = palloc<float>((size_t) pf_c_ * N);
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
-        p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
         if (p->moe_q8) {
             p->xq = palloc<uint8_t>((size_t) pf_c_ * q8_1_bytes(N));
             q8_twin(p->xq, (size_t) pf_c_ * q8_1_bytes(N), palloc<int8_t>((size_t) pf_c_ * N), palloc<float>((size_t) pf_c_ * N / 32));
@@ -1214,6 +1221,11 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 if (p.moe_q8) {
                     moe_gate_up_big(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, p.xq, p.gu, s);
                     moe_down_big(down_e, L.down_e_stride, p.jobs_dn, p.njobs, pf_jobs_, p.gu, p.part, s);
+#if FNX_35B
+                } else if (p.fused) {
+                    moe_q8_mma(gu_e, L.gu_e_stride, down_e, L.down_e_stride, p.jobs_gu, p.jobs_dn, p.njobs, pf_jobs_,
+                               reinterpret_cast<const uint16_t*>(p.xh), p.h16, p.part, s);
+#endif
                 } else {
                     moe_gate_up_mma(gu_e, L.gu_e_stride, p.jobs_gu, p.njobs, pf_jobs_, reinterpret_cast<const uint16_t*>(p.xh), p.gu, s);
                     swiglu_h16(p.gu, ffs, P, p.h16, s);

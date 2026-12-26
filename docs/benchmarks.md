@@ -368,19 +368,35 @@ tokens: 244–255 tok/s, the request's whole time. Cold 21k-token prompts (`serv
 token after 3.7–3.9 s, 5,538–5,722 tok/s.
 
 **Q8_0** (the same runs on Unsloth's Q8_0 GGUF, three cards, every expert in VRAM: 13 GB of weights a card, ~13–15 GB
-of VRAM left at 262k context with the arena). GPUs 90–94% busy.
+of VRAM left at 262k context with the arena). The Q8_0 lab runs below used three V100-32GB cards on
+2026-12-23. During `tools/lab.sh decode` the cards averaged 89–91% utilization and 100–111 W.
 
 | Workload | Q8_0 | UD-Q4_K_XL |
 | --- | --- | --- |
-| Code edit (`ref/edit1`), greedy | 493.7 tok/s, 10.3 tokens and 20.8 ms a round | 540–557 |
-| New code (`ref/code1`), greedy | 242.1, 2.5 tokens and 10.5 ms a round | 240–264 |
-| Prose reasoning (`ref/prose2`), prod's sampling | 187.4, 1.8 tokens and 9.4 ms a round | 195–200 |
-| Six lanes with drafts (`tools/lab.sh batch`) | 387.1 combined | 408 |
-| Prompt: 8,192 / 32,768 / 62,794 tokens | 5,994 / 5,941 / 5,695 | 6,400 / 6,336 / 6,064 |
+| Code edit (`ref/edit1`), greedy | 491.4 tok/s, 10.3 tokens and 20.9 ms a round | 540–557 |
+| New code (`ref/code1`), greedy | 242.9, 2.5 tokens and 10.4 ms a round | 240–264 |
+| Prose reasoning (`ref/prose2`), prod's sampling | 187.8, 1.8 tokens and 9.4 ms a round | 195–200 |
+| Six lanes with drafts (`tools/lab.sh batch`) | 362.2–363.7 combined (two runs) | 408 |
+| Prompt without drafts, 8,192 / 32,768 / 62,794 tokens | 6,375 / 6,234 / 6,055 | 6,400 / 6,336 / 6,064 |
+| Prompt with drafts, 8,192 / 32,768 / 62,794 tokens | 6,249 / 6,133 / 5,960 | |
 | Through the front end: new code, greedy, 1,024 tokens | 236–240 | 244–255 |
 
 On prod since 2026-12-04 (release e7cf2b8, `serve/sfnx.json`, `serve/solo_decode.sh`, three runs each, prose five):
 code edit 491–497 tok/s, new code 239–242, prose at prod's sampling 184–191, the first token after 0.25–0.40 s.
+
+**Q8_0 prompt reads** (2026-12-23, three V100-32GB cards on PCIe Gen3, no NVLink). One lane, every expert
+in VRAM, 4,096 rows per chunk. The 35B automatically uses the fused kernels on these cards when every routed
+expert is Q8_0 and the prompt uses FP16 activations. Each kernel reads 34-byte blocks in aligned words.
+The gate and up product pairs 32 gate rows with their 32 up rows and writes the activated FP16 rows directly.
+
+Both runs use `ref/long64.bin`. Each rate is the total tokens divided by the total time at that length,
+excluding the 4,096-token warm-up.
+
+- Without drafts, `tools/lab.sh read 4096 8192 32768 62794 8192 32768` creates a fresh engine for each prompt.
+  The cards averaged 77–82% utilization and 125–134 W including setup.
+- With drafts, set `FNX_MAX_CTX=65536` on the worker and run
+  `tools/lab.sh cmd "prompt_mtp ref/long64.bin 4096 8192 32768 62794 8192 32768"`.
+  The engine resets between prompts. The cards averaged 86–91% utilization and 163–171 W including setup.
 
 **UD-Q6_K_XL** (the same runs, three cards, every expert in VRAM; its experts Q6_K throughout, the rest Q8_0; 16–18 GB
 of VRAM left a card at 262k context with the arena). GPUs 88–93% busy.
