@@ -5,7 +5,8 @@ be tested on any machine. Every request line it is sent is written to FAKE_LOG a
   engine.py --serve --tokenizer DIR [--batch N] [--max-context N] [--vision]
 
 A reply's options: token_s and read_s (seconds per token, seconds to read the prompt), err (refuse with this text),
-die_after (exit after so many tokens), die_reading, refuse (that many BGENs find their slot taken).
+die_after (exit after so many tokens), die_reading, hang (say nothing more), refuse (that many BGENs find their slot
+taken). @@echo-WORD@@ is answered with WORD twenty times. A file named broken in the working directory: it does not start.
 Environment: FAKE_TOKEN_S (every token's time), FAKE_READY_S (time to load), FAKE_NO_RAW=1 (an engine without raw_ids)."""
 import hashlib
 import json
@@ -79,6 +80,7 @@ class Engine:
     def __init__(self):
         self.pack = Pack(arg("--tokenizer"))
         self.replies = {k: {**v, "ids": [self.pack.encode(s) for s in v["segments"]]} for k, v in replies(self.pack.mistral).items()}
+        self.close = "[THINK]Echo.[/THINK]" if self.pack.mistral else "Echo.\n</think>\n\n"
         self.batch, self.context = int(arg("--batch", 0)), int(arg("--max-context", 65536))
         self.queue, self.cv, self.closed = deque(), threading.Condition(), False
         self.seq = self.stop = 0
@@ -108,6 +110,8 @@ class Engine:
             with self.cv:
                 if words[0] == "QUIT":
                     break
+                if words[0] in ("STOP", "BSTOP", "BYIELD"):
+                    self.note(signal=words[0])
                 if words[0] == "STOP":
                     self.stop = self.seq
                 elif words[0] == "BSTOP":
@@ -139,6 +143,8 @@ class Engine:
         and what was written of it, the next segment when the server added text of its own."""
         text = self.pack.spelled(ids[-6000:])
         name = (re.findall(r"@@([\w-]+)@@", text) or ["plain"])[-1]
+        if name.startswith("echo-") and name not in self.replies:
+            self.replies[name] = {"ids": [self.pack.encode(self.close + " ".join([name[5:]] * 20) + STOP)]}
         reply = self.replies.get(name) or sys.exit(f"no reply named {name}")
         best = max((s for s in self.sessions if s[0] == name and ids[:len(s[2])] == s[2]), key=lambda s: len(s[2]), default=None)
         if best is None:
@@ -161,6 +167,8 @@ class Engine:
         for i in range(1, steps + 1):
             time.sleep(reply.get("read_s", 0) / steps)
             done = n * i // steps
+            if reply.get("hang"):
+                time.sleep(3600)
             if reply.get("die_reading") and i > steps // 2:
                 os._exit(3)
             self.say(f"PP {done} {n}")
@@ -236,6 +244,9 @@ class Engine:
                 self.say(f"BDONE {slot} {s[2]} {finish} {float(s[2]):.1f} 0 0 {s[2] - 1}")
 
     def serve(self):
+        if Path("broken").exists():
+            sys.exit("broken")
+        Path("engine.pid").write_text(str(os.getpid()))
         time.sleep(float(os.environ.get("FAKE_READY_S", 0)))
         slots = f" batch_slots={self.batch} slot_cache=1" if self.batch else ""
         raw = "" if os.environ.get("FAKE_NO_RAW") == "1" else " raw_ids=1"

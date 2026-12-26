@@ -62,7 +62,8 @@ def replies(mistral: bool) -> dict:
         "error": {"segments": ["x"], "err": "GEN: temperature must be at most 5"},
         "die": {"segments": [think("I will crash.", "one two three four five six seven")], "die_after": 9},
         "die-reading": {"segments": ["x"], "read_s": 0.3, "die_reading": True},
-        "slow": {"segments": [think("Slowly.", "word " * 400) + STOP], "token_s": 0.02},
+        "hang": {"segments": ["x"], "hang": True},
+        "slow": {"segments": [think("Slowly.", "word next " * 199 + "word next") + STOP], "token_s": 0.02},
         "slow-read": {"segments": [think("Read.", "It was long.") + STOP], "read_s": 3.0},
         "refused-slot": {"segments": [think("Late.", "I got a slot.") + STOP], "refuse": 2},
     }

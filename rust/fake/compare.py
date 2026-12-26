@@ -32,6 +32,8 @@ def scripted(mistral):
     """name -> (path, body): each reply through the APIs, streamed and whole, with what can cut or steer it."""
     out = {}
     for name in replies(mistral):
+        if name == "hang":
+            continue
         ask = [{"role": "user", "content": f"@@{name}@@ please"}]
         chat = {"messages": ask, "stream_options": {"include_usage": True}}
         forms = {
@@ -74,18 +76,19 @@ def free_port():
 class Running:
     """A server on the fake engine, in its own directory."""
 
-    def __init__(self, command, out, pack, batch=0, more=None, env=None):
+    def __init__(self, command, out, pack, batch=0, more=None, env=None, server_env=None):
         self.out, self.port = Path(out).resolve(), free_port()
         self.out.mkdir(parents=True, exist_ok=True)
         self.log = self.out / "engine.jsonl"
         self.log.unlink(missing_ok=True)
-        args = ["--serve", "--tokenizer", str(Path(pack).resolve()), "--max-context", "65536"] + (["--batch", str(batch)] if batch else [])
+        (self.out / "broken").unlink(missing_ok=True)
+        args = ["--tokenizer", str(Path(pack).resolve()), "--max-context", "65536"] + (["--batch", str(batch)] if batch else [])
         config = {"exe": str(HERE / "engine.py"), "args": args, "cwd": str(self.out), "env": {"FAKE_LOG": str(self.log), **(env or {})},
                   "tokenizer": str(Path(pack).resolve()), "model_name": "fake", "log": str(self.out / "engine.log"), "port": self.port, **(more or {})}
         (self.out / "config.json").write_text(json.dumps(config, indent=1))
         self.journal = open(self.out / "server.log", "w")
         self.proc = subprocess.Popen([*command, "--engine", "sfnx", "--config", str(self.out / "config.json"), "--port", str(self.port)],
-                                     stdout=self.journal, stderr=subprocess.STDOUT, start_new_session=True)
+                                     stdout=self.journal, stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, **(server_env or {})})
         self.url = f"http://127.0.0.1:{self.port}"
         end = time.monotonic() + 60
         while True:
@@ -94,14 +97,18 @@ class Running:
                 return
             except OSError:
                 if self.proc.poll() is not None or time.monotonic() > end:
-                    sys.exit(f"the server did not start: {self.out / 'server.log'}\n" + (self.out / "server.log").read_text()[-2000:])
+                    self.stop()
+                    raise RuntimeError(f"the server did not start: {self.out / 'server.log'}\n" + (self.out / "server.log").read_text()[-2000:])
                 time.sleep(0.05)
 
-    def asked(self):
-        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+    def asked(self, all=False):
+        """The engine's request lines; `all`: its STOP, BSTOP and BYIELD lines too."""
+        lines = [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+        return lines if all else [x for x in lines if "cmd" in x]
 
     def stop(self):
-        self.proc.send_signal(signal.SIGTERM)
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
         try:
             return self.proc.wait(20)
         except subprocess.TimeoutExpired:
