@@ -16,9 +16,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-mod ifd;
 mod picture;
-mod tiff;
 
 /// A picture at a URL is read up to this (the web app attaches pictures of up to 20 MB).
 const IMAGE_URL_MAX: u64 = 32 << 20;

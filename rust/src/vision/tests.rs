@@ -113,6 +113,8 @@ fn a_format_that_is_not_read_is_named() {
         (&b"\0\0\0\x1cftypavif\0\0\0\0"[..], "AVIF"),
         (b"\0\0\0\x18ftypheic\0\0\0\0", "HEIC"),
         (b"\0\0\x01\0\x01\0", "ICO"),
+        (b"II*\0\x08\0\0\0", "TIFF"),
+        (b"MM\0*\0\0\0\x08", "TIFF"),
         (b"P6\n1 1\n255\n\0\0\0", "PPM"),
         (b"\0\0\0\x0cjP  \r\n\x87\n", "JPEG 2000"),
         (b"", "not a picture format this server knows"),
@@ -139,14 +141,11 @@ fn damaged_and_giant_pictures_are_refused() {
     let mut canvas = b"RIFF\x5a\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\xff\x3f\0\xff\x3f\0".to_vec();
     canvas.extend(&w[12..]);
     why(normalize(&canvas));
-    let mut tiff = b"II\x2a\0\x08\0\0\0\x03\0".to_vec();
-    for (tag, value) in [(256u16, 100_000u32), (257, 100_000), (273, 8)] {
-        tiff.extend(tag.to_le_bytes());
-        tiff.extend(b"\x04\0\x01\0\0\0");
-        tiff.extend(value.to_le_bytes());
-    }
-    tiff.extend([0; 4]);
-    assert!(why(normalize(&tiff)).contains("exceeds the limit"));
+    // a turned photo that says it is 60000 x 60000
+    let mut wide = turned.clone();
+    let at = memchr::memmem::find(&wide, b"\xff\xc0").unwrap();
+    wide[at + 5..at + 9].copy_from_slice(&[0xea, 0x60, 0xea, 0x60]);
+    why(normalize(&wide));
 }
 
 #[test]
