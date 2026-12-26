@@ -75,6 +75,7 @@ fn what_a_role_does_not_have_is_refused() {
     let call = r#"[{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]"#;
     for (m, at) in [
         (format!(r#"{{"role": "user", "content": "u", "tool_calls": {call}}}"#), "messages[0].tool_calls"),
+        (r#"{"role": "user", "content": "u", "reasoning_content": "x"}"#.to_owned(), "messages[0].reasoning_content"),
         (r#"{"role": "tool", "content": "r"}"#.to_owned(), "messages[0].tool_call_id"),
         (r#"{"role": "assistant", "content": null, "function_call": {"name": "f"}}"#.to_owned(), "messages[0].function_call"),
     ] {
@@ -94,6 +95,8 @@ fn what_a_role_does_not_have_is_refused() {
         assert_eq!(chat_refusal(&with(key, value)).0, key);
     }
     assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "content": null, "refusal": "I will not"}]}"#)), ["I will not"]);
+    assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "content": "a", "refusal": "b"}]}"#)), ["a\nb"]);
+    assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "reasoning_content": "x"}]}"#)), [""]);
     assert_eq!(contents(&openai(r#"{"messages": [{"role": "assistant", "content": null}]}"#)), [""]);
 }
 
@@ -287,6 +290,8 @@ fn thinking_levels() {
     let by_default = |more: &str, default: &str| dumps(&thinking_kwargs(&j(&format!("{{{more}}}")), Some(default)).unwrap());
     assert_eq!(by_default("", "none"), off);
     assert_eq!(by_default(r#""chat_template_kwargs": {"enable_thinking": true}"#, "none"), "{}");
+    assert_eq!(by_default(r#""chat_template_kwargs": {"enable_thinking": true}"#, "low"), level("low"));
+    assert_eq!(by_default(r#""chat_template_kwargs": {"enable_thinking": false}"#, "low"), off);
     assert_eq!(by_default(r#""chat_template_kwargs": {"reasoning_effort": "high"}"#, "none"), level("high"));
     assert_eq!(chat_refusal(&with("reasoning_effort", r#""low", "reasoning": {"effort": "banana"}"#)).0, "reasoning.effort");
     assert_eq!(chat_refusal(&with("chat_template_kwargs", r#"{"enable_thinking": "false"}"#)).0, "chat_template_kwargs.enable_thinking");

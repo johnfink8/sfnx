@@ -372,7 +372,7 @@ impl Given {
         };
         if !custom && field(tool, "strict") == &J::Bool(true) {
             let here = under(at, "parameters");
-            let check = Validator::of_schema(&params).map_err(|e| refuse(&here, format!("{here}: {}", e.to_string().replace("response_format schema", "a strict tool's schema"))))?;
+            let check = Validator::of_schema(&params).map_err(|e| refuse(&here, format!("{here}: {}", e.to_string().replace("response_format", "a strict tool's"))))?;
             self.strict.insert(flat.clone(), check);
         }
         self.tools.push(J::obj([("name", J::from(flat.as_str())), ("description", J::from(description)), ("parameters", params)]));

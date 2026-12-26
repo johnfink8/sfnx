@@ -104,7 +104,8 @@ fn bad_requests_are_told_in_the_apis_own_shape() {
         ("/v1/messages", r#"{"messages": [{"role": "robot", "content": "u"}]}"#, "messages[0].role: unknown message role"),
         ("/v1/chat/completions", &format!("{{{HI}, \"model\": 5}}"), "\"param\": \"model\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"repeat_penalty\": \"x\", \"repetition_penalty\": 1.1}}"), "\"param\": \"repeat_penalty\""),
-        ("/v1/chat/completions", &format!("{{{HI}, \"repeat_last_n\": -1}}"), "\"param\": \"penalty_last_n\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"repeat_last_n\": -1}}"), "\"param\": \"repeat_last_n\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"repeat_penalty\": -3, \"repetition_penalty\": 1.1}}"), "\"param\": \"repeat_penalty\""),
         ("/v1/chat/completions", &format!("{{{HI}, \"stop\": \"a\", \"stop_sequences\": 5}}"), "\"param\": \"stop_sequences\""),
         ("/v1/responses", r#"{"input": "hi", "metadata": 5}"#, "\"param\": \"metadata\""),
         ("/v1/responses", r#"{"input": "hi", "truncation": 7}"#, "\"param\": \"truncation\""),
@@ -127,6 +128,25 @@ fn a_requests_own_budget_comes_before_the_shared_one() {
     for key in ["reasoning_budget_tokens", "thinking_budget_tokens"] {
         let (code, body) = s.ask("POST", "/v1/chat/completions", "", &format!("{{{HI}, \"{key}\": 3}}"));
         assert!(code == 200 && body.contains("thought about this long enough"), "{key}: {body}");
+    }
+}
+
+/// `closed`: the prompt itself ends the thinking, so all of the reply is the answer.
+#[test]
+fn a_shared_level_gives_way_to_the_requests_own() {
+    let s = Server::start(&["--script-cycle", "--script", "hello"]);
+    let closed = |path: &str, req: &str| {
+        let (code, body) = s.ask("POST", path, "", req);
+        assert_eq!(code, 200, "{body}");
+        !body.contains("\"reasoning_content\": \"hello\"") && !body.contains("reasoning_text")
+    };
+    for level in ["none", "low"] {
+        s.ask("POST", "/settings", "Content-Type: application/json\r\n", &format!(r#"{{"defaults": {{"reasoning_effort": "{level}"}}}}"#));
+        let on = r#""chat_template_kwargs": {"enable_thinking": true}"#;
+        assert_eq!(closed("/v1/chat/completions", &format!("{{{HI}}}")), level == "none");
+        assert_eq!(closed("/v1/chat/completions", &format!("{{{HI}, {on}}}")), false);
+        assert_eq!(closed("/v1/responses", r#"{"input": "hi"}"#), level == "none");
+        assert_eq!(closed("/v1/responses", &format!("{{\"input\": \"hi\", {on}}}")), false);
     }
 }
 

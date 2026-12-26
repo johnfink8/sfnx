@@ -214,7 +214,7 @@ fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
     let content = match m.get("content") {
         // null is what a reply without words says of itself, and clients send it back
         Some(J::Null) if role == "assistant" => "".into(),
-        None if role == "assistant" && ["tool_calls", "refusal"].iter().any(|k| given(m, k).is_some()) => "".into(),
+        None if role == "assistant" && ["tool_calls", "refusal", "reasoning_content"].iter().any(|k| given(m, k).is_some()) => "".into(),
         None => return Err(missing(&here)),
         Some(J::Str(s)) => s.as_str().into(),
         Some(J::List(l)) => {
@@ -228,8 +228,12 @@ fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
     };
     let refusal = text(m, "refusal", at)?.filter(|r| role == "assistant" && !r.is_empty());
     let content = match refusal {
-        Some(r) if !content.truthy() => r.into(),
-        _ => content,
+        Some(r) => match content {
+            J::Str(s) if s.is_empty() => r.into(),
+            J::Str(s) => format!("{s}\n{r}").into(),
+            _ => return Err(refuse(&under(at, "refusal"), "a message with images has no refusal")),
+        },
+        None => content,
     };
     let mut out = J::obj([("role", role.into()), ("content", content)]);
     if role == "tool" {
@@ -239,6 +243,9 @@ fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
         return Err(unsupported(&under(at, "function_call"), "function_call is not supported: tool_calls are"));
     }
     if let Some(r) = text(m, "reasoning_content", at)?.filter(|r| !r.is_empty()) {
+        if role != "assistant" {
+            return Err(refuse(&under(at, "reasoning_content"), "only an assistant message has reasoning_content"));
+        }
         out.set("reasoning_content", r.into());
     }
     let calls = array(m, "tool_calls", at)?.unwrap_or(&[]);
@@ -315,7 +322,8 @@ pub(crate) fn thinking_kwargs(req: &J, default: Option<&str>) -> Result<J> {
     }
     match (levels.into_iter().flatten().next(), default) {
         (Some(kwargs), _) => Ok(kwargs),
-        (None, Some(level)) if on.is_none() => effort_kwargs(level, "reasoning_effort"),
+        // asked to think, it does: a default of none gives way
+        (None, Some(level)) if on.is_none() || level != "none" => effort_kwargs(level, "reasoning_effort"),
         _ => Ok(J::Map(vec![])),
     }
 }

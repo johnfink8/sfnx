@@ -280,27 +280,27 @@ fn check_sampling(req: &mut J) -> Result<()> {
     if whole(req, "top_logprobs", "")?.is_some_and(|n| n != 0) {
         return Err(unsupported("top_logprobs", "top_logprobs are not supported"));
     }
-    number(req, "repeat_penalty", "")?;
-    whole(req, "repeat_last_n", "")?;
-    for (theirs, ours) in [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "penalty_last_n")] {
-        if let (Some(v), None) = (given(req, theirs).cloned(), given(req, ours)) {
-            req.set(ours, v);
-        }
-    }
     let ranges = [("temperature", 0.0, 2.0), ("top_p", 0.0, 1.0), ("min_p", 0.0, 1.0), ("presence_penalty", -2.0, 2.0), ("frequency_penalty", -2.0, 2.0)];
     for (key, low, high) in ranges {
         if let Some(n) = number(req, key, "")?.filter(|n| !(low..=high).contains(n)) {
             return Err(refuse(key, format!("{key} must be from {low} to {high}, not {n}")));
         }
     }
-    if let Some(n) = number(req, "repetition_penalty", "")?.filter(|n| *n <= 0.0 || !n.is_finite()) {
-        return Err(refuse("repetition_penalty", format!("repetition_penalty must be above 0, not {n}")));
+    for key in ["repetition_penalty", "repeat_penalty"] {
+        if let Some(n) = number(req, key, "")?.filter(|n| *n <= 0.0 || !n.is_finite()) {
+            return Err(refuse(key, format!("{key} must be above 0, not {n}")));
+        }
     }
     // -1 is no limit to vLLM's top_k and a random seed to llama.cpp; its -1 for the window is the whole context, more
     // than the engine keeps
-    for (key, low, high) in [("top_k", -1, i128::MAX), ("penalty_last_n", 0, PENALTY_LAST_N_MAX), ("seed", -1, SEED_MAX)] {
+    for (key, low, high) in [("top_k", -1, i128::MAX), ("penalty_last_n", 0, PENALTY_LAST_N_MAX), ("repeat_last_n", 0, PENALTY_LAST_N_MAX), ("seed", -1, SEED_MAX)] {
         if let Some(n) = whole(req, key, "")?.filter(|n| !(low..=high).contains(n)) {
             return Err(refuse(key, if n < low { format!("{key} must be at least {low}, not {n}") } else { format!("{key} must be at most {high}, not {n}") }));
+        }
+    }
+    for (theirs, ours) in [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "penalty_last_n")] {
+        if let (Some(v), None) = (given(req, theirs).cloned(), given(req, ours)) {
+            req.set(ours, v);
         }
     }
     Ok(())
@@ -486,7 +486,10 @@ impl Service {
             }
             return req;
         }
-        let named = given(&req, "chat_template_kwargs").is_some_and(|k| has(k, "enable_thinking") || has(k, "reasoning_effort"));
+        let named = given(&req, "chat_template_kwargs").is_some_and(|k| {
+            // asked to think, it does: a default of none gives way
+            has(k, "reasoning_effort") || given(k, "enable_thinking").is_some_and(|on| on != &J::Bool(true) || effort == "none")
+        });
         if !has(&req, "reasoning_effort") && !named && open(&req, "reasoning") {
             req.set("reasoning_effort", J::from(effort));
         }

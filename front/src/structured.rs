@@ -222,7 +222,7 @@ fn local_refs(node: &J) -> Result<()> {
     match node {
         J::Map(m) => m.iter().try_for_each(|(k, v)| {
             if matches!(k.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") && v.str().is_some_and(|r| !r.starts_with('#')) {
-                return Err(Error::invalid("response_format supports only local schema references (#...)"));
+                return Err(Error::invalid("response_format schema may refer only to itself (#...)"));
             }
             local_refs(v)
         }),
