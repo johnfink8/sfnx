@@ -3,6 +3,7 @@ Standard library only: it runs against any server that speaks the front end's AP
 
   replay.py record URL OUT.json [--long]     # --long: also times follow-up turns of long conversations
   replay.py diff A.json B.json               # exit 1 when an answer differs
+  replay.py follow URL SIZE...               # follow-up times alone; SIZE is a rough token count, the real one is printed
 """
 import http.client
 import json
@@ -128,6 +129,11 @@ def follow_ups(base, tokens, turns=9):
     return {"prompt_tokens": used["prompt_tokens"], "messages": len(ms), "first_read_s": cold, "ttft_ms": out}
 
 
+def told(f):
+    print(f"{f['prompt_tokens']:,} tokens, {f['messages']} messages: first read {f['first_read_s']:.1f} s, follow-ups "
+          f"median {st.median(f['ttft_ms']):.0f} ms (" + " ".join(f"{x:.0f}" for x in f["ttft_ms"]) + ")", flush=True)
+
+
 def record(base, path, long):
     got = {"cases": {}, "gets": {}, "follow_ups": []}
     for name, (p, body) in cases().items():
@@ -140,8 +146,7 @@ def record(base, path, long):
     for n in (40_000, 100_000) if long else ():
         f = follow_ups(base, n)
         got["follow_ups"].append(f)
-        print(f"{f['prompt_tokens']:,} tokens, {f['messages']} messages: first read {f['first_read_s']:.1f} s, follow-ups "
-              f"median {st.median(f['ttft_ms']):.0f} ms (" + " ".join(f"{x:.0f}" for x in f["ttft_ms"]) + ")", flush=True)
+        told(f)
     with open(path, "w") as f:
         json.dump(got, f, indent=1)
     codes = [c["status"] for c in got["cases"].values()]
@@ -164,5 +169,8 @@ def diff(a, b):
 if __name__ == "__main__":
     if sys.argv[1] == "record":
         record(sys.argv[2], sys.argv[3], "--long" in sys.argv)
+    elif sys.argv[1] == "follow":
+        for size in map(int, sys.argv[3:]):
+            told(follow_ups(sys.argv[2], size))
     else:
         sys.exit(diff(sys.argv[2], sys.argv[3]))

@@ -85,6 +85,51 @@ engine sizes the K/V pool after loading the encoder, and the free count excludes
 Each image time is one complete HTTP request including generation; the GPU encoder warms up at startup while the CPU
 encoder does not. The follow-up reuses the cached Sphinx image. [Checks](verification.md#nano-image-requests).
 
+### Cached follow-ups and the server's own time
+
+Measured 2026-12-26 with `serve/sfnx-nano.json`, one request at a time: a conversation of short tool results is read
+once, then each turn adds a few tokens. The time to first token is the median of the turns after that first read: nine
+for the Python server, which `rust/` replaced, and seven for the Rust one (`rust/replay.py follow`).
+
+| Conversation | First token, Python server | First token, Rust server | Cold read, Rust server |
+| ---: | ---: | ---: | ---: |
+| 10,269 tokens | not measured | 89 ms | 1.7 s |
+| 30,149 | 219 ms | 106 ms | 4.9 s |
+| 74,416 | 378 ms | 126 ms | 12.7 s |
+| 149,013 | not measured | 155 ms | 27.9 s |
+| 297,529 | not measured | 218 ms | 64.1 s |
+| 595,377 | not measured | 414 ms | 200.4 s |
+
+The same turns on the scripted engine (`rust/fake/engine.py`, no GPU), which leaves the servers' own work, the handoff of
+the token ids and the script's own reading of them:
+
+| Conversation | Python server | Rust server |
+| ---: | ---: | ---: |
+| 10,269 tokens | 61 ms | 14 ms |
+| 30,149 | 122 ms | 32 ms |
+| 74,416 | 283 ms | 69 ms |
+| 149,013 | 537 ms | 114 ms |
+| 297,529 | 1,035 ms | 222 ms |
+| 595,377 | 2,051 ms | 523 ms |
+
+Both servers go over the whole conversation on every request, so both grow with it.
+
+**In real use**, a desktop agent's requests on this box, those with under 500 new tokens and no pictures. The server's part
+ends when the request is handed to the engine:
+
+| Server | Prompt | Requests | First token, median | The server's part, median |
+| --- | ---: | ---: | ---: | ---: |
+| Python | 42k–60k | 3 | 350 ms | 147 ms |
+| Python | 60k–200k | 12 | 522 ms | 309 ms |
+| Python | 200k–314k | 8 | 926 ms | 650 ms |
+| Rust | 10k–20k | 36 | 355 ms | 13 ms |
+
+The two samples are not like for like: the Rust one has shorter prompts and several requests at once, which wait for each
+other in the engine, so its first tokens do not compare with the rows above it.
+
+**Pictures** gain little: a new one costs 1.4 s in the encoder (1,007 tokens), ~2.2 s while the engine is busy, and they
+are encoded one at a time. A request whose pictures are all encoded already still waits for its turn behind those.
+
 ## One request, Q4, prod's config
 
 `serve/sfnx.json`: int8 K/V and the arena, `ref/*.bin` through `front/`.
