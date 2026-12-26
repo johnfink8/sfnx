@@ -391,7 +391,7 @@ pub fn openai_to_messages(req: &J) -> Result<Chat> {
 
 fn update(kwargs: &mut J, more: J) {
     if let J::Map(more) = more {
-        more.into_iter().for_each(|(k, v)| kwargs.set(&k, v));
+        kwargs.update(more);
     }
 }
 

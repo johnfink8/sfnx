@@ -218,7 +218,8 @@ fn a_silent_encoder_is_ended() {
     e.start().unwrap();
     let p = e.running().unwrap();
     assert!(why(all(&e, &[bmp(0)])).starts_with("the image could not be read: it said nothing for"));
-    assert!(p.wait(Duration::from_secs(5)) && !e.alive()); // ended: the next request starts a fresh one
+    // each ended at its limit, the one started for the second try too: the next request starts a fresh one
+    assert!(p.wait(Duration::from_secs(5)) && e.running().unwrap().wait(Duration::from_secs(5)) && !e.alive());
     assert_eq!(files(&e, ".img"), 0);
     e.shutdown();
 }
@@ -246,6 +247,10 @@ fn an_encoder_that_stops_costs_no_other_picture() {
     let ImageSource::Bytes(good) = bmp(0) else { unreachable!() };
     assert_eq!(why(all(&e, &[bytes(&[&good[..], b"BAD"].concat())])), "the image could not be read: the vision encoder stopped");
     assert_eq!(all(&e, &[bmp(1)]).unwrap()[0].1, 7);
+    let running = e.running().unwrap();
+    // and it is not tried again when the conversation comes back with it
+    assert_eq!(why(all(&e, &[bytes(&[&good[..], b"BAD"].concat())])), "the image could not be read: the vision encoder stopped");
+    assert!(Arc::ptr_eq(&running, &e.running().unwrap()) && e.alive());
     e.shutdown();
 }
 
@@ -449,7 +454,7 @@ fn a_url_is_read_up_to_the_cap() {
 #[test]
 #[ignore = "needs process::spawn"]
 fn start_uses_the_servers_own_spawn() {
-    let v = start(Spawn { args: sh(GOOD), fallback: None, env: vec![("A".into(), "b".into())], log: None }).unwrap();
+    let v = start(Spawn { args: sh(GOOD), fallback: None, env: vec![("A".into(), "b".into())], log: None }, |v| assert!(!v.alive())).unwrap();
     assert!(v.alive());
     let one = v.encode_all(&[bmp(0)], &Cancel::default()).unwrap();
     assert_eq!(one[0].0.parent().unwrap(), v.dir());

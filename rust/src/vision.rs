@@ -22,6 +22,7 @@ mod tiff;
 
 /// A picture at a URL is read up to this (the web app attaches pictures of up to 20 MB).
 const IMAGE_URL_MAX: u64 = 32 << 20;
+const STOPPED: &str = "the image could not be read: the vision encoder stopped";
 const IMAGE_FILE_MAX: u64 = 256 << 20;
 /// The pictures whose embeddings are kept.
 const KEPT: usize = 64;
@@ -34,13 +35,15 @@ pub struct Spawn {
     pub log: Option<PathBuf>,
 }
 
-pub fn start(spawn: Spawn) -> Result<Arc<dyn Vision>> {
-    let encoder = Encoder::new(spawn, crate::process::spawn)?;
+/// `made`: gets it before it starts.
+pub fn start(spawn: Spawn, made: impl FnOnce(Arc<dyn Vision>)) -> Result<Arc<dyn Vision>> {
+    let encoder = Arc::new(Encoder::new(spawn, crate::process::spawn)?);
+    made(encoder.clone());
     if let Err(e) = encoder.start() {
         encoder.shutdown();
         return Err(e);
     }
-    Ok(Arc::new(encoder))
+    Ok(encoder)
 }
 
 /// The picture as the encoder is given it: the bytes themselves when it reads the format, else an upright RGB PNG.
@@ -56,6 +59,8 @@ struct Encoder {
     log: Option<PathBuf>,
     process: Mutex<Option<Arc<Process>>>,
     cache: Mutex<Vec<Kept>>,
+    /// The pictures (the hash of what the client sent) the encoder ended or fell silent on, once for each time.
+    ends: Mutex<Vec<[u8; 32]>>,
     ready_s: Option<Duration>,
     encode_s: Option<Duration>,
     spawn: fn(&mut Command) -> io::Result<Child>,
@@ -84,6 +89,7 @@ impl Encoder {
             log: s.log,
             process: Mutex::new(None),
             cache: Mutex::new(vec![]),
+            ends: Mutex::new(vec![]),
             ready_s: seconds("STRATA_VISION_READY_S"),
             encode_s: seconds("STRATA_VISION_ENCODE_S"),
             spawn,
@@ -154,7 +160,7 @@ impl Encoder {
         }
     }
 
-    /// An encoder that ends is started again and gets the picture once more: only one it ends on twice is the picture's
+    /// An encoder that ends or falls silent is started again and gets the picture once more: only one it ends on twice is the picture's
     /// fault.
     fn encode_surely(&self, source: &ImageSource, keep: &[Encoded]) -> Result<Encoded> {
         match self.encode(source, keep) {
@@ -177,6 +183,9 @@ impl Encoder {
         if let Some(e) = self.find(|k| k.sent == Some(hash))? {
             return Ok(e);
         }
+        if lock(&self.ends).iter().filter(|h| **h == hash).count() >= 2 {
+            return Err(Error::invalid(STOPPED));
+        }
         let data = normalize(&sent)?;
         let converted = matches!(data, Cow::Owned(_));
         let digest: [u8; 32] = if converted { Sha256::digest(&data).into() } else { hash };
@@ -187,13 +196,22 @@ impl Encoder {
 
         let mut cache = lock(&self.cache);
         let failed = |what: String| Error::Invalid(format!("the image could not be read: {what}"));
-        let stopped = || Error::EngineDied("the image could not be read: the vision encoder stopped".into());
+        let stopped = || Error::EngineDied(STOPPED.into());
+        let ended = || {
+            let mut ends = lock(&self.ends);
+            ends.push(hash);
+            let over = ends.len().saturating_sub(KEPT);
+            ends.drain(..over);
+        };
         let (img, out) = (format!("{key}.img"), format!("{key}.sve"));
         let picture = self.dir.join(&img);
         let line = fs::write(&picture, &data).map_err(|e| not_kept(&picture, &e)).and_then(|()| {
             let p = self.running().ok_or_else(stopped)?;
             p.send(&format!("ENC {img} {out}\n")).map_err(|_| stopped())?;
-            p.line(self.encode_s, "the image could not be read").map_err(Error::Invalid)
+            p.line(self.encode_s, "the image could not be read").map_err(|e| {
+                ended();
+                Error::EngineDied(e)
+            })
         });
         let _ = fs::remove_file(&picture);
         let line = line?;
@@ -204,8 +222,12 @@ impl Encoder {
                 count.ok_or_else(|| failed(format!("the encoder answered {line:?}")))?
             }
             None if line.starts_with("ERR") => return Err(failed(line.chars().skip(4).collect())),
-            None => return Err(stopped()),
+            None => {
+                ended();
+                return Err(stopped());
+            }
         };
+        lock(&self.ends).retain(|h| *h != hash);
         let encoded = (self.dir.join(out), tokens);
         cache.push(Kept { key, sent: converted.then_some(hash), file: encoded.0.clone(), tokens });
         let mut over = cache.len().saturating_sub(KEPT);

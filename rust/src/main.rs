@@ -143,8 +143,9 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
             let vision = match cfg.vision {
                 Some(spawn) => {
                     say("[sfnx] loading the vision encoder ...");
-                    let v = vision::start(spawn).map_err(|e| stop(e.to_string()))?;
-                    let _ = started.vision.set(v.clone());
+                    let v = vision::start(spawn, |v| {
+                        let _ = started.vision.set(v); // known while it loads, as the engine below
+                    }).map_err(|e| stop(e.to_string()))?;
                     Some(v)
                 }
                 None => None,

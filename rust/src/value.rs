@@ -28,6 +28,21 @@ impl J {
         }
     }
 
+    /// `set` for each of many: a request may bring millions of keys. Panics on a value that is no map.
+    pub fn update(&mut self, items: impl IntoIterator<Item = (String, J)>) {
+        let J::Map(m) = self else { panic!("update on a value that is not an object") };
+        let mut at: rustc_hash::FxHashMap<String, usize> = m.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect();
+        for (k, v) in items {
+            match at.get(&k) {
+                Some(i) => m[*i].1 = v,
+                None => {
+                    at.insert(k.clone(), m.len());
+                    m.push((k, v));
+                }
+            }
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, J::Null)
     }

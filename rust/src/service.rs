@@ -507,11 +507,7 @@ impl Service {
         let mut out = J::Map(card.into_iter().map(|(k, v)| (k.to_owned(), v)).collect());
         let shared = self.state().shared.clone();
         for layer in [&self.parts.settings.sampling, &shared, req] {
-            for (k, v) in layer.map().unwrap_or_default() {
-                if !v.is_null() {
-                    out.set(k, v.clone());
-                }
-            }
+            out.update(layer.map().unwrap_or_default().iter().filter(|(_, v)| !v.is_null()).cloned());
         }
         out
     }
