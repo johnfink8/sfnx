@@ -6,6 +6,7 @@
 //! misbehaviours below. Token k of the reply is N * 1000 + k, and after the last comes END, so a token that reaches
 //! another request, or comes twice, or not at all, shows.
 //!
+//! `--hold FILE`: while it exists, a reply on the solo path does not begin.
 //! `--log FILE` gets a line per command taken and a VIOLATION line for what the real engine's client may never do.
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -29,7 +30,8 @@ const LATE_BDONE: u32 = 8; // 40 windows after the last token
 const DIE_IN_READ: u32 = 9;
 const KILLED_IN_REPLY: u32 = 10;
 const DEAF: u32 = 11; // once stopped it says nothing more
-const SLOT_GIVEN_AWAY: u32 = 12;
+const SLOT_GIVEN_AWAY: u32 = 12; // after its 6th token in a slot, whose next tokens are another's
+const ANOTHERS: u32 = 7;
 const QUIET_READ: u32 = 13; // no line until it is stopped
 const BAD_TOKEN: u32 = 14;
 const IGNORES_STOP: u32 = 15; // goes on writing tokens for ever
@@ -232,14 +234,17 @@ impl Engine {
                 self.slots[b] = Some(s);
                 continue;
             }
-            let t = self.token(&s.ids, s.at);
+            let t = if flag == SLOT_GIVEN_AWAY && s.produced >= 6 { ANOTHERS } else { self.token(&s.ids, s.at) };
             say(&format!("BT {b} {t}"));
             s.at += 1;
             s.produced += 1;
             match flag {
                 DIE_IN_REPLY if s.at >= 5 => self.die(false),
                 KILLED_IN_REPLY if s.at >= 5 => self.die(true),
-                SLOT_GIVEN_AWAY if s.at == 6 => say(&format!("BADM {b} 1")),
+                SLOT_GIVEN_AWAY if s.produced == 6 => {
+                    self.note(&format!("GIVEN AWAY {}", s.ids[0]));
+                    say(&format!("BADM {b} 1"));
+                }
                 SILENT if s.at >= 5 => std::thread::sleep(Duration::from_secs(3600)),
                 _ => {}
             }
@@ -358,6 +363,9 @@ impl Engine {
                 }
                 finish = "cancel";
                 break;
+            }
+            while n == 0 && self.a.get("--hold").is_some_and(|f| Path::new(f).exists()) {
+                std::thread::sleep(Duration::from_millis(1));
             }
             let t = self.token(&ids, at + n as usize);
             n += 1;

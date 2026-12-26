@@ -21,6 +21,8 @@ pub struct Watch {
     pub heard: Instant,
     /// Seconds it may be quiet from then; 0: for ever.
     pub allow: f64,
+    /// The request was told to stop: its end has a time of its own (`Pass::overdue`).
+    stopped: bool,
     read_to: u64,
     /// Its activity when this silence was first looked at, and when that was.
     base: Option<(Activity, Instant)>,
@@ -36,7 +38,7 @@ pub enum Verdict {
 
 impl Watch {
     pub fn new(silence_s: f64) -> Watch {
-        Watch { silence_s, heard: Instant::now(), allow: silence_s, read_to: 0, base: None, warned: false }
+        Watch { silence_s, heard: Instant::now(), allow: silence_s, stopped: false, read_to: 0, base: None, warned: false }
     }
     /// The engine was asked something, or said something.
     pub fn touch(&mut self) {
@@ -44,7 +46,14 @@ impl Watch {
         self.base = None;
         self.warned = false;
     }
+    /// Returns the seconds the engine has to end the request.
+    pub fn stops(&mut self) -> f64 {
+        self.touch();
+        self.stopped = true;
+        self.allow
+    }
     pub fn read_starts(&mut self, prompt: usize) {
+        self.stopped = false;
         self.read_to = 0;
         self.allow = if self.silence_s > 0.0 { self.silence_s + prompt.min(CHUNK_MAX) as f64 / FLOOR_TOK_S } else { 0.0 };
     }
@@ -64,7 +73,7 @@ impl Watch {
         self.allow = self.silence_s;
     }
     pub fn expired(&self) -> bool {
-        self.allow > 0.0 && self.heard.elapsed().as_secs_f64() >= self.allow
+        !self.stopped && self.allow > 0.0 && self.heard.elapsed().as_secs_f64() >= self.allow
     }
     /// Whether a look at the activity is due: the first of a silence, and one a stall window after the last.
     pub fn look_due(&self, stall_s: f64) -> bool {
@@ -139,6 +148,18 @@ mod tests {
         w.read(100, 1.0);
         w.read_ends();
         assert!(w.allow == 0.0 && !w.expired());
+    }
+
+    #[test]
+    fn a_stopped_request_has_its_own_time() {
+        let mut w = Watch::new(1e-9);
+        w.read_ends();
+        assert!(w.expired());
+        assert_eq!(w.stops(), 1e-9);
+        w.read_ends(); // a token that was on its way
+        assert!(!w.expired());
+        w.read_starts(0);
+        assert!(w.expired());
     }
 
     #[test]
