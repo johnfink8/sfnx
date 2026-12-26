@@ -714,7 +714,9 @@ class StrataEngine:
             self.slot_cv = threading.Condition()
             self.waiting = 0                            # requests waiting for the control lines (ctl)
             self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
+            self.wait_lens: list[list] = []             # ... [prompt length, priority, after_epoch] (a long read gives
+                                                        # way to short ones, any read to a lower priority)
+            self.slot_waiters: list[list[int]] = []     # [priority] of the requests waiting for a free slot
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
@@ -1167,10 +1169,12 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, priority: int = 0):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
-        `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
-        entry = [plen]                                  # its prompt length (_shorter_waiting)
+        `after_epoch`: a request whose read gave way lets the requests waiting then go first.  `priority` (the
+        request's, lower first): while a request with a lower one waits and may go, this one does not take the lines;
+        among equal priorities nothing changes."""
+        entry = [plen, priority, after_epoch]           # (_way_to_give, _can_go, _better_waiting)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1183,12 +1187,25 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    # a read that gave way waits until the lines were taken since - or until nobody else waiting could
+                    # take them (one that gave way too, still waiting for its own epoch: neither would ever go)
+                    turn = (after_epoch is None or self.ctl_epoch > after_epoch or
+                            not any(e is not entry and self._can_go(e) for e in self.wait_lens))
+                    if turn and self._better_waiting(entry):
+                        turn = False
                 if turn and self.ctl.acquire(timeout=0.5):
                     if self.alive():
-                        break
-                    self.ctl.release()                  # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                        with self.slot_cv:              # one with a lower priority came while this one got the lines
+                            deferred = self._better_waiting(entry)
+                        if not deferred:
+                            break
+                        self.ctl.release()
+                        with self.slot_cv:
+                            self.slot_cv.notify_all()
+                        turn = False
+                    else:
+                        self.ctl.release()              # it died (or is being restarted) while this one was getting
+                        turn = False                    # the lines: not the engine this request was meant for
                 if not turn:
                     with self.slot_cv:
                         self.slot_cv.wait(timeout=0.5)
@@ -1220,10 +1237,41 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+    def _shorter_waiting(self, plen: int, priority: int = 0) -> bool:
+        """#656: someone waits for the control lines with a prompt under half this one's, and a priority no lower
+        than this one's: worth giving way to."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            return any(e[0] * 2 <= plen and e[1] <= priority for e in self.wait_lens)
+
+    def _can_go(self, e) -> bool:
+        """A waiter on the control lines (a wait_lens entry) that may take them now: not a read that gave way and
+        still waits for the lines to be taken since.  The caller holds slot_cv."""
+        return e[2] is None or self.ctl_epoch > e[2]
+
+    def _better_waiting(self, entry) -> bool:
+        """Someone else waits for the control lines with a lower priority than `entry` and may take them now (the
+        caller holds slot_cv)."""
+        return any(e is not entry and e[1] < entry[1] and self._can_go(e) for e in self.wait_lens)
+
+    def _way_to_give(self, plen: int, priority: int, yields: int, free_needed: int) -> str | None:
+        """Why a prompt read of `plen` tokens should give way now: "priority" - a request with a lower priority
+        waits, may go and finds a free slot (`free_needed` slots free: the one this read's part will wait in, when
+        it has none yet, and one for it); not bounded by YIELDS_MAX - or "shorter" (#656, at most YIELDS_MAX times
+        a request); None: not now."""
+        with self.slot_cv:
+            free = sum(1 for b in self.slot_busy if not b)
+            # a waiter whose own read gave way (after_epoch set) already holds the slot its part waits in
+            if any(e[1] < priority and self._can_go(e) and free >= free_needed - (e[2] is not None)
+                   for e in self.wait_lens):
+                return "priority"
+        if yields < self.YIELDS_MAX and self._shorter_waiting(plen, priority):
+            return "shorter"
+        return None
+
+    def _better_slot_waiter(self, priority: int, mine=None) -> bool:
+        """Someone else waits for a free slot with a lower priority (the caller holds slot_cv): the next free slot
+        is theirs."""
+        return any(w is not mine and w[0] < priority for w in self.slot_waiters)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1244,7 +1292,8 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt))
+        prio = request_priority(sampling)   # lower first (vLLM's): the control lines, giving way and free slots
+        ok = yield from self._take_control(cancel, len(prompt), priority=prio)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1255,10 +1304,12 @@ class StrataEngine:
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        slot_wait = [prio]          # its entry in slot_waiters while it waits for a free slot
+        prio_yield = False          # the read gave way to a lower priority: not counted against YIELDS_MAX
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), priority=prio)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1276,15 +1327,17 @@ class StrataEngine:
                             return self.waiting > 0
 
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved
-                        if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        nonlocal reserved, prio_yield
+                        why = None if (reserved is not None or out or embeddings) else \
+                            self._way_to_give(len(prompt), prio, yields, 2)
+                        if why:
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
+                                prio_yield = why == "priority"
                                 self._send(f"BYIELD {reserved}")
                     for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
                         while pending:
@@ -1326,17 +1379,21 @@ class StrataEngine:
                         # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         while True:
                             with self.slot_cv:
-                                slot = self.pick_slot(prompt)
+                                # one waiting with a lower priority takes the next free slot first
+                                slot = None if self._better_slot_waiter(prio, slot_wait) else self.pick_slot(prompt)
                                 if slot is not None:
                                     self.slot_busy[slot] = True
                                     self.slot_claims.add(slot)
                                     if admit_wait:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
+                                        self.slot_waiters = [w for w in self.slot_waiters if w is not slot_wait]
+                                        self.slot_cv.notify_all()
                                     break
                                 if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
                                     admit_wait, admit_since = True, time.monotonic()   # control lines then)
                                     self.admitting += 1
+                                    self.slot_waiters.append(slot_wait)
                             if holding:
                                 self.ctl.release()
                                 holding = False
@@ -1352,29 +1409,30 @@ class StrataEngine:
                                                   f"for a free slot (busy: {busy}, in use: {sorted(self.slot_claims)}, "
                                                   f"ending: {sorted(self.slot_releasing)}) (issue #1603)", flush=True)
                                     self._reap_orphan_slots()
-                                if self.pick_slot(prompt) is None:
+                                if self.pick_slot(prompt) is None or self._better_slot_waiter(prio, slot_wait):
                                     self.slot_cv.wait(timeout=1.0)
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), priority=prio)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
                     if self._yielded is not None:           # it gave way: the others waiting then go first
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
-                        yields += 1
+                        yields += 0 if prio_yield else 1
+                        prio_yield = False
                         self.ctl.release()
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, priority=prio)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
-                    live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None),
+                    live = {"slot": slot, "request_id": getattr(cancel, "_strata_request_id", None), "priority": prio,
                             "state": "reading", "prompt_tokens": len(prompt), "prompt_read": 0, "generated": 0,
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
@@ -1387,9 +1445,10 @@ class StrataEngine:
                     asked = False
 
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked
-                        if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                        nonlocal asked, prio_yield
+                        why = None if (asked or embeddings) else self._way_to_give(len(prompt), prio, yields, 1)
+                        if why:
+                            prio_yield = why == "priority"
                             self._send(f"BYIELD {slot}")
                             asked = True
 
@@ -1539,6 +1598,8 @@ class StrataEngine:
             if admit_wait:
                 with self.slot_cv:
                     self.admitting = max(0, self.admitting - 1)
+                    self.slot_waiters = [w for w in self.slot_waiters if w is not slot_wait]
+                    self.slot_cv.notify_all()
             # a restart since this request's engine was started replaced the slots' state with the new engine's, whose
             # slots other requests hold now: what this one held went with its engine, so it frees, stops and sends nothing
             same_engine = self.gen == born
@@ -1612,7 +1673,7 @@ class StrataEngine:
                 continue
             ft = r.get("first_token")
             reading = r["state"] == "reading"
-            view.append({"slot": b, "state": r["state"], "request_id": r.get("request_id"),
+            view.append({"slot": b, "state": r["state"], "request_id": r.get("request_id"), "priority": r.get("priority"),
                          "prompt_tokens": r["prompt_tokens"],
                          "prompt_read": r.get("prompt_read") if reading else None,
                          "read_tok_s": r.get("read_tok_s") if reading else None,
@@ -5011,6 +5072,18 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     return out
 
 
+PRIORITY_MIN, PRIORITY_MAX = -2 ** 31, 2 ** 31 - 1     # a request's `priority`: a signed 32-bit integer
+
+
+def request_priority(sampling) -> int:
+    """A request's scheduling priority (vLLM's `priority` with --scheduling-policy priority): lower goes first, 0
+    when it sends none.  With --batch it orders the requests waiting for the control lines and for a free slot, and a
+    prompt read gives way to a waiting request with a lower one; requests of equal priority are scheduled as before.
+    check_request_sampling has checked it is an integer."""
+    value = sampling.get("priority") if isinstance(sampling, dict) else None
+    return 0 if value is None else int(value)
+
+
 def check_request_sampling(req) -> None:
     """A request's sampling field of the wrong JSON type ("temperature": "0.7", "top_k": 40.0, "seed": true) is a 400
     that names the field, as the same value is through POST /settings or the run config.  Unchecked, the value
@@ -5054,6 +5127,15 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: a finite number, not {value!r}")
         if key == "seed" and value > SEED_MAX:
             raise ValueError(f"seed: at most {SEED_MAX}")
+    value = (req or {}).get("priority") if isinstance(req, dict) else None
+    if isinstance(value, str) and re.fullmatch(r"\s*[+-]?\d+\s*", value):     # as seed and top_k: "5" is read
+        req["priority"] = value = int(value)
+    elif isinstance(value, float) and math.isfinite(value) and value == int(value):   # 5.0 too
+        req["priority"] = value = int(value)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or
+                              not PRIORITY_MIN <= value <= PRIORITY_MAX):
+        raise ValueError(f"priority: an integer from {PRIORITY_MIN} to {PRIORITY_MAX} (lower goes first, default 0), "
+                         f"not {value!r}")
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
