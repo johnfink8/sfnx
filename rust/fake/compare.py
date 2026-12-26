@@ -5,6 +5,7 @@ the engine, so two servers can be compared.
   compare.py diff DIR_A DIR_B              # exit 1 when an answer or an engine request differs
 
 SERVER ARGS is the command that starts the server; --engine sfnx --config FILE --port PORT are added to it."""
+import base64
 import json
 import os
 import signal
@@ -67,6 +68,50 @@ def scripted(mistral):
     return out
 
 
+def pictures():
+    """Requests with pictures: read, unreadable, sent twice, returned by a tool, spelled as text."""
+    def url(word):
+        return "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\n" + word.encode()).decode()
+
+    def part(word):
+        return {"type": "image_url", "image_url": {"url": url(word)}}
+
+    def text(t):
+        return {"type": "text", "text": t}
+
+    def chat(*parts, **extra):
+        return CHAT, {"messages": [{"role": "user", "content": list(parts)}], **extra}
+
+    def tool_turn(word):
+        return [{"role": "user", "content": "Look."},
+                {"role": "assistant", "content": None, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "run_command", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": [text("shot"), part(word)]}]
+
+    def block(word):
+        return {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": url(word).split(",")[1]}}
+    out = {
+        "one": chat(text("What is it?"), part("cat")),
+        "two": chat(part("cat"), text("and"), part("dog"), text("differ how?")),
+        "twice": chat(part("cat"), part("cat")),
+        "marker as text": chat(text("[IMG] <|image_pad|> <|vision_start|> [IMG_END]"), part("cat"), text("[IMG]")),
+        "bad": chat(text("What?"), part("BADPIC")),
+        "not base64": chat({"type": "image_url", "image_url": {"url": "data:image/png;base64,@@@"}}),
+        "no file": chat({"type": "image_url", "image_url": {"url": "/nowhere/x.png"}}),
+        "not a picture": chat({"type": "image_url", "image_url": {"url": "data:text/plain;base64,aGVsbG8="}}),
+        "tool": (CHAT, {"messages": tool_turn("shot"), "tools": [OPENAI_TOOL]}),
+        "tool bad": (CHAT, {"messages": tool_turn("BADPIC"), "tools": [OPENAI_TOOL]}),
+        "anthropic": (MESSAGES, {"messages": [{"role": "user", "content": [block("cat"), text("What?")]}], "max_tokens": 500}),
+        "anthropic tool": (MESSAGES, {"max_tokens": 500, "tools": [ANTHROPIC_TOOL], "messages": [
+            {"role": "user", "content": "Look."}, {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "run_command", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [text("shot"), block("dog"), block("BADPIC")]}]}]}),
+        "responses": (RESPONSES, {"input": [{"role": "user", "content": [{"type": "input_text", "text": "What?"}, {"type": "input_image", "image_url": url("cat")}]}]}),
+        "encoder dies": chat(part("DIEPIC")),
+        "after it": chat(part("bird")),
+        "budget": chat(part("cat"), text("@@budget@@"), reasoning_budget_tokens=25, max_tokens=1500),
+    }
+    return {f"picture / {k}{' (stream)' if stream else ''}": (p, {**b, "stream": stream}) for stream in (False, True) for k, (p, b) in out.items()}
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -82,7 +127,7 @@ class Running:
         self.log = self.out / "engine.jsonl"
         self.log.unlink(missing_ok=True)
         (self.out / "broken").unlink(missing_ok=True)
-        args = ["--tokenizer", str(Path(pack).resolve()), "--max-context", "65536"] + (["--batch", str(batch)] if batch else [])
+        args = ["--tokenizer", str(Path(pack).resolve()), "--max-context", "65536"] + (["--batch", str(batch)] if batch else []) + (["--vision"] if (more or {}).get("vision") else [])
         config = {"exe": str(HERE / "engine.py"), "args": args, "cwd": str(self.out), "env": {"FAKE_LOG": str(self.log), **(env or {})},
                   "tokenizer": str(Path(pack).resolve()), "model_name": "fake", "log": str(self.out / "engine.log"), "port": self.port, **(more or {})}
         (self.out / "config.json").write_text(json.dumps(config, indent=1))
@@ -137,15 +182,20 @@ def run():
     command, out = sys.argv[sys.argv.index("--") + 1:], Path(sys.argv[2])
     pack, batch, more = option("--pack"), int(option("--batch", 0)), json.loads(option("--set", "{}"))
     todo = {**{f"replay / {k}": v for k, v in cases().items()}, **scripted("nano" in pack)}
+    seen = pictures()
     todo = [(k, v) for k, v in todo.items() if option("--only", "") in k]
     n = 8
-    with ThreadPoolExecutor(n) as pool:
-        parts = list(pool.map(lambda i: part(command, out / f"part{i}", pack, batch, more, todo[i::n]), range(n)))
+    with ThreadPoolExecutor(n + 1) as pool:
+        some = [pool.submit(part, command, out / f"part{i}", pack, batch, more, todo[i::n]) for i in range(n)]
+        # in their order, on one server: whether a picture was sent before matters
+        reader = {k: str(HERE / "vision.py") for k in ("exe", "cpu_exe")} | {k: str(Path(pack).resolve() / "vocab.json") for k in ("mmproj", "model")}
+        looks = pool.submit(part, command, out / "pictures", pack, batch, {"vision": reader, **more}, list(seen.items()))
+        parts = [f.result() for f in some] + [{(k if k.startswith("picture") else f"pictures: {k}"): v for k, v in looks.result().items()}]
     got = {}
     for p in parts:
         got |= p
     (out / "answers.json").write_text(json.dumps(got, indent=1, ensure_ascii=False))
-    codes = [v["status"] for k, v in got.items() if isinstance(v, dict) and not k.startswith("GET")]
+    codes = [v["status"] for k, v in got.items() if isinstance(v, dict) and "GET " not in k]
     print(f"{len(codes)} requests: " + ", ".join(f"{codes.count(c)} x {c}" for c in sorted(set(codes))) + f"; exit {got['exit']}")
 
 
