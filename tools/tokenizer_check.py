@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A tokenizer pack (data/tokenizer*/) against llama.cpp's own tokenizer on the same model: the front end's ids
-(rust/src/tokenizer.rs, through its tokenize example: needs cargo) must equal llama-tokenize's on every text, plain and with special tokens parsed.
+(front/src/tokenizer.rs, through its tokenize example: needs cargo) must equal llama-tokenize's on every text, plain and with special tokens parsed.
 
     .venv/bin/python tools/tokenizer_check.py LLAMA_TOKENIZE MODEL.gguf PACK_DIR [FILE ...]
 
@@ -58,7 +58,7 @@ class Tokenizer:
     """The server's own, in a process of its own."""
 
     def __init__(self, pack: Path):
-        cmd = ["cargo", "run", "-q", "--release", "--locked", "--manifest-path", str(ROOT / "rust" / "Cargo.toml"),
+        cmd = ["cargo", "run", "-q", "--release", "--locked", "--manifest-path", str(ROOT / "front" / "Cargo.toml"),
                "--target-dir", str(ROOT / "build" / "front"), "--example", "tokenize", "--", str(pack)]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 

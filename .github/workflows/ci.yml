@@ -131,7 +131,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: make bin/sfnx-front
-      - run: cargo test --locked --manifest-path rust/Cargo.toml --target-dir build/front -- --include-ignored
+      - run: cargo test --locked --manifest-path front/Cargo.toml --target-dir build/front -- --include-ignored
       - name: the server against a scripted engine (clients that leave, crashes, hangs)
-        run: python3 rust/fake/stress.py build/stress --pack data/tokenizer-nano -- bin/sfnx-front
+        run: python3 front/fake/stress.py build/stress --pack data/tokenizer-nano -- bin/sfnx-front
       - run: node --test front/web_sampling.test.mjs

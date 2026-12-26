@@ -1,4 +1,4 @@
-# What the helper scripts (ref/, tools/, serve/, rust/*.py) need. Not a package to publish: this file lists the venv's
+# What the helper scripts (ref/, tools/, serve/, front/*.py) need. Not a package to publish: this file lists the venv's
 # packages. The server is Rust and needs none of them.
 #
 #   python3.14 -m venv .venv && .venv/bin/pip install .
@@ -7,7 +7,7 @@
 name = "sfnx"
 version = "0"
 requires-python = ">=3.14"
-# pyyaml for llama.cpp's gguf-py, which the GGUF tools take from PYTHONPATH; pillow for rust/picture_turns.py; pytest for
+# pyyaml for llama.cpp's gguf-py, which the GGUF tools take from PYTHONPATH; pillow for front/picture_turns.py; pytest for
 # serve/pi_session.sh
 dependencies = ["numpy==2.5.4", "pillow==13.0.0", "pytest==9.1.1", "pyyaml==6.0.3"]
 

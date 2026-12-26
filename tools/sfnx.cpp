@@ -52,7 +52,7 @@ namespace {
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
-// the reply's end and the token that opens each message (the turn checkpoints): rust/src/profile.rs eos_ids and turn_id
+// the reply's end and the token that opens each message (the turn checkpoints): front/src/profile.rs eos_ids and turn_id
 #if FNX_NANO
 const std::vector<int> EOS{2};   // </s>
 constexpr int TURN = 3;          // [INST]

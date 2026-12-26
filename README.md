@@ -6,7 +6,7 @@
 
 Three Tesla V100-32GB cards at ~$600 each, on PCIe Gen3 with no NVLink. Six conversations at once, each holding the
 full 262,144-token context, served by sFNX's own OpenAI chat and responses, Anthropic messages, tools and picture
-front end (`rust/`). Unsloth's Q8_0 in prod, every expert in VRAM. sFNX was built for Qwen3.8-Flash-Next, which
+front end (`front/`). Unsloth's Q8_0 in prod, every expert in VRAM. sFNX was built for Qwen3.8-Flash-Next, which
 still runs on the same engine ([below](#flash-next)); the 35B is its architecture at smaller shapes.
 sFNX also runs [Mistral 5 Nano](#mistral-5-nano) (1,048,576 context, overlapping prompt reads and decode, split picture encoder).
 
@@ -44,7 +44,7 @@ within the widest gap between llama.cpp's own ways of running it on every prompt
 ([docs/verification.md](docs/verification.md#the-35b)). Its other quants: [below](#the-35bs-quants). The headline's 497 is the top of
 three greedy code-edit runs; a range is the spread across runs, not a confidence interval.
 
-**Follow-up turns.** The server is Rust (`rust/`), which matters most to agents that send many small turns over a long
+**Follow-up turns.** The server is Rust (`front/`), which matters most to agents that send many small turns over a long
 cached conversation. On Mistral 5 Nano, the first token of such a turn comes after 106 ms at 30k tokens and 126 ms at 74k;
 the Python server before it took 219 and 378 ms ([docs/benchmarks.md](docs/benchmarks.md#cached-follow-ups-and-the-servers-own-time)).
 
@@ -263,7 +263,7 @@ and the files they read: [docs/config.md](docs/config.md).
 | --- | --- |
 | `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B, `nano_engine.cu` and `nano_prefill.cu` for Nano), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
-| `rust/`, `front/` | the server (`bin/sfnx-front`) and its web UI (from Strata's `serve/`, MIT) |
+| `front/` | the server (`bin/sfnx-front`) and its web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
 | `vision/` | the picture encoder, on llama.cpp's mtmd (and Nano's [three-card split patch](vision/split/README.md)) |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |

@@ -109,7 +109,7 @@ server was slow on.
 
 **On the box itself.** Measured 2026-12-26 with `serve/sfnx-nano.json`, one request at a time: a conversation of short
 tool results is read once, then each turn adds a few tokens. The time to first token is the median of the turns after
-that first read: nine for the Python server, which `rust/` replaced, and seven for the Rust one. `rust/replay.py follow`
+that first read: nine for the Python server, which the Rust one replaced, and seven for the Rust one. `front/replay.py follow`
 repeats it, with nine.
 
 | Conversation | First token, Python server | First token, Rust server | Cold read, Rust server |
@@ -121,7 +121,7 @@ repeats it, with nine.
 | 297,529 | not measured | 218 ms | 64.1 s |
 | 595,377 | not measured | 414 ms | 200.4 s |
 
-The same turns on the scripted engine (`rust/fake/engine.py`, no GPU), which leaves the servers' own work, the handoff of
+The same turns on the scripted engine (`front/fake/engine.py`, no GPU), which leaves the servers' own work, the handoff of
 the token ids and the script's own reading of them:
 
 | Conversation | Python server | Rust server |

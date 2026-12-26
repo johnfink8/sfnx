@@ -6,7 +6,7 @@ token_type.json, chat_template.jinja and tokenizer.json (the summary the front e
 
 GGUF_PY_DIR is a llama.cpp checkout's gguf-py (llama.cpp/gguf-py). Only the metadata is read. Made for
 Flash-Next it gives data/tokenizer byte for byte; the 35B's is data/tokenizer-35b. A pre-tokenizer the front end does
-not implement (rust/src/tokenizer.rs, Tokenizer::load) is refused here, not at the first request.
+not implement (front/src/tokenizer.rs, Tokenizer::load) is refused here, not at the first request.
 """
 import json
 import sys

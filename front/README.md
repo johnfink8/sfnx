@@ -1,7 +1,7 @@
-# front: sFNX's web app
+# front: sFNX's server and its web app
 
-The page the server shows (Chat, Monitor, About): `web/` is compiled into `bin/sfnx-front`, the server in `rust/`, so a
-change here needs a `make`. `web_sampling.test.mjs` runs the page's own functions in node.
+The page the server shows (Chat, Monitor, About): `web/` is compiled into `bin/sfnx-front`, the server in `src/`, so a
+change to either needs a `make`. `web_sampling.test.mjs` runs the page's own functions in node.
 
 The server is sFNX's HTTP side: OpenAI chat completions and responses, Anthropic messages, tools and strict tools, JSON
 formats, pictures (through `bin/sfnx-vision`) and the conversation cache's keep points. It turns requests into token ids
@@ -10,8 +10,8 @@ for `bin/sfnx` over its line protocol and streams the text back.
 ```bash
 make bin/sfnx-front                                                # needs Rust 1.88 or later
 bin/sfnx-front --engine sfnx --config serve/sfnx.json              # what serve/run.sh and sfnx.service run
-cargo test --manifest-path rust/Cargo.toml -- --include-ignored    # no GPU
-python3 rust/fake/stress.py /tmp/stress --pack data/tokenizer-nano -- bin/sfnx-front    # against a scripted engine
+cargo test --manifest-path front/Cargo.toml -- --include-ignored    # no GPU
+python3 front/fake/stress.py /tmp/stress --pack data/tokenizer-nano -- bin/sfnx-front    # against a scripted engine
 ```
 
 The config's keys and the server's `STRATA_*` environment variables are listed in [docs/config.md](../docs/config.md).

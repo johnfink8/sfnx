@@ -1070,7 +1070,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto it = std::find(toks.begin(), toks.end(), "[IMG]");
         if (it == toks.end()) throw std::runtime_error("nano: the tokenizer has no [IMG] token");
         ple_image = it - toks.begin();
-        // tools/sfnx.cpp stops on 2 and ends a turn at 3, as the server's profile (rust/src/profile.rs) does
+        // tools/sfnx.cpp stops on 2 and ends a turn at 3, as the server's profile (front/src/profile.rs) does
         if (toks.size() < 4 || toks[2] != "</s>" || toks[3] != "[INST]")
             throw std::runtime_error("nano: the tokenizer's ids 2 and 3 are not </s> and [INST] (the engine's stop and turn ids)");
     }
@@ -2337,7 +2337,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto it = std::find(toks.begin(), toks.end(), "<|image_pad|>");
         if (it == toks.end()) throw std::runtime_error("27b: the tokenizer has no <|image_pad|> token");
         ple_image = it - toks.begin();
-        // the ids the engine process stops and starts turns on (tools/sfnx.cpp's EOS and 248045, rust/src/profile.rs's
+        // the ids the engine process stops and starts turns on (tools/sfnx.cpp's EOS and 248045, front/src/profile.rs's
         // eos_ids), which are Flash-Next's tokenizer's: a GGUF tokenized otherwise would run past its turns' ends
         for (const auto& [id, want] : {std::pair{248044, "<|endoftext|>"}, std::pair{248045, "<|im_start|>"}, std::pair{248046, "<|im_end|>"}})
             if ((size_t) id >= toks.size() || toks[(size_t) id] != want)

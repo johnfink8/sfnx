@@ -192,7 +192,7 @@ const DAY: &str = "max-age=86400";
 
 macro_rules! web {
     ($f:literal) => {
-        include_bytes!(concat!("../../front/web/", $f))
+        include_bytes!(concat!("../web/", $f))
     };
 }
 
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn the_web_app_is_in_the_binary() {
         let port = start(access(&["k"], &[]));
-        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../front/web");
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
         let mut n = 0;
         let answer = |path: &str| {
             let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
