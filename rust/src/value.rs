@@ -2,8 +2,9 @@
 use minijinja::value::{Value, ValueKind};
 use std::sync::Arc;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum J {
+    #[default]
     Null,
     Bool(bool),
     Int(i128),
