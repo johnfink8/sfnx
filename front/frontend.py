@@ -926,15 +926,36 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
             value = value[1:]
         if value.endswith("\n"):
             value = value[:-1]
-        declared = (props.get(pname) or {}).get("type")
-        if declared == "string":
-            args[pname] = value
-        else:
-            try:
-                args[pname] = json.loads(value)
-            except ValueError:
-                args[pname] = value
+        args[pname] = typed_value(value, (props.get(pname) or {}).get("type"))
     return ToolCall(name=name, arguments=args)
+
+
+_PY_WORDS = {"True": True, "False": False, "None": None}
+
+
+def typed_value(value: str, declared) -> object:
+    """A parameter's text as the type its schema declares. JSON first; then the Python spellings the model also
+    writes (`True`, `False`, `None`, `['a', 'b']`, `{'k': 1}`), which JSON refuses and which used to reach the tool
+    as the strings "True" / "['a']"; a string-typed parameter is never converted."""
+    if declared == "string" or (isinstance(declared, list) and "string" in declared and len(declared) == 1):
+        return value
+    try:
+        return json.loads(value)
+    except ValueError:
+        pass
+    s = value.strip()
+    if s in _PY_WORDS:
+        return _PY_WORDS[s]
+    if declared in ("boolean", "bool") and s.lower() in ("true", "false"):
+        return s.lower() == "true"
+    if s[:1] in "[{(":
+        try:
+            import ast
+            v = ast.literal_eval(s)
+            return list(v) if isinstance(v, tuple) else v
+        except (ValueError, SyntaxError, MemoryError, RecursionError):
+            pass
+    return value
 
 
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
@@ -1099,6 +1120,7 @@ class OutputParser:
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
+        self.spname = ""
 
     def _wrapped_call_end(self) -> int:
         # Without a closing tag the structural walk cannot finish. Search only
@@ -1143,6 +1165,7 @@ class OutputParser:
                     if b < 0:
                         return out
                     pname = stripped[11:b]
+                    self.spname = pname
                     args(("" if self.sfirst else ",") + json.dumps(pname) + ":")
                     self.sfirst = False
                     self.sp += b + 1
@@ -1191,10 +1214,8 @@ class OutputParser:
                     value = value[1:]
                 if value.endswith("\n"):
                     value = value[:-1]
-                try:
-                    v = json.loads(value)
-                except ValueError:
-                    v = value
+                # the declared type, as parse_tool_call: Python spellings (True, ['a']) become JSON values
+                v = typed_value(value, self.sdeclared.get(self.spname))
                 args(json.dumps(v, ensure_ascii=False))
                 self.sp += end + len(PARAM_END)
                 self.ss = "between"
