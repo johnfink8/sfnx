@@ -49,7 +49,7 @@ build: bin/sfnx bin/sfnx-vision bin/sfnx-front
 CARGO ?= cargo
 bin/sfnx-front: $(shell find front/src -name '*.rs') front/Cargo.toml front/Cargo.lock $(wildcard front/web/*)
 	@command -v $(CARGO) > /dev/null || { echo "bin/sfnx-front: no $(CARGO): install Rust 1.88 or later (https://rustup.rs, or the distribution's cargo)" >&2; exit 1; }
-	+$(CARGO) build --release --locked --manifest-path front/Cargo.toml --target-dir build/front
+	$(CARGO) build --release --locked --manifest-path front/Cargo.toml --target-dir build/front
 	mkdir -p bin && install -m 755 build/front/release/sfnx-front $@
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test

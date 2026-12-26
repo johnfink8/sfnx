@@ -4,7 +4,7 @@ use sfnx_front::contract::{Cancel, Ended, Engine, Flow, GenRequest, Step};
 use sfnx_front::engine::{Limits, Resident, Spawn};
 use sfnx_front::error::Error;
 use sfnx_front::value::J;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -32,8 +32,8 @@ fn ms(n: u64) -> Duration {
 }
 
 fn example(name: &str) -> String {
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().unwrap().parent().unwrap().join("examples").join(name);
+    // cargo puts the examples beside the server; where this test's own program lies differs between its versions
+    let path = Path::new(env!("CARGO_BIN_EXE_sfnx-front")).with_file_name("examples").join(name);
     assert!(path.exists(), "{} is not built: cargo build --example {name}", path.display());
     path.to_str().unwrap().to_owned()
 }
