@@ -1,7 +1,6 @@
 //! The hardware readings behind /metrics: the cards through NVML, the CPUs, RAM and disk from /proc and /sys.
 //! What cannot be read is null; nothing here can stop the server.
-use crate::monitor::round;
-use crate::value::J;
+use crate::value::{J, round};
 use libc::{c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CStr;

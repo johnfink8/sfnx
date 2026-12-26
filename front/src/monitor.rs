@@ -18,14 +18,9 @@ pub fn say(line: &str) {
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
-/// time.time()
+/// Seconds since 1970.
 pub fn unix_now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// Python's round(x, digits).
-pub fn round(x: f64, digits: usize) -> f64 {
-    format!("{x:.digits$}").parse().unwrap_or(x)
 }
 
 /// 12345678 as "12,345,678".
@@ -294,7 +289,8 @@ mod tests {
     }
 
     #[test]
-    fn rounds_and_groups_as_python() {
+    fn rounds_and_groups() {
+        use crate::value::round;
         assert_eq!([round(2.675, 2), round(0.5, 0), round(1.25, 1), round(12.345678, 2)], [2.67, 0.0, 1.2, 12.35]);
         assert_eq!([thousands(0), thousands(999), thousands(1000), thousands(1234567)], ["0", "999", "1,000", "1,234,567"]);
     }

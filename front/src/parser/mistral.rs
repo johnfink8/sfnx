@@ -3,7 +3,7 @@
 use super::{Announced, Base, Track, find, hold, skip_space};
 use crate::contract::{Event, Parser, ToolCall};
 use crate::json::loads;
-use crate::value::{J, py_space, py_strip};
+use crate::value::{J, jinja_space, jinja_trim};
 
 const THINK: &str = "[THINK]";
 const THINK_END: &str = "[/THINK]";
@@ -162,7 +162,7 @@ impl Mistral {
                     }
                     return false;
                 };
-                let name = py_strip(text[..args].split(CALL_ID).next().unwrap_or("")).to_owned();
+                let name = jinja_trim(text[..args].split(CALL_ID).next().unwrap_or("")).to_owned();
                 if name.is_empty() || name.chars().count() > NAME_MAX || !self.b.tools.callable(&name) {
                     let raw = format!("{CALLS}{}", self.b.buf.take(args + ARGS.len()));
                     self.not_call(raw, out);
@@ -187,7 +187,7 @@ impl Mistral {
         let upto = end.unwrap_or(text.len());
         if upto > self.sent {
             let piece = &text[self.sent..upto];
-            call.args(if self.sent == 0 { piece.trim_start_matches(py_space) } else { piece }.to_owned(), out);
+            call.args(if self.sent == 0 { piece.trim_start_matches(jinja_space) } else { piece }.to_owned(), out);
             self.sent = upto;
         }
         let Some(end) = end else { return false };

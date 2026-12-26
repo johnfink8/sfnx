@@ -64,7 +64,7 @@ fn body_limit() -> usize {
 }
 
 fn limit_of(mib: Option<&str>) -> usize {
-    mib.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(256).saturating_mul(1 << 20)
+    mib.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(256).saturating_mul(1 << 20)
 }
 
 /// What the connection's thread learns of its socket.
@@ -488,7 +488,7 @@ async fn connection(stream: TcpStream, peer: SocketAddr, handler: Handler) {
 
 /// STRATA_HTTP_BACKLOG, at least 5; 256 without it.
 fn backlog() -> i32 {
-    std::env::var("STRATA_HTTP_BACKLOG").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n != 0).map_or(256, |n| n.clamp(5, i32::MAX as usize) as i32)
+    std::env::var("STRATA_HTTP_BACKLOG").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(256, |n| n.clamp(5, i32::MAX as usize) as i32)
 }
 
 /// Listens on an IPv4 address or name ("": every address).
@@ -560,7 +560,7 @@ pub mod tests {
         for (head, body) in [("Content-Length: 50\r\n", &b"short"[..]), (TE, b"10\r\n{}"), (TE, b"zz\r\n{}\r\n"), (TE, b"2\r\n{}zz0\r\n\r\n")] {
             assert_eq!(body_of(head, body, 99), Err(400), "{}", String::from_utf8_lossy(body));
         }
-        assert_eq!([None, Some("junk"), Some("0"), Some("-3"), Some(" 1 ")].map(limit_of), [256 << 20, 256 << 20, 256 << 20, 256 << 20, 1 << 20]);
+        assert_eq!([None, Some(""), Some(" 1 ")].map(limit_of), [256 << 20, 256 << 20, 1 << 20]);
     }
 
     #[test]

@@ -3,12 +3,12 @@
 use crate::convert::LATE_NOTE;
 use crate::error::{Error, Result};
 use crate::json;
-use crate::value::{J, py_repr, py_strip};
+use crate::value::J;
 use jsonschema::{Draft, Keyword, ValidationError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value};
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 /// Checks answers against a schema, or (None) that they are one JSON object.
 #[derive(Clone)]
@@ -19,13 +19,9 @@ struct Compiled {
     schema: Option<jsonschema::Validator>,
     /// The most keywords and references one value's check goes through, one inside the other.
     chain: usize,
-    /// Set by a reference that cannot be followed.
-    lost: Lost,
     /// The patterns as the checker has them and as they were given, the longest first.
     patterns: Vec<(String, String)>,
 }
-
-type Lost = Arc<Mutex<Option<String>>>;
 
 /// How deep a check may go, and how many subschemas a schema with references may
 /// have: both bound the stack `deep` needs, and the first the time, which grows with its square.
@@ -59,6 +55,9 @@ pub fn prepare_format(format: Option<&J>, messages: Vec<J>, with_tools: bool) ->
                 return Err(Error::invalid("response_format.json_schema.strict must be boolean"));
             }
             if !deep(|| only_objects(schema, schema, &mut vec![], &mut 0))?? {
+                // a reference that leads nowhere has a reason of its own
+                local_refs(schema)?;
+                compile(schema)?;
                 return Err(Error::invalid(
                     "response_format schema must accept only JSON objects at its root (type object, or anyOf/oneOf of object schemas)",
                 ));
@@ -92,11 +91,15 @@ impl Validator {
         Ok(validator.expect("a json_schema format has a validator"))
     }
 
-    /// The answer's JSON in its canonical spelling; Error::Structured when it is not what was asked for.
+    /// The answer's JSON in its canonical spelling; Error::Structured when it is not what was asked for. One that the
+    /// token limit cut off comes back as it is: its finish reason says so.
     pub fn check(&self, text: &str, finish: &str) -> Result<String> {
+        if finish == "length" {
+            return Ok(text.to_owned());
+        }
         let fail = |m: String| Err(Error::Structured(m));
         if finish != "stop" {
-            return fail(format!("structured output was incomplete (finish_reason={finish}); increase the output budget"));
+            return fail(format!("structured output was incomplete (finish_reason={finish})"));
         }
         let value = match json::loads_unique(extract_json(text)) {
             Ok(v) => v,
@@ -129,20 +132,16 @@ impl Compiled {
     /// Where the value breaks the schema, and how; Err when that could not be told.
     fn first_error(&self, value: &J) -> std::result::Result<Option<(String, String)>, String> {
         if depth(value) * self.chain > CHAIN_MAX {
-            return Err("maximum recursion depth exceeded".into());
+            return Err("the answer is nested too deeply for this schema".into());
         }
         let value = plain(value);
-        let lost = || self.lost.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let first = deep(|| {
+        deep(|| {
             self.schema.as_ref().expect("there until dropped").iter_errors(&value).next().map(|e| {
                 let path: Vec<String> = e.instance_path().iter().map(|s| s.to_string()).collect();
                 (format!("/{}", path.join("/")), given(e.to_string(), &self.patterns))
             })
-        });
-        match (lost(), first) {
-            (Some(e), _) => Err(e),
-            (None, first) => first.map_err(|e| e.to_string()),
-        }
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -238,12 +237,12 @@ fn local_refs(node: &J) -> Result<()> {
 
 /// The first JSON object in the answer: out of a code fence, or the prose around it.
 fn extract_json(text: &str) -> &str {
-    let mut s = py_strip(text);
+    let mut s = text.trim();
     if s.starts_with("```")
         && let Some(first) = s.find('\n')
         && let Some(end) = s[first + 1..].find("```")
     {
-        s = py_strip(&s[first + 1..first + 1 + end]);
+        s = s[first + 1..first + 1 + end].trim();
     }
     let Some(start) = s.find('{') else { return s };
     let (mut depth, mut in_str, mut esc) = (0usize, false, false);
@@ -277,7 +276,7 @@ fn plain(v: &J) -> Value {
     }
 }
 
-/// The draft `$schema` names; the newest for none and for a name nobody knows, as the jsonschema package has it.
+/// The draft `$schema` names; the newest for none and for a name nobody knows.
 fn draft_of(schema: &J) -> Result<Draft> {
     let name = match schema.get("$schema") {
         None | Some(J::Null) => "",
@@ -310,17 +309,15 @@ fn compile(schema: &J) -> Result<Validator> {
             Draft::Draft201909 => jsonschema::draft201909::meta::validator(),
             _ => jsonschema::draft202012::meta::validator(),
         };
-        // the patterns are Python's, checked in `adapt`; no other format is checked
+        // the patterns are checked in `adapt` and by the build; no other format is checked
         if let Some(e) = meta.iter_errors(&judged).find(|e| e.kind().keyword() != "format") {
             return Err(e.to_string());
         }
         let mut walk =
-            Walk { draft, bases: FxHashMap::default(), order: vec![], lost: FxHashMap::default(), dynamic: vec![], names: RefCell::default(), resources: Cell::new(0), patterns: RefCell::default() };
+            Walk { draft, bases: FxHashMap::default(), order: vec![], dynamic: vec![], names: RefCell::default(), resources: Cell::new(0), patterns: RefCell::default() };
         walk.find_dynamic(schema, schema);
-        walk.visit(schema, schema);
+        walk.visit(schema, schema)?;
         let chain = walk.bound()?;
-        let lost = Lost::default();
-        let hit = lost.clone();
         let adapted = walk.adapt(schema, true)?;
         let mut patterns = walk.patterns.take();
         patterns.sort_by_key(|(ours, _)| std::cmp::Reverse(ours.len()));
@@ -332,15 +329,11 @@ fn compile(schema: &J) -> Result<Validator> {
             .with_draft(draft)
             .should_validate_formats(false)
             .with_retriever(NoRemote)
-            .with_keyword("multipleOf", |_, v, _| Ok(Box::new(MultipleOf(v.clone())) as Box<dyn Keyword>))
             .with_keyword("contentEncoding", |_, _, _| Ok(Box::new(Any) as Box<dyn Keyword>))
             .with_keyword("contentMediaType", |_, _, _| Ok(Box::new(Any) as Box<dyn Keyword>))
-            .with_keyword(LOST, move |_, v, _| {
-                Ok(Box::new(LostRef(v.as_str().unwrap_or("").to_owned(), hit.clone())) as Box<dyn Keyword>)
-            })
             .build(&adapted)
             .map_err(|e| given(e.to_string(), &patterns))
-            .map(|schema| Validator(Some(Arc::new(Compiled { schema: Some(schema), chain, lost, patterns }))))
+            .map(|schema| Validator(Some(Arc::new(Compiled { schema: Some(schema), chain, patterns }))))
     })?;
     compiled.map_err(bad)
 }
@@ -361,22 +354,6 @@ impl Keyword for Any {
     }
     fn is_valid(&self, _: &Value) -> bool {
         true
-    }
-}
-
-/// Stands for a reference that leads nowhere, or back to itself: a check that comes here cannot be finished.
-const LOST: &str = "sfnx: lost reference";
-
-struct LostRef(String, Lost);
-
-impl Keyword for LostRef {
-    fn validate<'i>(&self, v: &'i Value) -> std::result::Result<(), ValidationError<'i>> {
-        self.is_valid(v);
-        Err(ValidationError::custom(self.0.as_str()))
-    }
-    fn is_valid(&self, _: &Value) -> bool {
-        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(self.0.clone());
-        false
     }
 }
 
@@ -407,38 +384,6 @@ impl Keyword for Type4 {
         };
         self.0.as_array().map_or_else(|| is(&self.0), |l| l.iter().any(is))
     }
-}
-
-/// Python's arithmetic: with a fraction the rounded quotient decides, so 0.3 is no multiple of 0.1.
-struct MultipleOf(Value);
-
-impl Keyword for MultipleOf {
-    fn validate<'i>(&self, v: &'i Value) -> std::result::Result<(), ValidationError<'i>> {
-        if self.is_valid(v) { Ok(()) } else { Err(ValidationError::custom(format!("{v} is not a multiple of {}", self.0))) }
-    }
-    fn is_valid(&self, v: &Value) -> bool {
-        let whole = |v: &Value| v.to_string().parse::<i128>().ok();
-        if !v.is_number() {
-            return true;
-        }
-        let float = |v: &Value| v.to_string().parse::<f64>().unwrap_or(f64::NAN);
-        match (whole(v), whole(&self.0)) {
-            (Some(n), Some(by)) => n.checked_rem(by) == Some(0),
-            (None, Some(by)) => float(v) % by as f64 == 0.0,
-            _ => {
-                let (n, by) = (float(v), float(&self.0));
-                let q = n / by;
-                if q.is_finite() { q.trunc() == q } else { odd(n).is_multiple_of(odd(by)) }
-            }
-        }
-    }
-}
-
-/// The odd part of a float's 53 digits: what decides whether a far larger float is a multiple.
-fn odd(f: f64) -> u64 {
-    let bits = f.to_bits();
-    let m = bits & ((1 << 52) - 1) | if f.is_normal() { 1 << 52 } else { 0 };
-    m >> m.trailing_zeros().min(63)
 }
 
 /// What a subschema judges of the value its schema judges.
@@ -485,8 +430,6 @@ struct Walk<'a> {
     /// Each subschema reached, by address: the resource (a schema with an id) its references start from.
     bases: FxHashMap<*const J, &'a J>,
     order: Vec<&'a J>,
-    /// The references that cannot be followed, by their schema's address: the keywords and why.
-    lost: FxHashMap<*const J, Vec<(&'static str, String)>>,
     /// The schemas a dynamic or recursive reference may lead to besides its own target, with their bases.
     dynamic: Vec<(&'a J, &'a J)>,
     /// Per base, the schemas with a name of their own and the pointers to them.
@@ -631,7 +574,7 @@ impl<'a> Walk<'a> {
         out
     }
 
-    fn visit(&mut self, root: &'a J, base: &'a J) {
+    fn visit(&mut self, root: &'a J, base: &'a J) -> std::result::Result<(), String> {
         let mut todo = vec![(root, base)];
         while let Some((node, base)) = todo.pop() {
             let base = self.base(node, base);
@@ -643,25 +586,22 @@ impl<'a> Walk<'a> {
             for (key, r) in self.references(node) {
                 let targets = self.targets(key, r, base);
                 if targets.is_empty() {
-                    self.lose(node, key, format!("PointerToNowhere: {r} does not exist in the schema"));
+                    return Err(format!("{key} {r:?} leads nowhere in the schema"));
                 }
                 todo.extend(targets);
             }
         }
+        Ok(())
     }
 
-    fn lose(&mut self, node: &'a J, key: &'static str, why: String) {
-        self.lost.entry(node).or_default().push((key, why));
-    }
-
-    /// Marks the references that lead back to their own schema for the same value, refuses what the checker would
-    /// build without end or far too large, and returns the longest way one value's check goes.
-    fn bound(&mut self) -> std::result::Result<usize, String> {
-        let order = self.order.clone();
+    /// Refuses what the checker would follow or build without end, or far too large; returns the longest way one
+    /// value's check goes.
+    fn bound(&self) -> std::result::Result<usize, String> {
+        let order = &self.order;
         let place: FxHashMap<*const J, usize> = order.iter().enumerate().map(|(i, n)| (*n as *const J, i)).collect();
         let of = |n: &J| place.get(&(n as *const J)).copied();
         let mut refs: Vec<Vec<(&'static str, usize)>> = vec![];
-        for node in &order {
+        for node in order {
             let base = self.bases[&(*node as *const J)];
             let to = |(k, r)| self.targets(k, r, base).into_iter().filter_map(move |(t, _)| Some((k, of(t)?)));
             refs.push(self.references(node).into_iter().flat_map(to).collect());
@@ -677,11 +617,9 @@ impl<'a> Walk<'a> {
         };
         let group = groups(&ways(&refs, true));
         for (i, node) in order.iter().enumerate() {
-            let mut keys: Vec<_> = refs[i].iter().filter(|(_, t)| group[*t] == group[i]).map(|(k, _)| *k).collect();
-            keys.dedup();
-            for key in keys {
-                self.lose(node, key, "maximum recursion depth exceeded".into());
-                refs[i].retain(|(k, _)| *k != key);
+            if let Some((key, _)) = refs[i].iter().find(|(_, t)| group[*t] == group[i]) {
+                let r = node.get(key).and_then(J::str).unwrap_or("");
+                return Err(format!("{key} {r:?} leads back to itself for the same value, so its check would never end"));
             }
         }
         let same = ways(&refs, true);
@@ -725,24 +663,20 @@ impl<'a> Walk<'a> {
         parts.into_iter().flat_map(of).collect()
     }
 
-    /// The schema for the checker: Python's patterns in its engine's spelling, the lost references marked, and no
-    /// `$schema`, since the draft is settled. `known`: in a place the draft defines, where a bad pattern is an error;
-    /// elsewhere it only stops the check that comes to it.
+    /// The pattern in the checker's spelling.
     fn pattern(&self, p: &str) -> std::result::Result<String, String> {
-        let ours = python_pattern(p)?;
+        let ours = js_pattern(p).map_err(|e| format!("the pattern {p:?} is not a JavaScript regular expression: {e}"))?;
         self.patterns.borrow_mut().push((ours.clone(), p.to_owned()));
         Ok(ours)
     }
 
+    /// The schema for the checker: the patterns in its spelling, and no `$schema`, since the draft is settled. `known`:
+    /// in a place the draft defines, where a bad pattern is an error; elsewhere it is one only if a reference leads there.
     fn adapt(&self, node: &'a J, known: bool) -> std::result::Result<Value, String> {
         let J::Map(m) = node else { return Ok(plain(node)) };
-        let lost = self.lost.get(&(node as *const J));
         let mut out = Map::new();
-        if let Some((_, why)) = lost.and_then(|l| l.first()) {
-            out.insert(LOST.into(), Value::String(why.clone()));
-        }
         for (k, v) in m {
-            if k == "$schema" || k == LOST || lost.is_some_and(|l| l.iter().any(|(key, _)| key == k)) {
+            if k == "$schema" {
                 continue;
             }
             let known = known && (k != "$defs" || !self.old());
@@ -751,22 +685,13 @@ impl<'a> Walk<'a> {
                 let rule = serde_json::json!({"minItems": 1, "uniqueItems": true});
                 jsonschema::draft4::validate(&rule, &plain(v)).map_err(|e| e.to_string())?;
             }
-            let mut bad = None;
+            let pattern = |p: &String| self.pattern(p).or_else(|e| if known { Err(e) } else { Ok(p.clone()) });
             let v = match v {
-                J::Str(p) if k == "pattern" => match self.pattern(p) {
-                    Ok(p) => Value::String(p),
-                    Err(e) => {
-                        bad = Some((p, e));
-                        Value::Null
-                    }
-                },
+                J::Str(p) if k == "pattern" => Value::String(pattern(p)?),
                 J::Map(m) if k == "patternProperties" => {
                     let mut named = Map::new();
                     for (p, x) in m {
-                        match self.pattern(p) {
-                            Ok(p) => drop(named.insert(p, self.adapt(x, known)?)),
-                            Err(e) => bad = Some((p, e)),
-                        }
+                        named.insert(pattern(p)?, self.adapt(x, known)?);
                     }
                     Value::Object(named)
                 }
@@ -779,24 +704,14 @@ impl<'a> Walk<'a> {
                 J::Float(f) if (k.starts_with("min") || k.starts_with("max")) && !k.ends_with("imum") && f.fract() == 0.0 && f.abs() < 1e18 => {
                     Value::from(*f as i64)
                 }
-// only what starts a resource counts, not its name, which may be no URI or another's
+                // only what starts a resource counts, not its name, which may be no URI or another's
                 J::Str(id) if self.id(node) == Some(id) && matches!(k.as_str(), "$id" | "id") && !id.starts_with('#') => {
                     self.resources.set(self.resources.get() + 1);
                     Value::String(format!("r{}", self.resources.get()))
                 }
                 _ => subschemas(k, v, &mut |x, there| self.adapt(x, known && there))?,
             };
-            match bad {
-                // draft 4 says nothing of these names
-                Some((p, _)) if known && (k == "pattern" || self.draft != Draft::Draft4) => {
-                    return Err(format!("{} is not a 'regex'", py_repr(&J::from(p.as_str()))));
-                }
-                Some((_, e)) => drop(out.insert(LOST.into(), Value::String(e))),
-                None => drop(out.insert(k.clone(), v)),
-            }
-        }
-        if self.old() && lost.is_some() {
-            out.retain(|k, _| k == LOST); // a reference's neighbours do not count
+            out.insert(k.clone(), v);
         }
         Ok(Value::Object(out))
     }
@@ -930,8 +845,8 @@ fn subschemas<'a, E>(k: &str, v: &'a J, change: &mut dyn FnMut(&'a J, bool) -> s
     }
 }
 
-/// The schema as its draft's own schema is to judge it: the texts that would be held to a format Python does not check,
-/// or checks its own way, in a spelling every format takes.
+/// The schema as its draft's own schema is to judge it: the patterns and references, which are checked here, in a
+/// spelling every format takes.
 fn for_meta(node: &J) -> Value {
     let J::Map(m) = node else { return plain(node) };
     let plain_uri = |s: &str| Value::String(s.chars().map(|c| if c == '#' { c } else { 'a' }).collect());
@@ -973,250 +888,176 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A pattern of Python's `re` in the checker's engine. Where they part: `$` also matches before a last line break, the
-/// classes know all of Unicode, and what `re` refuses (`\p`, `(?<name>`) is an error. The empty lookahead in front
-/// keeps the checker from reading the pattern as JavaScript's.
-fn python_pattern(p: &str) -> std::result::Result<String, String> {
-    let mut r = Re { c: p.chars().collect(), at: 0, multiline: false };
+/// A JavaScript pattern in the checker's engine, which reads its classes, escapes and lone braces another way. The empty
+/// lookahead in front keeps the checker from translating it as well: its own translation stops at any lookaround.
+fn js_pattern(p: &str) -> std::result::Result<String, String> {
+    let mut r = Js { c: p.chars().collect(), at: 0 };
     let mut out = String::from(PLAIN);
-    r.pattern(&mut out)?;
+    while let Some(c) = r.next() {
+        match c {
+            '\\' => r.outside(&mut out)?,
+            '[' => r.class(&mut out)?,
+            '.' => out.push_str(r"[^\n\r\x{2028}\x{2029}]"),
+            '{' => match r.count() {
+                Some(count) => out.push_str(&count),
+                None => literal('{', &mut out),
+            },
+            '(' | ')' | '|' | '^' | '$' | '*' | '+' | '?' => {
+                out.push(c);
+                // a group's name or kind is not text
+                if c == '(' && r.peek() == Some('?') {
+                    out.push_str(&r.take(|c| !matches!(c, ')' | ':' | '=' | '!' | '>')));
+                    out.extend(r.next());
+                }
+            }
+            c => literal(c, &mut out),
+        }
+    }
     Ok(out)
 }
 
-struct Re {
+struct Js {
     c: Vec<char>,
     at: usize,
-    multiline: bool,
 }
 
 enum Esc {
     Char(char),
     /// The inside of a character class, and whether it is negated.
-    Set(&'static str, bool),
+    Set(String, bool),
 }
 
 const PLAIN: &str = "(?=)";
-const DIGIT: &str = r"\p{Nd}";
-const WORD: &str = r"\p{L}\p{N}_";
-const SPACE: &str = r"\s\x1c-\x1f";
+const DIGIT: &str = "0-9";
+const WORD: &str = "0-9A-Za-z_";
+const SPACE: &str = r"\t-\r\x20\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}";
 
-impl Re {
+impl Js {
     fn peek(&self) -> Option<char> {
         self.c.get(self.at).copied()
     }
 
-    fn eat(&mut self, s: &str) -> bool {
-        let hit = s.chars().enumerate().all(|(i, x)| self.c.get(self.at + i) == Some(&x));
-        if hit {
-            self.at += s.chars().count();
-        }
-        hit
+    fn next(&mut self) -> Option<char> {
+        let c = self.peek();
+        self.at += usize::from(c.is_some());
+        c
     }
 
-    fn take(&mut self, max: usize, f: impl Fn(&char) -> bool) -> String {
-        let s: String = self.c[self.at..].iter().take(max).take_while(|c| f(c)).collect();
+    fn take(&mut self, f: impl Fn(&char) -> bool) -> String {
+        let s: String = self.c[self.at..].iter().take_while(|c| f(c)).collect();
         self.at += s.chars().count();
         s
     }
 
-    fn until(&mut self, end: char) -> std::result::Result<String, String> {
-        let s = self.take(usize::MAX, |c| *c != end);
-        if self.eat(&end.to_string()) { Ok(s) } else { Err(format!("missing {end}, unterminated name")) }
+    /// `{n}`, `{n,}` or `{n,m}` after its brace; any other brace is text.
+    fn count(&mut self) -> Option<String> {
+        let start = self.at;
+        let inside = self.take(|c| c.is_ascii_digit() || *c == ',');
+        if self.next() == Some('}') && inside.starts_with(|c: char| c.is_ascii_digit()) && inside.matches(',').count() < 2 {
+            return Some(format!("{{{inside}}}"));
+        }
+        self.at = start;
+        None
     }
 
-    fn pattern(&mut self, out: &mut String) -> std::result::Result<(), String> {
-        let mut open = 0usize;
-        // what a quantifier would repeat: nothing, one item, or an item already repeated
-        let mut item = 0;
-        while let Some(c) = self.peek() {
-            let start = self.at;
-            self.at += 1;
-            match c {
-                '\\' => {
-                    let edge = |first: &str, second: &str| {
-                        format!("(?:(?<=[{WORD}])(?{first}[{WORD}])|(?<![{WORD}])(?{second}[{WORD}]))")
-                    };
-                    item = 0;
-                    match self.peek() {
-                        Some('A') => out.push('^'),
-                        Some('Z' | 'z') => out.push_str(r"\z"),
-                        Some('b') => out.push_str(&edge("!", "=")),
-                        Some('B') => out.push_str(&edge("=", "!")),
-                        Some('1'..='9') => {
-                            let octal = self.c[self.at..].iter().take(3).filter(|c| ('0'..='7').contains(*c)).count() == 3;
-                            if !octal {
-                                let n = self.take(2, char::is_ascii_digit);
-                                out.push_str(&format!("(?:\\{n})"));
-                                item = 1;
-                                continue;
-                            }
-                            literal(self.octal()?, out);
-                            item = 1;
-                            continue;
-                        }
-                        _ => {
-                            match self.escape(false)? {
-                                Esc::Char(c) => literal(c, out),
-                                Esc::Set(s, neg) => out.push_str(&format!("[{}{s}]", if neg { "^" } else { "" })),
-                            }
-                            item = 1;
-                            continue;
-                        }
-                    }
-                    self.at += 1;
+    /// After a backslash outside a class.
+    fn outside(&mut self, out: &mut String) -> std::result::Result<(), String> {
+        let edge = |first: &str, second: &str| format!("(?:(?<=[{WORD}])(?{first}[{WORD}])|(?<![{WORD}])(?{second}[{WORD}]))");
+        match self.peek() {
+            Some('b') => out.push_str(&edge("!", "=")),
+            Some('B') => out.push_str(&edge("=", "!")),
+            Some('1'..='9') => {
+                out.push_str(&format!("(?:\\{})", self.take(char::is_ascii_digit)));
+                return Ok(());
+            }
+            Some('k') => {
+                self.at += 1;
+                let name = self.take(|c| *c != '>');
+                self.next().filter(|_| name.starts_with('<')).ok_or(r"\k needs a <name>")?;
+                out.push_str(&format!(r"\k{name}>"));
+                return Ok(());
+            }
+            _ => {
+                match self.escape()? {
+                    Esc::Char(c) => literal(c, out),
+                    Esc::Set(s, negated) => out.push_str(&format!("[{}{s}]", if negated { "^" } else { "" })),
                 }
-                '[' => {
-                    self.class(out)?;
-                    item = 1;
-                }
-                '(' => {
-                    item = 0;
-                    if !self.eat("?") {
-                        out.push('(');
-                        open += 1;
-                    } else if let Some(k) = [":", "=", "!", "<=", "<!", ">"].into_iter().find(|k| self.eat(k)) {
-                        out.push_str(&format!("(?{k}"));
-                        open += 1;
-                    } else if self.eat("P<") {
-                        let name = self.until('>')?;
-                        out.push_str(&format!("(?P<{}>", group_name(&name)?));
-                        open += 1;
-                    } else if self.eat("P=") {
-                        let name = self.until(')')?;
-                        out.push_str(&format!("(?P={})", group_name(&name)?));
-                        item = 1;
-                    } else if self.eat("#") {
-                        self.until(')')?;
-                    } else {
-                        let flags = self.take(usize::MAX, |c| c.is_ascii_alphabetic() || *c == '-');
-                        let known = flags.replace('u', "");
-                        if flags.is_empty() || known.chars().any(|c| !"ims-".contains(c)) {
-                            return Err(format!("unknown extension ?{flags}"));
-                        }
-                        self.multiline |= known.contains('m');
-                        if self.eat(":") {
-                            open += 1;
-                        } else if start > 0 {
-                            return Err("global flags not at the start of the expression".into());
-                        } else if !self.eat(")") {
-                            return Err("missing -, : or )".into());
-                        }
-                        let end = if self.c[self.at - 1] == ':' { ':' } else { ')' };
-                        match (known.is_empty(), end) {
-                            (true, ')') => {}
-                            _ => out.push_str(&format!("(?{known}{end}")),
-                        }
-                    }
-                }
-                ')' => {
-                    open = open.checked_sub(1).ok_or("unbalanced parenthesis")?;
-                    out.push(')');
-                    item = 1;
-                }
-                '|' | '^' => {
-                    out.push(c);
-                    item = 0;
-                }
-                '$' => {
-                    out.push_str(if self.multiline { "$" } else { r"(?:\z|(?=\n\z))" });
-                    item = 0;
-                }
-                '.' => {
-                    out.push('.');
-                    item = 1;
-                }
-                '*' | '+' | '?' | '{' => {
-                    let mut count = c.to_string();
-                    if c == '{' {
-                        let lo = self.take(usize::MAX, char::is_ascii_digit);
-                        let comma = self.eat(",");
-                        let hi = if comma { self.take(usize::MAX, char::is_ascii_digit) } else { lo.clone() };
-                        if (lo.is_empty() && !comma) || !self.eat("}") {
-                            self.at = start + 1;
-                            literal('{', out);
-                            item = 1;
-                            continue;
-                        }
-                        count = format!("{{{},{hi}}}", if lo.is_empty() { "0" } else { &lo });
-                        let big = |s: &str| s.parse::<u32>().map_err(|_| "the repetition number is too large".to_owned());
-                        if !hi.is_empty() && big(&hi)? < big(if lo.is_empty() { "0" } else { &lo })? {
-                            return Err("min repeat greater than max repeat".into());
-                        }
-                    }
-                    match item {
-                        0 => return Err("nothing to repeat".into()),
-                        1 => item = 2,
-                        _ => return Err("multiple repeat".into()),
-                    }
-                    out.push_str(&count);
-                    if let Some(k) = ["?", "+"].into_iter().find(|k| self.eat(k)) {
-                        out.push_str(k);
-                    }
-                }
-                _ => {
-                    literal(c, out);
-                    item = 1;
-                }
+                return Ok(());
             }
         }
-        if open > 0 { Err("missing ), unterminated subpattern".into()) } else { Ok(()) }
-    }
-
-    fn octal(&mut self) -> std::result::Result<char, String> {
-        let digits = self.take(3, |c| ('0'..='7').contains(c));
-        let n = u32::from_str_radix(&digits, 8).unwrap_or(0);
-        char::from_u32(n).filter(|_| n <= 0o377).ok_or_else(|| format!("octal escape value \\{digits} outside of range 0-0o377"))
-    }
-
-    /// After a backslash.
-    fn escape(&mut self, class: bool) -> std::result::Result<Esc, String> {
-        let c = self.peek().ok_or("bad escape (end of pattern)")?;
-        if c == '0' || class && ('1'..='7').contains(&c) {
-            return self.octal().map(Esc::Char);
-        }
         self.at += 1;
-        let hex = |r: &mut Re, n: usize| {
-            let h = r.take(n, char::is_ascii_hexdigit);
-            let c = u32::from_str_radix(&h, 16).ok().filter(|_| h.len() == n).and_then(char::from_u32);
-            c.map(Esc::Char).ok_or_else(|| format!("incomplete or bad escape \\{c}{h}", c = r.c[r.at - h.len() - 1]))
-        };
+        Ok(())
+    }
+
+    /// After a backslash, what means the same in a class and outside.
+    fn escape(&mut self) -> std::result::Result<Esc, String> {
+        let c = self.next().ok_or("it ends in a backslash")?;
         Ok(match c {
-            'a' => Esc::Char('\u{7}'),
-            'b' if class => Esc::Char('\u{8}'),
+            'd' | 'D' => Esc::Set(DIGIT.into(), c == 'D'),
+            'w' | 'W' => Esc::Set(WORD.into(), c == 'W'),
+            's' | 'S' => Esc::Set(SPACE.into(), c == 'S'),
+            'p' | 'P' => {
+                let name = self.take(|c| *c != '}');
+                self.next().filter(|_| name.starts_with('{')).ok_or(r"\p needs a {name}")?;
+                Esc::Set(format!(r"\p{name}}}"), c == 'P')
+            }
             'f' => Esc::Char('\u{c}'),
             'n' => Esc::Char('\n'),
             'r' => Esc::Char('\r'),
             't' => Esc::Char('\t'),
             'v' => Esc::Char('\u{b}'),
-            'x' => hex(self, 2)?,
-            'u' => hex(self, 4)?,
-            'U' => hex(self, 8)?,
-            'd' | 'D' => Esc::Set(DIGIT, c == 'D'),
-            'w' | 'W' => Esc::Set(WORD, c == 'W'),
-            's' | 'S' => Esc::Set(SPACE, c == 'S'),
-            c if c.is_ascii_alphanumeric() => return Err(format!("bad escape \\{c}")),
+            '0' if !self.peek().is_some_and(|c| c.is_ascii_digit()) => Esc::Char('\0'),
+            'c' => {
+                let letter = self.next().filter(char::is_ascii_alphabetic).ok_or(r"\c needs a letter")?;
+                Esc::Char(char::from(letter as u8 % 32))
+            }
+            'x' => Esc::Char(self.hex(2).and_then(char::from_u32).ok_or(r"\x needs two hex digits")?),
+            'u' => Esc::Char(self.unicode().ok_or(r"\u needs four hex digits or {a code point}")?),
+            c if c.is_alphanumeric() => return Err(format!("\\{c} is no escape")),
             c => Esc::Char(c),
         })
     }
 
-    fn class(&mut self, out: &mut String) -> std::result::Result<(), String> {
-        const OPEN: &str = "unterminated character set";
-        out.push('[');
-        if self.eat("^") {
-            out.push('^');
+    fn hex(&mut self, n: usize) -> Option<u32> {
+        let digits: String = self.c.get(self.at..self.at + n)?.iter().collect();
+        let value = digits.bytes().all(|b| b.is_ascii_hexdigit()).then(|| u32::from_str_radix(&digits, 16).ok())??;
+        self.at += n;
+        Some(value)
+    }
+
+    fn unicode(&mut self) -> Option<char> {
+        if self.peek() == Some('{') {
+            self.at += 1;
+            let digits = self.take(char::is_ascii_hexdigit);
+            return self.next().filter(|c| *c == '}').and_then(|_| char::from_u32(u32::from_str_radix(&digits, 16).ok()?));
         }
-        let first = self.at;
-        let one = |r: &mut Re| {
-            let c = r.peek().ok_or(OPEN)?;
-            r.at += 1;
-            if c == '\\' { r.escape(true) } else { Ok(Esc::Char(c)) }
-        };
-        loop {
-            if self.peek() == Some(']') && self.at > first {
-                self.at += 1;
-                out.push(']');
-                return Ok(());
+        let first = self.hex(4)?;
+        if !(0xd800..0xdc00).contains(&first) {
+            return char::from_u32(first);
+        }
+        let low = (self.next() == Some('\\') && self.next() == Some('u')).then(|| self.hex(4))??;
+        char::decode_utf16([first as u16, low as u16]).next()?.ok()
+    }
+
+    /// After a class's opening bracket.
+    fn class(&mut self, out: &mut String) -> std::result::Result<(), String> {
+        let negated = self.peek() == Some('^');
+        self.at += usize::from(negated);
+        if self.peek() == Some(']') {
+            self.at += 1;
+            out.push_str(if negated { r"[\s\S]" } else { r"[^\s\S]" });
+            return Ok(());
+        }
+        let one = |r: &mut Js| match r.next().ok_or("a [ is never closed")? {
+            '\\' if r.peek() == Some('b') => {
+                r.at += 1;
+                Ok(Esc::Char('\u{8}'))
             }
+            '\\' => r.escape(),
+            c => Ok(Esc::Char(c)),
+        };
+        out.push_str(if negated { "[^" } else { "[" });
+        while self.peek() != Some(']') {
             let lo = one(self)?;
             let range = self.peek() == Some('-') && self.c.get(self.at + 1).is_some_and(|c| *c != ']');
             match lo {
@@ -1224,27 +1065,26 @@ impl Re {
                     self.at += 1;
                     match one(self)? {
                         Esc::Char(hi) if lo <= hi => out.push_str(&format!("\\x{{{:x}}}-\\x{{{:x}}}", lo as u32, hi as u32)),
-                        _ => return Err("bad character range".into()),
+                        Esc::Char(hi) => return Err(format!("the range {lo}-{hi} is out of order")),
+                        Esc::Set(..) => return Err("a range ends in a class".into()),
                     }
                 }
-                Esc::Set(..) if range => return Err("bad character range".into()),
-                Esc::Char(c) => out.push_str(&format!("\\x{{{:x}}}", c as u32)),
-                Esc::Set(s, false) => out.push_str(s),
+                Esc::Set(..) if range => return Err("a range starts with a class".into()),
+                Esc::Char(c) => literal(c, out),
+                Esc::Set(s, false) => out.push_str(&s),
                 Esc::Set(s, true) => out.push_str(&format!("[^{s}]")),
             }
         }
+        self.at += 1;
+        out.push(']');
+        Ok(())
     }
 }
 
 fn literal(c: char, out: &mut String) {
-    if c.is_ascii_alphanumeric() || c == ' ' || !c.is_ascii() {
+    if c.is_ascii_alphanumeric() || !c.is_ascii() {
         out.push(c);
     } else {
         out.push_str(&format!("\\x{{{:x}}}", c as u32));
     }
-}
-
-fn group_name(name: &str) -> std::result::Result<&str, String> {
-    let ok = !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
-    if ok { Ok(name) } else { Err(format!("bad character in group name '{name}'")) }
 }

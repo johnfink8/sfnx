@@ -1,6 +1,6 @@
 //! The control tags a message's text may quote: swapped for private-use
 //! marks before the template runs, and back after it, with the spans they take in the prompt.
-use crate::value::{J, py_space, py_strip};
+use crate::value::{J, jinja_space, jinja_trim};
 use aho_corasick::{AhoCorasick, MatchKind};
 use rustc_hash::FxHashMap;
 
@@ -80,7 +80,7 @@ impl Literals {
         for (k, c) in extra.enumerate() {
             tags.push((c.clone(), char::from_u32(CONTROL_MARK0 + k as u32).ok_or("too many control tokens to mark")?));
         }
-        // Python replaces tag by tag, longest first; one leftmost-longest pass is the same only when no two can overlap
+        // one leftmost-longest pass finds what replacing tag by tag would only when no two can overlap
         for (a, _) in &tags {
             for (b, _) in &tags {
                 let inside = a != b && a.contains(b.as_str());
@@ -118,7 +118,7 @@ impl Literals {
                     kept = self.keep_wrap(content);
                 }
                 if let (true, J::Str(c)) = (assistant, content) {
-                    if c.trim_start_matches(py_space).starts_with("<think>") && c.contains("</think>") {
+                    if c.trim_start_matches(jinja_space).starts_with("<think>") && c.contains("</think>") {
                         let i = c.find("<think>").unwrap() + "<think>".len();
                         let j = c.find("</think>").unwrap();
                         kept = Some(J::Str(format!("{}{}</think>{}", &c[..i], set.marked(&c[i..j]), set.marked(&c[j + "</think>".len()..]))));
@@ -156,13 +156,13 @@ impl Literals {
             out
         };
         match content {
-            J::Str(s) => whole(py_strip(s)).then(|| J::Str(wrap(s, true, true))),
+            J::Str(s) => whole(jinja_trim(s)).then(|| J::Str(wrap(s, true, true))),
             J::List(parts) if !parts.is_empty() => {
                 let texts: Vec<&str> = parts.iter().map(|p| p.get("text").and_then(J::str)).collect::<Option<_>>()?;
                 let (n, joined) = (parts.len(), texts.concat());
-                if !whole(py_strip(&joined))
-                    || !texts[0].trim_start_matches(py_space).starts_with(OPEN)
-                    || !texts[n - 1].trim_end_matches(py_space).ends_with(CLOSE)
+                if !whole(jinja_trim(&joined))
+                    || !texts[0].trim_start_matches(jinja_space).starts_with(OPEN)
+                    || !texts[n - 1].trim_end_matches(jinja_space).ends_with(CLOSE)
                 {
                     return None;
                 }

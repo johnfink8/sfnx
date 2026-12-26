@@ -2,7 +2,7 @@
 use super::call::{CALL_END, CALL_START, CallEnd, FUNC_START, Loose, LooseOpen, Scan, name_of, parse_tool_call};
 use super::{Base, Track, find, hold, resume, skip_space};
 use crate::contract::{Event, Parser, ToolCall};
-use crate::value::{J, py_strip};
+use crate::value::{J, jinja_trim};
 
 const THINK_END: &str = "</think>";
 /// The most characters of a `<tool_call>` inside the thinking that are held while waiting for its end.
@@ -251,7 +251,7 @@ impl Qwen {
                 self.opener.name_end = text.len();
                 return self.wait(i, out);
             };
-            if text.as_bytes()[end] == b'>' && !self.b.tools.callable(py_strip(&text[at + FUNC_START.len()..end])) {
+            if text.as_bytes()[end] == b'>' && !self.b.tools.callable(jinja_trim(&text[at + FUNC_START.len()..end])) {
                 return self.prose(i, out);
             }
         }

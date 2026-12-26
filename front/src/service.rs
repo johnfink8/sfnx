@@ -1,17 +1,19 @@
 //! One request from its messages to its events: the prompt planned, the engine run, the reply read.
+use crate::config::{PENALTY_LAST_N_MAX, SEED_MAX};
 use crate::contract::{Cancel, Encoded, Engine, Event, Figures, Flow, GenRequest, ImageSource, Parser, Step, Vision, still_here};
-use crate::convert::{Chat, LATE_NOTE, images_of};
+use crate::convert::{Calls, Chat, LATE_NOTE, images_of};
 use crate::error::{Error, Result};
+use crate::fields::{self, given, number, refuse, unsupported, whole};
 use crate::json;
 use crate::literals::Literals;
 use crate::monitor::Bounded;
 use crate::profile::{Output, Profile};
 use crate::reply::{Detokenizer, StopMatcher, in_open_code, stop_strings};
-use crate::state::{RECORDS, Field, Live, Record, State, now, py_round};
+use crate::state::{RECORDS, Field, Live, Record, State, now};
 use crate::telemetry::Telemetry;
 use crate::template::Template;
 use crate::tokenizer::{Kept, Tokenizer};
-use crate::value::{J, py_repr, py_strip};
+use crate::value::{J, round};
 use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::fs;
@@ -23,8 +25,6 @@ use std::time::{Duration, Instant};
 
 /// The tokens the engine keeps free at the end of the context.
 const CTX_SLACK: usize = 8;
-const PENALTY_KEYS: [&str; 3] = ["presence_penalty", "frequency_penalty", "repetition_penalty"];
-const SEED_MAX: i128 = u64::MAX as i128;
 /// From this max_tokens on, thinking without a budget is closed early enough to leave room to answer.
 const ANSWER_ROOM_MIN_CAP: usize = 1024;
 const ANSWER_RESERVE_MIN: usize = 512;
@@ -153,11 +153,11 @@ pub struct Plan {
     pub ids: Vec<u32>,
     pub thinking: bool,
     pub max_new: usize,
+    /// Those the model may call.
     pub tools: J,
     /// The request's fields but for its conversation: sampling, stop strings, thinking budget.
     pub req: J,
-    /// The opening of the call the reply must make.
-    pub force: Option<String>,
+    calls: Calls,
     keep: Option<usize>,
     pictures: Option<Arc<Pictures>>,
 }
@@ -266,49 +266,38 @@ fn card_sampling(card: &str, thinking: bool) -> Vec<(&'static str, J)> {
     }
 }
 
-/// A sampling field sent as a string, read as a number the way the field takes it.
-fn number_in(text: &str, integer: bool) -> Option<J> {
-    let t = py_strip(text);
-    if !integer && let Ok(n) = t.parse::<i128>() {
-        return Some(J::Int(n));
-    }
-    let n: f64 = t.parse().ok().filter(|n: &f64| n.is_finite())?;
-    match integer {
-        false => Some(J::Float(n)),
-        true => (n == n.trunc() && n.abs() < 1e38).then_some(J::Int(n as i128)),
-    }
-}
-
-/// A request's sampling fields: numbers where numbers belong, llama.cpp's names under OpenAI's. Ranges are the engine's.
+/// A request's sampling fields in their types and ranges, llama.cpp's names under OpenAI's.
 fn check_sampling(req: &mut J) -> Result<()> {
-    if req.get("logit_bias").is_some_and(J::truthy) {
-        return Err(Error::invalid("logit_bias: not supported by sfnx"));
+    if given(req, "logit_bias").is_some_and(J::truthy) {
+        return Err(unsupported("logit_bias", "logit_bias is not supported"));
     }
-    let given = |req: &J, k: &str| req.get(k).filter(|v| !v.is_null()).cloned();
-    if let (Some(v), None) = (given(req, "repeat_penalty"), given(req, "repetition_penalty")) {
-        req.set("repetition_penalty", v);
+    if whole(req, "n", "")?.is_some_and(|n| n != 1) {
+        return Err(unsupported("n", "n must be 1: this server writes one answer to a request"));
     }
-    if let (Some(J::Int(n)), None) = (given(req, "repeat_last_n"), given(req, "penalty_last_n"))
-        && n > 0
-    {
-        req.set("penalty_last_n", J::Int(n));
+    if fields::flag(req, "logprobs", "")? == Some(true) {
+        return Err(unsupported("logprobs", "logprobs are not supported"));
     }
-    let numbers = ["temperature", "top_p", "min_p"].into_iter().chain(PENALTY_KEYS).map(|k| (k, false));
-    for (key, integer) in numbers.chain(["top_k", "penalty_last_n", "seed"].map(|k| (k, true))) {
-        let Some(mut value) = given(req, key) else { continue };
-        let bad = || Error::Invalid(format!("{key}: {}", if integer { "an integer" } else { "a number" }));
-        if let J::Str(s) = &value
-            && !py_strip(s).is_empty()
-        {
-            value = number_in(s, integer).ok_or_else(bad)?;
-            req.set(key, value.clone());
+    if whole(req, "top_logprobs", "")?.is_some_and(|n| n != 0) {
+        return Err(unsupported("top_logprobs", "top_logprobs are not supported"));
+    }
+    for (theirs, ours) in [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "penalty_last_n")] {
+        if let (Some(v), None) = (given(req, theirs).cloned(), given(req, ours)) {
+            req.set(ours, v);
         }
-        match value {
-            J::Int(n) if key == "seed" && n > SEED_MAX => return Err(Error::Invalid(format!("seed: at most {SEED_MAX}"))),
-            J::Int(_) => {}
-            J::Float(f) if !integer && f.is_finite() => {}
-            J::Float(_) if !integer => return Err(Error::Invalid(format!("{key}: a finite number, not {}", py_repr(&value)))),
-            _ => return Err(bad()),
+    }
+    let ranges = [("temperature", 0.0, 2.0), ("top_p", 0.0, 1.0), ("min_p", 0.0, 1.0), ("presence_penalty", -2.0, 2.0), ("frequency_penalty", -2.0, 2.0)];
+    for (key, low, high) in ranges {
+        if let Some(n) = number(req, key, "")?.filter(|n| !(low..=high).contains(n)) {
+            return Err(refuse(key, format!("{key} must be from {low} to {high}, not {n}")));
+        }
+    }
+    if let Some(n) = number(req, "repetition_penalty", "")?.filter(|n| *n <= 0.0 || !n.is_finite()) {
+        return Err(refuse("repetition_penalty", format!("repetition_penalty must be above 0, not {n}")));
+    }
+    // -1 is llama.cpp's and vLLM's word for the default
+    for (key, high) in [("top_k", i128::MAX), ("penalty_last_n", PENALTY_LAST_N_MAX), ("seed", SEED_MAX)] {
+        if let Some(n) = whole(req, key, "")?.filter(|n| !(-1..=high).contains(n)) {
+            return Err(refuse(key, if n < 0 { format!("{key} must be at least -1, not {n}") } else { format!("{key} must be at most {high}, not {n}") }));
         }
     }
     Ok(())
@@ -420,7 +409,7 @@ impl Service {
         if engine.alive() {
             return Ok(());
         }
-        let code = engine.exit_code().map_or("None".to_owned(), |c| c.to_string());
+        let code = engine.exit_code().map_or("unknown".to_owned(), |c| c.to_string());
         say!("the engine had stopped (exit code {code}); starting it again (a minute or two) ...");
         if let Err(e) = engine.restart() {
             if let Some(v) = vision_started {
@@ -472,7 +461,7 @@ impl Service {
 
     /// The request with the shared thinking level and max tokens where it has none of its own.
     pub fn with_shared(&self, mut req: J, anthropic: bool) -> J {
-        let has = |req: &J, k: &str| req.get(k).is_some_and(J::truthy);
+        let has = |req: &J, k: &str| given(req, k).is_some();
         if let Some(n) = self.state().shared.get("max_tokens").cloned()
             && !has(&req, "max_tokens")
             && !has(&req, "max_completion_tokens")
@@ -480,19 +469,22 @@ impl Service {
             req.set("max_tokens", n);
         }
         let Some(effort) = self.effort_default() else { return req };
+        // null: the field is not there; an object without a level can take one
+        let open = |req: &J, k: &str| given(req, k).is_none_or(|v| v.map().is_some() && given(v, "effort").is_none());
         if anthropic {
-            if !has(&req, "thinking") && !has(&req, "output_config") {
-                match effort.as_str() {
-                    "none" => req.set("thinking", J::obj([("type", J::from("disabled"))])),
-                    _ => req.set("output_config", J::obj([("effort", J::from(effort))])),
+            if !has(&req, "thinking") && open(&req, "output_config") {
+                if effort == "none" {
+                    req.set("thinking", J::obj([("type", J::from("disabled"))]));
+                } else {
+                    let mut config = given(&req, "output_config").cloned().unwrap_or(J::Map(vec![]));
+                    config.set("effort", J::from(effort));
+                    req.set("output_config", config);
                 }
             }
             return req;
         }
-        let kwargs = req.get("chat_template_kwargs");
-        let named = kwargs.is_some_and(|k| k.get("enable_thinking").is_some() || k.get("reasoning_effort").is_some());
-        let own = req.get("reasoning_effort").is_some_and(|v| !v.is_null() && v.str() != Some(""));
-        if !own && !named && !has(&req, "reasoning") {
+        let named = given(&req, "chat_template_kwargs").is_some_and(|k| has(k, "enable_thinking") || has(k, "reasoning_effort"));
+        if !has(&req, "reasoning_effort") && !named && open(&req, "reasoning") {
             req.set("reasoning_effort", J::from(effort));
         }
         req
@@ -500,15 +492,8 @@ impl Service {
 
     /// The most tokens a request may think (None: no budget): its own field, else the config's; 0 or less turns it off.
     fn reasoning_budget(&self, req: &J) -> Result<Option<usize>> {
-        let own = ["reasoning_budget_tokens", "thinking_budget_tokens"].iter().find_map(|k| req.get(k).filter(|v| !v.is_null()));
-        let n = match own {
-            None => self.parts.settings.reasoning_budget_tokens,
-            Some(J::Int(n)) => *n,
-            Some(J::Float(f)) if f.is_finite() && *f == f.trunc() => *f as i128,
-            Some(v) => {
-                return Err(Error::Invalid(format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(v))));
-            }
-        };
+        let own = [whole(req, "reasoning_budget_tokens", "")?, whole(req, "thinking_budget_tokens", "")?];
+        let n = own.into_iter().flatten().next().unwrap_or(self.parts.settings.reasoning_budget_tokens);
         Ok((n > 0).then(|| usize::try_from(n).unwrap_or(usize::MAX)))
     }
 
@@ -543,8 +528,36 @@ impl Service {
         Ok(self.kept.encode(&self.parts.tok, prompt, plain, store))
     }
 
-    pub fn count_tokens(&self, chat: Chat) -> Result<usize> {
-        self.encode_prompt(chat.messages, chat.tools, &chat.kwargs, false).map(|ids| ids.len())
+    /// The prompt's length with its pictures.
+    pub fn count_tokens(&self, chat: Chat, cancel: &Cancel) -> Result<usize> {
+        self.read_prompt(chat.messages, chat.tools, &chat.kwargs, None, false, cancel).map(|p| p.ids.len())
+    }
+
+    /// The prompt's ids, `force` after them, and its pictures, encoded. `store`: the next turn's prompt starts with it.
+    fn read_prompt(&self, mut messages: Vec<J>, tools: J, kwargs: &J, force: Option<&str>, store: bool, cancel: &Cancel) -> Result<Prompt<'_>> {
+        let mut fetched = FxHashMap::default();
+        self.note_unreadable(&mut messages, &mut fetched, cancel)?;
+        let images = images_of(&messages);
+        let text = self.encode_prompt(messages, tools, kwargs, store)?;
+        let mut ids = text.clone();
+        if let Some(f) = force {
+            ids.extend(encode(&self.parts.tok, f));
+        }
+        if images.is_empty() {
+            return Ok(Prompt { text, ids, encoded: vec![], turn: None });
+        }
+        let Some(vision) = &self.parts.vision else {
+            return Err(Error::invalid(
+                "this server was started without the vision encoder (the config's \"vision\" section), so it cannot read images",
+            ));
+        };
+        // downloaded before the turn is taken: a slow server must not hold every other request
+        let sources = images.iter().map(|s| Self::fetch(s, &mut fetched, cancel)).collect::<Result<Vec<_>>>()?;
+        // the encoder and the engine must not both run on the GPU
+        let turn = Some(self.picture_turn(cancel)?);
+        let encoded = vision.encode_all(&sources, cancel)?;
+        ids = self.place_pictures(ids, &encoded)?;
+        Ok(Prompt { text, ids, encoded, turn })
     }
 
     /// Whether the reply may open with thinking: unless the request turned it off, in a template that can.
@@ -639,36 +652,15 @@ impl Service {
         if left.next().is_some() { Err(mismatch()) } else { Ok(out) }
     }
 
-    /// `max_new`: 0 or less for the rest of the context. `force`: the opening of the call the reply must make: the end
-    /// of the prompt without thinking, written once the thinking is over with it.
-    pub fn prepare(&self, chat: Chat, mut req: J, max_new: i128, force: Option<String>, cancel: &Cancel) -> Result<Plan> {
-        let Chat { mut messages, tools, kwargs } = chat;
-        let mut fetched = FxHashMap::default();
-        self.note_unreadable(&mut messages, &mut fetched, cancel)?;
-        let images = images_of(&messages);
+    /// `max_new`: None for the rest of the context.
+    pub fn prepare(&self, chat: Chat, mut req: J, max_new: Option<i128>, calls: Calls, cancel: &Cancel) -> Result<Plan> {
+        let callable = J::List(chat.callable());
+        let Chat { messages, tools, kwargs, .. } = chat;
         let notes = messages.iter().rev().take_while(|m| m.get(LATE_NOTE).is_some_and(J::truthy)).count();
         let thinking = self.thinks(&kwargs);
-        let encoded_ids = self.encode_prompt(messages, tools.clone(), &kwargs, true)?;
-        let mut ids = encoded_ids.clone();
-        if let Some(f) = force.as_ref().filter(|_| !thinking) {
-            ids.extend(encode(&self.parts.tok, f));
-        }
-        let mut encoded = vec![];
-        let mut turn = None;
-        if !images.is_empty() {
-            let Some(vision) = &self.parts.vision else {
-                return Err(Error::invalid(
-                    "this server was started without the vision encoder (the config's \"vision\" section 'vision'), so it cannot read images",
-                ));
-            };
-            // downloaded before the turn is taken: a slow server must not hold every other request
-            let sources = images.iter().map(|s| Self::fetch(s, &mut fetched, cancel)).collect::<Result<Vec<_>>>()?;
-            // the encoder and the engine must not both run on the GPU; kept until the files are joined, as another request's
-            // pictures can push these out
-            turn = Some(self.picture_turn(cancel)?);
-            encoded = vision.encode_all(&sources, cancel)?;
-            ids = self.place_pictures(ids, &encoded)?;
-        }
+        let force = calls.force.as_deref().filter(|_| !thinking);
+        // the turn is kept until the pictures' files are joined, as another request's pictures can push these out
+        let Prompt { text, ids, encoded, turn } = self.read_prompt(messages, tools, &kwargs, force, true, cancel)?;
         let engine = &self.parts.engine;
         let ctx = match engine.max_context() {
             0 if engine.starting() || engine.known_context() == 0 => return Err(Error::EngineStarting(STARTING.into())),
@@ -678,11 +670,11 @@ impl Service {
         };
         let fit = self.parts.settings.fit_max_tokens;
         let room = ctx.saturating_sub(CTX_SLACK + ids.len());
-        let asked = usize::try_from(max_new).ok().filter(|n| *n > 0);
+        let asked = max_new.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
         let refuse = |m: String| {
             // a prompt refused for its length does not come back unchanged
-            self.kept.forget(&encoded_ids);
-            Err(Error::Invalid(format!("request exceeds the context window: {m}")))
+            self.kept.forget(&text);
+            Err(Error::Param { message: format!("request exceeds the context window: {m}"), param: None, code: Some("context_length_exceeded".to_owned()) })
         };
         let max_new = match asked {
             None if room > 0 => room,
@@ -719,7 +711,7 @@ impl Service {
         if let J::Map(m) = &mut req {
             m.retain(|(k, _)| !matches!(k.as_str(), "messages" | "tools" | "input" | "system" | "instructions"));
         }
-        Ok(Plan { ids, thinking, max_new, tools, req, force, keep, pictures })
+        Ok(Plan { ids, thinking, max_new, tools: callable, req, calls, keep, pictures })
     }
 
     // ---------------------------------------------------------------------------------------------- the reply
@@ -787,7 +779,7 @@ impl Service {
         drop(queued);
         let mut parser = prof.parser(plan.thinking, &plan.tools, declared_only);
         // without thinking the prompt ends with the forced opening: read as if the model had written it
-        let mut force = plan.force.clone();
+        let mut force = plan.calls.force.clone();
         let opening = if plan.thinking { vec![] } else { force.take().map(|f| parser.feed(&f)).unwrap_or_default() };
         let mut reply = Reply {
             svc: self,
@@ -811,6 +803,7 @@ impl Service {
             budget,
             thought: 0,
             force,
+            single: plan.calls.single.then_some(Single::Free),
             literal_left: self.literal_stops,
             seg: vec![],
             pause: None,
@@ -886,12 +879,12 @@ impl Service {
             _ => prompt_total,
         };
         let fig = |get: &dyn Fn(&Figures) -> J| last.as_ref().map_or(J::Null, get);
-        let speed = last.as_ref().filter(|f| f.generated > 0 && f.decode_ms > 0.0).map(|f| py_round(f.generated as f64 / (f.decode_ms / 1000.0), 1));
+        let speed = last.as_ref().filter(|f| f.generated > 0 && f.decode_ms > 0.0).map(|f| round(f.generated as f64 / (f.decode_ms / 1000.0), 1));
         let row = J::obj([
             ("id", J::from(r.id)),
             ("record", J::from(r.record)),
             ("time", J::from(live.started)),
-            ("duration_s", J::from(py_round(t - live.started, 1))),
+            ("duration_s", J::from(round(t - live.started, 1))),
             ("finish", J::from(r.finish)),
             ("prompt_tokens", J::from(seen)),
             ("reused", fig(&|f| J::from(f.reused))),
@@ -930,12 +923,12 @@ impl Service {
         }
         st.last_request_at = Some(t);
         let wall = live.first_token.map(|ft| t - ft).filter(|w| *w >= crate::state::RATE_MIN_SPAN_S && r.n > 0);
-        let rate = speed.or(wall.map(|w| py_round(r.n as f64 / w, 1)));
+        let rate = speed.or(wall.map(|w| round(r.n as f64 / w, 1)));
         st.last = Some(live.ended());
         drop(st);
         let rate = rate.map_or("no speed".to_owned(), |r| format!("{r:.1} tok/s"));
-        let cancelled = if r.cancel.is_set() { "True" } else { "False" };
-        say!("done: {} tokens in {:.0} s ({rate}) ({}, cancel={cancelled})", r.n, t - started, r.finish);
+        let cancelled = if r.cancel.is_set() { ", cancelled" } else { "" };
+        say!("done: {} tokens in {:.0} s ({rate}) ({}{cancelled})", r.n, t - started, r.finish);
         if r.finish == "length" && r.parser.thinking() {
             say!(
                 "the reply reached max tokens while still thinking, so it has no answer: a thinking budget (reasoning_budget_tokens, in the request \
@@ -943,7 +936,7 @@ impl Service {
             );
         }
         if self.debug && !r.raw.is_empty() {
-            say!("raw: {}", py_repr(&J::from(decode(&self.parts.tok, &r.raw))));
+            say!("raw: {:?}", decode(&self.parts.tok, &r.raw));
         }
         timings
     }
@@ -1020,9 +1013,9 @@ impl Service {
     pub fn end_record(&self, record: &str, output_left: Option<Instant>) {
         let mut request_s = J::Null;
         self.with_record(Some(record), |r| {
-            request_s = J::from(output_left.map(|t| py_round((t - r.clock).as_secs_f64(), 3)));
+            request_s = J::from(output_left.map(|t| round((t - r.clock).as_secs_f64(), 3)));
             r.set("request_s", request_s.clone());
-            r.set("wallclock_s", J::from(py_round(r.clock.elapsed().as_secs_f64(), 3)));
+            r.set("wallclock_s", J::from(round(r.clock.elapsed().as_secs_f64(), 3)));
             r.set("finished_at", J::from(now()));
             let state = match (r.get("error"), r.get("outcome")) {
                 (Some(e), _) if e.truthy() => J::from("error"),
@@ -1093,16 +1086,16 @@ fn total(segments: &[Figures]) -> Option<Figures> {
 fn request_timings(prompt_tokens: usize, generated: usize, f: &Figures) -> J {
     let read = (prompt_tokens as u64).saturating_sub(f.reused);
     let decoded = if f.generated > 0 { f.generated } else { generated as u64 };
-    let per = |ms: f64, n: u64| (n > 0).then(|| py_round(ms / n as f64, 3));
-    let speed = |ms: f64, n: u64| (n > 0 && ms > 0.0).then(|| py_round(n as f64 / (ms / 1000.0), 1));
+    let per = |ms: f64, n: u64| (n > 0).then(|| round(ms / n as f64, 3));
+    let speed = |ms: f64, n: u64| (n > 0 && ms > 0.0).then(|| round(n as f64 / (ms / 1000.0), 1));
     J::obj([
         ("cache_n", J::from(f.reused)),
         ("prompt_n", J::from(read)),
-        ("prompt_ms", J::from(py_round(f.prompt_ms, 1))),
+        ("prompt_ms", J::from(round(f.prompt_ms, 1))),
         ("prompt_per_token_ms", J::from(per(f.prompt_ms, read))),
         ("prompt_per_second", J::from(speed(f.prompt_ms, read))),
         ("predicted_n", J::from(generated)),
-        ("predicted_ms", J::from(py_round(f.decode_ms, 1))),
+        ("predicted_ms", J::from(round(f.decode_ms, 1))),
         ("predicted_per_token_ms", J::from(per(f.decode_ms, decoded))),
         ("predicted_per_second", J::from(speed(f.decode_ms, decoded))),
         ("draft_n", J::from(f.drafts_offered)),
@@ -1135,6 +1128,41 @@ enum Pause {
     Literal(Vec<u32>),
 }
 
+/// The one call of a reply that may make no more.
+#[derive(PartialEq)]
+enum Single {
+    Free,
+    /// It has begun, under this id.
+    Open(String),
+    /// Whole: nothing after it is sent.
+    Done,
+}
+
+impl Single {
+    /// Whether the event still goes out.
+    fn takes(&mut self, ev: &Event) -> bool {
+        let (id, whole) = match ev {
+            _ if *self == Single::Done => return false,
+            Event::ToolStart { id, .. } => (id, false),
+            Event::ToolCall(c) => (&c.id, true),
+            _ => return true,
+        };
+        let own = !matches!(self, Single::Open(first) if first != id);
+        *self = if whole || !own { Single::Done } else { Single::Open(id.clone()) };
+        own
+    }
+}
+
+/// A prompt read whole.
+struct Prompt<'a> {
+    /// Its ids before the pictures and the forced opening.
+    text: Vec<u32>,
+    ids: Vec<u32>,
+    encoded: Vec<Encoded>,
+    /// Held while the pictures' files must stay.
+    turn: Option<Turn<'a>>,
+}
+
 /// A reply as it is read.
 struct Reply<'a> {
     svc: &'a Service,
@@ -1162,6 +1190,8 @@ struct Reply<'a> {
     budget: Option<usize>,
     thought: usize,
     force: Option<String>,
+    /// How far the only call a reply may make has come.
+    single: Option<Single>,
     literal_left: usize,
     /// This pass's tokens, and why it was ended.
     seg: Vec<u32>,
@@ -1186,6 +1216,9 @@ impl Reply<'_> {
 
     fn emit(&mut self, events: Vec<Event>) {
         for ev in events {
+            if self.single.as_mut().is_some_and(|s| !s.takes(&ev)) {
+                continue;
+            }
             self.answered |= !matches!(ev, Event::Reasoning(_) | Event::ToolArgs { .. });
             if self.send(Out::Event(ev)) == Flow::Stop {
                 return;
@@ -1258,8 +1291,8 @@ impl Reply<'_> {
         };
         self.n += 1;
         if self.first_token_s.is_none() {
-            self.first_token_s = Some(py_round(self.waiting.elapsed().as_secs_f64(), 3));
-            self.svc.with_record(self.record, |r| r.set("first_token_s", J::from(py_round(r.clock.elapsed().as_secs_f64(), 3))));
+            self.first_token_s = Some(round(self.waiting.elapsed().as_secs_f64(), 3));
+            self.svc.with_record(self.record, |r| r.set("first_token_s", J::from(round(r.clock.elapsed().as_secs_f64(), 3))));
         }
         if let Some(text) = self.svc.stops.get(&t) {
             self.at_stop(t, text);
@@ -1285,7 +1318,7 @@ impl Reply<'_> {
         if self.gone {
             return Flow::Stop;
         }
-        if self.stop_hit() {
+        if self.stop_hit() || self.single == Some(Single::Done) {
             self.finish = "stop";
             return Flow::Stop;
         }
@@ -1424,9 +1457,9 @@ impl Reply<'_> {
             self.finish = "cancel";
         } else if let (true, (Some(t), times)) = (self.repeated, self.run) {
             say!(
-                "the reply repeated one token ({}) {times} times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). \
+                "the reply repeated one token ({:?}) {times} times in a row: ended as \"length\" (repeat_stop_tokens in the config; 0 turns this off). \
                  If a new request with a short prompt does the same, restart the service and report it (#606)",
-                py_repr(&J::from(decode(&svc.parts.tok, &[t])))
+                decode(&svc.parts.tok, &[t])
             );
         }
         Ok(())

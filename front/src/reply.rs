@@ -1,9 +1,10 @@
 //! The reply's text on its way to the parser: bytes into characters, and stop strings.
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::fields::{array, given, refuse, wrong};
 use crate::tokenizer::Tokenizer;
 use crate::value::J;
 
-/// Holds a character split across tokens until it is whole; invalid bytes become U+FFFD as Python's decoder makes them.
+/// Holds a character split across tokens until it is whole; invalid bytes become U+FFFD.
 #[derive(Default)]
 pub struct Detokenizer {
     held: Vec<u8>,
@@ -30,10 +31,6 @@ impl Detokenizer {
                     out.push_str(&String::from_utf8_lossy(&self.held[at..good]));
                     at = good;
                     let Some(bad) = e.error_len() else { break };
-                    // half a surrogate pair is no character, but Python's decoder waits for its third byte
-                    if let [0xed, 0xa0..=0xbf] = self.held[at..] {
-                        break;
-                    }
                     out.push('\u{fffd}');
                     at += bad;
                 }
@@ -54,22 +51,16 @@ const STOP_MAX: usize = 4;
 
 /// OpenAI's `stop` or Anthropic's `stop_sequences`, empty strings left out.
 pub fn stop_strings(req: &J) -> Result<Vec<String>> {
-    let given = |key: &str| req.get(key).filter(|v| !v.is_null());
-    let strings = |v: &J| v.list()?.iter().map(|x| x.str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    let stops = if let Some(stop) = given("stop") {
-        let stops = match stop {
-            J::Str(s) => Some(vec![s.clone()]),
-            v => strings(v),
-        };
-        let stops = stops.ok_or_else(|| Error::invalid("stop must be a string or a list of strings"))?;
-        if stops.len() > STOP_MAX {
-            return Err(Error::Invalid(format!("stop takes at most {STOP_MAX} strings")));
-        }
-        stops
-    } else if let Some(stop) = given("stop_sequences") {
-        strings(stop).ok_or_else(|| Error::invalid("stop_sequences must be a list of strings"))?
-    } else {
-        vec![]
+    let strings = |key: &str, l: &[J]| {
+        let one = |(i, x): (usize, &J)| x.str().map(str::to_owned).ok_or_else(|| wrong(&format!("{key}[{i}]"), "a string", x));
+        l.iter().enumerate().map(one).collect::<Result<Vec<_>>>()
+    };
+    let stops = match given(req, "stop") {
+        Some(J::Str(s)) => vec![s.clone()],
+        Some(J::List(l)) if l.len() > STOP_MAX => return Err(refuse("stop", format!("stop takes at most {STOP_MAX} strings"))),
+        Some(J::List(l)) => strings("stop", l)?,
+        Some(v) => return Err(wrong("stop", "a string or an array of strings", v)),
+        None => strings("stop_sequences", array(req, "stop_sequences", "")?.unwrap_or(&[]))?,
     };
     Ok(stops.into_iter().filter(|s| !s.is_empty()).collect())
 }
@@ -160,9 +151,9 @@ mod tests {
         assert_eq!(of(r#"{"stop": null, "stop_sequences": ["b"]}"#), Ok(vec!["b".into()]));
         for (bad, why) in [
             (r#"{"stop": ["a", "b", "c", "d", "e"]}"#, "stop takes at most 4 strings"),
-            (r#"{"stop": 5}"#, "stop must be a string or a list of strings"),
-            (r#"{"stop_sequences": "END"}"#, "stop_sequences must be a list of strings"),
-            (r#"{"stop_sequences": [1]}"#, "stop_sequences must be a list of strings"),
+            (r#"{"stop": 5}"#, "stop must be a string or an array of strings, not a number"),
+            (r#"{"stop_sequences": "END"}"#, "stop_sequences must be an array, not a string"),
+            (r#"{"stop_sequences": [1]}"#, "stop_sequences[0] must be a string, not a number"),
         ] {
             assert_eq!(of(bad), Err(why.into()));
         }
@@ -187,8 +178,6 @@ mod tests {
         assert_eq!(d.bytes(b"\xe2\x82"), "");
         assert_eq!(d.bytes(b"x\xff"), "\u{fffd}x\u{fffd}");
         assert!(!d.pending());
-        assert_eq!(d.bytes(b"\xed\xa0"), "");
-        assert!(d.pending());
-        assert_eq!(d.bytes(b"a"), "\u{fffd}\u{fffd}a");
+        assert_eq!(d.bytes(b"\xed\xa0a"), "\u{fffd}\u{fffd}a");
     }
 }

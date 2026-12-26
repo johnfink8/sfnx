@@ -62,7 +62,7 @@ fn an_unknown_template_is_refused() {
     assert_ne!(other, source("tokenizer-35b"));
     for s in ["{{ messages[0].content }}", &other] {
         let e = Profile::of(&Template::new(s).unwrap()).unwrap_err();
-        assert!(e.starts_with("the chat template is none this server knows (qwen3.8, qwen4, nano): its generation prompt ends '"), "{e}");
+        assert!(e.starts_with("the chat template is none this server knows (qwen3.8, qwen4, nano): its generation prompt ends \""), "{e}");
     }
 }
 
@@ -71,9 +71,8 @@ fn levels_reach_the_prompt() {
     let effort = |v: &str| format!(r#""reasoning_effort": {v}"#);
     for (given, main, small, nano) in [
         ("null", "xhigh", "high", "high"),
-        ("false", "off", "off", "low"),
         (r#""none""#, "off", "off", "low"),
-        (r#""LOW""#, "low", "low", "low"),
+        (r#""minimal""#, "low", "low", "low"),
         (r#""medium""#, "medium", "high", "high"),
         (r#""high""#, "xhigh", "high", "high"),
         (r#""xhigh""#, "xhigh", "xhigh", "max"),
@@ -99,7 +98,7 @@ fn levels_reach_the_prompt() {
         assert!(anthropic("tokenizer-nano", req).contains(&format!("{{\"reasoning_effort\": \"{nano}\"}}")));
     }
     let e = QWEN4.kwargs(&j(r#"{"reasoning_effort": "huge"}"#)).unwrap_err().to_string();
-    assert_eq!(e, "reasoning effort 'huge' has no level in the qwen4 template");
+    assert_eq!(e, "reasoning effort \"huge\" has no level in the qwen4 template");
 }
 
 #[test]
@@ -125,8 +124,9 @@ fn empty_turns() {
     let say = |messages: &str, keep| t.render(j(messages).list().unwrap().to_vec(), J::Null, vec![], keep).unwrap();
     let ask = r#"{"role": "user", "content": "ls"}"#;
     for content in ["null", r#""""#, r#"" \n\t""#, "[]", r#"[{"type": "text", "text": ""}]"#] {
-        let history = format!(r#"[{ask}, {{"role": "assistant", "content": {content}, "reasoning_content": "Let me."}}, {ask}]"#);
-        assert_eq!(say(&history, false), say(&format!("[{ask}, {ask}]"), false));
+        let turn = |more: &str| say(&format!(r#"[{ask}, {{"role": "assistant", "content": {content}{more}}}, {ask}]"#), false);
+        assert_eq!(turn(""), say(&format!("[{ask}, {ask}]"), false));
+        assert!(turn(r#", "reasoning_content": "Let me.""#).contains("Let me."));
     }
     let empty = format!(r#"[{ask}, {{"role": "assistant", "content": ""}}, {ask}]"#);
     assert_ne!(say(&empty, true), say(&empty, false));
@@ -152,17 +152,19 @@ fn capabilities_follow_the_template() {
 
 #[test]
 fn forced_calls() {
-    let (one, two) = (j(r#"[{"name": "a"}]"#), j(r#"[{"name": "a"}, {"name": "b"}]"#));
-    let open = |p: &Profile, choice: &str, tools: &J| p.forced_call(Some(&j(choice)), tools).unwrap();
-    let named = r#"{"type": "tool", "name": "b"}"#;
+    let tools = |l: &str| j(l).list().unwrap().to_vec();
+    let (one, two) = (tools(r#"[{"name": "a"}]"#), tools(r#"[{"name": "a"}, {"name": "b"}]"#));
+    let named = |n: &str| Choice::Named(n.into());
     for (p, any, a, b) in [(&QWEN4, "<tool_call>\n<function=", "<tool_call>\n<function=a>\n", "<tool_call>\n<function=b>\n"), (&NANO, "[TOOL_CALLS]", "[TOOL_CALLS]a[ARGS]", "[TOOL_CALLS]b[ARGS]")] {
-        assert_eq!(open(p, r#""required""#, &one).as_deref(), Some(a));
-        assert_eq!(open(p, r#""required""#, &two).as_deref(), Some(any));
-        assert_eq!(open(p, named, &two).as_deref(), Some(b));
-        for (choice, tools) in [(r#""auto""#, &one), (r#""none""#, &one), (named, &one), (r#""required""#, &J::Null), (r#"{"type": "banana"}"#, &two)] {
-            assert_eq!(open(p, choice, tools), None);
+        assert_eq!(p.forced_call(&Choice::Any, &one).unwrap().as_deref(), Some(a));
+        assert_eq!(p.forced_call(&Choice::Any, &two).unwrap().as_deref(), Some(any));
+        assert_eq!(p.forced_call(&named("b"), &two).unwrap().as_deref(), Some(b));
+        for (choice, tools) in [(Choice::Auto, &one), (Choice::None, &one), (Choice::Auto, &vec![])] {
+            assert_eq!(p.forced_call(&choice, tools).unwrap(), None);
         }
-        assert_eq!(p.forced_call(None, &one).unwrap(), None);
+        for (choice, tools) in [(named("b"), &one), (named("a"), &vec![]), (Choice::Any, &vec![])] {
+            assert!(matches!(p.forced_call(&choice, tools), Err(Error::Param { param: Some(at), .. }) if at == "tool_choice"));
+        }
     }
 }
 

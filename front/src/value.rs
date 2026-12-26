@@ -1,4 +1,4 @@
-//! A JSON value and Python's spelling of it.
+//! A JSON value.
 use minijinja::Value;
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ impl J {
         J::Map(items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
     }
 
-    /// Python's `d[key] = v`: in the key's place, else at the end. Panics on a value that is no map.
+    /// In the key's place, else at the end. Panics on a value that is no map.
     pub fn set(&mut self, key: &str, v: J) {
         let J::Map(m) = self else { panic!("set {key:?} on a value that is not an object") };
         match m.iter_mut().find(|(k, _)| k == key) {
@@ -84,7 +84,7 @@ impl J {
         }
     }
 
-    /// Python's bool(x).
+    /// Neither null, false, 0 nor empty.
     pub fn truthy(&self) -> bool {
         match self {
             J::Null => false,
@@ -155,17 +155,18 @@ impl From<Vec<J>> for J {
     }
 }
 
-/// str.isspace(), which str.strip() uses: White_Space and the four separators U+001C..U+001F.
-pub fn py_space(c: char) -> bool {
+/// The white space the chat templates' `trim` takes away, as the models were trained with it: White_Space and the four
+/// separators U+001C..U+001F.
+pub fn jinja_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-pub fn py_strip(s: &str) -> &str {
-    s.trim_matches(py_space)
+pub fn jinja_trim(s: &str) -> &str {
+    s.trim_matches(jinja_space)
 }
 
-/// repr(float), which json.dumps writes too.
-pub fn py_float(f: f64, out: &mut String) {
+/// A float as the chat templates' `tojson` writes it.
+pub fn float_text(f: f64, out: &mut String) {
     if !f.is_finite() {
         return out.push_str(if f.is_nan() { "nan" } else if f > 0.0 { "inf" } else { "-inf" });
     }
@@ -207,51 +208,9 @@ pub fn py_float(f: f64, out: &mut String) {
     }
 }
 
-/// repr(v), as error messages quote a request's value.
-pub fn py_repr(v: &J) -> String {
-    match v {
-        J::Null => "None".into(),
-        J::Bool(b) => if *b { "True" } else { "False" }.into(),
-        J::Int(i) => i.to_string(),
-        J::Float(f) => {
-            let mut out = String::new();
-            py_float(*f, &mut out);
-            out
-        }
-        J::Str(s) => py_quote(s),
-        J::List(l) => format!("[{}]", l.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
-        J::Map(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", py_quote(k), py_repr(v))).collect::<Vec<_>>().join(", ")),
+pub fn round(x: f64, digits: usize) -> f64 {
+    if !x.is_finite() {
+        return x;
     }
-}
-
-/// str(v)
-pub fn py_str(v: &J) -> String {
-    v.str().map_or_else(|| py_repr(v), str::to_owned)
-}
-
-/// repr() of a string.
-pub fn py_quote(s: &str) -> String {
-    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
-    let mut out = String::from(quote);
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c == quote => out.extend(['\\', c]),
-            c if printable(c) => out.push(c),
-            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push_str(&format!("\\U{:08x}", c as u32)),
-        }
-    }
-    out.push(quote);
-    out
-}
-
-/// str.isprintable() for one character.
-fn printable(c: char) -> bool {
-    use unicode_properties::{GeneralCategoryGroup as G, UnicodeGeneralCategory};
-    c == ' ' || !matches!(c.general_category_group(), G::Other | G::Separator)
+    format!("{x:.digits$}").parse().expect("a formatted number reads back")
 }

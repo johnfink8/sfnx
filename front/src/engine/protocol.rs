@@ -1,6 +1,6 @@
 //! The engine's line protocol (tools/sfnx.cpp): the request lines written, and the lines read back.
 use crate::contract::{Figures, GenRequest};
-use crate::value::{J, py_float, py_quote};
+use crate::value::{J, float_text};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
@@ -45,7 +45,7 @@ impl<'a> Fields<'a> {
         Ok(Fields { line, words })
     }
     fn bad(&self, i: usize, name: &str) -> String {
-        format!("the engine's {} line has {name}={}: {}", self.words[0], py_quote(self.words[i]), shown(self.line))
+        format!("the engine's {} line has {name}={:?}: {}", self.words[0], self.words[i], shown(self.line))
     }
     fn whole(&self, i: usize, name: &str) -> Result<u64, String> {
         let w = self.words[i];
@@ -61,7 +61,7 @@ impl<'a> Fields<'a> {
 }
 
 fn shown(line: &str) -> String {
-    py_quote(&line.trim().chars().take(200).collect::<String>())
+    format!("{:?}", line.trim().chars().take(200).collect::<String>())
 }
 
 /// `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>`; the
@@ -93,21 +93,19 @@ pub fn parse_bdone(line: &str) -> Result<SlotDone, String> {
     })
 }
 
-/// ` name=repr(v)`
 fn float(keys: &mut String, name: &str, v: f64) {
     keys.push_str(&format!(" {name}="));
-    py_float(v, keys);
+    float_text(v, keys);
 }
+
+/// What a top_p of 0, "the likeliest token only", is to the engine, which takes none.
+const TOP_P_MIN: f64 = 1e-30;
 
 /// The request line's sampling keys, each with a space before it. An absent temperature keeps the engine's default,
 /// greedy, which 0 means too.
 pub fn sampling_keys(sampling: &J, image_keys: &[String]) -> String {
     let mut keys = String::new();
-    // isinstance(x, (int, float)): a bool is a number too
-    let num = |k: &str| match sampling.get(k) {
-        Some(J::Bool(b)) => Some(f64::from(u8::from(*b))),
-        v => v.and_then(J::num),
-    };
+    let num = |k: &str| sampling.get(k).and_then(J::num);
     let whole = |k: &str| match sampling.get(k) {
         Some(J::Int(i)) => Some(*i),
         _ => None,
@@ -116,7 +114,7 @@ pub fn sampling_keys(sampling: &J, image_keys: &[String]) -> String {
         float(&mut keys, "temperature", t);
     }
     if let Some(p) = num("top_p").filter(|p| *p < 1.0) {
-        float(&mut keys, "top_p", p);
+        float(&mut keys, "top_p", p.max(TOP_P_MIN));
     }
     if let Some(k) = whole("top_k").filter(|k| *k >= 0) {
         // 0 ("off") and lists wider than the engine keeps get all it has
@@ -136,7 +134,7 @@ pub fn sampling_keys(sampling: &J, image_keys: &[String]) -> String {
     }
     if penalised {
         // a penalty without a window counts over nothing
-        let n = whole("penalty_last_n").filter(|n| *n > 0).unwrap_or(PENALTY_LAST_N_DEFAULT);
+        let n = whole("penalty_last_n").filter(|n| *n >= 0).unwrap_or(PENALTY_LAST_N_DEFAULT);
         keys.push_str(&format!(" penalty_last_n={n}"));
     }
     // a negative seed (llama.cpp's -1, "random") is none, which the engine draws

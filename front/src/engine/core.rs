@@ -125,7 +125,7 @@ impl Core {
 
     /// The process a request died with, in words. Waits a moment for its status.
     pub fn died(&self, proc: &Proc) -> Error {
-        let code = proc.exit_code(Duration::from_secs(5)).map_or("None".to_owned(), |c| c.to_string());
+        let code = proc.exit_code(Duration::from_secs(5)).map_or("unknown".to_owned(), |c| c.to_string());
         let words = proc.ended_for.get().cloned();
         Error::EngineDied(words.unwrap_or_else(|| format!("the engine stopped unexpectedly (exit code {code})")))
     }
@@ -136,12 +136,12 @@ impl Core {
     /// `stops`: gives up once close() or kill() was called since that count.
     pub fn launch(self: &Arc<Self>, stops: u64) -> Result<()> {
         let Spawn { exe, args, cwd, log, env, .. } = &self.spawn;
-        let not_started = |e: io::Error| Error::EngineDied(format!("the engine could not be started: {}", os_words(&e, exe)));
+        let not_started = |e: io::Error| Error::EngineDied(format!("the engine could not be started: {exe}: {e}"));
         let mut log_file = None;
         let mut log_start = 0;
         if let Some(path) = log {
             let mut f = File::options().create(true).append(true).open(path).map_err(|e| {
-                Error::EngineDied(format!("the engine could not be started: {}", os_words(&e, &path.to_string_lossy())))
+                Error::EngineDied(format!("the engine could not be started: {}: {e}", path.display()))
             })?;
             log_start = f.metadata().map_err(not_started)?.len();
             // a line the log cannot take (a full disk) is no reason not to serve
@@ -774,14 +774,6 @@ fn narrate() -> mpsc::Sender<()> {
         say(&format!("[sfnx] no news of the start will follow: {e}"));
     }
     tx
-}
-
-/// Python's str(OSError) for a file.
-fn os_words(e: &io::Error, name: &str) -> String {
-    let Some(code) = e.raw_os_error() else { return e.to_string() };
-    let words = e.to_string();
-    let words = words.strip_suffix(&format!(" (os error {code})")).unwrap_or(&words);
-    format!("[Errno {code}] {words}: '{name}'")
 }
 
 fn local_time() -> String {

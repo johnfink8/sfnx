@@ -138,7 +138,7 @@ pub trait Parser: Send {
     fn in_content(&self) -> bool;
     /// The text held back because it may be the start of a tag.
     fn held(&self) -> &str;
-    /// White space or text held for another reason than a tag (Python's `pending`).
+    /// White space or text held for another reason than a tag.
     fn has_pending(&self) -> bool;
     /// The thinking's open code span or fence.
     fn in_code(&self) -> bool;

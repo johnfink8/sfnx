@@ -61,7 +61,6 @@ impl Drop for Server {
 const HI: &str = r#""messages": [{"role": "user", "content": "hi"}], "max_tokens": 200"#;
 
 #[test]
-#[ignore = "needs the merge"]
 fn every_api_answers_whole_and_streamed() {
     let s = Server::start(&["--script", "Thinking.</think>\n\nHello there.", "--no-api-monitor"]);
     assert!(s.lines[0].starts_with("[sfnx] chat template: "), "{:?}", s.lines);
@@ -85,16 +84,25 @@ fn every_api_answers_whole_and_streamed() {
 }
 
 #[test]
-#[ignore = "needs the merge"]
 fn bad_requests_are_told_in_the_apis_own_shape() {
     let s = Server::start(&[]);
     for (path, body, has) in [
         ("/v1/chat/completions", r#"{"messages": 5}"#, "invalid_request_error"),
         ("/v1/chat/completions", &format!("{{{HI}, \"temperature\": \"hot\"}}"), "temperature"),
-        ("/v1/chat/completions", &format!("{{{HI}, \"max_completion_tokens\": \"x\"}}"), "max_tokens"),
+        ("/v1/chat/completions", &format!("{{{HI}, \"max_completion_tokens\": \"x\"}}"), "\"param\": \"max_completion_tokens\""),
         ("/v1/messages", &format!("{{{HI}, \"stop_sequences\": 5}}"), "stop_sequences"),
         ("/v1/responses", r#"{"input": "hi", "temperature": "hot"}"#, "\"param\": \"temperature\""),
         ("/v1/responses", r#"{"input": "hi", "stop": 5}"#, "\"param\": \"stop\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"stream\": \"true\"}}"), "stream must be true or false, not a string"),
+        ("/v1/chat/completions", &format!("{{{HI}, \"response_format\": {{\"type\": \"xml\"}}}}"), "\"param\": \"response_format\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"n\": 2}}"), "\"param\": \"n\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"logprobs\": true}}"), "\"param\": \"logprobs\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"temperature\": 2.5}}"), "\"param\": \"temperature\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"tool_choice\": \"required\"}}"), "\"param\": \"tool_choice\""),
+        ("/v1/chat/completions", &format!("{{{HI}, \"temperature\": 1, \"temperature\": 0}}"), "temperature"),
+        ("/v1/messages", &format!("{{{HI}, \"tool_choice\": {{\"type\": \"any\"}}}}"), "{\"type\": \"error\", \"error\": {\"type\": \"invalid_request_error\""),
+        ("/v1/responses", r#"{"input": "hi", "tool_choice": "required"}"#, "\"param\": \"tool_choice\""),
+        ("/v1/responses", r#"{"input": "hi", "max_output_tokens": 0}"#, "\"param\": \"max_output_tokens\""),
     ] {
         let (code, answer) = s.ask("POST", path, "", body);
         assert!(code == 400 && answer.contains(has), "{path} {body}: {code} {answer}");
@@ -104,8 +112,59 @@ fn bad_requests_are_told_in_the_apis_own_shape() {
     assert!(code == 400 && answer.contains("a web page of another origin"), "{answer}");
 }
 
+const TOOL: &str = r#"{"name": "f", "parameters": {"type": "object", "properties": {"s": {"type": ["string", "null"]}, "n": {"type": "integer"}}}}"#;
+
+fn events(body: &str) -> Vec<J> {
+    body.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]").map(|l| json::loads(l).unwrap()).collect()
+}
+
 #[test]
-#[ignore = "needs the merge"]
+fn usage_streams_only_when_asked_for() {
+    let s = Server::start(&["--script", "ok.</think>\n\nfine"]);
+    let ask = |more: &str| events(&s.ask("POST", "/v1/chat/completions", "", &format!("{{{HI}, \"stream\": true{more}}}")).1);
+    assert!(ask("").iter().all(|e| e.get("usage").is_none()));
+    let asked = ask(r#", "stream_options": {"include_usage": true}"#);
+    let (last, rest) = asked.split_last().unwrap();
+    assert!(last.get("choices").and_then(J::list).unwrap().is_empty() && num(last.get("usage").unwrap(), "completion_tokens") > 0.0);
+    assert!(rest.iter().all(|e| e.get("usage") == Some(&J::Null)));
+    // the monitor has it either way
+    let records = s.ask("GET", "/api/requests", "", "").1;
+    assert_eq!(records.matches("\"completion_tokens\": ").count(), 2, "{records}");
+}
+
+#[test]
+fn a_choice_of_tool_and_one_call_at_a_time() {
+    let call = |s: &str| format!("<tool_call>\n<function=f>\n<parameter=s>\n{s}\n</parameter>\n</function>\n</tool_call>");
+    let s = Server::start(&["--script-cycle", "--script", &format!("ok.</think>\n\n{}\n{}", call("123"), call("true"))]);
+    let chat = format!(r#""tools": [{{"type": "function", "function": {TOOL}}}]"#);
+    let tool = TOOL.replacen('{', r#"{"type": "function", "#, 1);
+    let anthropic = TOOL.replace("parameters", "input_schema");
+    let calls = |path: &str, body: &str| {
+        let (code, body) = s.ask("POST", path, "", body);
+        assert_eq!(code, 200, "{body}");
+        (body.matches("\\\"s\\\":\\\"").count() + body.matches("{\"s\": \"").count(), body)
+    };
+    for (one, n) in [(false, 2), (true, 1)] {
+        let (got, body) = calls("/v1/chat/completions", &format!("{{{HI}, {chat}, \"parallel_tool_calls\": {}}}", !one));
+        assert_eq!(got, n, "{body}");
+        let (got, body) = calls("/v1/responses", &format!("{{\"input\": \"hi\", \"tools\": [{tool}], \"parallel_tool_calls\": {}}}", !one));
+        assert_eq!(got, n, "{body}");
+        let (got, body) = calls("/v1/messages", &format!("{{{HI}, \"tools\": [{anthropic}], \"tool_choice\": {{\"type\": \"auto\", \"disable_parallel_tool_use\": {one}}}}}"));
+        assert_eq!(got, n, "{body}");
+    }
+    let (code, body) = s.ask("POST", "/v1/responses", "", &format!(r#"{{"input": "hi", "tools": [{tool}], "tool_choice": {{"type": "function", "name": "g"}}}}"#));
+    assert!(code == 400 && body.contains("tool_choice names"), "{body}");
+}
+
+#[test]
+fn an_answer_cut_off_by_its_limit_keeps_what_there_is() {
+    let s = Server::start(&["--script", "ok.</think>\n\n{\"a\": \"one two three four five six seven\"}"]);
+    let body = r#"{"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9, "response_format": {"type": "json_object"}}"#;
+    let (code, body) = s.ask("POST", "/v1/chat/completions", "", body);
+    assert!(code == 200 && body.contains("\"finish_reason\": \"length\"") && body.contains("{\\\"a\\\": \\\"one"), "{code} {body}");
+}
+
+#[test]
 fn the_monitor_keeps_a_request_and_its_end() {
     let s = Server::start(&["--script", "ok.</think>\n\nfine"]);
     s.ask("POST", "/v1/chat/completions", "", &format!("{{{HI}, \"stream\": true}}"));
@@ -166,7 +225,6 @@ fn a_client_that_left_has_no_request_time() {
 }
 
 #[test]
-#[ignore = "needs the merge"]
 fn a_signal_stops_it_cleanly() {
     let mut s = Server::start(&[]);
     // SAFETY: the process is this test's own child, not yet waited for.
@@ -178,7 +236,7 @@ fn a_signal_stops_it_cleanly() {
 fn a_bad_command_line_is_a_2_and_help_a_0() {
     let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_sfnx-front")).args(args).output().unwrap();
     let r = run(&["--port", "x"]);
-    assert!(r.status.code() == Some(2) && r.stdout.is_empty() && String::from_utf8_lossy(&r.stderr).contains("invalid int value: 'x'"));
+    assert!(r.status.code() == Some(2) && r.stdout.is_empty() && String::from_utf8_lossy(&r.stderr).contains("--port must be a whole number"));
     let r = run(&["--help"]);
     assert!(r.status.code() == Some(0) && r.stdout.starts_with(b"usage: "));
     let r = run(&["--check-config", "/none.json"]);

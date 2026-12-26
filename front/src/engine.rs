@@ -12,7 +12,7 @@ pub mod watch;
 use self::core::{Core, arg};
 use crate::contract::{Cancel, Ended, Engine, Flow, GenRequest, Step};
 use crate::error::Result;
-use crate::value::J;
+use crate::value::{J, round};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -194,7 +194,7 @@ impl Engine for Resident {
                 return J::obj([("slot", b.into()), ("state", "idle".into()), ("held_tokens", s.held.len().into())]);
             };
             let reading = l.decoding_since.is_none();
-            let rate = l.decoding_since.map(|t| state::tenth(l.generated as f64 / t.elapsed().as_secs_f64().max(1e-6)));
+            let rate = l.decoding_since.map(|t| round(l.generated as f64 / t.elapsed().as_secs_f64().max(1e-6), 1));
             J::obj([
                 ("slot", b.into()),
                 ("state", if reading { "reading" } else { "decoding" }.into()),
@@ -206,7 +206,7 @@ impl Engine for Resident {
                 ("read_ms", l.read_ms.into()),
                 ("generated", l.generated.into()),
                 ("context_tokens", (l.prompt_tokens + l.generated).into()),
-                ("elapsed_s", state::tenth(Instant::now().duration_since(l.started).as_secs_f64()).into()),
+                ("elapsed_s", round(Instant::now().duration_since(l.started).as_secs_f64(), 1).into()),
                 ("tok_s", rate.into()),
             ])
         };

@@ -14,7 +14,7 @@ use super::core::{Facts, Proc};
 use super::protocol::SlotDone;
 use super::watch::Watch;
 use crate::contract::Figures;
-use crate::value::J;
+use crate::value::{J, round};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -151,13 +151,8 @@ impl ReadMeter {
     pub fn rate(&self) -> Option<f64> {
         let (first, last) = self.0?;
         let span = (last.0 - first.0).as_secs_f64();
-        (span >= 0.2).then(|| tenth((last.1 as f64 - first.1 as f64) / span))
+        (span >= 0.2).then(|| round((last.1 as f64 - first.1 as f64) / span, 1))
     }
-}
-
-/// Python's round(x, 1).
-pub fn tenth(x: f64) -> f64 {
-    format!("{x:.1}").parse().expect("a formatted number")
 }
 
 /// One engine process from its READY on.

@@ -1,14 +1,15 @@
 //! The endpoints: who may call them, which part answers, and how each failure is told.
 use crate::config::{clean_shared, pairs};
 use crate::contract::{Cancel, Flow};
-use crate::convert::{anthropic_budget, anthropic_to_messages, images_of, openai_to_messages, tool_choice_of};
+use crate::convert::{Calls, Chat, Choice, anthropic_budget, anthropic_choice, anthropic_to_messages, chat_choice, images_of, openai_to_messages, responses_choice, token_limit};
 use crate::error::{Error, Result, error_body};
+use crate::fields::{flag, given, object, refuse};
 use crate::http::{self, Conn, Request};
 use crate::json;
 use crate::monitor::say;
-use crate::service::{Out, Plan, Service};
+use crate::service::{Done, Out, Plan, Service};
 use crate::structured::prepare_format;
-use crate::value::{J, py_quote, py_repr, py_space, py_strip};
+use crate::value::J;
 use crate::{anthropic, openai, responses};
 use std::any::Any;
 use std::collections::{BTreeSet, HashSet};
@@ -61,7 +62,7 @@ fn hostname() -> String {
 /// The name in a Host header or an origin's host[:port]: "Example.com:8080" is "example.com", "[::1]:8095" is "::1"; ""
 /// when it is malformed.
 pub fn host_name(value: &str) -> String {
-    let v = py_strip(value).to_lowercase();
+    let v = value.trim().to_lowercase();
     let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c.general_category_group() == GeneralCategoryGroup::Number);
     if let Some(rest) = v.strip_prefix('[') {
         return match rest.split_once(']') {
@@ -124,7 +125,7 @@ fn names_of(bind: &str, allowed: &[String], lan: impl Fn() -> Vec<String>) -> Ve
 /// server answers to pass. An IP address passes (rebinding needs a name), as does "*.localhost" (browsers never ask DNS
 /// for it) and a request without a Host header (browsers always send one).
 pub fn host_allowed(host: Option<&str>, names: &[String], any: bool) -> bool {
-    let Some(host) = host.filter(|h| !any && !py_strip(h).is_empty()) else { return true };
+    let Some(host) = host.filter(|h| !any && !h.trim().is_empty()) else { return true };
     let name = host_name(host);
     !name.is_empty() && (is_ip(&name) || name == "localhost" || name.ends_with(".localhost") || name_in(&name, names))
 }
@@ -133,12 +134,12 @@ pub fn host_allowed(host: Option<&str>, names: &[String], any: bool) -> bool {
 /// to, on any port. No IP passes on trust, nor does "null", which any site can send. Another scheme (a browser extension's,
 /// a desktop app's) does: no web site can send one.
 pub fn origin_allowed(origin: &str, host: Option<&str>, names: &[String]) -> bool {
-    let origin = py_strip(origin).trim_end_matches('/').to_lowercase();
+    let origin = origin.trim().trim_end_matches('/').to_lowercase();
     let Some((scheme, rest)) = origin.split_once("://").filter(|(s, _)| !s.is_empty()) else { return false };
     if scheme != "http" && scheme != "https" {
         return true;
     }
-    if host.is_some_and(|h| !h.is_empty() && rest == py_strip(h).to_lowercase()) {
+    if host.is_some_and(|h| !h.is_empty() && rest == h.trim().to_lowercase()) {
         return true;
     }
     let name = host_name(rest);
@@ -226,7 +227,7 @@ const RESPONSES: &str = "/v1/responses";
 
 /// Serves connections until the process ends.
 pub fn serve(listener: TcpListener, svc: Arc<Service>, access: Access) -> io::Result<Infallible> {
-    let front = Front { svc, noted: Mutex::default() };
+    let front = Front { svc, noted: Noted::default() };
     serve_with(listener, access, Arc::new(move |conn, call| front.answer(conn, call)))
 }
 
@@ -240,9 +241,9 @@ fn request(mut conn: Conn, access: &Access, answer: Answer) {
     let done = catch_unwind(AssertUnwindSafe(|| dispatch(&mut conn, access, answer)));
     if let Err(panic) = done {
         let r = &conn.request;
-        say(&format!("[sfnx] 500 the server failed on {} {}: {}", py_quote(&r.method), py_quote(&r.target), panic_text(&*panic)));
+        say(&format!("[sfnx] 500 the server failed on {:?} {:?}: {}", r.method, r.target, panic_text(&*panic)));
         if !conn.answered {
-            let _ = conn.json(500, &error_body("server_error", "the server failed on this request; its journal says why"), &[]);
+            let _ = conn.json(500, &told(conn.request.path(), "server_error", "the server failed on this request; its journal says why", None, None), &[]);
         }
     }
 }
@@ -264,7 +265,7 @@ fn dispatch(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> 
     // with a key a rebinding page cannot authenticate, and tunnels and proxies that pass their own name on keep working
     let host = conn.request.header("Host").map(str::to_owned);
     if access.keys.is_empty() && !host_allowed(host.as_deref(), &access.names, access.allowed_hosts.iter().any(|h| h == "*")) {
-        let host = py_quote(&host.unwrap_or_default());
+        let host = format!("{:?}", host.unwrap_or_default());
         say(&format!(
             "[sfnx] refused a request for Host {host} from {}: not a name this server answers to (add it to \"allowed_hosts\" in the config or STRATA_ALLOWED_HOSTS, or set an API key)",
             conn.peer
@@ -272,7 +273,7 @@ fn dispatch(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> 
         let why = format!(
             "Host {host} is not allowed (DNS rebinding protection). Reaching sFNX under this name on purpose? Add it to \"allowed_hosts\" in the config (serve/sfnx.json) or to the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which turns this check off"
         );
-        return conn.json(403, &error_body("forbidden", &why), &[]);
+        return conn.json(403, &told(conn.request.path(), "forbidden", &why, None, None), &[]);
     }
     match conn.request.method.as_str() {
         "GET" => get(conn, access, answer),
@@ -287,11 +288,11 @@ fn authorized(conn: &mut Conn, access: &Access) -> io::Result<bool> {
     }
     let auth = conn.request.header("Authorization").unwrap_or("");
     let bearer = auth.get(..7).is_some_and(|b| b.eq_ignore_ascii_case("bearer "));
-    let given = if bearer { auth[7..].trim_matches(py_space) } else { conn.request.header("x-api-key").unwrap_or("") };
+    let given = if bearer { auth[7..].trim_matches(char::is_whitespace) } else { conn.request.header("x-api-key").unwrap_or("") };
     if key_matches(given, &access.keys) {
         return Ok(true);
     }
-    conn.json(401, &error_body("authentication_error", "missing or wrong API key"), &[])?;
+    conn.json(401, &told(conn.request.path(), "authentication_error", "missing or wrong API key", None, None), &[])?;
     Ok(false)
 }
 
@@ -320,15 +321,15 @@ fn get(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
 fn foreign_page(conn: &mut Conn, access: &Access) -> io::Result<bool> {
     let Some(origin) = conn.request.header("Origin").filter(|o| access.keys.is_empty() && !o.is_empty()) else { return Ok(false) };
     if !origin_allowed(origin, conn.request.header("Host"), &access.names) {
-        say(&format!("[sfnx] refused an API request from the web page {} (no API key; add its host to \"allowed_hosts\" in the config)", py_quote(origin)));
+        say(&format!("[sfnx] refused an API request from the web page {:?} (no API key; add its host to \"allowed_hosts\" in the config)", origin));
         let why = format!(
             "web pages of {origin} may not use this server without an API key; set \"api_key\", or add the page's host to \"allowed_hosts\" in the config"
         );
-        conn.json(403, &error_body("forbidden", &why), &[])?;
+        conn.json(403, &told(conn.request.path(), "forbidden", &why, None, None), &[])?;
         return Ok(true);
     }
     if !sends_json(&conn.request) {
-        conn.json(415, &message("send application/json"), &[])?;
+        conn.json(415, &told(conn.request.path(), "invalid_request_error", "send application/json", None, None), &[])?;
         return Ok(true);
     }
     Ok(false)
@@ -346,12 +347,12 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
     if path == "/settings" {
         return match read {
             Ok(body) => settings(conn, &body, answer),
-            Err(e) => refuse(conn, "", e),
+            Err(e) => refused(conn, "", e),
         };
     }
-    let req = match read.and_then(|b| object(&b)) {
+    let req = match read.and_then(|b| body_of(&b)) {
         Ok(req) => req,
-        Err(e) => return refuse(conn, &path, e),
+        Err(e) => return refused(conn, &path, e),
     };
     if path.starts_with("/v1/responses/") {
         // retrieve, delete, cancel, compact: nothing is stored
@@ -366,9 +367,9 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
 }
 
 /// The body as a JSON object; an empty one is {}.
-fn object(body: &[u8]) -> Result<J> {
+fn body_of(body: &[u8]) -> Result<J> {
     let text = decode(body).map_err(Error::Invalid)?;
-    let req = json::loads(if body.is_empty() { "{}" } else { text }).map_err(Error::Invalid)?;
+    let req = json::loads_unique(if body.is_empty() { "{}" } else { text }).map_err(Error::Invalid)?;
     if req.map().is_none() {
         return Err(Error::invalid("send a JSON object"));
     }
@@ -409,50 +410,56 @@ fn responses_error(message: &str, param: Option<&str>, code: Option<&str>) -> J 
     responses::error_body(message, "invalid_request_error", param, code)
 }
 
+fn is_messages(path: &str) -> bool {
+    MESSAGES.iter().any(|(p, _)| *p == path)
+}
+
+/// An error's body in the shape of the path's API. `kind`: OpenAI's word for it.
+fn told(path: &str, kind: &str, text: &str, param: Option<&str>, code: Option<&str>) -> J {
+    if !is_messages(path) {
+        return responses::error_body(text, kind, param, code);
+    }
+    let kind = match kind {
+        "server_error" => "api_error",
+        "forbidden" => "permission_error",
+        kind => kind,
+    };
+    let mut body = error_body(kind, text);
+    if let J::Map(m) = &mut body {
+        m.insert(0, ("type".to_owned(), "error".into()));
+    }
+    body
+}
+
 /// The status and body of a failure before the answer began, and the Retry-After. None: there is no client to tell.
 fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
     let text = e.to_string();
-    let server = |m: &str| error_body("server_error", m);
+    let bad = |param: Option<&str>, code: Option<&str>| told(path, "invalid_request_error", &text, param, code);
+    let server = |m: &str| told(path, "server_error", m, None, None);
     Some(match e {
-        Error::Param { param, code, .. } if path == RESPONSES => (400, responses_error(&text, param.as_deref(), code.as_deref()), None),
-        Error::Invalid(_) | Error::Param { .. } | Error::EngineRefused(_) if path == RESPONSES => (400, responses_error(&text, None, None), None),
-        Error::Invalid(_) | Error::Param { .. } | Error::EngineRefused(_) => (400, error_body("invalid_request_error", &text), None),
-        Error::Body(status, _) => (*status, error_body("invalid_request_error", &text), None),
+        Error::Param { param, code, .. } => (400, bad(param.as_deref(), code.as_deref()), None),
+        Error::Invalid(_) | Error::EngineRefused(_) => (400, bad(None, None), None),
+        Error::Body(status, _) => (*status, bad(None, None), None),
         Error::Structured(_) => {
-            let kind = J::from("structured_output_failed");
-            (502, J::obj([("error", J::obj([("type", kind.clone()), ("code", kind), ("message", text.into())]))]), None)
+            const KIND: &str = "structured_output_failed";
+            (502, told(path, KIND, &text, None, Some(KIND)), None)
         }
+        Error::Busy(_, after) if is_messages(path) => (503, told(path, "overloaded_error", &text, None, None), after.filter(|s| *s > 0)),
         Error::Busy(_, after) => (503, server(&text), after.filter(|s| *s > 0)),
         Error::EngineStarting(_) | Error::EngineStuck(_) => (503, server(&text), None),
         Error::EngineDied(_) => (503, server(&format!("{text}; the next request restarts it")), None),
-        Error::SlotLost(_) if path == RESPONSES => (500, responses_error(&text, None, None), None),
         Error::SlotLost(_) => (500, server(&text), None),
         Error::ClientGone => return None,
     })
 }
 
-fn refuse(conn: &mut Conn, path: &str, e: Error) -> io::Result<()> {
-    if matches!(e, Error::Invalid(_) | Error::EngineRefused(_)) {
+fn refused(conn: &mut Conn, path: &str, e: Error) -> io::Result<()> {
+    if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::EngineRefused(_)) {
         say(&format!("[sfnx] 400 invalid request: {e}"));
     }
     let Some((status, body, after)) = failure(path, &e) else { return Ok(()) };
     let retry: Vec<(&str, String)> = after.iter().map(|s| ("Retry-After", s.to_string())).collect();
     conn.json(status, &body, &retry)
-}
-
-/// json.dumps with every character outside ASCII escaped.
-fn ascii(v: &J) -> String {
-    let mut out = String::new();
-    for c in json::dumps(v).chars() {
-        if c.is_ascii() {
-            out.push(c);
-            continue;
-        }
-        for u in c.encode_utf16(&mut [0; 2]) {
-            out.push_str(&format!("\\u{u:04x}"));
-        }
-    }
-    out
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -500,13 +507,13 @@ impl Api {
         let err = match (self, e) {
             (Api::Anthropic, _) => error_body("api_error", &text),
             (_, Error::Structured(_)) => failure(CHAT, e)?.1,
-            _ => error_body("server_error", &text),
+            _ => told(CHAT, "server_error", &text, None, None),
         };
         let noted = err.get("error").cloned().unwrap_or_default();
         let piece = if self == Api::Anthropic {
-            format!("event: error\ndata: {}\n\n", ascii(&J::obj([("type", "error".into()), ("error", noted.clone())])))
+            format!("event: error\ndata: {}\n\n", json::dumps(&J::obj([("type", "error".into()), ("error", noted.clone())])))
         } else {
-            format!("data: {}\n\ndata: [DONE]\n\n", ascii(&err))
+            format!("data: {}\n\ndata: [DONE]\n\n", json::dumps(&err))
         };
         Some((noted, piece))
     }
@@ -608,57 +615,46 @@ fn stream(
 
 struct Front {
     svc: Arc<Service>,
-    /// The hosted tools already said to be left out.
-    noted: Mutex<HashSet<String>>,
+    noted: Noted,
+}
+
+/// The hosted tools already said to be left out: once per tool, not per request.
+#[derive(Default)]
+struct Noted(Mutex<HashSet<String>>);
+
+impl Noted {
+    fn skipped(&self, path: &str, tools: &[String]) {
+        let mut noted = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let new: BTreeSet<&str> = tools.iter().filter(|t| noted.insert((*t).clone())).map(String::as_str).collect();
+        if !new.is_empty() {
+            say(&format!("[sfnx] {path}: left out the hosted tools {} (this server cannot run them)", new.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+    }
 }
 
 /// An Anthropic request with its thinking.budget_tokens under the name every API's budget has.
-fn with_budget(mut req: J) -> J {
-    if let Some(n) = anthropic_budget(&req) {
+fn with_budget(mut req: J) -> Result<J> {
+    if let Some(n) = anthropic_budget(&req)?.filter(|_| given(&req, "reasoning_budget_tokens").is_none()) {
         req.set("reasoning_budget_tokens", J::Int(n));
     }
-    req
-}
-
-/// A max tokens field; 0 when it is missing, null or 0.
-fn token_count(req: &J, keys: &[&str]) -> Result<i128> {
-    let Some(v) = keys.iter().filter_map(|k| req.get(k)).find(|v| v.truthy()) else { return Ok(0) };
-    let n = match v {
-        J::Bool(b) => Some(i128::from(*b)),
-        J::Int(n) => Some(*n),
-        J::Float(f) if f.is_finite() => Some(*f as i128),
-        J::Str(s) => s.trim().parse().ok(),
-        _ => None,
-    };
-    n.ok_or_else(|| Error::Invalid(format!("max_tokens: a whole number, not {}", py_repr(v))))
+    Ok(req)
 }
 
 /// A page of another origin must not have a file on this machine read as a picture: data: and http(s) ones are its own to
 /// send.
-fn no_local_images(r: &Request, messages: &[J]) -> Result<()> {
+fn no_local_images(r: &Request, messages: &[J], field: &str) -> Result<()> {
     let own = |src: &String| ["data:", "http://", "https://"].iter().any(|p| src.starts_with(p));
     if foreign_origin(r) && !images_of(messages).iter().all(own) {
-        return Err(Error::invalid("a web page of another origin cannot have a file on this machine read as an image: send it as a data: URL"));
+        return Err(refuse(field, "a web page of another origin cannot have a file on this machine read as an image: send it as a data: URL"));
     }
     Ok(())
 }
 
-/// The field a refused Responses request is about.
-fn param_of(message: &str) -> &str {
-    let head = message.split(':').next().unwrap_or("");
-    match head {
-        h if h.starts_with("reasoning_budget_tokens=") => "reasoning_budget_tokens",
-        h if h.starts_with("stop ") || h.starts_with("stop_sequences ") => "stop",
-        h => h,
-    }
-}
-
-fn as_param(e: Error, param: Option<&str>) -> Error {
+/// A failure to read the prompt, as one of the field that holds the conversation.
+fn about(e: Error, field: &str) -> Error {
     match e {
-        Error::Invalid(message) => {
-            let code = (param == Some("input") && message.contains("context")).then(|| "context_length_exceeded".to_owned());
-            Error::Param { param: Some(param.unwrap_or_else(|| param_of(&message)).to_owned()), code, message }
-        }
+        Error::Invalid(message) => refuse(field, message),
+        Error::Param { message, param: None, code } => Error::Param { message, param: Some(field.to_owned()), code },
         e => e,
     }
 }
@@ -671,7 +667,7 @@ impl Debug {
         if std::env::var_os("STRATA_DEBUG").is_none_or(|v| v.is_empty()) {
             return Debug(None);
         }
-        let get = |k: &str| py_repr(req.get(k).unwrap_or(&J::Null));
+        let get = |k: &str| json::dumps(req.get(k).unwrap_or(&J::Null));
         let last = messages.last();
         let body = match last.and_then(|m| m.get("content")) {
             Some(J::Str(s)) => s.clone(),
@@ -689,15 +685,15 @@ impl Debug {
             ),
             format!(
                 "stream={} prompt_tokens=",
-                if req.get("stream").is_some_and(J::truthy) { "True" } else { "False" }
-            ) + "{}" + &format!(" last={}:{}", py_repr(last.and_then(|m| m.get("role")).unwrap_or(&J::Null)), py_quote(&preview)),
+                req.get("stream").is_some_and(J::truthy)
+            ) + "{}" + &format!(" last={}:{preview:?}", last.and_then(|m| m.get("role")).and_then(J::str).unwrap_or("")),
         )))
     }
 
     fn say(self, plan: &Plan) {
         if let Some((head, tail)) = self.0 {
             let tail = tail.replacen("{}", &plan.ids.len().to_string(), 1);
-            say(&format!("{head} max_new={} thinking={} {tail}", plan.max_new, if plan.thinking { "True" } else { "False" }));
+            say(&format!("{head} max_new={} thinking={} {tail}", plan.max_new, plan.thinking));
         }
     }
 }
@@ -794,52 +790,70 @@ impl Asked<'_> {
         Ok(self.conn.end()?)
     }
 
+    /// What the choice asks of the reply; one of "none" takes the tools away.
+    fn calls(&self, chat: &mut Chat, choice: &Choice, single: bool) -> Result<Calls> {
+        if *choice == Choice::None {
+            chat.without_tools();
+        }
+        Ok(Calls { force: self.svc.parts.profile.forced_call(choice, &chat.callable())?, single })
+    }
+
     fn chat(&mut self, req: J) -> std::result::Result<(), Stop> {
-        let svc = self.svc;
+        let (svc, record) = (self.svc, self.record);
         let req = svc.with_shared(req, false);
         let mut chat = openai_to_messages(&req)?;
-        no_local_images(&self.conn.request, &chat.messages)?;
-        if tool_choice_of(req.get("tool_choice"))?.0 == "none" {
-            chat.tools = J::Null;
-        }
-        let force = svc.parts.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
-        let (messages, validator) = prepare_format(req.get("response_format"), std::mem::take(&mut chat.messages), false)?;
+        no_local_images(&self.conn.request, &chat.messages, "messages")?;
+        let calls = self.calls(&mut chat, &chat_choice(&req)?, flag(&req, "parallel_tool_calls", "")? == Some(false))?;
+        let (messages, validator) = prepare_format(req.get("response_format"), std::mem::take(&mut chat.messages), false).map_err(|e| about(e, "response_format"))?;
         chat.messages = messages;
         if validator.is_some() && chat.tools.truthy() {
-            return Err(Error::invalid("structured response_format with tools is not supported").into());
+            return Err(refuse("response_format", "structured response_format with tools is not supported").into());
         }
-        svc.load(self.record)?;
-        let max_new = token_count(&req, &["max_completion_tokens", "max_tokens"])?;
+        let max_new = token_limit(&req, &["max_completion_tokens", "max_tokens"])?;
+        let streamed = flag(&req, "stream", "")? == Some(true);
+        let options = object(&req, "stream_options", "")?;
+        let tell_usage = options.map(|o| flag(o, "include_usage", "stream_options")).transpose()?.flatten() == Some(true);
         let req = svc.check_request(req)?;
+        svc.load(self.record)?;
         let cancel = Cancel::default();
         self.conn.watch(&cancel);
         let debug = Debug::new("openai", &req, &chat.messages, &chat.tools);
-        let streamed = req.get("stream").is_some_and(J::truthy);
-        let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
+        let plan = svc.prepare(chat, req, max_new, calls, &cancel).map_err(|e| about(e, "messages"))?;
         debug.say(&plan);
-        let mut out = openai::Stream::new(&svc.parts.model, plan.ids.len(), validator);
+        let mut out = openai::Stream::new(&svc.parts.model, plan.ids.len(), validator, tell_usage || !streamed);
         let start = out.start();
-        let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut |o| out.push(o).map(|new| if new.is_empty() && out.keep_alive_due() { vec![J::Null] } else { new }), openai::collect);
+        let mut push = |o: &Out| {
+            let new = out.push(o);
+            if let (Out::Done(Done { timings, .. }), Some(r)) = (o, record) {
+                svc.note_record(r, vec![("usage", out.usage().clone()), ("timings", timings.clone())]);
+            }
+            new.map(|new| if new.is_empty() && out.keep_alive_due() { vec![J::Null] } else { new })
+        };
+        let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut push, openai::collect);
         if streamed { self.close(Api::OpenAi, ran) } else { ran }
     }
 
-    fn messages(&mut self, req: J) -> std::result::Result<(), Stop> {
+    /// An Anthropic request read and checked, as both of its endpoints take it.
+    fn anthropic(&self, req: J) -> Result<(J, Chat, Calls)> {
+        let req = self.svc.with_shared(req, true);
+        let mut chat = anthropic_to_messages(&req, self.svc.parts.settings.anthropic_think_unasked)?;
+        no_local_images(&self.conn.request, &chat.messages, "messages")?;
+        let (choice, single) = anthropic_choice(&req)?;
+        let calls = self.calls(&mut chat, &choice, single)?;
+        Ok((self.svc.check_request(with_budget(req)?)?, chat, calls))
+    }
+
+    fn messages(&mut self, req: J, noted: &Noted) -> std::result::Result<(), Stop> {
         let svc = self.svc;
+        let (req, chat, calls) = self.anthropic(req)?;
+        noted.skipped("/v1/messages", &chat.skipped);
+        let max_new = token_limit(&req, &["max_tokens"])?;
+        let streamed = flag(&req, "stream", "")? == Some(true);
         svc.load(self.record)?;
-        let req = svc.with_shared(req, true);
-        let mut chat = anthropic_to_messages(&req, svc.parts.settings.anthropic_think_unasked)?;
-        no_local_images(&self.conn.request, &chat.messages)?;
-        if tool_choice_of(req.get("tool_choice"))?.0 == "none" {
-            chat.tools = J::Null;
-        }
-        let force = svc.parts.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
-        let max_new = token_count(&req, &["max_tokens"])?;
-        let req = svc.check_request(with_budget(req))?;
         let cancel = Cancel::default();
         self.conn.watch(&cancel);
         let debug = Debug::new("anthropic", &req, &chat.messages, &chat.tools);
-        let streamed = req.get("stream").is_some_and(J::truthy);
-        let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
+        let plan = svc.prepare(chat, req, max_new, calls, &cancel).map_err(|e| about(e, "messages"))?;
         debug.say(&plan);
         let mut out = anthropic::Stream::new(&svc.parts.model, plan.ids.len());
         let start = out.start();
@@ -848,41 +862,39 @@ impl Asked<'_> {
     }
 
     fn count_tokens(&mut self, req: J) -> std::result::Result<(), Stop> {
-        let req = self.svc.with_shared(req, true);
-        let chat = anthropic_to_messages(&req, self.svc.parts.settings.anthropic_think_unasked)?;
-        self.svc.check_request(with_budget(req))?;
-        let n = self.svc.count_tokens(chat)?;
+        let (_, chat, _) = self.anthropic(req)?;
+        let cancel = Cancel::default();
+        if !images_of(&chat.messages).is_empty() {
+            // a picture's size in tokens is the encoder's to say
+            self.svc.load(None)?;
+            self.conn.watch(&cancel);
+        }
+        let n = self.svc.count_tokens(chat, &cancel).map_err(|e| about(e, "messages"))?;
         self.json(200, &J::obj([("input_tokens", n.into())]))
     }
 
     /// The request read, its prompt planned, and what turns the reply into events.
-    fn plan_response(&mut self, req: &J, cancel: &Cancel, noted: &Mutex<HashSet<String>>) -> Result<(Plan, responses::Assembler)> {
+    fn plan_response(&mut self, req: &J, cancel: &Cancel, noted: &Noted) -> Result<(Plan, responses::Assembler)> {
         let svc = self.svc;
         let shared = svc.shared();
         let effort = shared.get("reasoning_effort").and_then(J::str).or(svc.parts.settings.reasoning_effort.as_deref());
         let max_tokens = shared.get("max_tokens").and_then(|n| if let J::Int(n) = n { Some(*n) } else { None });
         let mut r = responses::read(req, effort, max_tokens)?;
-        no_local_images(&self.conn.request, &r.chat.messages).map_err(|e| as_param(e, Some("input")))?;
-        {
-            // said once per tool, not per request
-            let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
-            let new: BTreeSet<String> = r.skipped.iter().filter(|t| noted.insert((*t).clone())).cloned().collect();
-            if !new.is_empty() {
-                let new: Vec<String> = new.into_iter().collect();
-                say(&format!("[sfnx] /v1/responses: left out the hosted tools {} (this server cannot run them)", new.join(", ")));
-            }
-        }
-        r.req = svc.check_request(std::mem::take(&mut r.req)).map_err(|e| as_param(e, None))?;
+        no_local_images(&self.conn.request, &r.chat.messages, "input")?;
+        noted.skipped("/v1/responses", &r.chat.skipped);
+        let calls = self.calls(&mut r.chat, &responses_choice(req)?, flag(req, "parallel_tool_calls", "")? == Some(false))?;
+        r.req = svc.check_request(std::mem::take(&mut r.req))?;
+        let max_new = token_limit(&r.req, &["max_output_tokens"])?;
         svc.load(self.record)?;
-        let max_new = token_count(&r.req, &["max_output_tokens"])?;
         let debug = Debug::new("responses", &r.req, &r.chat.messages, &r.chat.tools);
-        let plan = svc.prepare(r.chat.clone(), r.req.clone(), max_new, None, cancel).map_err(|e| as_param(e, Some("input")))?;
+        let plan = svc.prepare(r.chat.clone(), r.req.clone(), max_new, calls, cancel).map_err(|e| about(e, "input"))?;
         debug.say(&plan);
         let events = responses::Assembler::new(&r, &svc.parts.model, plan.ids.len());
         Ok((plan, events))
     }
 
-    fn responses(&mut self, req: J, noted: &Mutex<HashSet<String>>) -> std::result::Result<(), Stop> {
+    fn responses(&mut self, req: J, noted: &Noted) -> std::result::Result<(), Stop> {
+        let streamed = flag(&req, "stream", "")? == Some(true);
         let cancel = Cancel::default();
         self.conn.watch(&cancel);
         let server = |m: &str, code: &str| responses::error_body(m, "server_error", None, Some(code));
@@ -893,7 +905,6 @@ impl Asked<'_> {
             }
             Err(e) => return Err(e.into()),
         };
-        let streamed = req.get("stream").is_some_and(J::truthy);
         let start = asm.start();
         let mut last = Instant::now();
         let mut push = |out: &Out| {
@@ -977,7 +988,7 @@ impl Front {
             let done = match path {
                 CHAT => asked.chat(req),
                 RESPONSES => asked.responses(req, &self.noted),
-                "/v1/messages" => asked.messages(req),
+                "/v1/messages" => asked.messages(req, &self.noted),
                 _ => asked.count_tokens(req),
             };
             match done {
@@ -987,7 +998,7 @@ impl Front {
                     if let Some((status, body, _)) = failure(path, &e) {
                         asked.note_body(status, &body);
                     }
-                    let _ = refuse(asked.conn, path, e);
+                    let _ = refused(asked.conn, path, e);
                 }
             }
         }));
@@ -1033,7 +1044,7 @@ mod tests {
                     conn.send("data: 1\n\n")?;
                     panic!("after the start")
                 }
-                Some("busy") => refuse(conn, p, Error::Busy("full".into(), Some(3))),
+                Some("busy") => refused(conn, p, Error::Busy("full".into(), Some(3))),
                 _ => conn.json(200, &J::obj([("post", p.into()), ("req", req)]), &[]),
             },
         });
@@ -1340,31 +1351,37 @@ mod tests {
     fn failures_before_the_answer() {
         let of = |path: &str, e: Error| failure(path, &e).map(|(s, b, r)| (s, json::dumps(&b), r));
         let m = || "é".to_owned();
-        let one = |kind: &str, text: &str| format!("{{\"error\": {{\"type\": \"{kind}\", \"message\": \"{text}\"}}}}");
-        let bad = one("invalid_request_error", "é");
-        for path in [CHAT, "/v1/messages"] {
-            for (e, want) in [
-                (Error::Invalid(m()), (400, bad.clone(), None)),
-                (Error::EngineRefused(m()), (400, bad.clone(), None)),
-                (Error::Body(413, m()), (413, bad.clone(), None)),
-                (Error::EngineDied(m()), (503, one("server_error", "é; the next request restarts it"), None)),
-                (Error::SlotLost(m()), (500, one("server_error", "é"), None)),
-                (Error::EngineStarting(m()), (503, one("server_error", "é"), None)),
-                (Error::EngineStuck(m()), (503, one("server_error", "é"), None)),
-                (Error::Busy(m(), Some(5)), (503, one("server_error", "é"), Some(5))),
-                (Error::Busy(m(), None), (503, one("server_error", "é"), None)),
-                (Error::Structured(m()), (502, "{\"error\": {\"type\": \"structured_output_failed\", \"code\": \"structured_output_failed\", \"message\": \"é\"}}".into(), None)),
-            ] {
-                assert_eq!(of(path, e), Some(want));
+        let chat = |kind: &str, text: &str| format!(r#"{{"error": {{"message": "{text}", "type": "{kind}", "param": null, "code": null}}}}"#);
+        let anthropic = |kind: &str, text: &str| format!(r#"{{"type": "error", "error": {{"type": "{kind}", "message": "{text}"}}}}"#);
+        const BAD: &str = "invalid_request_error";
+        for (e, status, openais, anthropics, text, retry) in [
+            (Error::Invalid(m()), 400, BAD, BAD, "é", None),
+            (Error::EngineRefused(m()), 400, BAD, BAD, "é", None),
+            (Error::Body(413, m()), 413, BAD, BAD, "é", None),
+            (Error::EngineDied(m()), 503, "server_error", "api_error", "é; the next request restarts it", None),
+            (Error::SlotLost(m()), 500, "server_error", "api_error", "é", None),
+            (Error::EngineStarting(m()), 503, "server_error", "api_error", "é", None),
+            (Error::EngineStuck(m()), 503, "server_error", "api_error", "é", None),
+            (Error::Busy(m(), Some(5)), 503, "server_error", "overloaded_error", "é", Some(5)),
+            (Error::Busy(m(), None), 503, "server_error", "overloaded_error", "é", None),
+        ] {
+            for path in [CHAT, RESPONSES] {
+                assert_eq!(of(path, e.clone()), Some((status, chat(openais, text), retry)));
             }
-            assert!(of(path, Error::ClientGone).is_none());
+            for (path, _) in MESSAGES {
+                assert_eq!(of(path, e.clone()), Some((status, anthropic(anthropics, text), retry)));
+            }
         }
-        assert_eq!(of(RESPONSES, Error::Body(400, m())), Some((400, bad, None)));
+        assert!([CHAT, RESPONSES, "/v1/messages"].iter().all(|p| of(p, Error::ClientGone).is_none()));
+        let e = Error::Structured(m());
+        assert_eq!(of(CHAT, e).unwrap().1, r#"{"error": {"message": "é", "type": "structured_output_failed", "param": null, "code": "structured_output_failed"}}"#);
+        let e = refuse("top_k", "no");
+        assert_eq!(of(CHAT, e.clone()).unwrap().1, r#"{"error": {"message": "no", "type": "invalid_request_error", "param": "top_k", "code": null}}"#);
+        assert_eq!(of("/v1/messages", e).unwrap().1, anthropic(BAD, "no"));
     }
 
     #[test]
-    #[ignore = "needs the merge"]
-    fn failures_in_the_responses_shape() {
+    fn a_refusal_in_the_responses_shape() {
         let e = Error::Param { message: "no".into(), param: Some("input".into()), code: Some("c".into()) };
         let (status, body, _) = failure(RESPONSES, &e).unwrap();
         assert_eq!((status, json::dumps(&body).as_str()), (400, r#"{"error": {"message": "no", "type": "invalid_request_error", "param": "input", "code": "c"}}"#));
@@ -1377,13 +1394,13 @@ mod tests {
     fn failures_inside_a_stream() {
         let of = |api: Api, e: Error| api.broken(&e).map(|(_, p)| p);
         let died = Error::EngineDied("é😀".into());
-        assert_eq!(of(Api::OpenAi, died.clone()).unwrap(), "data: {\"error\": {\"type\": \"server_error\", \"message\": \"\\u00e9\\ud83d\\ude00; the next request restarts it\"}}\n\ndata: [DONE]\n\n");
-        assert_eq!(of(Api::Anthropic, died).unwrap(), "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"api_error\", \"message\": \"\\u00e9\\ud83d\\ude00; the next request restarts it\"}}\n\n");
+        assert_eq!(of(Api::OpenAi, died.clone()).unwrap(), "data: {\"error\": {\"message\": \"é😀; the next request restarts it\", \"type\": \"server_error\", \"param\": null, \"code\": null}}\n\ndata: [DONE]\n\n");
+        assert_eq!(of(Api::Anthropic, died).unwrap(), "event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"api_error\", \"message\": \"é😀; the next request restarts it\"}}\n\n");
         assert!(of(Api::OpenAi, Error::Structured("x".into())).unwrap().contains("\"code\": \"structured_output_failed\""));
         let refused = [Error::EngineRefused("x".into()), Error::SlotLost("x".into()), Error::Invalid("x".into())];
         let busy = [Error::Busy("x".into(), Some(3)), Error::EngineStarting("x".into()), Error::EngineStuck("x".into())];
         for e in refused.into_iter().chain(busy) {
-            assert_eq!(of(Api::OpenAi, e).unwrap(), "data: {\"error\": {\"type\": \"server_error\", \"message\": \"x\"}}\n\ndata: [DONE]\n\n");
+            assert_eq!(of(Api::OpenAi, e).unwrap(), "data: {\"error\": {\"message\": \"x\", \"type\": \"server_error\", \"param\": null, \"code\": null}}\n\ndata: [DONE]\n\n");
         }
         assert!(of(Api::Anthropic, Error::ClientGone).is_none());
     }
@@ -1407,19 +1424,16 @@ mod tests {
     }
 
     #[test]
-    fn small_readings_of_a_request() {
-        let count = |s: &str| token_count(&json::loads(s).unwrap(), &["max_completion_tokens", "max_tokens"]).ok();
-        for (s, n) in [("{}", 0), (r#"{"max_tokens": 5}"#, 5), (r#"{"max_tokens": 5, "max_completion_tokens": 7}"#, 7), (r#"{"max_tokens": 5, "max_completion_tokens": 0}"#, 5), (r#"{"max_tokens": "12"}"#, 12), (r#"{"max_tokens": 5.9}"#, 5), (r#"{"max_tokens": -1}"#, -1), (r#"{"max_tokens": true}"#, 1)] {
-            assert_eq!(count(s), Some(n), "{s}");
+    fn a_refusal_names_the_field_that_holds_the_conversation() {
+        for (e, want) in [
+            (Error::invalid("bad picture"), ("messages", None)),
+            (Error::Param { message: "long".into(), param: None, code: Some("context_length_exceeded".into()) }, ("messages", Some("context_length_exceeded"))),
+            (refuse("top_k", "x"), ("top_k", None)),
+        ] {
+            let Error::Param { code, param, .. } = about(e, "messages") else { panic!() };
+            assert_eq!((param.as_deref(), code.as_deref()), (Some(want.0), want.1));
         }
-        for bad in [r#"{"max_tokens": "x"}"#, r#"{"max_tokens": [1]}"#] {
-            assert_eq!(count(bad), None, "{bad}");
-        }
-        for (m, p) in [("top_k: an integer", "top_k"), ("reasoning_budget_tokens='a:b': expected", "reasoning_budget_tokens"), ("stop must be a string or a list of strings", "stop"), ("stop_sequences must be a list of strings", "stop"), ("logit_bias: not supported by sfnx", "logit_bias")] {
-            assert_eq!(param_of(m), p);
-        }
-        let Error::Param { code, param, .. } = as_param(Error::invalid("past the context"), Some("input")) else { panic!() };
-        assert_eq!((code.as_deref(), param.as_deref()), (Some("context_length_exceeded"), Some("input")));
+        assert!(matches!(about(Error::ClientGone, "messages"), Error::ClientGone));
     }
 
     /// A stream of `outs` whose items are the numbers of the steps, and what the client got.

@@ -8,7 +8,8 @@ use sfnx_front::service::{Parts, Service};
 use sfnx_front::telemetry::Telemetry;
 use sfnx_front::template::Template;
 use sfnx_front::tokenizer::Tokenizer;
-use sfnx_front::value::{J, py_repr};
+use sfnx_front::json::dumps;
+use sfnx_front::value::J;
 use sfnx_front::{engine, http, mock, process, vision};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -236,7 +237,7 @@ fn check_turn(turn: &J, profile: &Profile) -> Result<(), String> {
     };
     Err(format!(
         "the engine ends a turn at {}, the tokenizer pack's {format} format at {}: build the engine for the pack's model (FNX_MODEL)",
-        py_repr(turn),
+        dumps(turn),
         profile.turn_id
     ))
 }

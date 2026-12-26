@@ -1,4 +1,5 @@
 use super::*;
+use crate::error::Error;
 
 fn j(s: &str) -> J {
     loads(s).unwrap()
@@ -12,87 +13,144 @@ fn anthropic(req: &str) -> Chat {
     anthropic_to_messages(&j(req), true).unwrap()
 }
 
-fn refusal(r: Result<Chat>) -> String {
-    r.unwrap_err().to_string()
+/// The field a refusal names, and its words.
+fn refusal<T: std::fmt::Debug>(r: Result<T>) -> (String, String) {
+    let Err(Error::Param { message, param, .. }) = r else { panic!("{r:?}") };
+    (param.expect("a field"), message)
 }
 
-fn with(key: &str, value: &str) -> J {
-    let mut req = j(r#"{"messages": [{"role": "user", "content": "u"}]}"#);
-    req.set(key, j(value));
-    req
+fn chat_refusal(req: &str) -> (String, String) {
+    refusal(openai_to_messages(&j(req)))
 }
 
-#[test]
-fn messages_sent_as_a_json_string() {
-    let call = r#"[{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 1}"}}]"#;
-    let listed = format!(r#"[{{"role": "user", "content": "u"}}, {{"role": "assistant", "content": "", "tool_calls": {call}}}]"#);
-    let want = openai(&format!(r#"{{"messages": {listed}}}"#)).messages;
-    assert_eq!(dumps(want[1].get("tool_calls").unwrap()), r#"[{"function": {"name": "f", "arguments": {"x": 1}}, "id": "c1"}]"#);
-    let mut encoded = j(&listed);
-    if let J::List(l) = &mut encoded {
-        l[1].set("tool_calls", call.into());
-    }
-    for messages in [listed, dumps(&encoded)] {
-        assert_eq!(openai_to_messages(&J::obj([("messages", messages.into())])).unwrap().messages, want);
-    }
-    for none in ["{}", r#"{"messages": null}"#] {
-        assert!(openai(none).messages.is_empty() && anthropic(none).messages.is_empty());
-    }
-    for bad in [r#""not json""#, r#""\"a\"""#, r#""{\"role\": \"user\"}""#, r#"["hi"]"#, r#"[{"role": "user"}, 3]"#, "5", r#"{"role": "user"}"#] {
-        let req = J::obj([("messages", j(bad))]);
-        for e in [refusal(openai_to_messages(&req)), refusal(anthropic_to_messages(&req, true))] {
-            assert!(e.starts_with("messages must be a list of objects"), "{bad}: {e}");
-        }
-    }
-    for calls in [r#"["f"]"#, r#""[1]""#, r#"[{"function": "f"}]"#, r#""{""#] {
-        let e = refusal(openai_to_messages(&j(&format!(r#"{{"messages": [{{"role": "assistant", "tool_calls": {calls}}}]}}"#))));
-        assert!(e.starts_with("tool_calls must be a list of objects"), "{e}");
-    }
+fn anthropic_refusal(req: &str) -> (String, String) {
+    refusal(anthropic_to_messages(&j(req), true))
+}
+
+fn with(key: &str, value: &str) -> String {
+    format!(r#"{{"messages": [{{"role": "user", "content": "u"}}], "{key}": {value}}}"#)
+}
+
+/// A request of one user message.
+fn said(content: &str) -> String {
+    format!(r#"{{"messages": [{{"role": "user", "content": {content}}}]}}"#)
+}
+
+fn contents(chat: &Chat) -> Vec<&str> {
+    chat.messages.iter().map(|m| m.get("content").and_then(J::str).unwrap()).collect()
 }
 
 #[test]
-fn a_call_keeps_arguments_that_are_no_object_as_text() {
-    for (raw, want) in [
-        ("null", "{}"),
+fn messages_are_a_list_of_messages() {
+    for (messages, at) in [
+        ("null", "messages"),
+        ("[]", "messages"),
+        (r#""[]""#, "messages"),
+        (r#"{"role": "user"}"#, "messages"),
+        (r#"["hi"]"#, "messages[0]"),
+        (r#"[{"role": "user", "content": "u"}, 3]"#, "messages[1]"),
+        (r#"[{"content": "u"}]"#, "messages[0].role"),
+        (r#"[{"role": "robot", "content": "u"}]"#, "messages[0].role"),
+        (r#"[{"role": "user"}]"#, "messages[0].content"),
+        (r#"[{"role": "user", "content": null}]"#, "messages[0].content"),
+        (r#"[{"role": "user", "content": 5}]"#, "messages[0].content"),
+        (r#"[{"role": "user", "content": {"type": "text", "text": "u"}}]"#, "messages[0].content"),
+        (r#"[{"role": "user", "content": ["u"]}]"#, "messages[0].content[0]"),
+        (r#"[{"role": "user", "content": [{"text": "u"}]}]"#, "messages[0].content[0].type"),
+        (r#"[{"role": "user", "content": [{"type": "text", "text": 5}]}]"#, "messages[0].content[0].text"),
+    ] {
+        let req = format!(r#"{{"messages": {messages}}}"#);
+        assert_eq!(chat_refusal(&req).0, at, "{messages}");
+        assert_eq!(anthropic_refusal(&req).0, at, "{messages}");
+    }
+    assert_eq!(chat_refusal(&said("5")).1, "messages[0].content must be a string or an array of content parts, not a number");
+    assert_eq!(anthropic_refusal(&said(r#"[{"type": "text"}]"#)).0, "messages[0].content[0].text");
+    assert_eq!(contents(&openai(&said(r#"[{"type": "text", "text": null}]"#))), [""]);
+    assert_eq!(chat_refusal(&said(r#"[{"type": "input_text", "text": "u"}]"#)).0, "messages[0].content[0].type");
+}
+
+#[test]
+fn past_calls() {
+    let turn = |calls: &str| format!(r#"{{"messages": [{{"role": "assistant", "content": null, "tool_calls": {calls}}}]}}"#);
+    let of = |arguments: &str| turn(&format!(r#"[{{"id": "c1", "type": "function", "function": {{"name": "f", "arguments": {arguments}}}}}]"#));
+    for (arguments, want) in [
         (r#""""#, "{}"),
         (r#""  ""#, "{}"),
-        (r#"{"a": 1}"#, r#"{"a": 1}"#),
         (r#""{\"a\": 1}""#, r#"{"a": 1}"#),
         (r#""{cut""#, r#"{"arguments": "{cut"}"#),
         (r#""[1, 2]""#, r#"{"arguments": "[1, 2]"}"#),
-        ("[1, 2]", r#"{"arguments": "[1, 2]"}"#),
-        ("7", r#"{"arguments": "7"}"#),
     ] {
-        assert_eq!(tool_arguments(Some(&j(raw))), j(want), "{raw}");
-        let m = anthropic(&format!(r#"{{"messages": [{{"role": "assistant", "content": [{{"type": "tool_use", "name": "f", "input": {raw}}}]}}]}}"#)).messages;
-        assert_eq!(dumps(&m[0]), format!(r#"{{"role": "assistant", "content": "", "tool_calls": [{{"function": {{"name": "f", "arguments": {want}}}}}]}}"#));
+        let chat = openai(&of(arguments));
+        assert_eq!(dumps(&chat.messages[0]), format!(r#"{{"role": "assistant", "content": "", "tool_calls": [{{"function": {{"name": "f", "arguments": {want}}}, "id": "c1"}}]}}"#));
+    }
+    let function = "messages[0].tool_calls[0].function";
+    for (req, at) in [
+        (of(r#"{"a": 1}"#), format!("{function}.arguments")),
+        (of("null"), format!("{function}.arguments")),
+        (turn(r#""[]""#), "messages[0].tool_calls".to_owned()),
+        (turn(r#"["f"]"#), "messages[0].tool_calls[0]".to_owned()),
+        (turn(r#"[{"function": "f"}]"#), function.to_owned()),
+        (turn(r#"[{"function": {"arguments": "{}"}}]"#), format!("{function}.name")),
+    ] {
+        assert_eq!(chat_refusal(&req).0, at, "{req}");
+    }
+    let used = |input: &str| format!(r#"{{"messages": [{{"role": "assistant", "content": [{{"type": "tool_use", "id": "t", "name": "f", "input": {input}}}]}}]}}"#);
+    assert_eq!(dumps(anthropic(&used(r#"{"a": 1}"#)).messages[0].get("tool_calls").unwrap()), r#"[{"function": {"name": "f", "arguments": {"a": 1}}, "id": "t"}]"#);
+    for bad in ["null", r#""{}""#, "[1]"] {
+        assert_eq!(anthropic_refusal(&used(bad)).0, "messages[0].content[0].input");
     }
 }
 
 #[test]
-fn malformed_tools_are_refused() {
-    for bad in [r#""auto""#, r#"["get_weather"]"#, r#"[{"description": "no name"}]"#, r#"{"name": "x"}"#, r#"[{"type": "function", "function": "x"}]"#, r#"[{"type": "function", "function": {"name": ""}}]"#] {
-        let req = with("tools", bad);
-        for e in [refusal(openai_to_messages(&req)), refusal(anthropic_to_messages(&req, true))] {
-            assert!(e.starts_with("tools"), "{e}");
-        }
-    }
-    for (schema, kind) in [(r#""x""#, "str"), (r#"["a"]"#, "list"), ("5", "int"), ("true", "bool")] {
-        let e = refusal(openai_to_messages(&with("tools", &format!(r#"[{{"type": "function", "function": {{"name": "f", "parameters": {schema}}}}}]"#))));
-        assert_eq!(e, format!("tools[0] (f): \"parameters\" must be an object (the JSON schema of its parameters), not {kind}"));
-        let e = refusal(anthropic_to_messages(&with("tools", &format!(r#"[{{"name": "f", "input_schema": {schema}}}]"#)), true));
-        assert_eq!(e, format!("tools[0] (f): \"input_schema\" must be an object (the JSON schema of its parameters), not {kind}"));
-    }
-    for (tools, want) in [
-        (r#"[{"name": "f"}]"#, r#"[{"name": "f"}]"#),
-        (r#"[{"type": "function", "function": {"name": "f", "parameters": null}}]"#, r#"[{"name": "f", "parameters": null}]"#),
-        (r#""[{\"name\": \"f\"}]""#, r#"[{"name": "f"}]"#),
-        ("[]", "null"),
-        ("null", "null"),
+fn tools_are_function_tools_with_a_name() {
+    let function = |f: &str| with("tools", &format!(r#"[{{"type": "function", "function": {f}}}]"#));
+    for (req, at) in [
+        (with("tools", r#""[]""#), "tools"),
+        (with("tools", r#"["get_weather"]"#), "tools[0]"),
+        (with("tools", r#"[{"name": "f"}]"#), "tools[0].type"),
+        (with("tools", r#"[{"type": "web_search"}]"#), "tools[0].type"),
+        (function(r#""x""#), "tools[0].function"),
+        (function(r#"{"name": ""}"#), "tools[0].function.name"),
+        (function(r#"{"name": "f", "description": 5}"#), "tools[0].function.description"),
+        (function(r#"{"name": "f", "parameters": ["a"]}"#), "tools[0].function.parameters"),
+        (function(r#"{"name": "f", "strict": "true"}"#), "tools[0].function.strict"),
     ] {
-        assert_eq!(dumps(&openai_to_messages(&with("tools", tools)).unwrap().tools), want);
+        assert_eq!(chat_refusal(&req).0, at, "{req}");
     }
-    assert_eq!(dumps(&anthropic_to_messages(&with("tools", r#"[{"name": "f"}]"#), true).unwrap().tools), r#"[{"name": "f", "description": "", "parameters": {}}]"#);
+    for (tools, want) in [("[]", "null"), ("null", "null"), (r#"[{"type": "function", "function": {"name": "f", "parameters": null}}]"#, r#"[{"name": "f", "parameters": null}]"#)] {
+        assert_eq!(dumps(&openai(&with("tools", tools)).tools), want);
+    }
+    for (tool, at) in [
+        (r#"{"input_schema": {}}"#, "tools[0].name"),
+        (r#"{"name": "f"}"#, "tools[0].input_schema"),
+        (r#"{"name": "f", "input_schema": "x"}"#, "tools[0].input_schema"),
+        (r#"{"type": "bash_20250124", "name": "bash"}"#, "tools[0].type"),
+    ] {
+        assert_eq!(anthropic_refusal(&with("tools", &format!("[{tool}]"))).0, at, "{tool}");
+    }
+    let chat = anthropic(&with("tools", r#"[{"name": "f", "input_schema": {}}, {"type": "web_search_20250305", "name": "web_search"}]"#));
+    assert_eq!(dumps(&chat.tools), r#"[{"name": "f", "description": "", "parameters": {}}]"#);
+    assert_eq!(chat.skipped, ["web_search_20250305"]);
+}
+
+#[test]
+fn a_deferred_tool_is_shown_where_a_result_refers_to_it() {
+    let req = |first: &str, found: &str| {
+        format!(
+            r#"{{"tools": [{first}{{"name": "far", "input_schema": {{"type": "object"}}, "defer_loading": true}}], "messages": [
+            {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t", "content": [{{"type": "tool_reference", "tool_name": "{found}"}}]}}]}}]}}"#
+        )
+    };
+    let near = r#"{"name": "ToolSearch", "input_schema": {}}, "#;
+    let chat = anthropic(&req(near, "far"));
+    assert_eq!(chat.tools.list().unwrap().len(), 1);
+    assert_eq!(chat.callable().len(), 2);
+    assert_eq!(contents(&chat), ["These functions are available now, called like the others:\n<tools>\n{\"name\": \"far\", \"description\": \"\", \"parameters\": {\"type\": \"object\"}}\n</tools>"]);
+    assert_eq!(anthropic_refusal(&req(near, "gone")).0, "messages[0].content[0].content[0].tool_name");
+    assert_eq!(anthropic_refusal(&req("", "far")).0, "tools");
+    // the search that would find it is not run here: the model must hear of it from the start
+    let hosted = r#"{"type": "tool_search_tool_regex_20251119", "name": "s"}, "#;
+    assert_eq!(anthropic(&req(hosted, "far")).tools.list().unwrap().len(), 1);
 }
 
 #[test]
@@ -121,94 +179,120 @@ fn a_late_system_message_becomes_a_users() {
 }
 
 #[test]
-fn parts_this_server_does_not_read_are_left_out() {
-    let chat = |part: &str| dumps(&J::List(openai(&format!(r#"{{"messages": [{{"role": "user", "content": [{{"type": "text", "text": "this one"}}{part}]}}]}}"#)).messages));
-    for part in [r#"{"type": "file", "file": {"filename": "a.pdf"}}"#, r#"{"type": "input_audio", "input_audio": {"data": "AA"}}"#] {
-        assert_eq!(chat(&format!(", {part}")), chat(""));
+fn what_cannot_be_read_is_said_to_be_left_out() {
+    let left = |what: &str| format!("this one\n[{what} omitted: this server reads only text and images]");
+    for (part, what) in [
+        (r#"{"type": "file", "file": {"filename": "a.pdf", "file_data": "AA"}}"#, "a.pdf"),
+        (r#"{"type": "file", "file": {"file_id": "f"}}"#, "a file"),
+        (r#"{"type": "input_audio", "input_audio": {"data": "AA", "format": "wav"}}"#, "a recording"),
+    ] {
+        assert_eq!(contents(&openai(&said(&format!(r#"[{{"type": "text", "text": "this one"}}, {part}]"#)))), [left(what)]);
     }
-    let messages = |b: &str| {
-        let req = format!(
-            r#"{{"messages": [{{"role": "assistant", "content": [{{"type": "text", "text": "ok"}}{b}]}},
-                {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t1", "content": [{{"type": "text", "text": "found"}}{b}]}}]}}]}}"#
-        );
-        dumps(&J::List(anthropic(&req).messages))
-    };
-    for block in ["document", "search_result", "server_tool_use", "web_search_tool_result", "container_upload", "redacted_thinking", "tool_reference"] {
-        assert_eq!(messages(&format!(r#", {{"type": "{block}", "content": []}}"#)), messages(""));
+    let block = |b: &str| anthropic(&said(&format!(r#"[{{"type": "text", "text": "this one"}}, {b}]"#)));
+    for (b, what) in [
+        (r#"{"type": "document", "title": "a.pdf", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA"}}"#, "a.pdf"),
+        (r#"{"type": "document", "source": {"type": "url", "url": "u"}}"#, "a document"),
+        (r#"{"type": "container_upload", "file_id": "f"}"#, "container_upload"),
+    ] {
+        assert_eq!(contents(&block(b)), [left(what)]);
     }
-    let m = openai(r#"{"messages": [{"role": "system", "content": [{"type": "text", "text": "be brief"}, {"type": "image_url", "image_url": "x"}]}, {"role": "assistant", "content": [{"type": "refusal", "refusal": "No."}]}]}"#);
-    assert_eq!(m.messages.iter().map(|m| m.get("content").and_then(J::str).unwrap()).collect::<Vec<_>>(), ["be brief", "No."]);
+    for (b, want) in [
+        (r#"{"type": "document", "title": "T", "source": {"type": "text", "media_type": "text/plain", "data": "D"}}"#, "this one\nT\nD"),
+        (r#"{"type": "document", "source": {"type": "content", "content": [{"type": "text", "text": "D"}]}}"#, "this oneD"),
+        (r#"{"type": "search_result", "title": "T", "source": "u", "content": [{"type": "text", "text": "D"}]}"#, "this one\nT (u)\nD"),
+        (r#"{"type": "redacted_thinking", "data": "x"}"#, "this one"),
+    ] {
+        assert_eq!(contents(&block(b)), [want]);
+    }
+    let m = openai(r#"{"messages": [{"role": "assistant", "content": [{"type": "refusal", "refusal": "No."}]}]}"#);
+    assert_eq!(contents(&m), ["No."]);
 }
 
 #[test]
 fn pictures_keep_their_place_and_source() {
-    let chat = openai(r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x.png"}}, {"type": "input_image", "image_url": "y"}]}]}"#);
-    assert_eq!(dumps(chat.messages[0].get("content").unwrap()), r#"[{"type": "text", "text": "a"}, {"type": "image", "source": "x.png"}, {"type": "image", "source": "y"}]"#);
-    assert_eq!(images_of(&chat.messages), ["x.png", "y"]);
+    let chat = openai(&said(r#"[{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x.png"}}, {"type": "text", "text": "b"}]"#));
+    assert_eq!(dumps(chat.messages[0].get("content").unwrap()), r#"[{"type": "text", "text": "a"}, {"type": "image", "source": "x.png"}, {"type": "text", "text": "b"}]"#);
+    assert_eq!(images_of(&chat.messages), ["x.png"]);
     let block = r#"{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUI="}}"#;
-    let chat = anthropic(&format!(
-        r#"{{"messages": [{{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "t", "content": [{block}]}}, {{"type": "text", "text": "see"}}, {{"type": "image", "source": {{"type": "url", "url": "u"}}}}]}}]}}"#
-    ));
+    let chat = anthropic(&said(&format!(
+        r#"[{{"type": "tool_result", "tool_use_id": "t", "content": [{block}]}}, {{"type": "text", "text": "see"}}, {{"type": "image", "source": {{"type": "url", "url": "u"}}}}]"#
+    )));
     assert_eq!(images_of(&chat.messages), ["data:image/jpeg;base64,QUI=", "u"]);
     assert_eq!(chat.messages[0].get("role").and_then(J::str), Some("tool"));
-    let e = refusal(openai_to_messages(&j(r#"{"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": 5}]}]}"#)));
-    assert_eq!(e, "the request is malformed (AttributeError: 'int' object has no attribute 'startswith')");
-}
-
-#[test]
-fn wrong_shapes_are_refused_in_pythons_words() {
-    for (content, want) in [
-        ("5", "TypeError: 'int' object is not iterable"),
-        (r#"["x"]"#, "AttributeError: 'str' object has no attribute 'get'"),
-        (r#"[{"type": "text", "text": null}]"#, "TypeError: sequence item 0: expected str instance, NoneType found"),
-    ] {
-        let e = refusal(anthropic_to_messages(&j(&format!(r#"{{"messages": [{{"role": "user", "content": {content}}}]}}"#)), true));
-        assert_eq!(e, format!("the request is malformed ({want})"));
+    for (image, at) in [("5", "messages[0].content[0].image_url"), (r#""x.png""#, "messages[0].content[0].image_url"), ("{}", "messages[0].content[0].image_url.url")] {
+        assert_eq!(chat_refusal(&said(&format!(r#"[{{"type": "image_url", "image_url": {image}}}]"#))).0, at);
     }
-    let e = refusal(anthropic_to_messages(&j(r#"{"messages": [{"content": "x"}]}"#), true));
-    assert_eq!(e, "the request is malformed (KeyError: 'role')");
+    let picture = r#"[{"type": "image_url", "image_url": {"url": "x"}}]"#;
+    assert_eq!(chat_refusal(&format!(r#"{{"messages": [{{"role": "system", "content": {picture}}}]}}"#)).0, "messages[0].content");
+    // a later one is a user's to the model
+    let late = format!(r#"{{"messages": [{{"role": "user", "content": "u"}}, {{"role": "system", "content": {picture}}}]}}"#);
+    assert_eq!(images_of(&openai(&late).messages), ["x"]);
+    assert_eq!(anthropic_refusal(&format!(r#"{{"system": [{block}], "messages": [{{"role": "user", "content": "u"}}]}}"#)).0, "system[0].type");
 }
 
 #[test]
 fn thinking_levels() {
-    let level = |v: &str| effort_kwargs(&j(v)).map(|k| dumps(&k)).map_err(|e| e.to_string());
+    let kw = |more: &str| dumps(&openai(&format!(r#"{{"messages": [{{"role": "user", "content": "u"}}], {more}}}"#)).kwargs);
     let off = r#"{"enable_thinking": false}"#;
-    for (v, want) in [("null", "{}"), (r#""""#, "{}"), ("false", off), (r#""none""#, off), (r#""Minimal""#, off), (r#"" LOW ""#, r#"{"reasoning_effort": "low"}"#), (r#""max""#, r#"{"reasoning_effort": "xhigh"}"#)] {
-        assert_eq!(level(v).as_deref(), Ok(want));
+    let level = |l: &str| format!(r#"{{"reasoning_effort": "{l}"}}"#);
+    for (v, want) in [("none", off.to_owned()), ("minimal", level("low")), ("low", level("low")), ("medium", level("medium")), ("high", level("high")), ("xhigh", level("xhigh")), ("max", level("xhigh"))] {
+        assert_eq!(kw(&format!(r#""reasoning_effort": "{v}""#)), want);
     }
-    assert_eq!(level(r#""it's""#), Err("unknown reasoning effort \"it's\": use none, low, medium, high or xhigh".into()));
-    let kw = |req: &str| dumps(&openai(req).kwargs);
-    assert_eq!(kw(r#"{"reasoning_effort": false, "reasoning": {"effort": "high"}}"#), off);
-    assert_eq!(kw(r#"{"reasoning_effort": "", "reasoning": {"effort": "high"}}"#), r#"{"reasoning_effort": "high"}"#);
-    assert_eq!(kw(r#"{"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}"#), off);
-    assert_eq!(kw(r#"{"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}}"#), r#"{"reasoning_effort": "low"}"#);
+    assert_eq!(kw(r#""reasoning_effort": null"#), "{}");
+    for bad in [r#""off""#, r#""disabled""#, "false", r#""maximum""#, r#""HIGH""#, r#"" low ""#, r#""""#] {
+        assert_eq!(chat_refusal(&with("reasoning_effort", bad)).0, "reasoning_effort", "{bad}");
+        assert_eq!(chat_refusal(&with("reasoning", &format!(r#"{{"effort": {bad}}}"#))).0, "reasoning.effort", "{bad}");
+        assert_eq!(anthropic_refusal(&with("output_config", &format!(r#"{{"effort": {bad}}}"#))).0, "output_config.effort", "{bad}");
+    }
+    assert_eq!(kw(r#""reasoning": {"effort": "high"}"#), level("high"));
+    assert_eq!(kw(r#""reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}"#), off);
+    assert_eq!(kw(r#""chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}"#), level("low"));
+    assert_eq!(chat_refusal(&with("chat_template_kwargs", r#"{"enable_thinking": "false"}"#)).0, "chat_template_kwargs.enable_thinking");
 }
 
 #[test]
 fn anthropic_thinks_only_when_asked() {
-    let kw = |extra: &str, unasked: bool| dumps(&anthropic_to_messages(&j(extra), unasked).unwrap().kwargs);
+    let kw = |key: &str, value: &str, unasked: bool| dumps(&anthropic_to_messages(&j(&with(key, value)), unasked).unwrap().kwargs);
     let off = r#"{"enable_thinking": false}"#;
-    assert_eq!((kw("{}", true).as_str(), kw("{}", false).as_str()), ("{}", off));
-    assert_eq!(kw(r#"{"thinking": {"type": "disabled"}}"#, true), off);
-    assert_eq!(kw(r#"{"output_config": {"effort": "medium"}}"#, false), r#"{"reasoning_effort": "medium"}"#);
-    assert_eq!(kw(r#"{"reasoning_budget_tokens": 30}"#, false), "{}");
-    for (budget, level) in [("500", "low"), ("2047", "low"), ("2048", "medium"), ("8191", "medium"), ("8192", "high"), ("31999", "xhigh"), (r#"" 9_000 ""#, "high")] {
-        assert_eq!(kw(&format!(r#"{{"thinking": {{"type": "enabled", "budget_tokens": {budget}}}}}"#), false), format!(r#"{{"reasoning_effort": "{level}"}}"#));
+    assert_eq!((kw("stream", "null", true).as_str(), kw("stream", "null", false).as_str()), ("{}", off));
+    assert_eq!(kw("thinking", r#"{"type": "disabled"}"#, true), off);
+    assert_eq!(kw("thinking", r#"{"type": "adaptive"}"#, false), "{}");
+    assert_eq!(kw("output_config", r#"{"effort": "medium"}"#, false), r#"{"reasoning_effort": "medium"}"#);
+    assert_eq!(kw("reasoning_budget_tokens", "30", false), "{}");
+    for (budget, level) in [(500, "low"), (2047, "low"), (2048, "medium"), (8191, "medium"), (8192, "high"), (31999, "xhigh")] {
+        assert_eq!(kw("thinking", &format!(r#"{{"type": "enabled", "budget_tokens": {budget}}}"#), false), format!(r#"{{"reasoning_effort": "{level}"}}"#));
     }
+    assert_eq!(anthropic_refusal(&with("output_config", r#"{"format": {"type": "json_schema"}}"#)).0, "output_config.format");
 }
 
 #[test]
 fn anthropics_budget() {
-    for (req, want) in [
-        (r#"{"thinking": {"type": "enabled", "budget_tokens": 1024}}"#, Some(1024)),
-        (r#"{"thinking": {"type": "disabled", "budget_tokens": 1024}}"#, None),
-        (r#"{"thinking": {"budget_tokens": 1024}, "reasoning_budget_tokens": 0}"#, None),
-        (r#"{"thinking": {"budget_tokens": 1024}, "reasoning_budget_tokens": null}"#, Some(1024)),
-        (r#"{"thinking": {"budget_tokens": true}}"#, None),
-        (r#"{"thinking": {"budget_tokens": 0}}"#, None),
-        ("{}", None),
+    let of = |thinking: &str| anthropic_budget(&j(&format!(r#"{{"thinking": {thinking}}}"#)));
+    for (thinking, want) in [("null", None), (r#"{"type": "enabled", "budget_tokens": 1024}"#, Some(1024)), (r#"{"type": "disabled"}"#, None), (r#"{"type": "adaptive"}"#, None)] {
+        assert_eq!(of(thinking).unwrap(), want, "{thinking}");
+    }
+    for (thinking, at) in [
+        ("true", "thinking"),
+        (r#"{"budget_tokens": 1024}"#, "thinking.type"),
+        (r#"{"type": "on"}"#, "thinking.type"),
+        (r#"{"type": "enabled"}"#, "thinking.budget_tokens"),
+        (r#"{"type": "enabled", "budget_tokens": 0}"#, "thinking.budget_tokens"),
+        (r#"{"type": "enabled", "budget_tokens": true}"#, "thinking.budget_tokens"),
+        (r#"{"type": "enabled", "budget_tokens": "9000"}"#, "thinking.budget_tokens"),
+        (r#"{"type": "enabled", "budget_tokens": 1024.0}"#, "thinking.budget_tokens"),
     ] {
-        assert_eq!(anthropic_budget(&j(req)), want, "{req}");
+        assert_eq!(refusal(of(thinking)).0, at, "{thinking}");
+    }
+}
+
+#[test]
+fn token_limits() {
+    let of = |s: &str| token_limit(&j(s), &["max_completion_tokens", "max_tokens"]);
+    for (s, want) in [("{}", None), (r#"{"max_tokens": null}"#, None), (r#"{"max_tokens": 5}"#, Some(5)), (r#"{"max_tokens": 5, "max_completion_tokens": 7}"#, Some(7))] {
+        assert_eq!(of(s).unwrap(), want, "{s}");
+    }
+    for bad in ["0", "-1", "true", "1.9", "20.0", r#""12""#, "[1]"] {
+        assert_eq!(refusal(of(&format!(r#"{{"max_tokens": {bad}}}"#))).0, "max_tokens", "{bad}");
     }
 }
 
@@ -234,19 +318,32 @@ fn the_billing_stamp_is_pinned() {
 
 #[test]
 fn tool_choices() {
-    for (choice, kind, name) in [
-        ("null", "auto", None),
-        (r#""none""#, "none", None),
-        (r#""required""#, "required", None),
-        (r#"{"type": "any"}"#, "required", None),
-        (r#"{"type": "none"}"#, "none", None),
-        (r#"{"type": "tool", "name": "a"}"#, "named", Some("a")),
-        (r#"{"type": "function", "function": {"name": "a"}}"#, "named", Some("a")),
-        (r#"{"type": "function", "name": "a"}"#, "named", Some("a")),
-        (r#"{"type": "function"}"#, "unknown", None),
-        (r#"{"type": "banana"}"#, "unknown", None),
-        (r#""sometimes""#, "unknown", None),
+    let named = |n: &str| Choice::Named(n.to_owned());
+    let of = |read: fn(&J) -> Result<Choice>, v: &str| read(&j(&format!(r#"{{"tool_choice": {v}}}"#)));
+    for read in [chat_choice, responses_choice] {
+        for (v, want) in [("null", Choice::Auto), (r#""auto""#, Choice::Auto), (r#""none""#, Choice::None), (r#""required""#, Choice::Any)] {
+            assert_eq!(of(read, v).unwrap(), want, "{v}");
+        }
+        for bad in [r#""sometimes""#, r#""any""#, "5", "{}", r#"{"type": "banana"}"#, r#"{"type": "function"}"#] {
+            assert!(refusal(of(read, bad)).0.starts_with("tool_choice"), "{bad}");
+        }
+    }
+    assert_eq!(of(chat_choice, r#"{"type": "function", "function": {"name": "a"}}"#).unwrap(), named("a"));
+    assert!(of(chat_choice, r#"{"type": "function", "name": "a"}"#).is_err());
+    for kind in ["function", "custom"] {
+        assert_eq!(of(responses_choice, &format!(r#"{{"type": "{kind}", "name": "a"}}"#)).unwrap(), named("a"));
+    }
+    let of = |v: &str| anthropic_choice(&j(&format!(r#"{{"tool_choice": {v}}}"#)));
+    for (v, want) in [
+        ("null", (Choice::Auto, false)),
+        (r#"{"type": "any"}"#, (Choice::Any, false)),
+        (r#"{"type": "none"}"#, (Choice::None, false)),
+        (r#"{"type": "tool", "name": "a"}"#, (named("a"), false)),
+        (r#"{"type": "auto", "disable_parallel_tool_use": true}"#, (Choice::Auto, true)),
     ] {
-        assert_eq!(tool_choice_of(Some(&j(choice))).unwrap(), (kind.to_owned(), name.map(str::to_owned)), "{choice}");
+        assert_eq!(of(v).unwrap(), want, "{v}");
+    }
+    for bad in [r#""auto""#, r#"{"type": "required"}"#, r#"{"type": "tool"}"#] {
+        assert!(refusal(of(bad)).0.starts_with("tool_choice"), "{bad}");
     }
 }

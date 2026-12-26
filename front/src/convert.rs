@@ -1,7 +1,8 @@
 //! A request's messages and tools in the template's shape.
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::fields::{array, flag, given, missing, name, object, objects, refuse, text, under, unsupported, whole, wrong};
 use crate::json::{dumps, loads};
-use crate::value::{J, py_repr, py_space, py_str, py_strip};
+use crate::value::J;
 use std::sync::{Mutex, PoisonError};
 
 /// The message key of a note added after the conversation, which the next turn's prompt may not carry.
@@ -14,148 +15,92 @@ pub struct Chat {
     pub messages: Vec<J>,
     pub tools: J,
     pub kwargs: J,
+    /// The tools the model hears of only where a tool's result refers to them (Anthropic's `defer_loading`).
+    pub deferred: Vec<J>,
+    /// Hosted tools left out because this server cannot run them.
+    pub skipped: Vec<String>,
 }
 
-const IMAGE: [&str; 3] = ["image_url", "input_image", "image"];
+impl Chat {
+    /// Every tool the model may call, whether the prompt starts with it or not.
+    pub fn callable(&self) -> Vec<J> {
+        self.tools.list().unwrap_or(&[]).iter().chain(&self.deferred).cloned().collect()
+    }
 
-/// A body that is JSON but the wrong shape, in the words clients know: Python's name for the error and its message.
-fn malformed(error: &str, message: impl std::fmt::Display) -> Error {
-    Error::Invalid(format!("the request is malformed ({error}: {message})"))
-}
-
-fn type_name(v: &J) -> &'static str {
-    match v {
-        J::Null => "NoneType",
-        J::Bool(_) => "bool",
-        J::Int(_) => "int",
-        J::Float(_) => "float",
-        J::Str(_) => "str",
-        J::List(_) => "list",
-        J::Map(_) => "dict",
+    pub fn without_tools(&mut self) {
+        self.tools = J::Null;
+        self.deferred.clear();
     }
 }
 
-fn no_attribute(v: &J, name: &str) -> Error {
-    malformed("AttributeError", format!("'{}' object has no attribute '{name}'", type_name(v)))
+/// What the request asks of the reply's calls.
+#[derive(Clone, Default)]
+pub struct Calls {
+    /// The opening of the call the reply must make: the end of the prompt without thinking, written once the thinking is
+    /// over with it.
+    pub force: Option<String>,
+    /// The reply ends with its first call.
+    pub single: bool,
 }
 
-/// json.dumps(v), which escapes everything outside printable ASCII.
-pub fn py_ascii(v: &J) -> String {
-    ascii(&dumps(v))
+/// A piece of a message's content.
+pub(crate) enum Part {
+    Text(String),
+    /// Text of the server's own, on lines of its own.
+    Note(String),
+    /// A data: URL, an http(s) URL or a local file's path.
+    Image(String),
 }
 
-/// JSON text with everything outside printable ASCII escaped.
-pub(crate) fn ascii(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    for c in json.chars() {
-        match c {
-            ' '..='~' => out.push(c),
-            c => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| out.push_str(&format!("\\u{u:04x}"))),
-        }
-    }
-    out
-}
-
-/// `"".join(parts)`
-fn join<'a>(parts: impl IntoIterator<Item = &'a J>) -> Result<String> {
-    let mut out = String::new();
-    for (i, p) in parts.into_iter().enumerate() {
-        let s = p.str().ok_or_else(|| malformed("TypeError", format!("sequence item {i}: expected str instance, {} found", type_name(p))))?;
-        out.push_str(s);
-    }
-    Ok(out)
-}
-
-fn kind(part: &J) -> Option<&str> {
-    part.get("type").and_then(J::str)
-}
-
-fn is_image(part: &J) -> bool {
-    kind(part).is_some_and(|k| IMAGE.contains(&k))
-}
-
-/// A part read as text: "text", "input_text", or an object that names no type.
-fn is_text(part: &J) -> bool {
-    match part.get("type") {
-        None | Some(J::Null) => part.map().is_some(),
-        Some(k) => matches!(k.str(), Some("text" | "input_text")),
-    }
-}
-
-fn has_image(content: &J) -> bool {
-    content.list().is_some_and(|l| l.iter().any(is_image))
-}
-
-fn text_of(content: &J) -> Result<String> {
-    let empty = J::Str(String::new());
-    match content {
-        J::Null | J::Map(_) => Ok(String::new()),
-        J::Str(s) => Ok(s.clone()),
-        J::List(l) => join(l.iter().filter(|p| is_text(p)).map(|p| p.get("text").unwrap_or(&empty))),
-        v => Err(malformed("TypeError", format!("'{}' object is not iterable", type_name(v)))),
-    }
-}
-
-/// An image part's source: a data: URL, an http(s) URL or a local file's path.
-fn image_source(part: &J) -> Result<J> {
-    let first = |v: Option<&J>| v.filter(|v| v.truthy()).cloned();
-    let src = if kind(part) == Some("image") {
-        let none = J::Map(vec![]);
-        let src = part.get("source").filter(|s| s.truthy()).unwrap_or(&none);
-        if src.map().is_none() {
-            return Err(no_attribute(src, "get"));
-        }
-        if kind(src) == Some("base64") {
-            let field = |key: &str, default: &str| src.get(key).map_or_else(|| default.to_owned(), py_str);
-            return Ok(format!("data:{};base64,{}", field("media_type", "image/png"), field("data", "")).into());
-        }
-        first(src.get("url")).or_else(|| first(src.get("path")))
-    } else {
-        match part.get("image_url") {
-            Some(J::Map(_)) => first(part.get("image_url").and_then(|u| u.get("url"))),
-            url => first(url),
-        }
-    };
-    match src {
-        None => Ok("".into()),
-        Some(J::Str(s)) => Ok(J::Str(s)),
-        Some(v) => Err(no_attribute(&v, "startswith")),
-    }
+/// What stands in the prompt for a part that cannot be read. Not a refusal: clients send the whole history again, so one
+/// would end the conversation; and not nothing: the model would go on looking for what the user says is there.
+pub(crate) fn omitted(what: &str) -> Part {
+    Part::Note(format!("[{what} omitted: this server reads only text and images]"))
 }
 
 /// A message's content for the template: a string when there is no image, else its text and image items in order.
-fn parts_of(content: &J) -> Result<J> {
-    if !has_image(content) {
-        return text_of(content).map(J::Str);
-    }
-    let mut items = vec![];
-    for part in content.list().unwrap_or(&[]) {
-        if is_image(part) {
-            items.push(J::obj([("type", "image".into()), ("source", image_source(part)?)]));
-        } else if let (true, Some(text)) = (is_text(part), part.get("text")) {
-            items.push(J::obj([("type", "text".into()), ("text", text.clone())]));
+pub(crate) fn content_of(parts: Vec<Part>) -> J {
+    let item = |text: String| J::obj([("type", "text".into()), ("text", text.into())]);
+    let (mut items, mut text, mut note) = (vec![], String::new(), false);
+    for part in parts {
+        match part {
+            Part::Text(t) if t.is_empty() => {}
+            Part::Text(t) => {
+                if note && !t.starts_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&t);
+                note = false;
+            }
+            Part::Note(t) => {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&t);
+                note = true;
+            }
+            Part::Image(source) => {
+                if !text.is_empty() {
+                    items.push(item(std::mem::take(&mut text)));
+                }
+                items.push(J::obj([("type", "image".into()), ("source", source.into())]));
+                note = false;
+            }
         }
     }
-    Ok(J::List(items))
-}
-
-/// The content with a "refusal" part as its text. A part of a type this server does not read is left out of the prompt
-/// further on, not refused: real clients send files and server tools' blocks next to text the model can answer from.
-fn readable(content: Option<&J>) -> J {
-    let mut content = content.cloned().unwrap_or_default();
-    if let J::List(parts) = &mut content {
-        for p in parts.iter_mut().filter(|p| kind(p) == Some("refusal")) {
-            let text = p.get("refusal").filter(|r| r.truthy()).cloned().unwrap_or_else(|| "".into());
-            *p = J::obj([("type", "text".into()), ("text", text)]);
-        }
+    if items.is_empty() {
+        return text.into();
     }
-    content
+    if !text.is_empty() {
+        items.push(item(text));
+    }
+    J::List(items)
 }
 
 /// The image sources in prompt order.
 pub fn images_of(messages: &[J]) -> Vec<String> {
     let items = messages.iter().filter_map(|m| m.get("content")?.list()).flatten();
-    items.filter(|p| kind(p) == Some("image")).filter_map(|p| Some(p.get("source")?.str()?.to_owned())).collect()
+    items.filter(|p| p.get("type").and_then(J::str) == Some("image")).filter_map(|p| Some(p.get("source")?.str()?.to_owned())).collect()
 }
 
 /// The template takes a system message only at the start. A later one (Claude Code's hook context) becomes a user
@@ -166,19 +111,6 @@ fn late_system_to_user(messages: &mut [J]) {
             m.set("role", "user".into());
             m.set(LATE_NOTE, true.into());
         }
-    }
-}
-
-/// A list of objects; some clients send it double-encoded, as a JSON string.
-fn object_list(value: Option<&J>, name: &str) -> Result<Vec<J>> {
-    let value = match value {
-        None | Some(J::Null) => return Ok(vec![]),
-        Some(J::Str(s)) => loads(s).map_err(|_| Error::Invalid(format!("{name} must be a list of objects (a string was sent that is not JSON)")))?,
-        Some(v) => v.clone(),
-    };
-    match value {
-        J::List(l) if l.iter().all(|m| m.map().is_some()) => Ok(l),
-        _ => Err(Error::Invalid(format!("{name} must be a list of objects"))),
     }
 }
 
@@ -214,121 +146,156 @@ pub fn stable_tool_order(mut tools: Vec<J>, name_of: &dyn Fn(&J) -> String) -> V
     tools
 }
 
-/// The tool itself: OpenAI wraps it in {"type": "function", "function": {..}}.
-fn unwrapped(tool: &J, openai: bool) -> &J {
-    if openai && kind(tool) == Some("function") { tool.get("function").unwrap_or(tool) } else { tool }
-}
-
-/// A request's tools, unwrapped, each with a name and a schema that is an object if it is there.
-fn tool_list(value: Option<&J>, openai: bool) -> Result<Vec<J>> {
-    if !value.is_some_and(J::truthy) {
-        return Ok(vec![]);
-    }
-    let (shape, key) = if openai {
-        (r#"{"type": "function", "function": {"name": ..., "parameters": {...}}}"#, "parameters")
-    } else {
-        (r#"{"name": ..., "input_schema": {...}}"#, "input_schema")
-    };
-    let tools = object_list(value, "tools").map_err(|_| Error::Invalid(format!("tools must be a list of tool objects, each {shape}")))?;
-    for (i, t) in tools.iter().enumerate() {
-        let tool = unwrapped(t, openai);
-        let Some(name) = tool.get("name").and_then(J::str).filter(|n| !n.is_empty()) else {
-            return Err(Error::Invalid(format!("tools[{i}] has no name: each tool must be {shape}")));
-        };
-        if let Some(schema) = tool.get(key).filter(|s| !s.is_null() && s.map().is_none()) {
-            return Err(Error::Invalid(format!(
-                "tools[{i}] ({name}): \"{key}\" must be an object (the JSON schema of its parameters), not {}",
-                type_name(schema)
-            )));
-        }
-    }
-    let name_of = |t: &J| unwrapped(t, openai).get("name").and_then(J::str).unwrap_or("").to_owned();
-    Ok(stable_tool_order(tools, &name_of).iter().map(|t| unwrapped(t, openai).clone()).collect())
-}
-
 fn none_if_empty(tools: Vec<J>) -> J {
     if tools.is_empty() { J::Null } else { J::List(tools) }
 }
 
-/// A call's arguments from a client's history as the object the template renders. What is no JSON object (cut-off JSON,
-/// a list, a number) is kept as text under "arguments": it must not refuse the whole conversation.
-pub fn tool_arguments(raw: Option<&J>) -> J {
-    let text = |s: String| J::obj([("arguments", s.into())]);
-    match raw {
-        None | Some(J::Null) => J::Map(vec![]),
-        Some(J::Str(s)) if py_strip(s).is_empty() => J::Map(vec![]),
-        Some(J::Str(s)) => match loads(s) {
-            Ok(v @ J::Map(_)) => v,
-            _ => text(s.clone()),
-        },
-        Some(v @ J::Map(_)) => v.clone(),
-        Some(v) => text(dumps(v)),
+fn tool_name(tool: &J) -> String {
+    tool.get("name").and_then(J::str).unwrap_or("").to_owned()
+}
+
+/// A call's arguments from a client's history as the object the template renders. Text that is no JSON object is kept
+/// under "arguments": a reply that `max_tokens` cut inside a call leaves such text in the history.
+pub fn tool_arguments(raw: &str) -> J {
+    if raw.trim().is_empty() {
+        return J::Map(vec![]);
+    }
+    match loads(raw) {
+        Ok(v @ J::Map(_)) => v,
+        _ => J::obj([("arguments", raw.into())]),
     }
 }
 
-fn call_of(name: Option<&J>, arguments: Option<&J>, id: Option<&J>) -> J {
-    let function = J::obj([("name", name.cloned().unwrap_or_default()), ("arguments", tool_arguments(arguments))]);
-    let mut call = J::obj([("function", function)]);
-    if let Some(id) = id.filter(|id| !id.is_null()) {
-        call.set("id", id.clone());
+fn call_of(name: &str, arguments: J, id: Option<&str>) -> J {
+    let mut call = J::obj([("function", J::obj([("name", name.into()), ("arguments", arguments)]))]);
+    if let Some(id) = id {
+        call.set("id", id.into());
     }
     call
 }
 
-pub fn openai_to_messages(req: &J) -> Result<Chat> {
-    let mut messages = vec![];
-    for m in object_list(req.get("messages"), "messages")? {
-        let mut role = m.get("role").cloned().unwrap_or_default();
-        if role.str() == Some("developer") {
-            role = "system".into();
-        }
-        // the system prompt takes text only
-        let images = matches!(role.str(), Some("user" | "tool" | "assistant"));
-        let content = readable(m.get("content"));
-        let content = if images { parts_of(&content)? } else { text_of(&content)?.into() };
-        let tool = role.str() == Some("tool");
-        let mut out = J::obj([("role", role), ("content", content)]);
-        if let Some(id) = m.get("tool_call_id").filter(|id| tool && !id.is_null()) {
-            out.set("tool_call_id", id.clone());
-        }
-        if let Some(r) = m.get("reasoning_content").filter(|r| r.truthy()) {
-            out.set("reasoning_content", r.clone());
-        }
-        if let Some(calls) = m.get("tool_calls").filter(|c| c.truthy()) {
-            let mut list = vec![];
-            for c in object_list(Some(calls), "tool_calls")? {
-                let function = c.get("function").unwrap_or(&c);
-                if function.map().is_none() {
-                    return Err(Error::invalid("tool_calls must be a list of objects (each with a \"function\" object)"));
-                }
-                list.push(call_of(function.get("name"), function.get("arguments"), c.get("id")));
-            }
-            out.set("tool_calls", J::List(list));
-        }
-        messages.push(out);
+/// The request's messages, with their paths.
+fn messages_of(req: &J) -> Result<Vec<(String, &J)>> {
+    let list = array(req, "messages", "")?.ok_or_else(|| missing("messages"))?;
+    if list.is_empty() {
+        return Err(refuse("messages", "messages must not be empty"));
     }
-    let tools = none_if_empty(tool_list(req.get("tools"), true)?);
-    // `false` is a level (thinking off), so only a missing or empty field falls through to the other
-    let given = req.get("reasoning_effort").filter(|e| !e.is_null() && e.str() != Some(""));
-    let mut kwargs = effort_kwargs(given.or_else(|| req.get("reasoning")?.get("effort")).unwrap_or(&J::Null))?;
-    // the vLLM / llama.cpp convention
-    if let Some(given) = req.get("chat_template_kwargs").filter(|k| k.truthy()) {
-        for (k, v) in given.map().ok_or_else(|| no_attribute(given, "items"))? {
-            if k == "enable_thinking" && !v.truthy() {
-                kwargs = J::obj([("enable_thinking", false.into())]);
-            } else if k == "reasoning_effort" && kwargs.get("enable_thinking").is_none() {
-                update(&mut kwargs, effort_kwargs(v)?);
-            }
-        }
-    }
-    late_system_to_user(&mut messages);
-    Ok(Chat { messages, tools, kwargs })
+    objects(list, "messages")
 }
 
-fn update(kwargs: &mut J, more: J) {
-    if let J::Map(more) = more {
-        kwargs.update(more);
+fn chat_part(part: &J, at: &str) -> Result<Part> {
+    Ok(match name(part, "type", at)? {
+        "text" => Part::Text(text(part, "text", at)?.unwrap_or("").to_owned()),
+        "refusal" => Part::Text(text(part, "refusal", at)?.unwrap_or("").to_owned()),
+        "image_url" => {
+            let image = object(part, "image_url", at)?.ok_or_else(|| missing(&under(at, "image_url")))?;
+            Part::Image(name(image, "url", &under(at, "image_url"))?.to_owned())
+        }
+        "file" => {
+            let file = object(part, "file", at)?;
+            let named = file.map(|f| text(f, "filename", &under(at, "file"))).transpose()?.flatten();
+            omitted(named.unwrap_or("a file"))
+        }
+        "input_audio" => omitted("a recording"),
+        kind => return Err(refuse(&under(at, "type"), format!("content parts of type {kind:?} are not part of this API: text, image_url, file and input_audio are"))),
+    })
+}
+
+fn chat_message(m: &J, at: &str, first: bool) -> Result<J> {
+    let role = match name(m, "role", at)? {
+        "developer" => "system",
+        role @ ("system" | "user" | "assistant" | "tool") => role,
+        role => return Err(refuse(&under(at, "role"), format!("unknown message role {role:?}: system, developer, user, assistant or tool"))),
+    };
+    let here = under(at, "content");
+    let content = match m.get("content") {
+        None | Some(J::Null) if role == "assistant" => "".into(),
+        None => return Err(missing(&here)),
+        Some(J::Str(s)) => s.as_str().into(),
+        Some(J::List(l)) => {
+            let parts = objects(l, &here)?.iter().map(|(at, p)| chat_part(p, at)).collect::<Result<Vec<_>>>()?;
+            if first && role == "system" && parts.iter().any(|p| matches!(p, Part::Image(_))) {
+                return Err(unsupported(&here, "the model takes no image in the system message: send it in a user message"));
+            }
+            content_of(parts)
+        }
+        Some(v) => return Err(wrong(&here, "a string or an array of content parts", v)),
+    };
+    let mut out = J::obj([("role", role.into()), ("content", content)]);
+    if let Some(id) = text(m, "tool_call_id", at)?.filter(|_| role == "tool") {
+        out.set("tool_call_id", id.into());
     }
+    if let Some(r) = text(m, "reasoning_content", at)?.filter(|r| !r.is_empty()) {
+        out.set("reasoning_content", r.into());
+    }
+    let calls = array(m, "tool_calls", at)?.unwrap_or(&[]);
+    if !calls.is_empty() {
+        let one = |(at, c): &(String, &J)| {
+            let here = under(at, "function");
+            let function = object(c, "function", at)?.ok_or_else(|| missing(&here))?;
+            let arguments = text(function, "arguments", &here)?.ok_or_else(|| missing(&under(&here, "arguments")))?;
+            Ok(call_of(name(function, "name", &here)?, tool_arguments(arguments), text(c, "id", at)?))
+        };
+        out.set("tool_calls", J::List(objects(calls, &under(at, "tool_calls"))?.iter().map(one).collect::<Result<_>>()?));
+    }
+    Ok(out)
+}
+
+fn chat_tools(req: &J) -> Result<Vec<J>> {
+    let mut tools = vec![];
+    for (at, tool) in objects(array(req, "tools", "")?.unwrap_or(&[]), "tools")? {
+        let kind = name(tool, "type", &at)?;
+        if kind != "function" {
+            return Err(unsupported(&under(&at, "type"), format!("tools of type {kind:?} are not supported: function tools are")));
+        }
+        let here = under(&at, "function");
+        let function = object(tool, "function", &at)?.ok_or_else(|| missing(&here))?;
+        check_tool(function, "parameters", &here)?;
+        tools.push(function.clone());
+    }
+    Ok(tools)
+}
+
+/// A function tool's fields, whichever API it comes from.
+pub(crate) fn check_tool(tool: &J, schema: &str, at: &str) -> Result<()> {
+    name(tool, "name", at)?;
+    text(tool, "description", at)?;
+    object(tool, schema, at)?;
+    flag(tool, "strict", at)?;
+    Ok(())
+}
+
+pub fn openai_to_messages(req: &J) -> Result<Chat> {
+    let messages = messages_of(req)?;
+    let mut messages = messages.iter().enumerate().map(|(i, (at, m))| chat_message(m, at, i == 0)).collect::<Result<Vec<_>>>()?;
+    let tools = none_if_empty(stable_tool_order(chat_tools(req)?, &tool_name));
+    let kwargs = thinking_kwargs(req, None)?;
+    late_system_to_user(&mut messages);
+    Ok(Chat { messages, tools, kwargs, deferred: vec![], skipped: vec![] })
+}
+
+/// The thinking an OpenAI request asks for: `reasoning_effort`, or `reasoning.effort`, or else `default`; and vLLM's and
+/// llama.cpp's `chat_template_kwargs`, whose enable_thinking turns it off whatever the level.
+pub(crate) fn thinking_kwargs(req: &J, default: Option<&str>) -> Result<J> {
+    let nested = object(req, "reasoning", "")?.map(|r| text(r, "effort", "reasoning")).transpose()?.flatten();
+    let mut kwargs = match (text(req, "reasoning_effort", "")?, nested, default) {
+        (Some(level), ..) => effort_kwargs(level, "reasoning_effort")?,
+        (_, Some(level), _) => effort_kwargs(level, "reasoning.effort")?,
+        (.., Some(level)) => effort_kwargs(level, "reasoning_effort")?,
+        _ => J::Map(vec![]),
+    };
+    const HERE: &str = "chat_template_kwargs";
+    if let Some(more) = object(req, HERE, "")? {
+        if let Some(level) = text(more, "reasoning_effort", HERE)?
+            && kwargs.get("enable_thinking").is_none()
+        {
+            kwargs = effort_kwargs(level, "chat_template_kwargs.reasoning_effort")?;
+        }
+        if flag(more, "enable_thinking", HERE)? == Some(false) {
+            kwargs = J::obj([("enable_thinking", false.into())]);
+        }
+    }
+    Ok(kwargs)
 }
 
 const BILLING_HEADER: &str = "x-anthropic-billing-header:";
@@ -373,108 +340,231 @@ fn pin_billing_stamp(system: String) -> String {
     out + &system[at..]
 }
 
-/// The request's thinking budget in tokens, Anthropic's own field: the caller sets it as "reasoning_budget_tokens", which
-/// the request may already have, and then wins.
-pub fn anthropic_budget(req: &J) -> Option<i128> {
-    let thinking = req.get("thinking").filter(|t| kind(t) != Some("disabled"))?;
-    let own = req.get("reasoning_budget_tokens").is_some_and(|b| !b.is_null());
-    match thinking.get("budget_tokens") {
-        Some(J::Int(n)) if *n > 0 && !own => Some(*n),
-        _ => None,
+/// The thinking budget of `thinking: {"type": "enabled"}`.
+pub fn anthropic_budget(req: &J) -> Result<Option<i128>> {
+    let Some(thinking) = object(req, "thinking", "")? else { return Ok(None) };
+    let kind = name(thinking, "type", "thinking")?;
+    if !["enabled", "disabled", "adaptive"].contains(&kind) {
+        return Err(refuse("thinking.type", format!("thinking.type must be enabled, disabled or adaptive, not {kind:?}")));
     }
+    let budget = whole(thinking, "budget_tokens", "thinking")?;
+    if budget.is_some_and(|n| n < 1) {
+        return Err(refuse("thinking.budget_tokens", "thinking.budget_tokens must be at least 1"));
+    }
+    if kind == "enabled" && budget.is_none() {
+        return Err(missing("thinking.budget_tokens"));
+    }
+    Ok(budget.filter(|_| kind == "enabled"))
+}
+
+/// The tools Anthropic runs itself, by the start of their type.
+const HOSTED: [&str; 6] = ["web_search_", "web_fetch_", "code_execution_", "tool_search_tool_", "advisor_", "mcp_toolset"];
+
+/// The tools of an Anthropic request: those the prompt starts with, the deferred ones, and the hosted ones left out.
+fn anthropic_tools(req: &J) -> Result<(Vec<J>, Vec<J>, Vec<String>)> {
+    let (mut tools, mut deferred, mut skipped) = (vec![], vec![], vec![]);
+    for (at, tool) in objects(array(req, "tools", "")?.unwrap_or(&[]), "tools")? {
+        if let Some(kind) = text(tool, "type", &at)?.filter(|k| *k != "custom") {
+            if !HOSTED.iter().any(|h| kind.starts_with(h)) {
+                let why = format!("tools of type {kind:?} are not supported: this server has no schema for them, send a tool with an input_schema");
+                return Err(unsupported(&under(&at, "type"), why));
+            }
+            skipped.push(kind.to_owned());
+            continue;
+        }
+        check_tool(tool, "input_schema", &at)?;
+        let flat = J::obj([
+            ("name", tool.get("name").cloned().unwrap_or_default()),
+            ("description", given(tool, "description").cloned().unwrap_or_else(|| "".into())),
+            ("parameters", given(tool, "input_schema").cloned().ok_or_else(|| missing(&under(&at, "input_schema")))?),
+        ]);
+        if flag(tool, "defer_loading", &at)? == Some(true) { deferred.push(flat) } else { tools.push(flat) }
+    }
+    if skipped.iter().any(|k| k.starts_with("tool_search_tool_")) {
+        // the search is Anthropic's own to run: without it the model would never hear of a deferred tool
+        tools.append(&mut deferred);
+    }
+    if tools.is_empty() && !deferred.is_empty() {
+        return Err(refuse("tools", "at least one tool must have defer_loading=false: the model could not find the others"));
+    }
+    Ok((stable_tool_order(tools, &tool_name), deferred, skipped))
 }
 
 pub fn anthropic_to_messages(req: &J, think_unasked: bool) -> Result<Chat> {
+    let (tools, deferred, skipped) = anthropic_tools(req)?;
     let mut messages = vec![];
-    if let Some(system) = req.get("system").filter(|s| s.truthy()) {
-        let text = pin_billing_stamp(text_of(&readable(Some(system)))?);
-        messages.push(J::obj([("role", "system".into()), ("content", text.into())]));
+    match given(req, "system") {
+        None => {}
+        Some(J::Str(s)) if s.is_empty() => {}
+        Some(J::Str(s)) => messages.push(system_message(s.clone())),
+        Some(J::List(l)) => {
+            let mut system = String::new();
+            for (at, block) in objects(l, "system")? {
+                if name(block, "type", &at)? != "text" {
+                    return Err(refuse(&under(&at, "type"), "system takes text blocks only"));
+                }
+                system.push_str(text(block, "text", &at)?.ok_or_else(|| missing(&under(&at, "text")))?);
+            }
+            if !system.is_empty() {
+                messages.push(system_message(system));
+            }
+        }
+        Some(v) => return Err(wrong("system", "a string or an array of text blocks", v)),
     }
-    for m in object_list(req.get("messages"), "messages")? {
-        anthropic_message(&m, &mut messages)?;
+    let known: Vec<&J> = tools.iter().chain(&deferred).collect();
+    for (at, m) in messages_of(req)? {
+        anthropic_message(m, &at, &known, &mut messages)?;
     }
-    let tools = tool_list(req.get("tools"), false)?;
-    let tools = tools.iter().map(|t| {
-        J::obj([
-            ("name", t.get("name").cloned().unwrap_or_default()),
-            ("description", t.get("description").cloned().unwrap_or_else(|| "".into())),
-            ("parameters", t.get("input_schema").cloned().unwrap_or(J::Map(vec![]))),
-        ])
-    });
-    let tools = none_if_empty(tools.collect());
-    let thinking = req.get("thinking").filter(|t| !t.is_null());
-    let off = J::obj([("enable_thinking", false.into())]);
-    let budget = thinking.and_then(|t| t.get("budget_tokens")).filter(|b| b.truthy());
-    let own_budget = anthropic_budget(req).is_some() || req.get("reasoning_budget_tokens").is_some_and(J::truthy);
-    let kwargs = if thinking.is_some_and(|t| kind(t) == Some("disabled")) {
-        off
-    } else if let Some(effort) = req.get("output_config").and_then(|c| c.get("effort")).filter(|e| e.truthy()) {
-        effort_kwargs(effort)?
+    let budget = anthropic_budget(req)?;
+    let config = object(req, "output_config", "")?;
+    if config.is_some_and(|c| given(c, "format").is_some()) {
+        return Err(unsupported("output_config.format", "output_config.format is not supported on this endpoint: /v1/chat/completions takes a response_format"));
+    }
+    let effort = config.map(|c| text(c, "effort", "output_config")).transpose()?.flatten();
+    let own_budget = whole(req, "reasoning_budget_tokens", "")?.is_some_and(|n| n > 0);
+    let thinking = given(req, "thinking");
+    let off = || J::obj([("enable_thinking", false.into())]);
+    let kwargs = if thinking.and_then(|t| t.get("type")).and_then(J::str) == Some("disabled") {
+        off()
+    } else if let Some(effort) = effort {
+        effort_kwargs(effort, "output_config.effort")?
     } else if let Some(budget) = budget {
-        budget_effort(budget)?
+        budget_effort(budget)
     } else if thinking.is_none() && !own_budget && !think_unasked {
         // Anthropic's thinking is opt-in: a helper call that allows a few dozen tokens would spend them all thinking
-        off
+        off()
     } else {
         J::Map(vec![])
     };
     late_system_to_user(&mut messages);
-    Ok(Chat { messages, tools, kwargs })
+    Ok(Chat { messages, tools: none_if_empty(tools), kwargs, deferred, skipped })
+}
+
+fn system_message(text: String) -> J {
+    J::obj([("role", "system".into()), ("content", pin_billing_stamp(text).into())])
+}
+
+/// An image block's source: a data: URL or the image's own.
+fn anthropic_image(block: &J, at: &str) -> Result<Part> {
+    let here = under(at, "source");
+    let source = object(block, "source", at)?.ok_or_else(|| missing(&here))?;
+    Ok(Part::Image(match name(source, "type", &here)? {
+        "base64" => format!("data:{};base64,{}", name(source, "media_type", &here)?, name(source, "data", &here)?),
+        "url" => name(source, "url", &here)?.to_owned(),
+        kind => return Err(unsupported(&under(&here, "type"), format!("image sources of type {kind:?} are not supported: this server keeps no files, send base64 or a url"))),
+    }))
+}
+
+/// A document's text; one that is no text is said to be left out.
+fn document(block: &J, at: &str, out: &mut Vec<Part>) -> Result<()> {
+    let here = under(at, "source");
+    let source = object(block, "source", at)?.ok_or_else(|| missing(&here))?;
+    let title = text(block, "title", at)?.filter(|t| !t.is_empty());
+    let kind = name(source, "type", &here)?;
+    if !matches!(kind, "text" | "content") {
+        out.push(omitted(title.unwrap_or("a document")));
+        return Ok(());
+    }
+    out.extend(title.map(|t| Part::Note(t.to_owned())));
+    if kind == "text" {
+        out.push(Part::Text(text(source, "data", &here)?.ok_or_else(|| missing(&under(&here, "data")))?.to_owned()));
+        return Ok(());
+    }
+    inner_blocks(source, &here, &[], out)
+}
+
+/// The `content` of a tool's result or a document: a string or blocks, none if it is not there.
+fn inner_blocks(v: &J, at: &str, tools: &[&J], out: &mut Vec<Part>) -> Result<()> {
+    let here = under(at, "content");
+    match given(v, "content") {
+        None => {}
+        Some(J::Str(s)) => out.push(Part::Text(s.clone())),
+        Some(J::List(l)) => {
+            let mut found = vec![];
+            for (at, block) in objects(l, &here)? {
+                match name(block, "type", &at)? {
+                    "tool_reference" => {
+                        let tool = name(block, "tool_name", &at)?;
+                        let known = tools.iter().find(|t| t.get("name").and_then(J::str) == Some(tool));
+                        found.push(dumps(known.ok_or_else(|| refuse(&under(&at, "tool_name"), format!("tool reference {tool:?} not found in the request's tools")))?));
+                    }
+                    kind => block_part(kind, block, &at, out)?,
+                }
+            }
+            if !found.is_empty() {
+                out.push(Part::Note(format!("These functions are available now, called like the others:\n<tools>\n{}\n</tools>", found.join("\n"))));
+            }
+        }
+        Some(v) => return Err(wrong(&here, "a string or an array of content blocks", v)),
+    }
+    Ok(())
+}
+
+/// A block that holds something to read.
+fn block_part(kind: &str, block: &J, at: &str, out: &mut Vec<Part>) -> Result<()> {
+    let own = |key: &str| text(block, key, at)?.ok_or_else(|| missing(&under(at, key)));
+    match kind {
+        "text" => out.push(Part::Text(own("text")?.to_owned())),
+        "image" => out.push(anthropic_image(block, at)?),
+        "document" => document(block, at, out)?,
+        "search_result" => {
+            out.push(Part::Note(format!("{} ({})", own("title")?, own("source")?)));
+            let here = under(at, "content");
+            for (at, b) in objects(array(block, "content", at)?.unwrap_or(&[]), &here)? {
+                out.push(Part::Note(text(b, "text", &at)?.ok_or_else(|| missing(&under(&at, "text")))?.to_owned()));
+            }
+        }
+        "compaction" => out.push(Part::Text(text(block, "content", at)?.unwrap_or("").to_owned())),
+        // another model's, and unreadable to all but it
+        "redacted_thinking" => {}
+        kind => out.push(omitted(kind)),
+    }
+    Ok(())
 }
 
 /// One message, after the tool results in it, which are messages of their own.
-fn anthropic_message(m: &J, messages: &mut Vec<J>) -> Result<()> {
-    let content = readable(m.get("content"));
-    let role = || m.get("role").cloned().ok_or_else(|| malformed("KeyError", "'role'"));
-    if let J::Str(_) = content {
-        messages.push(J::obj([("role", role()?), ("content", content)]));
-        return Ok(());
+fn anthropic_message(m: &J, at: &str, tools: &[&J], messages: &mut Vec<J>) -> Result<()> {
+    let role = name(m, "role", at)?;
+    if !["user", "assistant", "system"].contains(&role) {
+        return Err(refuse(&under(at, "role"), format!("unknown message role {role:?}: user, assistant or system")));
     }
-    let user = m.get("role").and_then(J::str) == Some("user");
-    if user && has_image(&content) && !content.list().unwrap_or(&[]).iter().any(|b| kind(b) == Some("tool_result")) {
-        messages.push(J::obj([("role", "user".into()), ("content", parts_of(&content)?)]));
-        return Ok(());
-    }
-    let blocks = match &content {
-        J::List(l) => l.as_slice(),
-        v if !v.truthy() => &[],
-        J::Map(_) => return Err(no_attribute(&"".into(), "get")), // its keys, which are text
-        v => return Err(malformed("TypeError", format!("'{}' object is not iterable", type_name(v)))),
-    };
-    let field = |b: &J, key: &str| b.get(key).cloned().unwrap_or_else(|| "".into());
-    let (mut text, mut reasoning, mut calls, mut parts) = (vec![], vec![], vec![], vec![]);
-    for block in blocks {
-        if block.map().is_none() {
-            return Err(no_attribute(block, "get"));
+    let here = under(at, "content");
+    let blocks = match given(m, "content") {
+        Some(J::Str(s)) => {
+            messages.push(J::obj([("role", role.into()), ("content", s.as_str().into())]));
+            return Ok(());
         }
-        match kind(block) {
-            Some("text") => {
-                text.push(field(block, "text"));
-                parts.push(block.clone());
+        Some(J::List(l)) => objects(l, &here)?,
+        Some(v) => return Err(wrong(&here, "a string or an array of content blocks", v)),
+        None => return Err(missing(&here)),
+    };
+    let (mut parts, mut reasoning, mut calls, mut results) = (vec![], String::new(), vec![], 0);
+    for (at, block) in &blocks {
+        match name(block, "type", at)? {
+            "thinking" => reasoning.push_str(text(block, "thinking", at)?.unwrap_or("")),
+            "tool_use" => {
+                let input = object(block, "input", at)?.ok_or_else(|| missing(&under(at, "input")))?;
+                calls.push(call_of(name(block, "name", at)?, input.clone(), text(block, "id", at)?));
             }
-            Some("thinking") => reasoning.push(field(block, "thinking")),
-            Some("tool_use") => calls.push(call_of(block.get("name"), block.get("input"), block.get("id"))),
-            Some("tool_result") => {
-                // a tool's image reaches the encoder like a user's
-                let mut result = J::obj([("role", "tool".into()), ("content", parts_of(&readable(block.get("content")))?)]);
-                if let Some(id) = block.get("tool_use_id").filter(|id| !id.is_null()) {
-                    result.set("tool_call_id", id.clone());
+            "tool_result" => {
+                let mut inside = vec![];
+                inner_blocks(block, at, tools, &mut inside)?;
+                let mut result = J::obj([("role", "tool".into()), ("content", content_of(inside))]);
+                if let Some(id) = text(block, "tool_use_id", at)? {
+                    result.set("tool_call_id", id.into());
                 }
                 messages.push(result);
+                results += 1;
             }
-            _ if is_image(block) => parts.push(block.clone()),
-            _ => {}
+            kind => block_part(kind, block, at, &mut parts)?,
         }
     }
-    if calls.is_empty() && reasoning.is_empty() && parts.is_empty() {
+    if results > 0 && results == blocks.len() {
         return Ok(());
     }
-    let parts = J::List(parts);
-    let role = role()?;
-    let content = if has_image(&parts) { parts_of(&parts)? } else { join(&text)?.into() };
-    let mut out = J::obj([("role", role), ("content", content)]);
+    let mut out = J::obj([("role", role.into()), ("content", content_of(parts))]);
     if !reasoning.is_empty() {
-        out.set("reasoning_content", join(&reasoning)?.into());
+        out.set("reasoning_content", reasoning.into());
     }
     if !calls.is_empty() {
         out.set("tool_calls", J::List(calls));
@@ -483,74 +573,98 @@ fn anthropic_message(m: &J, messages: &mut Vec<J>) -> Result<()> {
     Ok(())
 }
 
-/// A client's reasoning effort as template kwargs (a J::Map); an unknown one is refused.
-pub fn effort_kwargs(value: &J) -> Result<J> {
-    let off = || J::obj([("enable_thinking", false.into())]);
-    match value {
-        J::Null => return Ok(J::Map(vec![])),
-        J::Str(s) if s.is_empty() => return Ok(J::Map(vec![])),
-        J::Bool(false) => return Ok(off()),
-        _ => {}
+/// The most tokens a request's answer may have, by the first of `keys` it gives.
+pub fn token_limit(req: &J, keys: &[&str]) -> Result<Option<i128>> {
+    for key in keys {
+        if let Some(n) = whole(req, key, "")? {
+            return if n > 0 { Ok(Some(n)) } else { Err(refuse(key, format!("{key} must be at least 1, not {n}"))) };
+        }
     }
-    let level = match py_strip(&py_str(value)).to_lowercase().as_str() {
-        "none" | "off" | "minimal" | "disabled" | "false" => return Ok(off()),
-        "low" => "low",
+    Ok(None)
+}
+
+/// A thinking level of either API as template kwargs (a J::Map); an unknown one is refused.
+pub fn effort_kwargs(level: &str, at: &str) -> Result<J> {
+    let level = match level {
+        "none" => return Ok(J::obj([("enable_thinking", false.into())])),
+        "minimal" | "low" => "low",
         "medium" => "medium",
         "high" => "high",
-        "xhigh" | "max" | "maximum" => "xhigh",
-        _ => return Err(Error::Invalid(format!("unknown reasoning effort {}: use none, low, medium, high or xhigh", py_repr(value)))),
+        "xhigh" | "max" => "xhigh",
+        _ => return Err(refuse(at, format!("{at} must be none, minimal, low, medium, high, xhigh or max, not {level:?}"))),
     };
     Ok(J::obj([("reasoning_effort", level.into())]))
 }
 
 /// Anthropic's thinking budget as a level: under 2K low, under 8K medium, under 24K high, else xhigh.
-fn budget_effort(tokens: &J) -> Result<J> {
-    let n = match tokens {
-        J::Bool(b) => *b as i128,
-        J::Int(n) => *n,
-        J::Float(f) if f.is_infinite() => return Err(malformed("OverflowError", "cannot convert float infinity to integer")),
-        J::Float(f) if !f.is_nan() => *f as i128,
-        J::Str(s) => match whole_number(s) {
-            Some(n) => n,
-            None => return Ok(J::Map(vec![])),
-        },
-        _ => return Ok(J::Map(vec![])),
-    };
+fn budget_effort(n: i128) -> J {
     let level = if n < 2048 { "low" } else if n < 8192 { "medium" } else if n < 24576 { "high" } else { "xhigh" };
-    Ok(J::obj([("reasoning_effort", level.into())]))
+    J::obj([("reasoning_effort", level.into())])
 }
 
-/// int(text), at most i128's size.
-fn whole_number(text: &str) -> Option<i128> {
-    let s = text.trim_matches(py_space);
-    let (minus, digits) = match s.as_bytes().first()? {
-        b'-' => (true, &s[1..]),
-        b'+' => (false, &s[1..]),
-        _ => (false, s),
-    };
-    if !digits.split('_').all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
+/// Which tool the reply must call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    Auto,
+    None,
+    Any,
+    Named(String),
+}
+
+const CHOICE: &str = "tool_choice";
+
+/// The words both OpenAI APIs have for it; None: an object, which each has its own way.
+fn choice_word(v: &J) -> Result<Option<Choice>> {
+    match v {
+        J::Str(s) => match s.as_str() {
+            "auto" => Ok(Some(Choice::Auto)),
+            "none" => Ok(Some(Choice::None)),
+            "required" => Ok(Some(Choice::Any)),
+            s => Err(refuse(CHOICE, format!("tool_choice must be none, auto, required or name a tool, not {s:?}"))),
+        },
+        J::Map(_) => Ok(None),
+        v => Err(wrong(CHOICE, "a string or an object", v)),
     }
-    let n = digits.bytes().filter(u8::is_ascii_digit).fold(0i128, |n, b| n.saturating_mul(10).saturating_add((b - b'0') as i128));
-    Some(if minus { -n } else { n })
 }
 
-/// "auto", "none", "required" (any tool), "named" and the tool's name, or "unknown" for a value of neither API.
-pub fn tool_choice_of(choice: Option<&J>) -> Result<(String, Option<String>)> {
-    let plain = |kind: &str| Ok((kind.to_owned(), None));
-    let Some(choice) = choice.filter(|c| !c.is_null()) else { return plain("auto") };
-    match choice.str().or_else(|| kind(choice)) {
-        Some(k @ ("auto" | "none" | "required")) => plain(k),
-        Some("any") if choice.map().is_some() => plain("required"),
-        Some("function" | "tool") if choice.map().is_some() => {
-            let name = choice.get("function").and_then(|f| f.get("name")).filter(|n| n.truthy()).or_else(|| choice.get("name"));
-            match name.and_then(J::str).filter(|n| !n.is_empty()) {
-                Some(name) => Ok(("named".to_owned(), Some(name.to_owned()))),
-                None => plain("unknown"),
-            }
+/// Chat completions' tool_choice.
+pub fn chat_choice(req: &J) -> Result<Choice> {
+    let Some(v) = given(req, CHOICE) else { return Ok(Choice::Auto) };
+    if let Some(c) = choice_word(v)? {
+        return Ok(c);
+    }
+    match name(v, "type", CHOICE)? {
+        "function" => {
+            let f = object(v, "function", CHOICE)?.ok_or_else(|| missing("tool_choice.function"))?;
+            Ok(Choice::Named(name(f, "name", "tool_choice.function")?.to_owned()))
         }
-        _ => plain("unknown"),
+        kind => Err(unsupported("tool_choice.type", format!("a tool_choice of type {kind:?} is not supported: function is"))),
     }
+}
+
+/// Responses' tool_choice.
+pub fn responses_choice(req: &J) -> Result<Choice> {
+    let Some(v) = given(req, CHOICE) else { return Ok(Choice::Auto) };
+    if let Some(c) = choice_word(v)? {
+        return Ok(c);
+    }
+    match name(v, "type", CHOICE)? {
+        "function" | "custom" => Ok(Choice::Named(name(v, "name", CHOICE)?.to_owned())),
+        kind => Err(unsupported("tool_choice.type", format!("a tool_choice of type {kind:?} is not supported: function and custom are"))),
+    }
+}
+
+/// Anthropic's tool_choice, and whether the reply may make only one call.
+pub fn anthropic_choice(req: &J) -> Result<(Choice, bool)> {
+    let Some(v) = object(req, CHOICE, "")? else { return Ok((Choice::Auto, false)) };
+    let choice = match name(v, "type", CHOICE)? {
+        "auto" => Choice::Auto,
+        "none" => Choice::None,
+        "any" => Choice::Any,
+        "tool" => Choice::Named(name(v, "name", CHOICE)?.to_owned()),
+        kind => return Err(refuse("tool_choice.type", format!("tool_choice.type must be auto, any, tool or none, not {kind:?}"))),
+    };
+    Ok((choice, flag(v, "disable_parallel_tool_use", CHOICE)? == Some(true)))
 }
 
 #[cfg(test)]

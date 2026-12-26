@@ -2,9 +2,8 @@
 //! and its arguments as JSON while they are being written.
 use super::{Announced, Tools, call_id, find, hold, resume, skip_space};
 use crate::contract::{Event, ToolCall};
-use crate::convert;
 use crate::json::{dumps, loads};
-use crate::value::{J, py_space, py_strip};
+use crate::value::{J, jinja_space, jinja_trim};
 
 pub const CALL_START: &str = "<tool_call>";
 pub const CALL_END: &str = "</tool_call>";
@@ -150,10 +149,10 @@ impl CallEnd {
     }
 }
 
-/// json.dumps(s) without its quotes: everything outside printable ASCII is escaped.
-fn ascii(s: &str) -> String {
+/// A string's JSON without its quotes.
+fn escaped(s: &str) -> String {
     let json = dumps(&J::from(s));
-    convert::ascii(&json[1..json.len() - 1])
+    json[1..json.len() - 1].to_owned()
 }
 
 /// A value without the line break after its opening tag and the one before its closing tag.
@@ -162,21 +161,105 @@ fn trim_value(v: &str) -> &str {
     v.strip_suffix('\n').unwrap_or(v)
 }
 
-fn is_string(schema: Option<&J>, param: &str) -> bool {
-    let declared = schema.and_then(|s| s.get("parameters")?.get("properties")?.get(param)?.get("type"));
-    declared.and_then(J::str) == Some("string")
+/// The JSON types a parameter may have. Its value is written without quotes, so the declared type decides what `123` is.
+#[derive(Clone, Copy, Default)]
+struct Kinds {
+    string: bool,
+    null: bool,
+    boolean: bool,
+    number: bool,
+    array: bool,
+    object: bool,
+}
+
+/// How many references and choices a declaration is followed through.
+const KINDS_DEPTH: usize = 16;
+
+impl Kinds {
+    /// None: the schema does not say.
+    fn of(tool: Option<&J>, param: &str) -> Option<Kinds> {
+        let root = tool?.get("parameters")?;
+        let mut kinds = Kinds::default();
+        kinds.add(root.get("properties")?.get(param)?, root, KINDS_DEPTH).then_some(kinds)
+    }
+
+    fn only_text(self) -> bool {
+        self.string && !(self.null || self.boolean || self.number || self.array || self.object)
+    }
+
+    /// Adds what `schema` allows; false: it does not say.
+    fn add(&mut self, schema: &J, root: &J, depth: usize) -> bool {
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let all = |kinds: &mut Kinds, l: &[J], one: &dyn Fn(&mut Kinds, &J) -> bool| !l.is_empty() && l.iter().all(|x| one(kinds, x));
+        match schema.get("type") {
+            Some(J::Str(t)) => return self.name(t),
+            Some(J::List(l)) => return all(self, l, &|k, t| t.str().is_some_and(|t| k.name(t))),
+            _ => {}
+        }
+        if let Some(v) = schema.get("const") {
+            return self.value(v);
+        }
+        if let Some(l) = schema.get("enum").and_then(J::list) {
+            return all(self, l, &|k, v| k.value(v));
+        }
+        if let Some(l) = ["anyOf", "oneOf"].iter().find_map(|k| schema.get(k)?.list()) {
+            return all(self, l, &|k, s| k.add(s, root, depth));
+        }
+        let target = schema.get("$ref").and_then(J::str).and_then(|r| r.strip_prefix("#/")).and_then(|path| {
+            path.split('/').try_fold(root, |at, key| at.get(&key.replace("~1", "/").replace("~0", "~")))
+        });
+        target.is_some_and(|t| self.add(t, root, depth))
+    }
+
+    fn name(&mut self, kind: &str) -> bool {
+        match kind {
+            "string" => self.string = true,
+            "null" => self.null = true,
+            "boolean" => self.boolean = true,
+            "number" | "integer" => self.number = true,
+            "array" => self.array = true,
+            "object" => self.object = true,
+            _ => return false,
+        }
+        true
+    }
+
+    fn value(&mut self, v: &J) -> bool {
+        self.name(match v {
+            J::Null => "null",
+            J::Bool(_) => "boolean",
+            J::Int(_) | J::Float(_) => "number",
+            J::Str(_) => "string",
+            J::List(_) => "array",
+            J::Map(_) => "object",
+        })
+    }
+
+    /// A written value: text where the parameter takes text and the value is of none of its other types.
+    fn read(kinds: Option<Kinds>, value: &str) -> J {
+        let text = || J::from(value);
+        match (loads(value), kinds) {
+            (Err(_), _) => text(),
+            (Ok(v), Some(k)) if k.string => {
+                let mut is = Kinds::default();
+                is.value(&v);
+                let other = is.null && k.null || is.boolean && k.boolean || is.number && k.number || is.array && k.array || is.object && k.object;
+                if other { v } else { text() }
+            }
+            (Ok(v), _) => v,
+        }
+    }
 }
 
 /// The name a body opens with, or "".
 pub fn name_of(body: &str) -> &str {
-    let open = py_strip(body).strip_prefix(FUNC_START).unwrap_or("");
-    py_strip(open.split('>').next().unwrap_or(""))
+    let open = jinja_trim(body).strip_prefix(FUNC_START).unwrap_or("");
+    jinja_trim(open.split('>').next().unwrap_or(""))
 }
 
-/// One call's body (`<function=..>..</function>`) with its schema, if declared: a parameter whose type is not "string"
-/// is read as JSON where it is JSON.
+/// One call's body (`<function=..>..</function>`) with its schema, if declared.
 pub fn parse_tool_call(body: &str, schema: Option<&J>) -> Result<ToolCall, String> {
-    let body = py_strip(body);
+    let body = jinja_trim(body);
     let open = body.strip_prefix(FUNC_START).and_then(|b| b.split_once('>'));
     let Some((name, mut rest)) = open else {
         return Err(format!("malformed tool call: {}", body.chars().take(80).collect::<String>()));
@@ -189,11 +272,9 @@ pub fn parse_tool_call(body: &str, schema: Option<&J>) -> Result<ToolCall, Strin
             Found::At(end) | Found::Held(end) => (&after[..end], &after[end + PARAM_END.len()..]),
             Found::No => (after, ""),
         };
-        let value = trim_value(value);
-        let typed = if is_string(schema, param) { None } else { loads(value).ok() };
-        args.set(param, typed.unwrap_or_else(|| J::from(value)));
+        args.set(param, Kinds::read(Kinds::of(schema, param), trim_value(value)));
     }
-    Ok(ToolCall { id: call_id(), name: py_strip(name).to_owned(), arguments: args })
+    Ok(ToolCall { id: call_id(), name: jinja_trim(name).to_owned(), arguments: args })
 }
 
 #[derive(Default, PartialEq)]
@@ -206,8 +287,8 @@ enum In {
     Done,
 }
 
-/// The streamed view of a call being written: its name, then its arguments' JSON, string parameters as they come and
-/// others once they are whole.
+/// The streamed view of a call being written: its name, then its arguments' JSON, parameters that are only ever text as
+/// they come and others once they are whole.
 #[derive(Default)]
 pub struct Scan {
     pub call: Option<Announced>,
@@ -218,6 +299,8 @@ pub struct Scan {
     more: bool,
     started: bool,
     value: ParamEnd,
+    /// The open parameter's.
+    kinds: Option<Kinds>,
 }
 
 impl Scan {
@@ -263,9 +346,10 @@ impl Scan {
                     let open = self.at + PARAM_START.len();
                     let Some(gt) = self.gt(text, open) else { return false };
                     let param = &text[open..gt];
-                    let string = is_string(tools.get(&call.name), param);
+                    self.kinds = Kinds::of(tools.get(&call.name), param);
+                    let string = self.kinds.is_some_and(Kinds::only_text);
                     let comma = if self.more { "," } else { "" };
-                    call.args(format!("{comma}\"{}\":", ascii(param)), out);
+                    call.args(format!("{comma}\"{}\":", escaped(param)), out);
                     if string {
                         call.args("\"".into(), out);
                     }
@@ -294,7 +378,7 @@ impl Scan {
                 let end = match self.value.look(text) {
                     Found::At(end) => {
                         let value = &text[self.at.min(end)..end];
-                        call.args(ascii(value.strip_suffix('\n').unwrap_or(value)) + "\"", out);
+                        call.args(escaped(value.strip_suffix('\n').unwrap_or(value)) + "\"", out);
                         self.at = end + PARAM_END.len();
                         self.part = In::Between;
                         return true;
@@ -309,7 +393,7 @@ impl Scan {
                 // a line break here may be the one before `</parameter>`
                 let end = if end > self.at && text.as_bytes()[end - 1] == b'\n' { end - 1 } else { end };
                 if end > self.at {
-                    call.args(ascii(&text[self.at..end]), out);
+                    call.args(escaped(&text[self.at..end]), out);
                     self.at = end;
                 }
                 return false;
@@ -317,7 +401,7 @@ impl Scan {
             In::Raw => {
                 let Found::At(end) = self.value.look(text) else { return false };
                 let value = trim_value(&text[self.at..end]);
-                call.args(dumps(&loads(value).unwrap_or_else(|_| J::from(value))), out);
+                call.args(dumps(&Kinds::read(self.kinds, value)), out);
                 self.at = end + PARAM_END.len();
                 self.part = In::Between;
             }
@@ -331,7 +415,7 @@ impl Scan {
         let tail = match self.part {
             In::Done => return,
             In::Text => "\"}".to_owned(),
-            In::Raw => format!("\"{}\"}}", ascii(text.get(self.at..).unwrap_or("").trim_matches('\n'))),
+            In::Raw => format!("\"{}\"}}", escaped(text.get(self.at..).unwrap_or("").trim_matches('\n'))),
             _ => "}".to_owned(),
         };
         call.args(tail, out);
@@ -382,7 +466,7 @@ impl LooseOpen {
         for (i, c) in text[self.at..].char_indices() {
             let i = self.at + i;
             let named = c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
-            let space = py_space(c);
+            let space = jinja_space(c);
             if c == '\n' {
                 self.whole_only = true;
             }
@@ -453,7 +537,7 @@ impl LooseOpen {
     }
 
     fn equals(&self, text: &str) -> bool {
-        text[1..].trim_start_matches(py_space).starts_with('=')
+        text[1..].trim_start_matches(jinja_space).starts_with('=')
     }
 
     fn whole(&self, text: &str, gt: usize, tools: &Tools) -> Loose {

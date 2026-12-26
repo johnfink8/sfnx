@@ -707,7 +707,7 @@ function apiMessages() {
 }
 // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
 // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
-// The server leaves such a turn out of the prompt itself (front/src/template.rs); reasoning_content rides along.
+// The server leaves a turn with neither text nor reasoning out of the prompt (front/src/template.rs).
 function assistantMessages(m) {
   const msg = {role: "assistant", content: m.text || ""};
   if (!m.text && m.reasoning) msg.reasoning_content = m.reasoning;
@@ -737,7 +737,7 @@ async function send() {
   busy = {controller, msg: m};
   setBusy(true);
 
-  const body = {model: health.model, messages: apiMessages(), stream: true,
+  const body = {model: health.model, messages: apiMessages(), stream: true, stream_options: {include_usage: true},
                 reasoning_effort: settings.thinking};
   if (!(settings.temperature > 0)) {
     body.temperature = 0;

@@ -4,7 +4,6 @@
 //! so a conversation that sends the same picture again (every turn, with most clients) encodes it once.
 use crate::contract::{Cancel, Encoded, ImageSource, Vision, still_here};
 use crate::error::{Error, Result};
-use crate::value::{py_space, py_strip};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs;
@@ -118,7 +117,7 @@ impl Encoder {
         let Err(e) = self.start_reader(&commands.args) else { return Ok(()) };
         let Some(cpu) = commands.fallback.take() else { return Err(e) };
         let why = e.to_string();
-        let words: Vec<&str> = why.split(py_space).filter(|w| !w.is_empty()).collect();
+        let words: Vec<&str> = why.split_whitespace().collect();
         let why: String = words.join(" ").chars().take(240).collect();
         println!("[sfnx] the GPU picture reader did not start ({why}); pictures are read on the CPU");
         let _ = io::stdout().flush();
@@ -217,7 +216,7 @@ impl Encoder {
         });
         let _ = fs::remove_file(&picture);
         let line = line?;
-        let line = py_strip(&line);
+        let line = line.trim();
         let tokens = match line.strip_prefix("OK") {
             Some(rest) => {
                 let count = rest.split_whitespace().next().and_then(|n| n.parse().ok());
@@ -381,7 +380,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A wait's limit from the environment, 300 s by default; None (0 or less): no limit.
 fn seconds(name: &str) -> Option<Duration> {
-    let given = std::env::var(name).ok().and_then(|v| py_strip(&v).parse::<f64>().ok()).filter(|v| !v.is_nan());
+    let given = std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| !v.is_nan());
     let v = given.unwrap_or(300.0);
     if v <= 0.0 { None } else { Duration::try_from_secs_f64(v).ok() }
 }
@@ -389,7 +388,7 @@ fn seconds(name: &str) -> Option<Duration> {
 /// What the encoder answered instead of READY, with the usual cause named when the card refused it: its log's tail is
 /// searched too, since CUDA's error is printed there.
 fn start_error(line: &str, log: Option<&Path>) -> String {
-    let text = py_strip(line);
+    let text = line.trim();
     let tail = log.and_then(|p| {
         let mut f = fs::File::open(p).ok()?;
         let size = f.seek(SeekFrom::End(0)).ok()?;
@@ -450,7 +449,7 @@ fn random_name() -> String {
 /// The bytes of a data: URL, an http(s) URL or a file on this computer.
 pub fn load(source: &str) -> Result<Vec<u8>> {
     if source.starts_with("data:") {
-        let bytes = source.split_once(',').ok_or("there is no comma").and_then(|(_, b)| from_base64(b));
+        let bytes = source.split_once(',').ok_or("there is no comma".to_owned()).and_then(|(_, b)| from_base64(b).map_err(|e| e.to_string()));
         return bytes.map_err(|e| Error::Invalid(format!("the image's data: URL could not be read ({e})")));
     }
     if source.starts_with("http://") || source.starts_with("https://") {
@@ -474,43 +473,10 @@ pub fn load(source: &str) -> Result<Vec<u8>> {
     Err(Error::invalid("an image must be a data: URL, an http(s) URL or a local file path"))
 }
 
-/// Python's base64.b64decode: what is not of the alphabet is skipped, and padding counts only at the end.
-fn from_base64(text: &str) -> std::result::Result<Vec<u8>, &'static str> {
-    use base64::Engine;
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) {
-        return Ok(bytes);
-    }
-    if !text.is_ascii() {
-        return Err("string argument should contain only ASCII characters");
-    }
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let (mut quad, mut place, mut pads) = (0u32, 0, 0);
-    for c in text.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => {
-                pads += 1;
-                continue;
-            }
-            _ => continue,
-        };
-        pads = 0;
-        quad = quad << 6 | v as u32;
-        if place > 0 {
-            out.push((quad >> (6 - 2 * place)) as u8);
-        }
-        place = (place + 1) % 4;
-    }
-    match place {
-        0 => Ok(out),
-        2.. if place + pads >= 4 => Ok(out),
-        1 => Err("the number of data characters cannot be 1 more than a multiple of 4"),
-        _ => Err("Incorrect padding"),
-    }
+/// Standard base64; line breaks and spaces in it do not count.
+fn from_base64(text: &str) -> std::result::Result<Vec<u8>, base64::DecodeError> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    STANDARD.decode(text).or_else(|_| STANDARD.decode(text.split_ascii_whitespace().collect::<String>()))
 }
 
 /// An http(s) picture, at most 32 MiB of it; Error::Invalid when it cannot be read.
@@ -536,7 +502,7 @@ fn fetch(url: &str, max: u64) -> Result<Vec<u8>> {
     let mut r = agent.get(url).call().map_err(|e| failed(e.to_string()))?;
     let status = r.status();
     if !status.is_success() {
-        return Err(failed(format!("HTTP Error {}: {}", status.as_u16(), status.canonical_reason().unwrap_or(""))));
+        return Err(failed(format!("HTTP {} {}", status.as_u16(), status.canonical_reason().unwrap_or(""))));
     }
     if r.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok()).is_some_and(|n: u64| n > max) {
         return Err(too_big());

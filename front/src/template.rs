@@ -1,6 +1,6 @@
 //! The pack's own chat_template.jinja, run by minijinja with the settings transformers gives Jinja.
 use crate::json;
-use crate::value::{J, py_strip};
+use crate::value::{J, jinja_trim};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::ValueKind;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};
@@ -24,8 +24,8 @@ impl Template {
             Ok(json::dumps(&plain(&v)?))
         });
         env.add_filter("trim", |v: Value| match v.as_str() {
-            Some(s) => Value::from(py_strip(s)),
-            None => Value::from(py_strip(&v.to_string())),
+            Some(s) => Value::from(jinja_trim(s)),
+            None => Value::from(jinja_trim(&v.to_string())),
         });
         env.add_template_owned("chat", source).map_err(|e| format!("{e:#}"))?;
         Ok(Template { env, source: given })
@@ -80,14 +80,15 @@ fn empty_reply(m: &J) -> bool {
     let is = |p: &J, kinds: &[&str]| p.get("type").and_then(J::str).is_some_and(|t| kinds.contains(&t));
     let blank = match m.get("content") {
         None | Some(J::Null) => true,
-        Some(J::Str(s)) => py_strip(s).is_empty(),
+        Some(J::Str(s)) => jinja_trim(s).is_empty(),
         Some(J::List(parts)) => {
             !parts.iter().any(|p| is(p, &["image_url", "input_image", "image"]))
-                && parts.iter().filter(|p| is(p, &["text", "input_text"]) || matches!(p.get("type"), None | Some(J::Null))).all(|p| p.get("text").and_then(J::str).is_none_or(|t| py_strip(t).is_empty()))
+                && parts.iter().filter(|p| is(p, &["text", "input_text"]) || matches!(p.get("type"), None | Some(J::Null))).all(|p| p.get("text").and_then(J::str).is_none_or(|t| jinja_trim(t).is_empty()))
         }
         _ => false,
     };
-    m.get("role").and_then(J::str) == Some("assistant") && blank && !m.get("tool_calls").is_some_and(J::truthy)
+    let more = ["tool_calls", "reasoning_content"].iter().any(|k| m.get(k).is_some_and(J::truthy));
+    m.get("role").and_then(J::str) == Some("assistant") && blank && !more
 }
 
 #[cfg(test)]
@@ -95,7 +96,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tojson_writes_pythons_json_and_no_null_for_what_is_missing() {
+    fn tojson_writes_the_trained_json_and_no_null_for_what_is_missing() {
         let show = |expr: &str| {
             let t = Template::new(&format!("{{{{ {expr} }}}}")).unwrap();
             t.render(vec![crate::json::loads(r#"{"role": "user", "content": {"z": [1, 2.0, null, "é"], "a": 1e-7}}"#).unwrap()], J::Null, vec![], true)

@@ -1,6 +1,6 @@
 //! JSON in and out: serde_json's, but numbers kept as they were sent, and written with Python's spacing and floats where a
 //! model reads it: the chat templates were trained on json.dumps' text.
-use crate::value::{J, py_float};
+use crate::value::{J, float_text};
 use rustc_hash::FxHashMap;
 use serde::de::{DeserializeSeed, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, Serializer};
@@ -135,13 +135,13 @@ impl Serialize for J {
     }
 }
 
-/// Python's floats, with these between items and after a key.
-struct Python(&'static str, &'static str);
+/// The templates' floats, with these between items and after a key.
+struct Trained(&'static str, &'static str);
 
-impl Formatter for Python {
+impl Formatter for Trained {
     fn write_f64<W: ?Sized + io::Write>(&mut self, w: &mut W, f: f64) -> io::Result<()> {
         let mut text = String::new();
-        py_float(f, &mut text);
+        float_text(f, &mut text);
         w.write_all(text.as_bytes())
     }
     fn begin_array_value<W: ?Sized + io::Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
@@ -163,14 +163,14 @@ fn write(v: &(impl Serialize + ?Sized), how: impl Formatter) -> serde_json::Resu
 
 const ALWAYS: &str = "the server's own values have only strings as keys";
 
-/// As Python's json.dumps writes it: `{"a": [1, 2.0]}`.
+/// As the chat templates' `tojson` writes it: `{"a": [1, 2.0]}`.
 pub fn dumps(v: &J) -> String {
-    write(v, Python(", ", ": ")).expect(ALWAYS)
+    write(v, Trained(", ", ": ")).expect(ALWAYS)
 }
 
 /// The same without the spaces.
 pub fn compact(v: &J) -> String {
-    write(v, Python(",", ":")).expect(ALWAYS)
+    write(v, Trained(",", ":")).expect(ALWAYS)
 }
 
 /// Over several lines, for people.

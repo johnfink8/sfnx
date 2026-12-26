@@ -1,7 +1,7 @@
 //! What the server knows of its requests, running and finished, and the JSON bodies of the endpoints that show it.
 use crate::monitor::{Bounded, CacheLog};
 use crate::service::Service;
-use crate::value::J;
+use crate::value::{J, round};
 use std::collections::VecDeque;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,14 +17,6 @@ pub const RECORDS: usize = 100;
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
-}
-
-/// Python's round(x, digits).
-pub fn py_round(x: f64, digits: usize) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
-    format!("{x:.digits$}").parse().expect("a formatted number reads back")
 }
 
 /// A running request.
@@ -139,7 +131,7 @@ impl Record {
     /// Seconds onto a total of seconds.
     pub fn add(&mut self, key: &str, s: f64) {
         let had = self.get(key).and_then(J::num).unwrap_or(0.0);
-        self.set(key, J::Float(had + py_round(s, 3)));
+        self.set(key, J::Float(had + round(s, 3)));
     }
 
     fn whole(&self) -> J {
@@ -162,7 +154,7 @@ impl Record {
         let values = self.fields.iter().filter_map(|(k, v)| if let Field::Value(v) = v { Some((k.clone(), v.clone())) } else { None });
         let mut out = J::Map(values.collect());
         if out.get("wallclock_s").is_none() {
-            out.set("wallclock_s", J::from(py_round(self.clock.elapsed().as_secs_f64(), 3)));
+            out.set("wallclock_s", J::from(round(self.clock.elapsed().as_secs_f64(), 3)));
         }
         out.set("input_chars", J::from(chars("input")));
         out.set("output_chars", J::from(chars("output")));
@@ -266,7 +258,7 @@ fn last_read(history: &VecDeque<J>) -> J {
             return J::obj([
                 ("tokens", J::from(read as u64)),
                 ("ms", J::from(ms)),
-                ("tok_s", J::from(py_round(read / (ms / 1000.0), 1))),
+                ("tok_s", J::from(round(read / (ms / 1000.0), 1))),
                 ("time", field(r, "time")),
             ]);
         }
@@ -337,7 +329,7 @@ impl Service {
             None => "idle",
         };
         let generating = state == "generating";
-        let sum = |f: &dyn Fn(&Live) -> f64| J::from(generating.then(|| py_round(st.live.iter().map(f).sum(), 1)));
+        let sum = |f: &dyn Fn(&Live) -> f64| J::from(generating.then(|| round(st.live.iter().map(f).sum(), 1)));
         let (read, total) = progress.filter(|_| state == "reading").unzip();
         let mut live = J::obj([
             ("state", J::from(state)),
@@ -348,7 +340,7 @@ impl Service {
             ("prompt_total", J::from(total)),
             ("generated", J::from(newest.map(|l| l.generated))),
             ("max_tokens", J::from(newest.map(|l| l.max_tokens))),
-            ("elapsed_s", J::from(newest.map(|l| py_round(t - l.started, 1)))),
+            ("elapsed_s", J::from(newest.map(|l| round(t - l.started, 1)))),
             ("tok_s", sum(&Live::tok_s)),
             ("tok_s_mean", sum(&Live::tok_s_mean)),
             ("prefill_tok_s_mean", J::from(engine.read_rate().filter(|_| reading))),
@@ -361,7 +353,7 @@ impl Service {
                 if is(x, "decoding") {
                     let mean = field(x, "tok_s");
                     x.set("tok_s_mean", mean);
-                    x.set("tok_s", J::from(py_round(mine.tok_s(), 1)));
+                    x.set("tok_s", J::from(round(mine.tok_s(), 1)));
                 }
             }
             let working: Vec<&J> = slots.iter().filter(|s| !is(s, "idle")).collect();
@@ -433,10 +425,10 @@ impl Service {
         out.set("request_id", J::from(l.id.as_str()));
         out.set("record", J::from(l.record.as_deref()));
         if l.busy {
-            out.set("elapsed_s", J::from(py_round(now() - l.started, 1)));
+            out.set("elapsed_s", J::from(round(now() - l.started, 1)));
             if l.first_token.is_some() {
-                out.set("tokens_per_s", J::from(py_round(st.live.iter().map(Live::tok_s).sum(), 1)));
-                out.set("tokens_per_s_mean", J::from(py_round(st.live.iter().map(Live::tok_s_mean).sum(), 1)));
+                out.set("tokens_per_s", J::from(round(st.live.iter().map(Live::tok_s).sum(), 1)));
+                out.set("tokens_per_s_mean", J::from(round(st.live.iter().map(Live::tok_s_mean).sum(), 1)));
             }
         }
         out
@@ -446,7 +438,7 @@ impl Service {
     pub fn v1_status(&self) -> J {
         let hardware = self.parts.telemetry.as_ref().map(|t| t.snapshot()).unwrap_or_default();
         let (hw, fixed) = (field(&hardware, "now"), field(&hardware, "static"));
-        let scaled = |key: &str, unit: f64, digits: usize| J::from(hw.get(key).and_then(J::num).map(|v| py_round(v / unit, digits)));
+        let scaled = |key: &str, unit: f64, digits: usize| J::from(hw.get(key).and_then(J::num).map(|v| round(v / unit, digits)));
         let engine = &self.parts.engine;
         let st = self.state();
         let (ctx, images, slots) = (self.reported_context(), self.parts.vision.is_some(), engine.batch().max(1));

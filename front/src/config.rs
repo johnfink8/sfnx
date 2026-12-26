@@ -1,13 +1,14 @@
 //! The command line and the run config: read, checked and refused before anything loads.
+use crate::fields::kind_of;
 use crate::http::listen;
-use crate::json;
+use crate::json::{self, dumps};
 use crate::mock::Script;
 use crate::monitor::say;
 use crate::profile::Profile;
 use crate::service::Settings;
 use crate::template::Template;
 use crate::tokenizer::Tokenizer;
-use crate::value::{J, py_quote, py_repr, py_str, py_strip};
+use crate::value::J;
 use crate::vision;
 use std::path::{Component, Path, PathBuf};
 
@@ -130,24 +131,11 @@ sFNX's OpenAI, Anthropic and Responses endpoints over an engine that maps token 
 
 /// "temperature=0.7, top_k=20", as the start-up lines have it.
 pub fn pairs(m: &J) -> String {
-    m.map().unwrap_or_default().iter().map(|(k, v)| format!("{k}={}", py_str(v))).collect::<Vec<_>>().join(", ")
+    m.map().unwrap_or_default().iter().map(|(k, v)| format!("{k}={}", v.str().map_or_else(|| dumps(v), str::to_owned))).collect::<Vec<_>>().join(", ")
 }
 
-/// float(text)
-fn to_float(text: &str) -> Option<f64> {
-    let t = py_strip(text);
-    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-    let ok = t.char_indices().all(|(i, c)| c != '_' || (digit(t[..i].chars().next_back()) && digit(t[i + 1..].chars().next())));
-    ok.then(|| t.replace('_', "").parse().ok()).flatten()
-}
-
-/// A whole number, also one written as a float.
 fn whole(v: &J) -> Option<i128> {
-    match v {
-        J::Int(i) => Some(*i),
-        J::Float(f) if f.is_finite() && f.fract() == 0.0 => Some(*f as i128),
-        _ => None,
-    }
+    if let J::Int(i) = v { Some(*i) } else { None }
 }
 
 /// The checkout: relative paths in a config start from it. The binary is <checkout>/bin/sfnx-front.
@@ -159,12 +147,11 @@ fn root() -> Result<PathBuf, String> {
     Ok(exe.parent().and_then(Path::parent).unwrap_or(Path::new("/")).to_owned())
 }
 
-/// Path(a) / b
 fn join(a: &Path, b: impl AsRef<Path>) -> PathBuf {
     a.join(b).components().collect()
 }
 
-/// os.path.abspath: "." and ".." taken out by the text alone.
+/// "." and ".." taken out by the text alone.
 fn absolute(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in std::env::current_dir().unwrap_or_else(|_| "/".into()).join(p).components() {
@@ -176,7 +163,7 @@ fn absolute(p: &Path) -> PathBuf {
     out
 }
 
-/// Path.resolve(): the links followed as far as the path exists.
+/// The links followed as far as the path exists.
 fn resolve(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in std::env::current_dir().unwrap_or_else(|_| "/".into()).join(p).components() {
@@ -203,16 +190,10 @@ fn read(path: &Path) -> Result<J, String> {
             "{name} is not valid JSON: {e}. Check the commas between the entries of \"args\" (each option and each value is its own quoted entry, e.g. \"--ple-io\", \"mmap\",) and that no entry is followed by a comma at the end of a list."
         )
     })?;
-    let kind = match &cfg {
-        J::Map(_) => return Ok(cfg),
-        J::List(_) => "list",
-        J::Str(_) => "str",
-        J::Int(_) => "int",
-        J::Float(_) => "float",
-        J::Bool(_) => "bool",
-        J::Null => "NoneType",
-    };
-    Err(format!("{name}: a config is a JSON object, not {kind}"))
+    match &cfg {
+        J::Map(_) => Ok(cfg),
+        v => Err(format!("{name}: a config is a JSON object, not {}", kind_of(v))),
+    }
 }
 
 fn check_keys(cfg: &J, path: &Path) -> Result<(), String> {
@@ -240,12 +221,12 @@ fn string<'a>(cfg: &'a J, key: &str) -> Result<Option<&'a str>, String> {
     match cfg.get(key) {
         None | Some(J::Null) => Ok(None),
         Some(J::Str(s)) => Ok(Some(s).filter(|s| !s.is_empty()).map(String::as_str)),
-        Some(v) => Err(format!("config {key:?} must be a string, not {}", py_repr(v))),
+        Some(v) => Err(format!("config {key:?} must be a string, not {}", dumps(v))),
     }
 }
 
 fn strings(cfg: &J, key: &str) -> Result<Vec<String>, String> {
-    let bad = |v: &J| format!("config {key:?} must be a list of strings, not {}", py_repr(v));
+    let bad = |v: &J| format!("config {key:?} must be a list of strings, not {}", dumps(v));
     match cfg.get(key) {
         None | Some(J::Null) => Ok(vec![]),
         Some(J::List(l)) => l.iter().map(|x| x.str().map(str::to_owned).ok_or_else(|| bad(x))).collect(),
@@ -268,13 +249,15 @@ fn checkout_paths(cfg: &mut J, root: &Path) -> Result<(), String> {
 
 /// The cards the engine runs on, as nvidia-smi numbers them: [0, 1, 2], "0,1,2" or one number.
 pub fn gpu_list(cfg: &J) -> Result<Vec<u32>, String> {
-    let items: Vec<String> = match cfg.get("gpu") {
-        None | Some(J::Null) => vec![],
-        Some(J::List(l)) => l.iter().map(py_str).collect(),
-        Some(v) => py_str(v).split(',').map(str::to_owned).collect(),
-    };
-    let card = |x: &String| x.trim().parse::<u32>().ok().ok_or_else(|| format!("config \"gpu\": {} is not the number of a card", py_quote(x)));
-    items.iter().filter(|x| !py_strip(x).is_empty()).map(card).collect()
+    let bad = |x: &J| format!("config \"gpu\": {} is not the number of a card", dumps(x));
+    let card = |x: &J| whole(x).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| bad(x));
+    match cfg.get("gpu") {
+        None | Some(J::Null) => Ok(vec![]),
+        Some(J::List(l)) => l.iter().map(card).collect(),
+        Some(J::Str(s)) if s.trim().is_empty() => Ok(vec![]),
+        Some(J::Str(s)) => s.split(',').map(|x| x.trim().parse().map_err(|_| bad(&x.into()))).collect(),
+        Some(v) => card(v).map(|n| vec![n]),
+    }
 }
 
 pub fn engine_silence_s(cfg: &J) -> Result<f64, String> {
@@ -283,18 +266,16 @@ pub fn engine_silence_s(cfg: &J) -> Result<f64, String> {
         Some(v) => v
             .num()
             .filter(|n| *n >= 0.0)
-            .ok_or_else(|| format!("\"engine_silence_s\" must be a number of seconds >= 0 (0 = no limit), not {}", py_repr(v))),
+            .ok_or_else(|| format!("\"engine_silence_s\" must be a number of seconds >= 0 (0 = no limit), not {}", dumps(v))),
     }
 }
 
-/// reasoning_close_retry, answer_room and fit_max_tokens.
-fn switches(cfg: &J) -> Result<(bool, bool, bool), String> {
-    let on = |k: &str, default: bool| match cfg.get(k) {
+fn switch(cfg: &J, key: &str, default: bool) -> Result<bool, String> {
+    match cfg.get(key) {
         None | Some(J::Null) => Ok(default),
         Some(J::Bool(b)) => Ok(*b),
-        Some(v) => Err(format!("\"{k}\" must be true or false, not {}", py_repr(v))),
-    };
-    Ok((on("reasoning_close_retry", false)?, on("answer_room", true)?, on("fit_max_tokens", true)?))
+        Some(v) => Err(format!("\"{key}\" must be true or false, not {}", dumps(v))),
+    }
 }
 
 /// The environment's numbers, which are read where they are used: one that is no number is refused at the start.
@@ -305,8 +286,8 @@ fn numbers(env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         }
     }
     for k in ["STRATA_MAX_BODY_MIB", "STRATA_HTTP_BACKLOG"] {
-        if let Some(v) = env(k).filter(|v| !v.is_empty() && v.trim().parse::<usize>().is_err()) {
-            return Err(format!("{k}={v}: expected a whole number"));
+        if let Some(v) = env(k).filter(|v| !v.is_empty() && v.trim().parse::<usize>().map_or(true, |n| n == 0)) {
+            return Err(format!("{k}={v}: expected a whole number above 0"));
         }
     }
     Ok(())
@@ -322,7 +303,7 @@ pub fn engine_args(cfg: &J) -> Result<Vec<String>, String> {
     let n = match cfg.get("parallel") {
         None | Some(J::Null) => return Ok(args),
         Some(J::Int(n)) if (1..=PARALLEL_MAX).contains(n) => *n,
-        Some(v) => return Err(format!("\"parallel\" must be a whole number of requests 1..{PARALLEL_MAX} (the engine's batch slots), not {}", py_repr(v))),
+        Some(v) => return Err(format!("\"parallel\" must be a whole number of requests 1..{PARALLEL_MAX} (the engine's batch slots), not {}", dumps(v))),
     };
     if has("--batch") {
         return Err("\"parallel\" and the args' own --batch both set the batch slots: keep one".into());
@@ -351,8 +332,13 @@ fn child_env(cfg: &J, mut env: Env, gpus: &[u32]) -> Result<Env, String> {
     }
     match cfg.get("env") {
         None | Some(J::Null) => {}
-        Some(J::Map(m)) => m.iter().for_each(|(k, v)| put(&mut env, k, py_str(v))),
-        Some(v) => return Err(format!("config \"env\" must be an object, not {}", py_repr(v))),
+        Some(J::Map(m)) => {
+            for (k, v) in m {
+                let v = v.str().ok_or_else(|| format!("config \"env\": the value of {k} must be a string, not {}", dumps(v)))?;
+                put(&mut env, k, v.to_owned());
+            }
+        }
+        Some(v) => return Err(format!("config \"env\" must be an object, not {}", dumps(v))),
     }
     let mut dirs: Vec<String> = strings(cfg, "lib_dirs")?.into_iter().filter(|d| Path::new(d).is_dir()).collect();
     if !dirs.is_empty() {
@@ -378,22 +364,27 @@ fn own_env() -> Env {
 fn reader_args(v: &J) -> Result<Vec<String>, String> {
     let file = |k: &str| string(v, k)?.map(str::to_owned).ok_or_else(|| format!("config: \"vision\" needs \"{k}\""));
     let mut args = vec![file("exe")?, "--mmproj".into(), file("mmproj")?, "--model".into(), file("model")?];
-    if v.get("gpu").is_some_and(J::truthy) {
+    if on_gpu(v)? {
         args.push("--gpu".into());
     }
     for (k, flag) in [("threads", "--threads"), ("max_tokens", "--max-tokens"), ("min_tokens", "--min-tokens")] {
-        if let Some(n) = v.get(k).filter(|n| n.truthy()) {
-            args.extend([flag.into(), py_str(n)]);
+        if let Some(n) = v.get(k).filter(|n| !n.is_null()) {
+            let n = whole(n).filter(|n| *n > 0).ok_or_else(|| format!("\"{k}\" of \"vision\" must be a whole number above 0, not {}", dumps(n)))?;
+            args.extend([flag.into(), n.to_string()]);
         }
     }
     Ok(args)
+}
+
+fn on_gpu(vision: &J) -> Result<bool, String> {
+    switch(vision, "gpu", false)
 }
 
 /// What the prompts' pictures kept for the next turn may hold ("cache_mib" of "vision", 0: none are kept).
 fn picture_cache_bytes(cfg: &J) -> Result<u64, String> {
     let n = cfg.get("vision").and_then(|v| v.get("cache_mib")).cloned().unwrap_or(J::Int(PICTURE_CACHE_MIB));
     let bytes = if let J::Int(n) = &n { u64::try_from(*n).ok().and_then(|n| n.checked_mul(1 << 20)) } else { None };
-    bytes.ok_or_else(|| format!("\"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", py_repr(&n)))
+    bytes.ok_or_else(|| format!("\"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", dumps(&n)))
 }
 
 fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<Option<vision::Spawn>, String> {
@@ -405,10 +396,10 @@ fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<
         }
     }
     let args = reader_args(&v)?;
-    let fallback = match v.get("cpu_exe").filter(|x| x.truthy()).cloned() {
-        Some(exe) if v.get("gpu").is_some_and(J::truthy) => {
+    let fallback = match string(&v, "cpu_exe")? {
+        Some(exe) if on_gpu(&v)? => {
             let mut cpu = v.clone();
-            cpu.set("exe", exe);
+            cpu.set("exe", exe.into());
             cpu.set("gpu", false.into());
             Some(reader_args(&cpu)?)
         }
@@ -416,8 +407,9 @@ fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<
     };
     let mut env = env.clone();
     if let Some(card) = v.get("cuda_device").filter(|c| !c.is_null()) {
+        let card = whole(card).filter(|n| *n >= 0).ok_or_else(|| format!("\"cuda_device\" of \"vision\" must be the number of a card, not {}", dumps(card)))?;
         put(&mut env, "CUDA_DEVICE_ORDER", "PCI_BUS_ID".into());
-        put(&mut env, "CUDA_VISIBLE_DEVICES", py_str(card));
+        put(&mut env, "CUDA_VISIBLE_DEVICES", card.to_string());
     }
     Ok(Some(vision::Spawn { args, fallback, env, log }))
 }
@@ -426,9 +418,8 @@ fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<
 pub fn sampling_defaults(cfg: &J) -> Result<J, String> {
     let mut block = match cfg.get("sampling") {
         Some(b @ J::Map(_)) => b.clone(),
-        None => J::Map(vec![]),
-        Some(v) if !v.truthy() => J::Map(vec![]),
-        Some(v) => return Err(format!("config \"sampling\" must be an object, not {}", py_repr(v))),
+        None | Some(J::Null) => J::Map(vec![]),
+        Some(v) => return Err(format!("config \"sampling\" must be an object, not {}", dumps(v))),
     };
     let given = |b: &J, k: &str| b.get(k).filter(|v| !v.is_null()).cloned();
     for (alias, name) in [("repeat_penalty", "repetition_penalty"), ("repeat_last_n", "penalty_last_n")] {
@@ -443,7 +434,7 @@ pub fn sampling_defaults(cfg: &J) -> Result<J, String> {
     }
     let mut out = J::Map(vec![]);
     for (key, value) in block.map().unwrap_or_default().iter().filter(|(_, v)| !v.is_null()) {
-        let bad = |want: String| Err(format!("config sampling.{key}={}: {want}", py_repr(value)));
+        let bad = |want: String| Err(format!("config sampling.{key}={}: {want}", dumps(value)));
         let n = value.num();
         if n.is_some_and(|n| !n.is_finite()) {
             return bad("expected a finite number".into());
@@ -484,7 +475,7 @@ pub fn clean_shared(defaults: &J) -> Result<J, String> {
     for (key, value) in items.iter().filter(|(_, v)| !v.is_null() && v.str() != Some("")) {
         let n = value.num();
         if n.is_some_and(|n| !n.is_finite()) {
-            return Err(format!("{key}: a finite number, not {}", py_repr(value)));
+            return Err(format!("{key}: a finite number, not {}", dumps(value)));
         }
         let int = |low: i128, high: i128| whole(value).filter(|n| (low..=high).contains(n)).map(J::Int);
         let (v, want) = match key.as_str() {
@@ -498,7 +489,7 @@ pub fn clean_shared(defaults: &J) -> Result<J, String> {
             "seed" => (int(0, SEED_MAX), format!("an integer 0..{SEED_MAX}")),
             "max_tokens" => (int(1, i128::MAX), "a positive integer".into()),
             "reasoning_budget_tokens" => (int(0, i128::MAX), "a whole number of tokens (0: no budget)".into()),
-            _ => return Err(format!("unknown setting {}", py_quote(key))),
+            _ => return Err(format!("unknown setting {:?}", key)),
         };
         out.set(key, v.ok_or_else(|| format!("{key}: {want}"))?);
     }
@@ -508,12 +499,12 @@ pub fn clean_shared(defaults: &J) -> Result<J, String> {
 /// The keys a server accepts: "k1,k2" is two, a config list is taken as it is. The spaces and line ends around a key are
 /// dropped, since a header cannot carry them; a value that is only those is refused, it never means "no key".
 pub fn key_list(value: &J) -> Result<Vec<String>, String> {
-    let strip = |s: String| py_strip(&s).to_owned();
     let keys: Vec<String> = match value {
         J::Null => return Ok(vec![]),
         J::Str(s) if s.is_empty() => return Ok(vec![]),
-        J::List(l) => l.iter().map(|k| strip(py_str(k))).collect(),
-        v => py_str(v).split(',').map(|k| strip(k.to_owned())).filter(|k| !k.is_empty()).collect(),
+        J::Str(s) => s.split(',').map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()).collect(),
+        J::List(l) if l.iter().all(|k| k.str().is_some()) => l.iter().filter_map(J::str).map(|k| k.trim().to_owned()).collect(),
+        _ => return Err("an API key must be a string, or a list of them".into()),
     };
     if keys.is_empty() || keys.iter().any(String::is_empty) {
         return Err("an API key was given but it is empty".into());
@@ -523,7 +514,7 @@ pub fn key_list(value: &J) -> Result<Vec<String>, String> {
 
 /// "none" is the choice to serve without a key, never a key called that.
 fn no_key(value: &J) -> bool {
-    value.str().is_some_and(|v| py_strip(v).to_lowercase() == "none")
+    value.str().is_some_and(|v| v.trim().to_lowercase() == "none")
 }
 
 /// Host names, "*" or ".example.com" (it and every name below it), from the config and $STRATA_ALLOWED_HOSTS. A scheme, port
@@ -535,10 +526,10 @@ pub fn allowed_hosts(value: Option<&J>, env: &str) -> Result<Vec<String>, String
         Some(J::Str(s)) => vec![s],
         Some(v) => v.list().and_then(|l| l.iter().map(J::str).collect()).ok_or("allowed_hosts: expected a host name or a list of them")?,
     };
-    items.extend(env.split(',').filter(|x| !py_strip(x).is_empty()));
+    items.extend(env.split(',').filter(|x| !x.trim().is_empty()));
     let mut out: Vec<String> = vec![];
     for raw in items {
-        let given = py_strip(raw).to_lowercase();
+        let given = raw.trim().to_lowercase();
         let x = given.split_once("://").map_or(given.as_str(), |(_, rest)| rest).split('/').next().unwrap_or("");
         let name = match x.strip_prefix('.') {
             _ if given == "*" => given.clone(),
@@ -546,7 +537,7 @@ pub fn allowed_hosts(value: Option<&J>, env: &str) -> Result<Vec<String>, String
             None => crate::server::host_name(x),
         };
         if name.is_empty() || name == "." {
-            return Err(format!("allowed_hosts: {} is not a host name like sfnx.example.com", py_quote(raw)));
+            return Err(format!("allowed_hosts: {:?} is not a host name like sfnx.example.com", raw));
         }
         if !out.contains(&name) {
             out.push(name);
@@ -582,7 +573,7 @@ pub fn check_pack_ids(tok: &Tokenizer, profile: &Profile) -> Result<(), String> 
         (ids.len() == 1).then(|| ids[0])
     };
     let show = |ids: Vec<Option<u32>>| {
-        let mut ids: Vec<String> = ids.into_iter().map(|i| i.map_or("None".into(), |i| i.to_string())).collect();
+        let mut ids: Vec<String> = ids.into_iter().map(|i| i.map_or("no single token".into(), |i| i.to_string())).collect();
         ids.sort();
         ids.dedup();
         format!("[{}]", ids.join(", "))
@@ -598,7 +589,7 @@ pub fn check_pack_ids(tok: &Tokenizer, profile: &Profile) -> Result<(), String> 
         profile.stop_tokens.join(", "),
         profile.turn_token,
         show(eos),
-        turn.map_or("None".into(), |t| t.to_string()),
+        turn.map_or("no single token".into(), |t| t.to_string()),
         show(want),
         profile.turn_id
     ))
@@ -626,7 +617,7 @@ struct Args {
 const VALUES: [&str; 10] = ["--engine", "--config", "--host", "--port", "--parallel", "--gpu", "--tokenizer", "--api-key", "--script", "--script-delay"];
 const FLAGS: [&str; 7] = ["--fit-max-tokens", "--no-fit-max-tokens", "--no-api-key", "--api-monitor", "--no-api-monitor", "--script-cycle", "--help"];
 
-/// The command line as argparse reads it: "--name value", "--name=value", and any prefix that names one option.
+/// The command line: "--name value" or "--name=value", each option by its whole name.
 fn parse(args: &[String]) -> Result<Args, Refusal> {
     let mut a = Args::default();
     let mut i = 0;
@@ -634,20 +625,13 @@ fn parse(args: &[String]) -> Result<Args, Refusal> {
         let arg = args[i].as_str();
         i += 1;
         let (given, inline) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v.to_owned())));
-        let all = || VALUES.iter().chain(&FLAGS).copied();
-        let found: Vec<&str> = match all().find(|o| *o == given || (given == "-h" && *o == "--help")) {
-            Some(o) => vec![o],
-            None if given.len() > 2 && given.starts_with("--") => all().filter(|o| o.starts_with(given)).collect(),
-            None => vec![],
-        };
-        let name = match found[..] {
-            [name] => name,
-            [] => return Err(usage_error(&format!("unrecognized arguments: {arg}"))),
-            _ => return Err(usage_error(&format!("ambiguous option: {given} could match {}", found.join(", ")))),
+        let given = if given == "-h" { "--help" } else { given };
+        let Some(name) = VALUES.iter().chain(&FLAGS).copied().find(|o| *o == given) else {
+            return Err(usage_error(&format!("unknown argument {arg}")));
         };
         if FLAGS.contains(&name) {
             if let Some(v) = inline {
-                return Err(usage_error(&format!("argument {name}: ignored explicit argument {}", py_quote(&v))));
+                return Err(usage_error(&format!("{name} takes no value, not {v:?}")));
             }
             match name {
                 "--fit-max-tokens" => a.fit = true,
@@ -659,19 +643,19 @@ fn parse(args: &[String]) -> Result<Args, Refusal> {
             }
             continue;
         }
-        let is_value = |v: &String| !v.starts_with('-') || v == "-" || v.contains(' ') || to_float(v).is_some();
+        let is_value = |v: &String| !v.starts_with('-') || v == "-" || v.contains(' ') || v.parse::<f64>().is_ok();
         let value = match inline {
             Some(v) => v,
             None => {
                 i += 1;
-                args.get(i - 1).filter(|v| is_value(v)).cloned().ok_or_else(|| usage_error(&format!("argument {name}: expected one argument")))?
+                args.get(i - 1).filter(|v| is_value(v)).cloned().ok_or_else(|| usage_error(&format!("{name} needs a value")))?
             }
         };
-        let int = |v: &str| v.trim().parse().ok().ok_or_else(|| usage_error(&format!("argument {name}: invalid int value: {}", py_quote(v))));
+        let int = |v: &str| v.trim().parse().ok().ok_or_else(|| usage_error(&format!("{name} must be a whole number, not {v:?}")));
         match name {
             "--engine" => match value.as_str() {
                 "mock" | "sfnx" => a.sfnx = value == "sfnx",
-                v => return Err(usage_error(&format!("argument --engine: invalid choice: {} (choose from mock, sfnx)", py_quote(v)))),
+                v => return Err(usage_error(&format!("--engine must be mock or sfnx, not {v:?}"))),
             },
             "--config" => a.config = Some(value.into()),
             "--host" => a.host = Some(value),
@@ -682,8 +666,8 @@ fn parse(args: &[String]) -> Result<Args, Refusal> {
             "--api-key" => a.api_key = Some(value),
             "--script" => a.script.push(value),
             _ => {
-                let s = to_float(&value).ok_or_else(|| usage_error(&format!("argument {name}: invalid float value: {}", py_quote(&value))))?;
-                a.script_delay = if s.is_finite() { s.max(0.0) } else { 0.0 };
+                let s = value.parse().ok().filter(|s: &f64| s.is_finite() && *s >= 0.0);
+                a.script_delay = s.ok_or_else(|| usage_error(&format!("{name} must be a number of seconds, not {value:?}")))?;
             }
         }
     }
@@ -707,46 +691,47 @@ struct Values {
     think_unasked: bool,
     repeat_stop: i128,
     budget: i128,
+    model_name: String,
 }
 
 fn values(cfg: &J) -> Result<Values, String> {
-    let (close_retry, answer_room, fit) = switches(cfg)?;
     let effort = J::obj([("reasoning_effort", cfg.get("reasoning_effort").cloned().unwrap_or_default())]);
     let effort = clean_shared(&effort)?.get("reasoning_effort").and_then(J::str).map(str::to_owned);
-    let mode = cfg.get("anthropic_thinking").filter(|m| m.truthy()).map_or("model".to_owned(), py_str);
+    let mode = string(cfg, "anthropic_thinking")?.unwrap_or("model");
     if mode != "model" && mode != "on_request" {
-        return Err(format!("anthropic_thinking must be \"model\" or \"on_request\", not {}", py_quote(&mode)));
+        return Err(format!("anthropic_thinking must be \"model\" or \"on_request\", not {:?}", mode));
     }
     let repeat = cfg.get("repeat_stop_tokens").cloned().unwrap_or(J::Int(REPEAT_STOP_TOKENS));
     let J::Int(repeat_stop @ 0..) = repeat else {
-        return Err(format!("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {}", py_repr(&repeat)));
+        return Err(format!("\"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {}", dumps(&repeat)));
     };
     let budget = cfg.get("reasoning_budget_tokens").filter(|b| !b.is_null()).cloned().unwrap_or(J::Int(0));
-    let budget = whole(&budget).ok_or_else(|| format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", py_repr(&budget)))?;
+    let budget = whole(&budget).ok_or_else(|| format!("reasoning_budget_tokens={}: expected a whole number of tokens (0: no budget)", dumps(&budget)))?;
     Ok(Values {
         silence_s: engine_silence_s(cfg)?,
         picture_cache_bytes: picture_cache_bytes(cfg)?,
-        close_retry,
-        answer_room,
-        fit,
+        close_retry: switch(cfg, "reasoning_close_retry", false)?,
+        answer_room: switch(cfg, "answer_room", true)?,
+        fit: switch(cfg, "fit_max_tokens", true)?,
         effort,
         think_unasked: mode == "model",
         repeat_stop,
         budget,
+        model_name: string(cfg, "model_name")?.unwrap_or("sfnx").to_owned(),
     })
 }
 
 /// `given`: the command line's.
 fn port_of(given: Option<i128>, cfg: &J) -> Result<u16, String> {
     let port = given.map(J::Int).or_else(|| cfg.get("port").cloned()).unwrap_or(J::Int(8095));
-    whole(&port).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("the port must be a number 0..65535, not {}", py_repr(&port)))
+    whole(&port).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("the port must be a number 0..65535, not {}", dumps(&port)))
 }
 
 fn api_monitor(given: Option<bool>, cfg: &J) -> Result<bool, String> {
     match (given.as_ref(), cfg.get("api_monitor")) {
         (Some(b), _) | (None, Some(J::Bool(b))) => Ok(*b),
         (None, None) => Ok(true),
-        (None, Some(v)) => Err(format!("\"api_monitor\" must be true or false, not {}", py_repr(v))),
+        (None, Some(v)) => Err(format!("\"api_monitor\" must be true or false, not {}", dumps(v))),
     }
 }
 
@@ -758,7 +743,7 @@ fn own_batch(cfg: &J) -> Result<Option<String>, String> {
 fn slots(cfg: &J) -> Result<usize, String> {
     let requested = match (cfg.get("parallel"), own_batch(cfg)?) {
         (Some(J::Int(n)), _) => Some(*n),
-        (_, Some(n)) => Some(n.trim().parse().ok().ok_or_else(|| format!("config: --batch {} is not a number of slots", py_quote(&n)))?),
+        (_, Some(n)) => Some(n.trim().parse().ok().ok_or_else(|| format!("config: --batch {:?} is not a number of slots", n))?),
         _ => None,
     };
     Ok(requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1))
@@ -793,7 +778,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
     let port = port_of(a.port, &cfg).map_err(stop)?;
 
     let given = a.api_key.clone().or_else(|| env("STRATA_API_KEY"));
-    let blank = |k: &Option<String>| k.as_ref().is_some_and(|k| py_strip(k).is_empty());
+    let blank = |k: &Option<String>| k.as_ref().is_some_and(|k| k.trim().is_empty());
     let empty = |e: &str| (2, format!("[sfnx] {e}: set a key, or leave it out"));
     if blank(&a.api_key) || blank(&env("STRATA_API_KEY")) {
         return Err(empty("an API key was given but it is empty"));
@@ -848,7 +833,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         host,
         port,
         tokenizer: dir,
-        model_name: cfg.get("model_name").filter(|n| n.truthy()).map_or("sfnx".to_owned(), py_str),
+        model_name: own.model_name,
         exe,
         engine_args: engine,
         cwd,
@@ -918,21 +903,18 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
 
     if let Some(ctx) = arg("--max-context").filter(|c| c.parse::<i128>().map_or(true, |n| n <= 0) || !c.bytes().all(|b| b.is_ascii_digit())) {
-        return Err(at(format!("--max-context {} is not a number of positions", py_quote(ctx))));
+        return Err(at(format!("--max-context {:?} is not a number of positions", ctx)));
     }
-    let given = [arg("--rope-scale").map(J::from), cfg.get("env").and_then(|e| e.get("FNX_ROPE_SCALE")).filter(|s| !s.is_null()).cloned()];
-    let scales: Vec<J> = given.into_iter().flatten().collect();
-    if let [a, b] = &scales[..]
+    let own = cfg.get("env").and_then(|e| e.get("FNX_ROPE_SCALE")).and_then(J::str);
+    if let (Some(a), Some(b)) = (arg("--rope-scale"), own)
         && a != b
     {
-        let mut both = [py_str(a), py_str(b)];
-        both.sort();
-        return Err(at(format!("--rope-scale and env FNX_ROPE_SCALE disagree ({})", both.join(" / "))));
+        return Err(at(format!("--rope-scale and env FNX_ROPE_SCALE disagree ({a} / {b})")));
     }
-    if let Some(s) = scales.first()
-        && !to_float(&py_str(s)).is_some_and(|f| f.is_finite() && f >= 1.0)
+    if let Some(s) = arg("--rope-scale").or(own)
+        && !s.parse().is_ok_and(|f: f64| f.is_finite() && f >= 1.0)
     {
-        return Err(at(format!("rope scale {}: want 1 (off) or a number above 1", py_repr(s))));
+        return Err(at(format!("rope scale {s:?}: want 1 (off) or a number above 1")));
     }
 
     let cwd = PathBuf::from(string(&cfg, "cwd")?.unwrap_or("."));
@@ -1018,7 +1000,7 @@ mod tests {
         d.put("c.json", "\u{feff}{\"args\": [\"--ple-io\", \"mmap\"]}");
         assert_eq!(read(Path::new(&p)).unwrap(), j(r#"{"args": ["--ple-io", "mmap"]}"#));
         d.put("c.json", "[]");
-        assert!(read(Path::new(&p)).unwrap_err().contains("a JSON object, not list"));
+        assert!(read(Path::new(&p)).unwrap_err().contains("a JSON object, not an array"));
         assert!(read(Path::new("/none/x.json")).is_err());
     }
 
@@ -1073,13 +1055,16 @@ mod tests {
     #[test]
     fn cards_and_environment() {
         let gpus = |s: &str| gpu_list(&j(&format!("{{\"gpu\": {s}}}")));
-        assert_eq!([gpus("[0, 1, 2]"), gpus("\"0, 1,\""), gpus("2"), gpus("\"\""), gpus("null")], [vec![0, 1, 2], vec![0, 1], vec![2], vec![], vec![]].map(Ok));
-        assert!(gpus("\"a\"").is_err() && gpus("-1").is_err() && gpus("true").is_err());
+        assert_eq!([gpus("[0, 1, 2]"), gpus("\"0, 1\""), gpus("2"), gpus("\"\""), gpus("null")], [vec![0, 1, 2], vec![0, 1], vec![2], vec![], vec![]].map(Ok));
+        assert!(gpus("\"a\"").is_err() && gpus("-1").is_err() && gpus("true").is_err() && gpus("1.0").is_err() && gpus("\"0,\"").is_err());
         let env: Env = vec![("LD_LIBRARY_PATH".into(), "/old".into()), ("A".into(), "1".into())];
-        let cfg = j(r#"{"env": {"A": 2, "B": true, "C": 1.5}, "lib_dirs": ["/", "/no/such/dir"]}"#);
+        let cfg = j(r#"{"env": {"A": "2"}, "lib_dirs": ["/", "/no/such/dir"]}"#);
         let got = child_env(&cfg, env.clone(), &[2, 0]).unwrap();
         let get = |k: &str| got.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!([get("A"), get("B"), get("C"), get("LD_LIBRARY_PATH")], [Some("2"), Some("True"), Some("1.5"), Some("/:/old")]);
+        assert_eq!([get("A"), get("LD_LIBRARY_PATH")], [Some("2"), Some("/:/old")]);
+        for bad in ["2", "true", "null"] {
+            assert!(child_env(&j(&format!(r#"{{"env": {{"A": {bad}}}}}"#)), env.clone(), &[]).unwrap_err().contains("the value of A must be a string"));
+        }
         assert_eq!([get("CUDA_VISIBLE_DEVICES"), get("CUDA_DEVICE_ORDER")], [Some("2,0"), Some("PCI_BUS_ID")]);
         assert_eq!(child_env(&j("{}"), env.clone(), &[]).unwrap(), env);
     }
@@ -1116,7 +1101,7 @@ mod tests {
     fn sampling_block() {
         let get = |s: &str| sampling_defaults(&j(&format!("{{\"sampling\": {s}}}")));
         assert_eq!(get(r#"{"repeat_penalty": 1.1, "repeat_last_n": 256}"#).unwrap(), j(r#"{"repetition_penalty": 1.1, "penalty_last_n": 256}"#));
-        assert_eq!(get(r#"{"temperature": 1, "top_k": 20.0, "min_p": null, "seed": 18446744073709551615}"#).unwrap(), j(r#"{"temperature": 1.0, "top_k": 20, "seed": 18446744073709551615}"#));
+        assert_eq!(get(r#"{"temperature": 1, "top_k": 20, "min_p": null, "seed": 18446744073709551615}"#).unwrap(), j(r#"{"temperature": 1.0, "top_k": 20, "seed": 18446744073709551615}"#));
         assert_eq!(get("null").unwrap(), J::Map(vec![]));
         for key in ["temperature", "top_p", "min_p", "top_k", "presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n", "seed"] {
             for v in ["\"hot\"", "true", "-1"] {
@@ -1146,7 +1131,7 @@ mod tests {
             (r#"{"temperature": 9}"#, "temperature: 0..2"),
             (r#"{"max_tokens": 0}"#, "max_tokens: a positive integer"),
             (r#"{"reasoning_effort": "max"}"#, "none, low"),
-            (r#"{"min_p": 0.1}"#, "unknown setting 'min_p'"),
+            (r#"{"min_p": 0.1}"#, "unknown setting"),
             ("5", "must be an object"),
         ] {
             assert!(clean_shared(&j(bad)).unwrap_err().contains(why), "{bad}");
@@ -1156,13 +1141,13 @@ mod tests {
     #[test]
     fn keys() {
         let list = |s: &str| key_list(&j(s));
-        for (v, want) in [("\" s3cret \"", "s3cret"), ("\"s3cret\\r\\n\"", "s3cret"), ("\"two words\"", "two words"), ("12345", "12345"), (r#"["a,b"]"#, "a,b")] {
+        for (v, want) in [("\" s3cret \"", "s3cret"), ("\"s3cret\\r\\n\"", "s3cret"), ("\"two words\"", "two words"), (r#"["a,b"]"#, "a,b")] {
             assert_eq!(list(v).unwrap(), [want], "{v}");
         }
         assert_eq!(list("\"sk-aaa, sk-bbb\"").unwrap(), ["sk-aaa", "sk-bbb"]);
         assert_eq!(list(r#"["sk-aaa", " sk-bbb "]"#).unwrap(), ["sk-aaa", "sk-bbb"]);
         assert_eq!([list("\"\""), list("null")], [Ok(vec![]), Ok(vec![])]);
-        for bad in ["\" \"", "\"\\r\\n\"", "\",\"", "\" , \"", "[]", r#"[""]"#, r#"["a", " "]"#] {
+        for bad in ["\" \"", "\"\\r\\n\"", "\",\"", "\" , \"", "[]", r#"[""]"#, r#"["a", " "]"#, "12345", "[1]", "true"] {
             assert!(list(bad).is_err(), "{bad}");
         }
         assert!(["\"none\"", "\" None \"", "\"NONE\""].iter().all(|v| no_key(&j(v))));
@@ -1193,17 +1178,18 @@ mod tests {
     #[test]
     fn the_command_line() {
         let p = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let a = p(&["--engine", "sfnx", "--port=0", "--tok", "t", "--script", "a", "--script", "- b", "--no-api-monitor", "--script-delay", "0.5"]).ok().unwrap();
+        let a = p(&["--engine", "sfnx", "--port=0", "--tokenizer", "t", "--script", "a", "--script", "- b", "--no-api-monitor", "--script-delay", "0.5"]).ok().unwrap();
         assert!(a.sfnx && a.port == Some(0) && a.tokenizer.as_deref() == Some("t") && a.script == ["a", "- b"] && a.api_monitor == Some(false) && a.script_delay == 0.5);
         for (args, why) in [
-            (vec!["--engine", "x"], "invalid choice: 'x'"),
-            (vec!["--port", "x"], "invalid int value: 'x'"),
-            (vec!["--port"], "expected one argument"),
-            (vec!["--host", "--port"], "expected one argument"),
-            (vec!["--no-a"], "ambiguous option: --no-a could match --no-api-key, --no-api-monitor"),
-            (vec!["--nope"], "unrecognized arguments: --nope"),
-            (vec!["x"], "unrecognized arguments: x"),
-            (vec!["--script-cycle=1"], "ignored explicit argument '1'"),
+            (vec!["--engine", "x"], "--engine must be mock or sfnx"),
+            (vec!["--port", "x"], "--port must be a whole number"),
+            (vec!["--port"], "needs a value"),
+            (vec!["--host", "--port"], "needs a value"),
+            (vec!["--tok", "t"], "unknown argument --tok"),
+            (vec!["--script-delay", "-1"], "number of seconds"),
+            (vec!["--nope"], "unknown argument --nope"),
+            (vec!["x"], "unknown argument x"),
+            (vec!["--script-cycle=1"], "takes no value"),
         ] {
             let (code, text) = p(&args).err().unwrap();
             assert!(code == 2 && text.contains(why) && text.starts_with("usage:"), "{text}");
@@ -1247,7 +1233,7 @@ mod tests {
         }
         let cfg = format!(
             r#"{{"exe": "../x/engine", "args": ["--batch", "6", "--vision"], "cwd": "{}", "tokenizer": "tok", "log": "a/../sfnx.log", "port": 0, "gpu": [0, 2],
-            "allowed_hosts": "box", "reasoning_effort": "high", "reasoning_budget_tokens": 100.0, "answer_room": false, "reasoning_close_retry": true,
+            "allowed_hosts": "box", "reasoning_effort": "high", "reasoning_budget_tokens": 100, "answer_room": false, "reasoning_close_retry": true,
             "fit_max_tokens": false, "anthropic_thinking": "on_request", "repeat_stop_tokens": 0, "sampling": {{"top_k": 5}}, "model_name": "m",
             "vision": {{"exe": "v", "mmproj": "m", "model": "t"}}}}"#,
             d.0.display()
@@ -1273,11 +1259,11 @@ mod tests {
         for (from, to, why) in [
             ("\"on_request\"", "\"never\"", "anthropic_thinking must be"),
             ("\"repeat_stop_tokens\": 0", "\"repeat_stop_tokens\": -1", "repeat_stop_tokens"),
-            ("100.0", "\"x\"", "reasoning_budget_tokens='x'"),
+            ("\"reasoning_budget_tokens\": 100", "\"reasoning_budget_tokens\": 100.0", "reasoning_budget_tokens"),
             ("\"high\"", "\"max\"", "reasoning_effort: none, low"),
             ("\"port\": 0", "\"port\": 70000", "0..65535"),
             ("\"port\": 0", "\"port\": 0, \"api_monitor\": 1", "\"api_monitor\" must be true or false, not 1"),
-            ("\"fit_max_tokens\": false", "\"fit_max_tokens\": \"false\"", "\"fit_max_tokens\" must be true or false, not 'false'"),
+            ("\"fit_max_tokens\": false", "\"fit_max_tokens\": \"false\"", "\"fit_max_tokens\" must be true or false, not \"false\""),
             ("\"answer_room\": false", "\"answer_room\": 0", "\"answer_room\" must be true or false, not 0"),
             ("\"tok\"", "\"gone\"", "the model's tokenizer is missing"),
             ("\"args\": [", "\"args\": [7, ", "list of strings, not 7"),
@@ -1290,7 +1276,7 @@ mod tests {
     #[test]
     fn an_environment_number_is_a_number() {
         let given = |k: &'static str, v: &'static str| numbers(&move |name: &str| (name == k).then(|| v.to_owned()));
-        for (k, v) in [("STRATA_ENGINE_STALL_S", "5m"), ("STRATA_VISION_ENCODE_S", "nan"), ("STRATA_MAX_BODY_MIB", "1GB"), ("STRATA_HTTP_BACKLOG", "lots")] {
+        for (k, v) in [("STRATA_ENGINE_STALL_S", "5m"), ("STRATA_VISION_ENCODE_S", "nan"), ("STRATA_MAX_BODY_MIB", "1GB"), ("STRATA_HTTP_BACKLOG", "lots"), ("STRATA_HTTP_BACKLOG", "0"), ("STRATA_MAX_BODY_MIB", "0")] {
             assert!(given(k, v).unwrap_err().starts_with(&format!("{k}={v}: expected a ")));
         }
         for (k, v) in [("STRATA_ENGINE_STALL_S", " 0.5 "), ("STRATA_ENGINE_READY_S", "0"), ("STRATA_MAX_BODY_MIB", "64"), ("STRATA_HTTP_BACKLOG", "")] {
@@ -1388,7 +1374,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs the merge"]
     fn check_takes_a_good_config() {
         let d = files("good");
         for pack in ["tokenizer", "tokenizer-35b", "tokenizer-nano"] {
@@ -1402,14 +1387,6 @@ mod tests {
         assert!(checked(&d, &[]).unwrap_err().contains("none this server knows"));
     }
 
-    #[test]
-    fn text_as_python_prints_it() {
-        for (s, want) in [("a'b", "\"a'b\""), ("a'\"b", "'a\\'\"b'"), ("é\u{a0}\u{ad}\n\\", "'é\\xa0\\xad\\n\\\\'"), ("\u{200b}\u{e0001}日", "'\\u200b\\U000e0001日'")] {
-            assert_eq!(py_quote(s), want);
-        }
-        assert_eq!(py_repr(&j(r#"{"a": [1, 2.0, null, true, "x"], "b": 1e-7}"#)), "{'a': [1, 2.0, None, True, 'x'], 'b': 1e-07}");
-        assert_eq!([to_float(" 1e3 "), to_float("1_0.5"), to_float("_1"), to_float("1x"), to_float("")], [Some(1000.0), Some(10.5), None, None, None]);
-    }
 
     #[test]
     fn paths() {

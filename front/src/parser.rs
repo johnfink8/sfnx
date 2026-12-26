@@ -6,7 +6,7 @@ mod mistral;
 mod qwen;
 
 use crate::contract::{Event, Parser, ToolCall};
-use crate::value::{J, py_space};
+use crate::value::{J, jinja_space};
 use rustc_hash::FxHashMap;
 use std::hash::{BuildHasher, RandomState};
 
@@ -38,7 +38,7 @@ fn resume(text: &str, tag: &str, from: usize) -> usize {
 
 /// The first character at or after `from` that is no white space.
 fn skip_space(text: &str, from: usize) -> usize {
-    text.len() - text[from..].trim_start_matches(py_space).len()
+    text.len() - text[from..].trim_start_matches(jinja_space).len()
 }
 
 /// Length of the longest end of `text` that is a proper start of one of `tags`.
@@ -103,7 +103,7 @@ impl Line {
                 break;
             }
             if self.head == 0 {
-                if !py_space(c) {
+                if !jinja_space(c) {
                     self.mark = Some(c).filter(|c| matches!(c, '`' | '~'));
                     self.head = 1;
                 }
@@ -253,7 +253,7 @@ impl Base {
     /// The text before a call at `i`, without its line breaks; nothing when it is all white space.
     fn send_to_call(&mut self, i: usize, tag: &str, out: &mut Vec<Event>) {
         let before = &self.buf.text()[..i];
-        let kept = if before.trim_start_matches(py_space).is_empty() { 0 } else { before.trim_end_matches('\n').len() };
+        let kept = if before.trim_start_matches(jinja_space).is_empty() { 0 } else { before.trim_end_matches('\n').len() };
         self.send(kept, Event::Content, out);
         self.buf.skip(i - kept + tag.len());
         self.breaks = 0;

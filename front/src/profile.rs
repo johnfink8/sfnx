@@ -1,12 +1,12 @@
 //! What the server writes around a chat template's thinking and how it reads the model's reply: one profile per format.
 use crate::contract::Parser;
-use crate::convert::{py_ascii, tool_choice_of};
+use crate::convert::Choice;
 use crate::error::{Error, Result};
+use crate::fields::refuse;
 use crate::template::Template;
-use crate::value::{J, py_repr};
+use crate::value::J;
 use crate::{json, parser};
 use regex::Regex;
-use std::io::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Output {
@@ -143,7 +143,7 @@ impl Profile {
             }
         }
         let tail = |r: &std::result::Result<String, String>| match r {
-            Ok(s) => py_repr(&J::from(&s[s.char_indices().rev().nth(39).map_or(0, |(i, _)| i)..])),
+            Ok(s) => format!("{:?}", &s[s.char_indices().rev().nth(39).map_or(0, |(i, _)| i)..]),
             Err(e) => format!("in an error ({e})"),
         };
         Err(format!(
@@ -164,7 +164,7 @@ impl Profile {
         } else if let Some(given) = kwargs.get("reasoning_effort").filter(|l| !l.is_null()) {
             level = self.levels.iter().find(|(l, _)| given.str() == Some(l)).map(|(_, l)| *l);
             if level.is_none() {
-                return Err(Error::Invalid(format!("reasoning effort {} has no level in the {} template", py_repr(given), self.name)));
+                return Err(Error::Invalid(format!("reasoning effort {} has no level in the {} template", json::dumps(given), self.name)));
             }
         }
         self.specials.iter().for_each(|(k, v)| out.set(k, (*v).into()));
@@ -192,38 +192,29 @@ impl Profile {
         }
     }
 
-    /// The opening of the call a tool_choice demands, which the server writes itself. A choice it cannot honour (an
-    /// unknown shape, a name that is no tool, any tool of none) is logged and leaves it to the model: a client's odd
-    /// choice does not stop its request.
-    pub fn forced_call(&self, tool_choice: Option<&J>, tools: &J) -> Result<Option<String>> {
-        let (mut kind, mut name) = tool_choice_of(tool_choice)?;
-        if kind == "auto" || kind == "none" {
-            return Ok(None);
-        }
-        let names: Vec<&str> = tools.list().unwrap_or(&[]).iter().filter_map(|t| t.get("name")?.str()).collect();
-        if let (true, Some(first)) = (kind == "required", names.first()) {
-            if names.iter().any(|n| n != first) {
-                return Ok(Some(match self.output {
-                    Output::Qwen => "<tool_call>\n<function=".to_owned(),
-                    Output::Mistral => "[TOOL_CALLS]".to_owned(),
-                }));
-            }
-            (kind, name) = ("named".to_owned(), Some(first.to_string())); // one tool to call: the model cannot invent another
-        }
-        if let Some(name) = name.filter(|n| kind == "named" && names.contains(&n.as_str())) {
-            return Ok(Some(match self.output {
-                Output::Qwen => format!("<tool_call>\n<function={name}>\n"),
-                Output::Mistral => format!("[TOOL_CALLS]{name}[ARGS]"),
-            }));
-        }
-        let choice: String = py_ascii(tool_choice.unwrap_or(&J::Null)).chars().take(200).collect();
-        // a journal that is gone must not end the request
-        let _ = writeln!(
-            std::io::stdout(),
-            "[sfnx] tool_choice {choice} is not supported here (or names no tool of the request): the model decides, as with \"auto\""
-        )
-        .and_then(|()| std::io::stdout().flush());
-        Ok(None)
+    /// The opening of the call a tool_choice demands, which the server writes itself. `tools`: all that may be called.
+    pub fn forced_call(&self, choice: &Choice, tools: &[J]) -> Result<Option<String>> {
+        let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name")?.str()).collect();
+        let name = match choice {
+            Choice::Auto | Choice::None => return Ok(None),
+            Choice::Any => match names.split_first() {
+                None => return Err(refuse("tool_choice", "tool_choice demands a tool call, but the request has no tools the model can call")),
+                // one tool to call: the model cannot invent another
+                Some((first, rest)) if rest.iter().all(|n| n == first) => first,
+                Some(_) => {
+                    return Ok(Some(match self.output {
+                        Output::Qwen => "<tool_call>\n<function=".to_owned(),
+                        Output::Mistral => "[TOOL_CALLS]".to_owned(),
+                    }));
+                }
+            },
+            Choice::Named(name) if names.contains(&name.as_str()) => name.as_str(),
+            Choice::Named(name) => return Err(refuse("tool_choice", format!("tool_choice names {name:?}, which is none of the request's tools"))),
+        };
+        Ok(Some(match self.output {
+            Output::Qwen => format!("<tool_call>\n<function={name}>\n"),
+            Output::Mistral => format!("[TOOL_CALLS]{name}[ARGS]"),
+        }))
     }
 }
 

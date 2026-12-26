@@ -1,20 +1,20 @@
 //! OpenAI's Responses API, stateless, over the chat path. Nothing is stored: the client sends the whole conversation in
 //! `input` every time, the reasoning, messages and calls of earlier answers included. Codex CLI is the first client.
 use crate::contract::Event;
-use crate::convert::{Chat, LATE_NOTE, effort_kwargs};
+use crate::convert::{Chat, LATE_NOTE, Part, check_tool, content_of, omitted, thinking_kwargs, token_limit, tool_arguments};
 use crate::error::{Error, Result};
+use crate::fields::{array, given, missing, name, object, objects, refuse, text, under, unsupported, wrong};
 use crate::json;
 use crate::openai::{now, random_hex};
 use crate::service::{Done, Out};
 use crate::structured::{Validator, prepare_format};
-use crate::value::{J, py_repr, py_str, py_strip};
+use crate::value::J;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use rustc_hash::FxHashMap;
 
 /// Our own reasoning replay strings; others' are ignored. Base64, not encrypted: the client already holds the text.
 pub const ENCRYPTED_PREFIX: &str = "strata.r1:";
-const UNSUPPORTED: Option<&str> = Some("unsupported_parameter");
 
 /// The request read and checked: everything before the prompt is planned.
 pub struct Request {
@@ -22,8 +22,6 @@ pub struct Request {
     /// The request with the shared max tokens filled in; also the sampling fields.
     pub req: J,
     pub validator: Option<Validator>,
-    /// Hosted tools left out because this server cannot run them.
-    pub skipped: Vec<String>,
     /// What the assembler needs from the tools: opaque to the caller.
     pub tools: ToolNames,
 }
@@ -38,31 +36,29 @@ pub struct ToolNames {
 
 #[derive(Clone)]
 struct Tool {
-    namespace: J,
+    namespace: Option<String>,
     name: String,
     custom: bool,
 }
 
 /// `effort`: the server's default level; `max_tokens`: the shared Chat settings' own.
 pub fn read(req: &J, effort: Option<&str>, max_tokens: Option<i128>) -> Result<Request> {
-    read_with(req, effort, max_tokens, &effort_kwargs)
-}
-
-/// `read` with the reading of a thinking level given.
-pub fn read_with(req: &J, effort: Option<&str>, max_tokens: Option<i128>, levels: &dyn Fn(&J) -> Result<J>) -> Result<Request> {
     check_request(req)?;
     let messages = input_messages(req)?;
-    let (tools, names, skipped) = request_tools(req)?;
-    let kwargs = template_kwargs(req, effort, levels)?;
-    let (messages, validator) = text_format(req)
-        .and_then(|format| prepare_format(format.as_ref(), messages, tools.truthy()))
-        .map_err(|e| param(e.to_string().replace("response_format", "text.format"), "text.format"))?;
-    let strict = call_validators(req, &names).map_err(|e| param(e.to_string(), "tools"))?;
+    let given_tools = Given::of(req)?;
+    let kwargs = thinking_kwargs(req, effort)?;
+    let (messages, validator) =
+        text_format(req).and_then(|format| prepare_format(format.as_ref(), messages, !given_tools.tools.is_empty())).map_err(|e| match e {
+            Error::Invalid(m) => refuse("text.format", m.replace("response_format", "text.format")),
+            e => e,
+        })?;
     let mut req = req.clone();
-    if let Some(n) = max_tokens.filter(|_| field(&req, "max_output_tokens").is_null()) {
+    if let Some(n) = max_tokens.filter(|_| given(&req, "max_output_tokens").is_none()) {
         req.set("max_output_tokens", J::Int(n));
     }
-    Ok(Request { chat: Chat { messages, tools, kwargs }, req, validator, skipped, tools: ToolNames { names, strict } })
+    let Given { tools, names, strict, skipped } = given_tools;
+    let tools = if tools.is_empty() { J::Null } else { J::List(tools) };
+    Ok(Request { chat: Chat { messages, tools, kwargs, deferred: vec![], skipped }, req, validator, tools: ToolNames { names, strict } })
 }
 
 /// `{"error": {"message", "type", "param", "code"}}`
@@ -71,139 +67,59 @@ pub fn error_body(message: &str, kind: &str, param: Option<&str>, code: Option<&
     J::obj([("error", J::obj(error))])
 }
 
-fn param(message: impl Into<String>, param: impl Into<String>) -> Error {
-    Error::Param { message: message.into(), param: Some(param.into()), code: None }
-}
-
-fn param_code(message: impl Into<String>, param: impl Into<String>, code: Option<&str>) -> Error {
-    Error::Param { message: message.into(), param: Some(param.into()), code: code.map(str::to_owned) }
-}
-
-/// JSON of the wrong shape where no check names the field.
-fn malformed(what: String) -> Error {
-    Error::invalid(format!("the request is malformed (TypeError: {what})"))
-}
-
 const NULL: &J = &J::Null;
 
-/// Python's d.get(key)
 fn field<'a>(v: &'a J, key: &str) -> &'a J {
     v.get(key).unwrap_or(NULL)
 }
 
-/// Python's name of a value's type.
-fn py_type(v: &J) -> &'static str {
-    match v {
-        J::Null => "NoneType",
-        J::Bool(_) => "bool",
-        J::Int(_) => "int",
-        J::Float(_) => "float",
-        J::Str(_) => "str",
-        J::List(_) => "list",
-        J::Map(_) => "dict",
+fn part(p: &J, at: &str) -> Result<Part> {
+    let own = |key: &str| Ok(Part::Text(text(p, key, at)?.ok_or_else(|| missing(&under(at, key)))?.to_owned()));
+    match name(p, "type", at)? {
+        "input_text" | "output_text" | "text" | "summary_text" | "reasoning_text" => own("text"),
+        "refusal" => own("refusal"),
+        "input_image" => match text(p, "image_url", at)?.filter(|u| !u.is_empty()) {
+            Some(url) => Ok(Part::Image(url.to_owned())),
+            None => Err(unsupported(&under(at, "image_url"), "an image must be given as image_url (a data: or http(s) URL): this server keeps no files")),
+        },
+        "input_file" => Ok(omitted(text(p, "filename", at)?.unwrap_or("a file"))),
+        "input_audio" => Ok(omitted("a recording")),
+        kind => Err(refuse(&under(at, "type"), format!("content parts of type {kind:?} are not part of this API: input_text, input_image and input_file are"))),
     }
 }
 
-/// `for x in v or []`: a string's characters and an object's keys are no objects, so they only count.
-fn items(v: &J) -> Result<Vec<J>> {
-    Ok(match v {
-        v if !v.truthy() => vec![],
-        J::List(l) => l.clone(),
-        J::Str(s) => s.chars().map(|c| J::from(c.to_string())).collect(),
-        J::Map(m) => m.iter().map(|(k, _)| J::from(k.as_str())).collect(),
-        v => return Err(malformed(format!("'{}' object is not iterable", py_type(v)))),
-    })
-}
-
-/// "".join(parts)
-fn join(parts: &[&J]) -> Result<String> {
-    let mut out = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        let not_text = || malformed(format!("sequence item {i}: expected str instance, {} found", py_type(p)));
-        out.push_str(p.str().ok_or_else(not_text)?);
+/// What is at `key`, a message's content or a tool's output, in pieces.
+fn parts(v: &J, key: &str, at: &str) -> Result<Vec<Part>> {
+    let here = under(at, key);
+    match given(v, key) {
+        Some(J::Str(s)) => Ok(vec![Part::Text(s.clone())]),
+        Some(J::List(l)) => objects(l, &here)?.iter().map(|(at, p)| part(p, at)).collect(),
+        Some(v) => Err(wrong(&here, "a string or an array of content parts", v)),
+        None => Err(missing(&here)),
     }
-    Ok(out)
-}
-
-/// A message's (or a tool output's) content in the template's form: a string, or text and image parts.
-fn content(content: &J, at: &str) -> Result<J> {
-    let l = match content {
-        J::Null => return Ok(J::from("")),
-        J::Str(_) => return Ok(content.clone()),
-        J::List(l) => l,
-        _ => return Err(param("expected a string or an array of content parts", at)),
-    };
-    let text = |t: &J| J::obj([("type", J::from("text")), ("text", if t.truthy() { t.clone() } else { J::from("") })]);
-    let mut parts = vec![];
-    let mut image = false;
-    for (j, part) in l.iter().enumerate() {
-        if part.str().is_some() {
-            parts.push(J::obj([("type", J::from("text")), ("text", part.clone())]));
-            continue;
-        }
-        if part.map().is_none() {
-            return Err(param("expected a content part object", format!("{at}[{j}]")));
-        }
-        match field(part, "type").str() {
-            Some("input_text" | "output_text" | "text" | "summary_text" | "reasoning_text") => parts.push(text(field(part, "text"))),
-            Some("refusal") => parts.push(text(field(part, "refusal"))),
-            Some("input_image" | "image_url") => {
-                let url = field(part, "image_url");
-                if !url.truthy() {
-                    let m = "only images given as image_url (a data: or http(s) URL) are supported; this server keeps no files";
-                    return Err(param_code(m, format!("{at}[{j}]"), UNSUPPORTED));
-                }
-                let url = if url.map().is_some() { field(url, "url") } else { url };
-                let source = if url.truthy() { url.clone() } else { J::from("") };
-                parts.push(J::obj([("type", J::from("image")), ("source", source)]));
-                image = true;
-            }
-            _ => {
-                let kind = py_repr(field(part, "type"));
-                let m = format!("content parts of type {kind} are not supported (text and images are)");
-                return Err(param_code(m, format!("{at}[{j}].type"), UNSUPPORTED));
-            }
-        }
-    }
-    if image {
-        return Ok(J::List(parts));
-    }
-    join(&parts.iter().map(|p| field(p, "text")).collect::<Vec<_>>()).map(J::Str)
 }
 
 /// The thinking a reasoning item carries: its reasoning_text content, else our own encrypted_content. A summary alone,
 /// or another server's encrypted_content, carries none that can go back into the prompt.
 fn reasoning_text(item: &J, at: &str) -> Result<String> {
-    let parts = items(field(item, "content"))?;
-    let texts: Vec<&J> = parts.iter().filter(|p| matches!(field(p, "type").str(), Some("reasoning_text" | "text"))).collect();
-    if !texts.is_empty() {
-        let empty = J::from("");
-        return join(&texts.iter().map(|p| Some(field(p, "text")).filter(|t| t.truthy()).unwrap_or(&empty)).collect::<Vec<_>>());
+    let here = under(at, "content");
+    let mut out = String::new();
+    for (at, p) in objects(array(item, "content", at)?.unwrap_or(&[]), &here)? {
+        if matches!(name(p, "type", &at)?, "reasoning_text" | "text") {
+            out.push_str(text(p, "text", &at)?.ok_or_else(|| missing(&under(&at, "text")))?);
+        }
     }
-    let Some(b64) = field(item, "encrypted_content").str().and_then(|e| e.strip_prefix(ENCRYPTED_PREFIX)) else {
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    let Some(b64) = text(item, "encrypted_content", at)?.and_then(|e| e.strip_prefix(ENCRYPTED_PREFIX)) else {
         return Ok(String::new());
     };
     let text = STANDARD.decode(b64).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|s| json::loads(&s).ok());
-    text.and_then(|v| v.get("text").and_then(J::str).map(str::to_owned)).ok_or_else(|| {
-        let m = "this reasoning item's encrypted_content is damaged";
-        param_code(m, format!("{at}.encrypted_content"), Some("invalid_encrypted_content"))
-    })
-}
-
-/// A function_call's arguments (a JSON string) as the mapping the template renders. Arguments that are not a JSON object
-/// (a call the output ended inside) are kept as text rather than refusing the whole conversation.
-fn arguments(raw: &J, at: &str) -> Result<J> {
-    let s = match raw {
-        J::Map(_) => return Ok(raw.clone()),
-        J::Null => return Ok(J::Map(vec![])),
-        J::Str(s) if py_strip(s).is_empty() => return Ok(J::Map(vec![])),
-        J::Str(s) => s,
-        _ => return Err(param("function_call arguments must be a JSON string", at)),
-    };
-    Ok(match json::loads(s) {
-        Ok(v @ J::Map(_)) => v,
-        Ok(v) => J::obj([("arguments", v)]),
-        Err(_) => J::obj([("arguments", raw.clone())]),
+    text.and_then(|v| v.get("text").and_then(J::str).map(str::to_owned)).ok_or_else(|| Error::Param {
+        message: "this reasoning item's encrypted_content is damaged".to_owned(),
+        param: Some(under(at, "encrypted_content")),
+        code: Some("invalid_encrypted_content".to_owned()),
     })
 }
 
@@ -212,7 +128,7 @@ fn arguments(raw: &J, at: &str) -> Result<J> {
 struct Reading {
     messages: Vec<J>,
     /// Each message's own call_id (a tool result), and its calls' (an assistant turn).
-    ids: Vec<(J, Vec<J>)>,
+    ids: Vec<(Option<String>, Vec<String>)>,
     /// Reasoning waiting for the assistant turn it belongs to.
     thinking: Vec<String>,
     /// The assistant message the next function_call joins.
@@ -220,12 +136,12 @@ struct Reading {
 }
 
 impl Reading {
-    fn push(&mut self, message: J, call_id: J) {
+    fn push(&mut self, message: J, call_id: Option<String>) {
         self.messages.push(message);
         self.ids.push((call_id, vec![]));
     }
 
-    fn other(&mut self, message: J, call_id: J) {
+    fn other(&mut self, message: J, call_id: Option<String>) {
         self.push(message, call_id);
         self.open = None;
         self.thinking.clear();
@@ -237,7 +153,7 @@ impl Reading {
             m.set("reasoning_content", J::from(self.thinking.concat()));
             self.thinking.clear();
         }
-        self.push(m, J::Null);
+        self.push(m, None);
         self.open = Some(self.messages.len() - 1);
         self.messages.len() - 1
     }
@@ -246,27 +162,26 @@ impl Reading {
 /// `instructions` + `input` as the chat template's messages.
 pub fn input_messages(req: &J) -> Result<Vec<J>> {
     let mut r = Reading::default();
-    let instructions = field(req, "instructions");
-    if !matches!(instructions, J::Null) && instructions.str() != Some("") {
-        r.push(J::obj([("role", J::from("system")), ("content", content(instructions, "instructions")?)]), J::Null);
+    if let Some(s) = text(req, "instructions", "")?.filter(|s| !s.is_empty()) {
+        r.push(J::obj([("role", J::from("system")), ("content", J::from(s))]), None);
     }
     let one;
-    let input = match field(req, "input") {
-        J::Null => {
-            let m = "input is required: a string or an array of input items";
-            return Err(param_code(m, "input", Some("missing_required_parameter")));
-        }
-        J::List(l) => l.as_slice(),
-        s @ J::Str(_) => {
-            one = [J::obj([("type", J::from("message")), ("role", J::from("user")), ("content", s.clone())])];
+    let input = match given(req, "input") {
+        None => return Err(missing("input")),
+        Some(J::List(l)) => l.as_slice(),
+        Some(s @ J::Str(_)) => {
+            one = [J::obj([("role", J::from("user")), ("content", s.clone())])];
             &one
         }
-        _ => return Err(param("input must be a string or an array of input items", "input")),
+        Some(v) => return Err(wrong("input", "a string or an array of input items", v)),
     };
-    for (i, item) in input.iter().enumerate() {
-        read_item(&mut r, item, &format!("input[{i}]"))?;
+    if input.is_empty() {
+        return Err(refuse("input", "input must not be empty"));
     }
-    order_tool_results(&mut r)?;
+    for (at, item) in objects(input, "input")? {
+        read_item(&mut r, item, &at)?;
+    }
+    order_tool_results(&mut r);
     let mut messages = r.messages;
     // leading system/developer messages (Codex: instructions, then its developer message) become one system message at
     // the start; later ones become user messages in place: a system message there is one the template refuses
@@ -285,30 +200,27 @@ pub fn input_messages(req: &J) -> Result<Vec<J>> {
 }
 
 fn read_item(r: &mut Reading, item: &J, at: &str) -> Result<()> {
-    if item.map().is_none() {
-        return Err(param("expected an input item object", at));
-    }
-    let given = field(item, "type");
-    let kind = match given.str() {
-        _ if !given.truthy() => if item.get("role").is_some() { "message" } else { "" },
-        k => k.unwrap_or(""),
+    let kind = match text(item, "type", at)? {
+        Some(kind) => kind,
+        None if item.get("role").is_some() => "message",
+        None => return Err(missing(&under(at, "type"))),
     };
     match kind {
         "message" => {
-            let role = field(item, "role");
-            let Some(name @ ("user" | "assistant" | "system" | "developer")) = role.str() else {
-                return Err(param(format!("unknown message role {}", py_repr(role)), format!("{at}.role")));
-            };
-            let content = content(field(item, "content"), &format!("{at}.content"))?;
-            if name == "assistant" {
-                let text = match &content {
-                    J::List(l) => join(&l.iter().filter(|p| field(p, "type").str() == Some("text")).map(|p| field(p, "text")).collect::<Vec<_>>())?,
-                    c => c.str().unwrap_or("").to_owned(),
-                };
-                r.turn(text);
-            } else {
-                let role = if name == "developer" { "system" } else { name };
-                r.other(J::obj([("role", J::from(role)), ("content", content)]), J::Null);
+            let role = name(item, "role", at)?;
+            if !["user", "assistant", "system", "developer"].contains(&role) {
+                return Err(refuse(&under(at, "role"), format!("unknown message role {role:?}: user, assistant, system or developer")));
+            }
+            let parts = parts(item, "content", at)?;
+            let system = matches!(role, "system" | "developer");
+            let image = parts.iter().any(|p| matches!(p, Part::Image(_)));
+            if image && (role == "assistant" || system && r.messages.is_empty()) {
+                let why = "the model takes images in user messages and tool results only";
+                return Err(unsupported(&under(at, "content"), why));
+            }
+            match content_of(parts) {
+                J::Str(s) if role == "assistant" => drop(r.turn(s)),
+                content => r.other(J::obj([("role", J::from(if system { "system" } else { "user" })), ("content", content)]), None),
             }
         }
         "reasoning" => {
@@ -323,16 +235,11 @@ fn read_item(r: &mut Reading, item: &J, at: &str) -> Result<()> {
             }
         }
         "function_call" | "custom_tool_call" => {
-            let Some(name) = field(item, "name").str().filter(|n| !n.is_empty()) else {
-                return Err(param("a function_call needs a name", format!("{at}.name")));
-            };
-            let namespace = field(item, "namespace");
-            let name = if namespace.truthy() { format!("{}.{name}", py_str(namespace)) } else { name.to_owned() };
-            let args = if kind == "function_call" {
-                arguments(field(item, "arguments"), &format!("{at}.arguments"))?
-            } else {
-                J::obj([("input", J::from(field(item, "input").str().unwrap_or("")))])
-            };
+            let own = name(item, "name", at)?;
+            let name = text(item, "namespace", at)?.map_or(own.to_owned(), |n| format!("{n}.{own}"));
+            let whole = |key: &str| text(item, key, at)?.ok_or_else(|| missing(&under(at, key)));
+            let args = if kind == "function_call" { tool_arguments(whole("arguments")?) } else { J::obj([("input", J::from(whole("input")?))]) };
+            let id = call_id(item, at)?;
             let turn = match r.open.filter(|_| r.thinking.is_empty()) {
                 Some(i) => i,
                 None => r.turn(String::new()),
@@ -344,36 +251,27 @@ fn read_item(r: &mut Reading, item: &J, at: &str) -> Result<()> {
                     _ => m.push(("tool_calls".to_owned(), J::List(vec![call]))),
                 }
             }
-            r.ids[turn].1.push(field(item, "call_id").clone());
+            r.ids[turn].1.push(id);
         }
         "function_call_output" | "custom_tool_call_output" => {
-            let out = match field(item, "output") {
-                out @ J::Map(_) => J::from(json::dumps(out)), // some clients send a JSON result as an object
-                out => content(out, &format!("{at}.output"))?,
-            };
-            r.other(J::obj([("role", J::from("tool")), ("content", out)]), field(item, "call_id").clone());
+            let out = content_of(parts(item, "output", at)?);
+            r.other(J::obj([("role", J::from("tool")), ("content", out)]), Some(call_id(item, at)?));
         }
         "additional_tools" => {} // tools the client adds as an input item: see request_tools
-        "item_reference" => {
-            let m = "item references need stored responses, and this server keeps none: send the items themselves";
-            return Err(param_code(m, at, UNSUPPORTED));
-        }
-        _ => {
-            let kind = if given.truthy() { py_repr(given) } else { "None".into() };
-            return Err(param_code(format!("input items of type {kind} are not supported"), format!("{at}.type"), UNSUPPORTED));
-        }
+        "item_reference" => return Err(unsupported(at, "item references need stored responses, and this server keeps none: send the items themselves")),
+        kind => return Err(unsupported(&under(at, "type"), format!("input items of type {kind:?} are not supported"))),
     }
     Ok(())
 }
 
+fn call_id(item: &J, at: &str) -> Result<String> {
+    name(item, "call_id", at).map(str::to_owned)
+}
+
 /// The template places tool results by position: each run of tool messages is put in the order of the calls of the
 /// assistant turn before it (a client may send the results in the order they finished).
-fn order_tool_results(r: &mut Reading) -> Result<()> {
+fn order_tool_results(r: &mut Reading) {
     let is_tool = |m: &J| field(m, "role").str() == Some("tool");
-    let hashable = |id: &J| match id {
-        J::List(_) | J::Map(_) => Err(malformed(format!("cannot use '{0}' as a dict key (unhashable type: '{0}')", py_type(id)))),
-        _ => Ok(()),
-    };
     let mut i = 0;
     while i < r.messages.len() {
         if !is_tool(&r.messages[i]) {
@@ -381,9 +279,8 @@ fn order_tool_results(r: &mut Reading) -> Result<()> {
             continue;
         }
         let n = r.messages[i..].iter().take_while(|m| is_tool(m)).count();
-        let order: &[J] = if i > 0 { &r.ids[i - 1].1 } else { &[] };
-        order.iter().filter(|id| id.truthy()).chain(r.ids[i..i + n].iter().map(|(id, _)| id)).try_for_each(hashable)?;
-        let rank = |id: &J| order.iter().rposition(|x| id.truthy() && x == id).unwrap_or(order.len());
+        let order: &[String] = if i > 0 { &r.ids[i - 1].1 } else { &[] };
+        let rank = |id: &Option<String>| order.iter().rposition(|x| Some(x) == id.as_ref()).unwrap_or(order.len());
         let mut run: Vec<(usize, J)> = (i..i + n).map(|k| (rank(&r.ids[k].0), std::mem::take(&mut r.messages[k]))).collect();
         run.sort_by_key(|(rank, _)| *rank);
         for (k, (_, m)) in run.into_iter().enumerate() {
@@ -391,148 +288,99 @@ fn order_tool_results(r: &mut Reading) -> Result<()> {
         }
         i += n;
     }
-    Ok(())
 }
 
-/// The template's tools (J::Null: none), what each name the model sees stands for, and the hosted tools left out.
-fn request_tools(req: &J) -> Result<(J, FxHashMap<String, Tool>, Vec<String>)> {
-    let (mut tools, mut names, mut skipped) = (vec![], FxHashMap::default(), vec![]);
-    let mut given = match field(req, "tools") {
-        J::List(l) => l.clone(),
-        t if t.truthy() => return Err(param("tools must be an array", "tools")),
-        _ => vec![],
-    };
-    // `additional_tools` input items carry more definitions; they join the request's own, and an item without a usable
-    // array adds nothing
-    for item in field(req, "input").list().unwrap_or(&[]) {
-        if field(item, "type").str() == Some("additional_tools") {
-            given.extend_from_slice(field(item, "tools").list().unwrap_or(&[]));
-        }
-    }
-    for (i, tool) in given.iter().enumerate() {
-        let at = format!("tools[{i}]");
-        if tool.map().is_none() {
-            return Err(param("expected a tool object", at));
-        }
-        match field(tool, "type").str() {
-            Some(kind @ ("function" | "custom")) => add_tool(tool, kind == "custom", &at, NULL, NULL, &mut tools, &mut names)?,
-            Some("namespace") => {
-                for (j, member) in items(field(tool, "tools"))?.iter().enumerate() {
-                    let at = format!("{at}.tools[{j}]");
-                    let custom = match member.get("type").map(J::str) {
-                        None if member.map().is_some() => false,
-                        Some(Some("function")) => false,
-                        Some(Some("custom")) => true,
-                        _ => return Err(param("a namespace holds function tools", at)),
-                    };
-                    add_tool(member, custom, &at, field(tool, "name"), field(tool, "description"), &mut tools, &mut names)?;
-                }
+/// The request's tools as they are read.
+#[derive(Default)]
+struct Given {
+    /// Flat, as the template takes them.
+    tools: Vec<J>,
+    names: FxHashMap<String, Tool>,
+    strict: FxHashMap<String, Validator>,
+    skipped: Vec<String>,
+}
+
+impl Given {
+    fn of(req: &J) -> Result<Given> {
+        let mut out = Given::default();
+        out.read(req, "")?;
+        // `additional_tools` input items carry more definitions; they join the request's own
+        for (i, item) in field(req, "input").list().unwrap_or(&[]).iter().enumerate() {
+            if field(item, "type").str() == Some("additional_tools") {
+                out.read(item, &format!("input[{i}]"))?;
             }
-            Some(kind) => skipped.push(kind.to_owned()), // the model cannot run hosted tools: left out
-            None => return Err(param("a tool needs a type", format!("{at}.type"))),
         }
+        Ok(out)
     }
-    let none = tools.is_empty() || field(req, "tool_choice").str() == Some("none");
-    Ok((if none { J::Null } else { J::List(tools) }, names, skipped))
-}
 
-fn add_tool(tool: &J, custom: bool, at: &str, namespace: &J, about: &J, tools: &mut Vec<J>, names: &mut FxHashMap<String, Tool>) -> Result<()> {
-    let Some(name) = field(tool, "name").str().filter(|n| !n.is_empty()) else {
-        return Err(param("a tool needs a name", format!("{at}.name")));
-    };
-    let flat = if namespace.truthy() { format!("{}.{name}", py_str(namespace)) } else { name.to_owned() };
-    let mut description = Some(field(tool, "description")).filter(|d| d.truthy()).cloned().unwrap_or_else(|| J::from(""));
-    let text = |d: &J| match d {
-        J::Str(s) => Ok(s.clone()),
-        J::List(_) => Err(malformed("can only concatenate list (not \"str\") to list".into())),
-        d => Err(malformed(format!("unsupported operand type(s) for +: '{}' and 'str'", py_type(d)))),
-    };
-    if about.truthy() {
-        let more = match &description {
-            J::Str(s) if s.is_empty() => String::new(),
-            J::Str(s) => format!("\n\n{s}"),
-            d => return Err(malformed(format!("can only concatenate str (not \"{}\") to str", py_type(d)))),
+    fn read(&mut self, holder: &J, at: &str) -> Result<()> {
+        for (at, tool) in objects(array(holder, "tools", at)?.unwrap_or(&[]), &under(at, "tools"))? {
+            match name(tool, "type", &at)? {
+                kind @ ("function" | "custom") => self.add(tool, kind == "custom", &at, None)?,
+                "namespace" => {
+                    let space = (name(tool, "name", &at)?, text(tool, "description", &at)?.unwrap_or(""));
+                    for (at, member) in objects(array(tool, "tools", &at)?.unwrap_or(&[]), &under(&at, "tools"))? {
+                        match text(member, "type", &at)? {
+                            None | Some("function") => self.add(member, false, &at, Some(space))?,
+                            Some("custom") => self.add(member, true, &at, Some(space))?,
+                            Some(_) => return Err(refuse(&under(&at, "type"), "a namespace holds function and custom tools")),
+                        }
+                    }
+                }
+                kind => self.skipped.push(kind.to_owned()), // the model cannot run hosted tools: left out
+            }
+        }
+        Ok(())
+    }
+
+    /// `space`: the name and description of the namespace it is in.
+    fn add(&mut self, tool: &J, custom: bool, at: &str, space: Option<(&str, &str)>) -> Result<()> {
+        check_tool(tool, "parameters", at)?;
+        let own = name(tool, "name", at)?;
+        let flat = space.map_or(own.to_owned(), |(s, _)| format!("{s}.{own}"));
+        let about = space.map_or("", |(_, about)| about);
+        let mut description = [about, text(tool, "description", at)?.unwrap_or("")].into_iter().filter(|d| !d.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let params = if custom {
+            // free-form text, maybe in a grammar the model reads
+            let here = under(at, "format");
+            if let Some(format) = object(tool, "format", at)?.filter(|f| field(f, "type").str() == Some("grammar")) {
+                let (syntax, definition) = (name(format, "syntax", &here)?, name(format, "definition", &here)?);
+                description.push_str(&format!("\n\nThe input must follow this {syntax} grammar:\n{definition}"));
+            }
+            let input = J::obj([("type", J::from("string")), ("description", J::from("the raw input"))]);
+            J::obj([("type", J::from("object")), ("properties", J::obj([("input", input)])), ("required", J::List(vec![J::from("input")]))])
+        } else {
+            let none = || J::obj([("type", J::from("object")), ("properties", J::Map(vec![]))]);
+            object(tool, "parameters", at)?.filter(|p| p.truthy()).cloned().unwrap_or_else(none)
         };
-        description = J::from(text(about)? + &more);
-    }
-    let params = if custom {
-        // free-form text, maybe in a grammar the model reads
-        let format = field(tool, "format");
-        let definition = field(format, "definition");
-        if field(format, "type").str() == Some("grammar") && definition.truthy() {
-            let syntax = format.get("syntax").map_or(String::new(), py_str);
-            let grammar = format!("\n\nThe input must follow this {syntax} grammar:\n{}", py_str(definition));
-            let add = |e: Error| Error::invalid(e.to_string().replace("for +:", "for +=:"));
-            description = J::from(text(&description).map_err(add)? + &grammar);
+        if !custom && field(tool, "strict") == &J::Bool(true) {
+            let here = under(at, "parameters");
+            let check = Validator::of_schema(&params).map_err(|e| refuse(&here, format!("{here}: {e}")))?;
+            self.strict.insert(flat.clone(), check);
         }
-        let input = J::obj([("type", J::from("string")), ("description", J::from("the raw input"))]);
-        J::obj([("type", J::from("object")), ("properties", J::obj([("input", input)])), ("required", J::List(vec![J::from("input")]))])
-    } else {
-        parameters(tool)
-    };
-    tools.push(J::obj([("name", J::from(flat.as_str())), ("description", description), ("parameters", params)]));
-    let entry = Tool { namespace: namespace.clone(), name: name.to_owned(), custom };
-    if namespace.truthy() {
-        // Qwen writes Codex's MCP tools as `mcp__server__tool` (the flat name it learned), not `mcp__server.tool`: map
-        // that spelling back as well
-        names.insert(flat, entry.clone());
-        names.entry(format!("{}__{name}", py_str(namespace))).or_insert(entry);
-    } else {
-        names.insert(flat, entry);
-    }
-    Ok(())
-}
-
-fn parameters(tool: &J) -> J {
-    let none = || J::obj([("type", J::from("object")), ("properties", J::Map(vec![]))]);
-    Some(field(tool, "parameters")).filter(|p| p.truthy()).cloned().unwrap_or_else(none)
-}
-
-/// The checks of the request's own strict function tools, top level or in a namespace, by the name the model sees.
-fn call_validators(req: &J, names: &FxHashMap<String, Tool>) -> Result<FxHashMap<String, Validator>> {
-    let mut strict = J::Map(vec![]);
-    for tool in field(req, "tools").list().unwrap_or(&[]) {
-        match field(tool, "type").str() {
-            Some("function") if field(tool, "strict").truthy() => strict.set(&py_str(field(tool, "name")), tool.clone()),
-            Some("namespace") => {
-                for member in items(field(tool, "tools"))?.iter().filter(|m| field(m, "strict").truthy()) {
-                    strict.set(&format!("{}.{}", py_str(field(tool, "name")), py_str(field(member, "name"))), member.clone());
-                }
-            }
-            _ => {}
+        self.tools.push(J::obj([("name", J::from(flat.as_str())), ("description", J::from(description)), ("parameters", params)]));
+        let entry = Tool { namespace: space.map(|(s, _)| s.to_owned()), name: own.to_owned(), custom };
+        if let Some((s, _)) = space {
+            // Qwen writes Codex's MCP tools as `mcp__server__tool` (the flat name it learned), not `mcp__server.tool`: map
+            // that spelling back as well
+            self.names.entry(format!("{s}__{own}")).or_insert(entry.clone());
         }
+        self.names.insert(flat, entry);
+        Ok(())
     }
-    let mut out = FxHashMap::default();
-    for (flat, tool) in strict.map().unwrap_or(&[]).iter().filter(|(flat, _)| names.contains_key(flat)) {
-        let bad = |e: Error| Error::invalid(format!("tool {} parameters: {e}", py_repr(&J::from(flat.as_str()))));
-        out.insert(flat.clone(), Validator::of_schema(&parameters(tool)).map_err(bad)?);
-    }
-    Ok(out)
 }
 
 /// `text.format` as the chat path's response_format (None: plain text).
 fn text_format(req: &J) -> Result<Option<J>> {
-    let text = field(req, "text");
-    if !text.is_null() && text.map().is_none() {
-        return Err(Error::invalid("text must be an object"));
-    }
-    let format = field(text, "format");
-    if format.is_null() {
-        return Ok(None);
-    }
-    if format.map().is_none() {
-        return Err(Error::invalid("text.format must be an object"));
-    }
-    let kind = field(format, "type");
-    match kind.str() {
-        Some("text") => Ok(None),
-        Some("json_object") => Ok(Some(J::obj([("type", kind.clone())]))),
-        Some("json_schema") => {
+    let format = object(req, "text", "")?.map(|t| object(t, "format", "text")).transpose()?.flatten();
+    let Some(format) = format else { return Ok(None) };
+    match name(format, "type", "text.format")? {
+        "text" => Ok(None),
+        "json_schema" => {
             let spec = ["name", "schema", "strict", "description"].into_iter().filter_map(|k| Some((k.to_owned(), format.get(k)?.clone())));
-            Ok(Some(J::obj([("type", kind.clone()), ("json_schema", J::Map(spec.collect()))])))
+            Ok(Some(J::obj([("type", J::from("json_schema")), ("json_schema", J::Map(spec.collect()))])))
         }
-        _ if kind.is_null() => Ok(None),
-        _ => Err(Error::invalid("text.format.type must be text, json_object or json_schema")),
+        kind => Ok(Some(J::obj([("type", J::from(kind))]))),
     }
 }
 
@@ -548,34 +396,12 @@ fn check_request(req: &J) -> Result<()> {
         ("prompt", "stored prompt templates are not supported: send instructions and input"),
     ];
     if let Some((key, why)) = refused.into_iter().find(|(key, _)| field(req, key).truthy()) {
-        return Err(param_code(why, key, UNSUPPORTED));
+        return Err(unsupported(key, why));
     }
-    if !matches!(field(req, "max_output_tokens"), J::Null | J::Int(1..)) {
-        return Err(param("max_output_tokens must be a positive whole number", "max_output_tokens"));
+    if array(req, "include", "")?.unwrap_or(&[]).iter().any(|i| i.str() == Some("message.output_text.logprobs")) {
+        return Err(unsupported("include", "logprobs are not supported"));
     }
-    if !matches!(field(req, "reasoning"), J::Null | J::Map(_)) {
-        return Err(param("reasoning must be an object", "reasoning"));
-    }
-    Ok(())
-}
-
-/// The thinking settings, read as on the chat path: Responses' reasoning.effort, and the vLLM extensions clients written
-/// for vLLM send here too, a flat "reasoning_effort" (which wins) and "chat_template_kwargs".
-fn template_kwargs(req: &J, shared: Option<&str>, levels: &dyn Fn(&J) -> Result<J>) -> Result<J> {
-    let levels = |v: &J| levels(v).map_err(|e| param(e.to_string(), "reasoning.effort"));
-    let flat = field(req, "reasoning_effort");
-    let effort = if flat.truthy() { flat } else { field(field(req, "reasoning"), "effort") };
-    let mut kwargs = if effort.is_null() { levels(&J::from(shared))? } else { levels(effort)? };
-    for (k, v) in field(req, "chat_template_kwargs").map().unwrap_or(&[]) {
-        if k == "enable_thinking" && !v.truthy() {
-            kwargs = J::obj([("enable_thinking", J::Bool(false))]);
-        } else if k == "reasoning_effort" && kwargs.get("enable_thinking").is_none() {
-            for (k, v) in levels(v)?.map().unwrap_or(&[]) {
-                kwargs.set(k, v.clone());
-            }
-        }
-    }
-    Ok(kwargs)
+    token_limit(req, &["max_output_tokens"]).map(drop)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -598,7 +424,7 @@ struct Item {
     /// A call's own: the call_id, the name the client knows, the namespace, and the name the model wrote.
     call_id: String,
     name: String,
-    namespace: J,
+    namespace: Option<String>,
     flat: String,
     encrypted: Option<String>,
 }
@@ -619,7 +445,7 @@ impl Item {
             part: false,
             call_id: String::new(),
             name: String::new(),
-            namespace: J::Null,
+            namespace: None,
             flat: String::new(),
             encrypted: None,
         }
@@ -659,8 +485,8 @@ impl Item {
                 v.set("call_id", J::from(self.call_id.as_str()));
                 v.set("name", J::from(self.name.as_str()));
                 v.set(key, text());
-                if self.namespace.truthy() {
-                    v.set("namespace", self.namespace.clone());
+                if let Some(n) = &self.namespace {
+                    v.set("namespace", J::from(n.as_str()));
                 }
                 v
             }
@@ -834,10 +660,10 @@ impl Assembler {
         // call goes out as it is, ahead of the call, and the schema is checked on the turn that ends in text.
         if !std::mem::replace(&mut self.called, true) {
             let held = std::mem::take(&mut self.held);
-            self.release(&held, out);
+            self.release(&held, "completed", out);
         }
         let tool = self.tools.names.get(name).cloned();
-        let tool = tool.unwrap_or_else(|| Tool { namespace: J::Null, name: name.to_owned(), custom: false });
+        let tool = tool.unwrap_or_else(|| Tool { namespace: None, name: name.to_owned(), custom: false });
         let mut item = Item::new(if tool.custom { Kind::Custom } else { Kind::Function });
         (item.call_id, item.name, item.namespace, item.flat) = (id.to_owned(), tool.name, tool.namespace, name.to_owned());
         self.open(item, out);
@@ -849,13 +675,13 @@ impl Assembler {
     }
 
     /// A held structured answer (or the words written beside a tool call) as one message item.
-    fn release(&mut self, text: &str, out: &mut Vec<J>) {
-        if py_strip(text).is_empty() {
+    fn release(&mut self, text: &str, status: &'static str, out: &mut Vec<J>) {
+        if text.trim().is_empty() {
             return;
         }
         self.open(Item::new(Kind::Message), out);
         self.write(text, out);
-        self.close("completed", out);
+        self.close(status, out);
     }
 
     /// Checks a structured answer and strict calls at Out::Done. A cancelled request ends without its last events.
@@ -924,7 +750,7 @@ impl Assembler {
         if let Some(v) = &self.validator {
             let held = std::mem::take(&mut self.held);
             let text = if self.called { held } else { v.check(&held, &d.finish)? }; // beside a tool call: as written
-            self.release(&text, &mut out);
+            self.release(&text, if length { "incomplete" } else { "completed" }, &mut out);
         }
         let (n, prompt) = (d.completion_tokens, self.prompt_tokens);
         let usage = J::obj([

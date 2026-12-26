@@ -5,6 +5,7 @@ pub mod contract;
 pub mod convert;
 pub mod engine;
 pub mod error;
+pub mod fields;
 pub mod http;
 pub mod json;
 pub mod literals;

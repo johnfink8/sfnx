@@ -3,7 +3,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sfnx_front::contract::{Event, ToolCall};
 use sfnx_front::error::{Error, Result};
-use sfnx_front::responses::{self, Assembler, ENCRYPTED_PREFIX, Request, input_messages, read_with};
+use sfnx_front::responses::{self, Assembler, ENCRYPTED_PREFIX, Request, input_messages};
 use sfnx_front::service::{Done, Out};
 use sfnx_front::structured::{Validator, prepare_format};
 use sfnx_front::value::J;
@@ -29,18 +29,8 @@ fn types(events: &[J]) -> Vec<&str> {
     events.iter().map(|e| s(e, "type")).collect()
 }
 
-/// The thinking levels as far as these tests use them.
-fn levels(v: &J) -> Result<J> {
-    match v.str() {
-        Some("none" | "minimal") => Ok(j(r#"{"enable_thinking": false}"#)),
-        Some("low" | "high") => Ok(J::obj([("reasoning_effort", v.clone())])),
-        None if v.is_null() => Ok(j("{}")),
-        _ => Err(Error::invalid("unknown reasoning effort")),
-    }
-}
-
 fn read(req: &str) -> Result<Request> {
-    read_with(&j(req), None, None, &levels)
+    responses::read(&j(req), None, None)
 }
 
 fn param(e: Error) -> Option<String> {
@@ -83,7 +73,7 @@ fn done(finish: &str) -> Out {
 
 /// The finish reason and the arguments, streamed and whole, from OpenAI then Anthropic.
 fn answers(outs: &[Out]) -> [(String, String, Vec<String>); 2] {
-    let mut o = openai::Stream::new("m", 10, None);
+    let mut o = openai::Stream::new("m", 10, None, true);
     let mut chunks = o.start();
     let mut a = anthropic::Stream::new("m", 10);
     let mut events = a.start();
@@ -92,7 +82,8 @@ fn answers(outs: &[Out]) -> [(String, String, Vec<String>); 2] {
         events.extend(a.push(out));
     }
     let mut args = String::new();
-    for c in &chunks {
+    // the last chunk is the usage's own
+    for c in chunks.iter().filter(|c| !at(c, "choices").list().expect("choices").is_empty()) {
         for t in at(c, "choices.0.delta").get("tool_calls").and_then(J::list).unwrap_or(&[]) {
             args += t.get("function").and_then(|f| f.get("arguments")).and_then(J::str).unwrap_or("");
         }
@@ -169,7 +160,7 @@ fn a_call_in_the_thinking_goes_between_the_thinking_and_the_answer() {
 fn usage_and_timings() {
     let last = |reused, timings: &str| {
         let d = Out::Done(Done { finish: "stop".into(), completion_tokens: 3, reused, timings: j(timings), ..Done::default() });
-        let mut o = openai::Stream::new("m", 10, None);
+        let mut o = openai::Stream::new("m", 10, None, true);
         let mut a = anthropic::Stream::new("m", 10);
         let mut chunks = o.start();
         chunks.extend(o.push(&d).expect("no format to break"));
@@ -271,13 +262,25 @@ fn unsupported_items_are_named() {
     for (items, want) in [
         (r#"[{"type": "item_reference", "id": "msg_1"}]"#, "input[0]"),
         (r#"[{"type": "web_search_call"}]"#, "input[0].type"),
-        (r#"[{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]"#, "input[0].content[0].type"),
+        (r#"[{"role": "user", "content": [{"type": "hologram"}]}]"#, "input[0].content[0].type"),
+        (r#"[{"role": "user", "content": [{"type": "input_text"}]}]"#, "input[0].content[0].text"),
+        (r#"[{"role": "user", "content": {"type": "input_text", "text": "x"}}]"#, "input[0].content"),
+        (r#"[{"role": "user", "content": [{"type": "input_image", "file_id": "f"}]}]"#, "input[0].content[0].image_url"),
+        (r#"[{"role": "system", "content": [{"type": "input_image", "image_url": "u"}]}]"#, "input[0].content"),
+        (r#"["x"]"#, "input[0]"),
+        (r#"[{"type": "function_call", "name": "f", "arguments": "{}"}]"#, "input[0].call_id"),
+        (r#"[{"type": "function_call", "call_id": "c", "name": "f", "arguments": {}}]"#, "input[0].arguments"),
+        (r#"[{"type": "function_call_output", "call_id": "c", "output": {}}]"#, "input[0].output"),
+        ("[]", "input"),
+        ("5", "input"),
         (r#"[{"role": "robot", "content": "x"}]"#, "input[0].role"),
     ] {
         let e = input_messages(&j(&format!(r#"{{"input": {items}}}"#))).expect_err(items);
         assert_eq!(param(e).as_deref(), Some(want));
     }
     assert!(input_messages(&j("{}")).is_err());
+    let files = r#"{"input": [{"role": "user", "content": [{"type": "input_text", "text": "see"}, {"type": "input_file", "filename": "a.pdf", "file_data": "AA"}]}]}"#;
+    assert_eq!(s(&input_messages(&j(files)).expect("messages")[0], "content"), "see\n[a.pdf omitted: this server reads only text and images]");
 }
 
 const TOOLS: &str = r#"{"type": "function", "name": "exec_command", "description": "Runs a command.", "strict": false,
@@ -299,9 +302,10 @@ fn namespaces_custom_and_hosted_tools() {
     assert_eq!(names(&r), ["exec_command", "mcp_fs.read", "apply_patch"]);
     assert_eq!(s(&r.chat.tools, "1.description"), "Files.");
     assert!(s(&r.chat.tools, "2.description").contains("start: \"x\""));
-    assert_eq!(r.skipped, ["web_search"]);
-    let r = read(&format!(r#"{{"input": "x", "tools": {tools}, "tool_choice": "none"}}"#)).expect("read");
-    assert!(r.chat.tools.is_null());
+    assert_eq!(r.chat.skipped, ["web_search"]);
+    for (tool, want) in [(r#""f""#, "tools[0]"), (r#"{"type": "function"}"#, "tools[0].name"), (r#"{"type": "function", "name": "f", "parameters": "x"}"#, "tools[0].parameters")] {
+        assert_eq!(param(refused(read(&format!(r#"{{"input": "x", "tools": [{tool}]}}"#)))).as_deref(), Some(want));
+    }
 }
 
 #[test]
@@ -320,7 +324,7 @@ fn additional_tools_items_add_tools_and_no_message() {
 fn effort_and_text_format() {
     let kwargs = |fields: &str| read(&format!(r#"{{"input": "x"{fields}}}"#)).map(|r| json::dumps(&r.chat.kwargs));
     for (fields, want) in [
-        (r#", "reasoning": {"effort": "minimal"}"#, r#"{"enable_thinking": false}"#),
+        (r#", "reasoning": {"effort": "minimal"}"#, r#"{"reasoning_effort": "low"}"#),
         (r#", "reasoning": {"effort": "high"}"#, r#"{"reasoning_effort": "high"}"#),
         (r#", "reasoning": {"summary": "auto"}"#, "{}"),
         // vLLM's flat fields
@@ -330,7 +334,7 @@ fn effort_and_text_format() {
     ] {
         assert_eq!(kwargs(fields).expect(fields), want, "{fields}");
     }
-    let default = read_with(&j(r#"{"input": "x"}"#), Some("low"), Some(77), &levels).expect("read");
+    let default = responses::read(&j(r#"{"input": "x"}"#), Some("low"), Some(77)).expect("read");
     assert_eq!(json::dumps(&default.chat.kwargs), r#"{"reasoning_effort": "low"}"#);
     assert_eq!(at(&default.req, "max_output_tokens"), &J::Int(77));
     assert!(read(r#"{"input": "x", "text": {"format": {"type": "text"}}}"#).expect("read").validator.is_none());
@@ -344,23 +348,15 @@ fn refusals_name_the_field() {
         (r#"{"model": "m"}"#, "input"),
         (r#"{"input": "x", "previous_response_id": "r"}"#, "previous_response_id"),
         (r#"{"input": "x", "reasoning": {"effort": "huge"}}"#, "reasoning.effort"),
+        (r#"{"input": "x", "instructions": ["x"]}"#, "instructions"),
+        (r#"{"input": "x", "max_output_tokens": 0}"#, "max_output_tokens"),
+        (r#"{"input": "x", "include": ["message.output_text.logprobs"]}"#, "include"),
         (r#"{"input": "x", "text": {"format": {"type": "json_schema", "name": "n", "schema": {"type": "array"}}}}"#, "text.format"),
     ] {
         assert_eq!(param(refused(read(req))).as_deref(), Some(want), "{req}");
     }
     let body = responses::error_body("m", "invalid_request_error", None, None);
     assert_eq!(json::dumps(&body), r#"{"error": {"message": "m", "type": "invalid_request_error", "param": null, "code": null}}"#);
-}
-
-#[test]
-#[ignore = "needs convert"]
-fn the_server_reads_the_levels_itself() {
-    for (level, want) in [("minimal", r#"{"enable_thinking": false}"#), ("high", r#"{"reasoning_effort": "high"}"#)] {
-        let r = responses::read(&j(&format!(r#"{{"input": "x", "reasoning": {{"effort": "{level}"}}}}"#)), None, None).expect("read");
-        assert_eq!(json::dumps(&r.chat.kwargs), want);
-    }
-    let huge = responses::read(&j(r#"{"input": "x", "reasoning": {"effort": "huge"}}"#), None, None);
-    assert_eq!(param(refused(huge)).as_deref(), Some("reasoning.effort"));
 }
 
 // ---------------------------------------------------------------- a Responses answer
@@ -528,7 +524,7 @@ fn an_answer_is_checked_against_its_schema() {
 #[test]
 fn a_held_answer_streams_only_its_thinking() {
     let run = |answer: &str| {
-        let mut o = openai::Stream::new("m", 10, Some(schema(STORY).expect("a schema")));
+        let mut o = openai::Stream::new("m", 10, Some(schema(STORY).expect("a schema")), true);
         let mut chunks = o.start();
         for out in [think("Consider."), text(answer)] {
             chunks.extend(o.push(&out).expect("nothing checked yet"));
@@ -550,8 +546,26 @@ fn an_object_is_strict_json_and_comes_out_of_what_is_around_it() {
     }
     assert_eq!(v.check("```json\n{}\n```", "stop").expect("fenced"), "{}");
     assert_eq!(v.check(r#"Here it is: {"answer": 4} - done"#, "stop").expect("in prose"), r#"{"answer":4}"#);
-    let cut = v.check(r#"{"answer":4}"#, "length").expect_err("cut");
-    assert_eq!(cut.to_string(), "structured output was incomplete (finish_reason=length); increase the output budget");
+    assert_eq!(v.check(r#"{"answer":"#, "length").expect("cut off"), r#"{"answer":"#);
+}
+
+#[test]
+fn patterns_are_javascripts_and_multiples_exact() {
+    let of = |s: &str| schema(&format!(r#"{{"type": "object", "properties": {{"x": {s}}}}}"#));
+    for (rule, good, bad) in [
+        (r#"{"pattern": "^(?<y>\\d{4})$"}"#, r#""2026""#, r#""x""#),
+        (r#"{"pattern": "^(?P<y>\\d{4})$"}"#, r#""2026""#, r#""x""#),
+        (r#"{"pattern": "^\\d$"}"#, r#""3""#, r#""٣""#),
+        (r#"{"multipleOf": 0.01}"#, "19.99", "19.995"),
+        (r#"{"multipleOf": 0.1}"#, "0.3", "0.35"),
+    ] {
+        let v = of(rule).expect(rule);
+        assert!(v.check(&format!(r#"{{"x":{good}}}"#), "stop").is_ok(), "{rule} {good}");
+        assert!(v.check(&format!(r#"{{"x":{bad}}}"#), "stop").is_err(), "{rule} {bad}");
+    }
+    for bad in [r#"{"pattern": "("}"#, r##"{"$ref": "#/$defs/none"}"##] {
+        assert!(of(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -599,16 +613,21 @@ fn a_root_that_allows_more_than_objects_is_refused() {
         r#"{"type": "string"}"#,
         r#"{"type": ["object", "null"]}"#,
         r#"{"anyOf": [{"type": "object"}, {"type": "string"}]}"#,
-        r#"{"anyOf": []}"#,
         r#"{"oneOf": [{"type": "object"}, {"type": "array"}]}"#,
         r#"{"allOf": [{"type": "string"}]}"#,
         r#"{"properties": {"x": {"type": "string"}}}"#,
-        r##"{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}}"##,
-        r##"{"$ref": "#/$defs/missing", "$defs": {}}"##,
         r##"{"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}}"##,
     ] {
         let e = schema(of).err().expect(of).to_string();
         assert!(e.contains("only JSON objects"), "{of}: {e}");
+    }
+    for (of, why) in [
+        (r##"{"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}}"##, "leads back to itself"),
+        (r##"{"$ref": "#/$defs/missing", "$defs": {}}"##, "#/$defs/missing"),
+        (r#"{"anyOf": []}"#, "less than 1 item"),
+    ] {
+        let e = schema(of).err().expect(of).to_string();
+        assert!(e.contains(why) && !e.contains("only JSON objects"), "{of}: {e}");
     }
 }
 
@@ -631,7 +650,7 @@ fn deep_schemas_and_answers_end_in_an_answer() {
     };
     assert!(schema(&row(900)).expect("a schema").check(r#"{"a":"s"}"#, "stop").is_ok());
     let e = schema(&row(9000)).expect("a schema").check(r#"{"a":"s"}"#, "stop").expect_err("too deep");
-    assert_eq!(e.to_string(), "could not validate structured output: maximum recursion depth exceeded");
+    assert_eq!(e.to_string(), "could not validate structured output: the answer is nested too deeply for this schema");
     assert!(schema(&row(20_000)).is_err());
     let v = schema(r##"{"type": "object", "properties": {"a": {"$ref": "#"}}}"##).expect("a schema");
     let nested = |leaf: &str| format!("{}{leaf}{}", r#"{"a":"#.repeat(120), "}".repeat(120));
@@ -708,7 +727,7 @@ fn a_loop_on_the_same_value_is_told() {
         r##"{"type": "object", "$id": "x", "properties": {"a": {"$id": "x", "allOf": [{"$ref": "#"}]}}}"##,
         r##"{"type": "object", "properties": {"a": {"$dynamicAnchor": "n", "$ref": "#/$defs/b"}}, "$defs": {"b": {"$id": "x", "allOf": [{"$dynamicRef": "#n"}], "$dynamicAnchor": "n"}}}"##,
     ] {
-        let e = schema(of).expect(of).check(r#"{"a":{}}"#, "stop").expect_err(of);
-        assert!(e.to_string().contains("maximum recursion depth exceeded"), "{e}");
+        let e = schema(of).and_then(|v| v.check(r#"{"a":{}}"#, "stop")).expect_err(of).to_string();
+        assert!(e.contains("leads back to itself") || e.contains("nested too deeply"), "{e}");
     }
 }

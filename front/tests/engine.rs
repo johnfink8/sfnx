@@ -608,7 +608,7 @@ fn a_line_out_of_shape_ends_the_engine() {
     let bg = send(&rig, req(7, 990), &c);
     thread::sleep(ms(20));
     let got = rig.go(Req { flag: BAD_BDONE, ..req(1, 9) });
-    assert!(got.died().contains("finish='finished'"), "{}", got.died());
+    assert!(got.died().contains("finish=\"finished\""), "{}", got.died());
     bg().died();
     // a bad BDONE behind a request that has left: noticed by the reader, and the engine is ended
     rig.engine.restart().unwrap();
@@ -969,7 +969,7 @@ fn a_program_that_is_not_there() {
     for _ in 0..2 {
         let t0 = Instant::now();
         let Err(Error::EngineDied(m)) = rig.engine.restart() else { panic!("it started") };
-        assert_eq!(m, "the engine could not be started: [Errno 2] No such file or directory: '/no/such/engine'");
+        assert_eq!(m, "the engine could not be started: /no/such/engine: No such file or directory (os error 2)");
         assert!(t0.elapsed() < ms(1000) && !rig.engine.starting()); // not tried again
     }
 }

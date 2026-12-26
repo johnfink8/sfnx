@@ -16,7 +16,7 @@ pub(crate) fn random_hex() -> String {
     format!("{:032x}", n & !(0xf << 76) & !(0x3 << 62) | 0x4 << 76 | 0x2 << 62)
 }
 
-/// int(time.time())
+/// Seconds since 1970.
 pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -32,6 +32,9 @@ pub struct Stream {
     streamed: FxHashMap<String, usize>,
     finished: FxHashSet<String>,
     held: Option<Held>,
+    /// A last chunk of its own has the usage (`stream_options.include_usage`).
+    tell_usage: bool,
+    usage: J,
 }
 
 struct Held {
@@ -44,7 +47,7 @@ struct Held {
 }
 
 impl Stream {
-    pub fn new(model: &str, prompt_tokens: usize, validator: Option<Validator>) -> Stream {
+    pub fn new(model: &str, prompt_tokens: usize, validator: Option<Validator>, tell_usage: bool) -> Stream {
         Stream {
             id: format!("chatcmpl-{}", &random_hex()[..24]),
             created: now(),
@@ -54,17 +57,32 @@ impl Stream {
             streamed: FxHashMap::default(),
             finished: FxHashSet::default(),
             held: validator.map(|validator| Held { validator, content: String::new(), started: false, beat: Instant::now(), due: false }),
+            tell_usage,
+            usage: J::Null,
         }
     }
 
     fn chunk(&self, delta: J, finish: J) -> J {
-        J::obj([
+        self.of_choices(vec![J::obj([("index", J::Int(0)), ("delta", delta), ("finish_reason", finish)])])
+    }
+
+    fn of_choices(&self, choices: Vec<J>) -> J {
+        let mut chunk = J::obj([
             ("id", J::from(self.id.as_str())),
             ("object", J::from("chat.completion.chunk")),
             ("created", J::from(self.created)),
             ("model", J::from(self.model.as_str())),
-            ("choices", J::List(vec![J::obj([("index", J::Int(0)), ("delta", delta), ("finish_reason", finish)])])),
-        ])
+            ("choices", J::List(choices)),
+        ]);
+        if self.tell_usage {
+            chunk.set("usage", self.usage.clone());
+        }
+        chunk
+    }
+
+    /// The finished reply's usage, whether its stream tells it or not (J::Null until then).
+    pub fn usage(&self) -> &J {
+        &self.usage
     }
 
     fn role(&self) -> J {
@@ -160,25 +178,25 @@ impl Stream {
             "cancel" => "stop",
             f => f,
         };
-        let mut last = self.chunk(J::Map(vec![]), J::from(finish));
-        last.set(
-            "usage",
-            J::obj([
-                ("prompt_tokens", J::from(self.prompt_tokens)),
-                ("completion_tokens", J::from(d.completion_tokens)),
-                ("total_tokens", J::from(self.prompt_tokens + d.completion_tokens)),
-                // the part of the prompt the conversation cache already held
-                ("prompt_tokens_details", J::obj([("cached_tokens", J::from(d.reused))])),
-            ]),
-        );
-        if d.timings.truthy() {
+        let mut end = vec![self.chunk(J::Map(vec![]), J::from(finish))];
+        self.usage = J::obj([
+            ("prompt_tokens", J::from(self.prompt_tokens)),
+            ("completion_tokens", J::from(d.completion_tokens)),
+            ("total_tokens", J::from(self.prompt_tokens + d.completion_tokens)),
+            // the part of the prompt the conversation cache already held
+            ("prompt_tokens_details", J::obj([("cached_tokens", J::from(d.reused))])),
+        ]);
+        if self.tell_usage {
+            end.push(self.of_choices(vec![]));
+        }
+        if let Some(last) = end.last_mut().filter(|_| d.timings.truthy()) {
             last.set("timings", d.timings.clone()); // llama.cpp's field: the speed its clients show
         }
-        let Some(h) = &self.held else { return Ok(vec![last]) };
+        let Some(h) = &self.held else { return Ok(end) };
         let content = h.validator.check(&h.content, finish)?;
         let mut chunks = if h.started { vec![] } else { vec![self.role()] };
         chunks.push(self.chunk(J::obj([("content", J::from(content))]), J::Null));
-        chunks.push(last);
+        chunks.append(&mut end);
         Ok(chunks)
     }
 }
@@ -198,10 +216,10 @@ struct Call {
     arguments: String,
 }
 
-/// The non-streamed answer.
+/// The non-streamed answer, from the chunks of a stream that tells its usage.
 pub fn collect(chunks: &[J]) -> J {
     let text = |v: Option<&J>| v.and_then(J::str).unwrap_or("").to_owned();
-    let choice = |c: &J, key: &str| c.get("choices").and_then(J::list).and_then(|l| l.first()).and_then(|c| c.get(key)).cloned();
+    let finish = |c: &J| c.get("choices")?.list()?.first()?.get("finish_reason").filter(|f| !f.is_null()).cloned();
     let (mut content, mut reasoning) = (String::new(), String::new());
     let mut calls: Vec<(i128, Call)> = vec![];
     for c in chunks {
@@ -228,7 +246,7 @@ pub fn collect(chunks: &[J]) -> J {
     }
     let last = chunks.last().expect("a reply has its role chunk and its last one");
     let of_last = |key: &str| last.get(key).cloned().unwrap_or_default();
-    let finish = choice(last, "finish_reason").unwrap_or_default();
+    let finish = chunks.iter().rev().find_map(finish).unwrap_or_default();
     calls.sort_by_key(|(i, _)| *i);
     if finish.str() != Some("tool_calls") {
         calls.retain(|(_, c)| json::loads(&c.arguments).is_ok()); // a call the output ended inside
