@@ -3,7 +3,7 @@ use crate::config::{clean_shared, pairs};
 use crate::contract::{Cancel, Flow};
 use crate::convert::{anthropic_budget, anthropic_to_messages, images_of, openai_to_messages, tool_choice_of};
 use crate::error::{Error, Result, error_body};
-use crate::http::{Conn, Request, py_int};
+use crate::http::{self, Conn, Request};
 use crate::json;
 use crate::monitor::say;
 use crate::service::{Out, Plan, Service};
@@ -12,16 +12,14 @@ use crate::value::{J, py_quote, py_repr, py_space, py_strip};
 use crate::{anthropic, openai, responses};
 use std::any::Any;
 use std::collections::{BTreeSet, HashSet};
+use std::convert::Infallible;
 use std::io;
-use std::net::{Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv6Addr, TcpListener, ToSocketAddrs, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
-/// The template and the schema checker recurse over a request's JSON, which may nest 128 deep.
-const STACK: usize = 8 << 20;
 /// Codex's idle timeout counts events, not comments: during a long prompt it gets one this often.
 const IN_PROGRESS: Duration = Duration::from_secs(15);
 
@@ -199,7 +197,7 @@ macro_rules! web {
 }
 
 /// The web app's own files: path, type, Cache-Control, bytes.
-const FILES: [(&str, &str, &str, &[u8]); 10] = [
+static FILES: [(&str, &str, &str, &[u8]); 10] = [
     ("/web/app.css", CSS, "no-cache", web!("app.css")),
     ("/web/app.js", JS, "no-cache", web!("app.js")),
     ("/web/components.css", CSS, "no-cache", web!("components.css")),
@@ -226,54 +224,19 @@ const MESSAGES: [(&str, &str); 4] = [
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
 
-static STOPPING: AtomicBool = AtomicBool::new(false);
-
-/// New connections are closed unanswered from here on: the process is about to end.
-pub fn stop_accepting() {
-    STOPPING.store(true, Ordering::SeqCst);
-}
-
-/// Serves connections, each on a thread of its own, until the process ends.
-pub fn serve(listener: TcpListener, svc: Arc<Service>, access: Access) -> ! {
+/// Serves connections until the process ends.
+pub fn serve(listener: TcpListener, svc: Arc<Service>, access: Access) -> io::Result<Infallible> {
     let front = Front { svc, noted: Mutex::default() };
     serve_with(listener, access, Arc::new(move |conn, call| front.answer(conn, call)))
 }
 
 /// The same with another part behind the checks.
-pub fn serve_with(listener: TcpListener, access: Access, part: Part) -> ! {
-    let access = Arc::new(access);
-    loop {
-        accept(&listener, &access, &part);
-    }
+pub fn serve_with(listener: TcpListener, access: Access, part: Part) -> io::Result<Infallible> {
+    http::serve(listener, Arc::new(move |conn| request(conn, &access, &*part)))
 }
 
-/// Takes one connection and answers it on its own thread.
-fn accept(listener: &TcpListener, access: &Arc<Access>, part: &Part) {
-    let stream = match listener.accept() {
-        Ok((stream, _)) => stream,
-        Err(e) => {
-            // a client that left before it was accepted needs no line; no descriptors left does, and a pause
-            if !matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) {
-                say(&format!("[sfnx] could not accept a connection: {e}"));
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            return;
-        }
-    };
-    if STOPPING.load(Ordering::SeqCst) {
-        return;
-    }
-    let (access, part) = (access.clone(), part.clone());
-    let run = move || connection(stream, &access, &*part);
-    if let Err(e) = std::thread::Builder::new().name("request".into()).stack_size(STACK).spawn(run) {
-        say(&format!("[sfnx] no thread for a request, its connection is closed: {e}"));
-    }
-}
-
-/// One connection from its first byte to its close. A client that hangs up needs no line; a failure of the server's own is
-/// a 500, or the end of an answer that had begun.
-fn connection(stream: TcpStream, access: &Access, answer: Answer) {
-    let Ok(Some(mut conn)) = Conn::accept(stream) else { return };
+/// A client that hangs up needs no line; a failure of the server's own is a 500, or the end of an answer that had begun.
+fn request(mut conn: Conn, access: &Access, answer: Answer) {
     let done = catch_unwind(AssertUnwindSafe(|| dispatch(&mut conn, access, answer)));
     if let Err(panic) = done {
         let r = &conn.request;
@@ -282,7 +245,6 @@ fn connection(stream: TcpStream, access: &Access, answer: Answer) {
             let _ = conn.json(500, &error_body("server_error", "the server failed on this request; its journal says why"), &[]);
         }
     }
-    conn.finish();
 }
 
 fn panic_text(p: &(dyn Any + Send)) -> String {
@@ -315,10 +277,7 @@ fn dispatch(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> 
     match conn.request.method.as_str() {
         "GET" => get(conn, access, answer),
         "POST" => post(conn, access, answer),
-        m => {
-            let m = format!("Unsupported method ({})", py_quote(m));
-            conn.error(501, &m, "Server does not support this operation")
-        }
+        _ => conn.json(405, &message("send GET or POST"), &[("Allow", "GET, POST".into())]),
     }
 }
 
@@ -339,11 +298,11 @@ fn authorized(conn: &mut Conn, access: &Access) -> io::Result<bool> {
 fn get(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
     let path = conn.request.path().to_owned();
     if let Some((_, kind, cache, body)) = FILES.iter().find(|f| f.0 == path) {
-        return conn.bytes(200, &[("Content-Type", kind), ("Cache-Control", cache)], body);
+        return conn.bytes(200, &[("Content-Type", kind), ("Cache-Control", cache)], *body);
     }
     match path.as_str() {
-        "" => return conn.bytes(200, &[("Content-Type", HTML)], web!("index.html")),
-        "/api-monitor" if access.monitor => return conn.bytes(200, &[("Content-Type", HTML)], web!("monitor.html")),
+        "" => return conn.bytes(200, &[("Content-Type", HTML)], &web!("index.html")[..]),
+        "/api-monitor" if access.monitor => return conn.bytes(200, &[("Content-Type", HTML)], &web!("monitor.html")[..]),
         _ => {}
     }
     if let Some(p) = OPEN.iter().find(|p| **p == path) {
@@ -632,7 +591,7 @@ fn stream(
             }
             None => ": keep-alive\n\n".to_owned(), // a comment: clients ignore it
         };
-        if conn.send(piece.as_bytes()).is_ok() {
+        if conn.send(piece).is_ok() {
             return Flow::Go;
         }
         lost = true;
@@ -661,14 +620,14 @@ fn with_budget(mut req: J) -> J {
     req
 }
 
-/// Python's int(x or 0) of a max tokens field.
+/// A max tokens field; 0 when it is missing, null or 0.
 fn token_count(req: &J, keys: &[&str]) -> Result<i128> {
     let Some(v) = keys.iter().filter_map(|k| req.get(k)).find(|v| v.truthy()) else { return Ok(0) };
     let n = match v {
         J::Bool(b) => Some(i128::from(*b)),
         J::Int(n) => Some(*n),
         J::Float(f) if f.is_finite() => Some(*f as i128),
-        J::Str(s) => py_int(s, 10),
+        J::Str(s) => s.trim().parse().ok(),
         _ => None,
     };
     n.ok_or_else(|| Error::Invalid(format!("max_tokens: a whole number, not {}", py_repr(v))))
@@ -829,8 +788,8 @@ impl Asked<'_> {
             }
             Err(gone) => return Err(gone),
         };
-        self.conn.send(last.as_bytes())?;
-        Ok(self.conn.flush()?)
+        self.conn.send(last)?;
+        Ok(self.conn.end()?)
     }
 
     fn chat(&mut self, req: J) -> std::result::Result<(), Stop> {
@@ -851,7 +810,7 @@ impl Asked<'_> {
         let max_new = token_count(&req, &["max_completion_tokens", "max_tokens"])?;
         let req = svc.check_request(req)?;
         let cancel = Cancel::default();
-        let _watch = self.conn.watch(&cancel);
+        self.conn.watch(&cancel);
         let debug = Debug::new("openai", &req, &chat.messages, &chat.tools);
         let streamed = req.get("stream").is_some_and(J::truthy);
         let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
@@ -876,7 +835,7 @@ impl Asked<'_> {
         let max_new = token_count(&req, &["max_tokens"])?;
         let req = svc.check_request(with_budget(req))?;
         let cancel = Cancel::default();
-        let _watch = self.conn.watch(&cancel);
+        self.conn.watch(&cancel);
         let debug = Debug::new("anthropic", &req, &chat.messages, &chat.tools);
         let streamed = req.get("stream").is_some_and(J::truthy);
         let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
@@ -925,7 +884,7 @@ impl Asked<'_> {
 
     fn responses(&mut self, req: J, noted: &Mutex<HashSet<String>>) -> std::result::Result<(), Stop> {
         let cancel = Cancel::default();
-        let _watch = self.conn.watch(&cancel);
+        self.conn.watch(&cancel);
         let server = |m: &str, code: &str| responses::error_body(m, "server_error", None, Some(code));
         let (plan, mut asm) = match self.plan_response(&req, &cancel, noted) {
             Ok(p) => p,
@@ -956,7 +915,7 @@ impl Asked<'_> {
                 Error::Structured(m) => (m.clone(), "structured_output_failed", 502),
                 e => (e.to_string(), "server_error", 500),
             },
-            Ok(()) if streamed => return left(self.conn.flush().map_err(Stop::from), &cancel),
+            Ok(()) if streamed => return left(self.conn.end().map_err(Stop::from), &cancel),
             _ => return left(ran, &cancel),
         };
         if !streamed {
@@ -964,8 +923,8 @@ impl Asked<'_> {
         }
         let e = asm.failed(&text, code);
         self.note(vec![("error", e.get("response").and_then(|r| r.get("error")).cloned().unwrap_or_default())]);
-        self.conn.send(Api::Responses.frame(&e).as_bytes())?;
-        Ok(self.conn.flush()?)
+        self.conn.send(Api::Responses.frame(&e))?;
+        Ok(self.conn.end()?)
     }
 }
 
@@ -1028,10 +987,7 @@ impl Front {
             };
             match done {
                 Ok(()) => {}
-                Err(Stop::Gone) => {
-                    asked.conn.output_lost();
-                    asked.note(vec![("outcome", "disconnected".into())]);
-                }
+                Err(Stop::Gone) => asked.note(vec![("outcome", "disconnected".into())]),
                 Err(Stop::Failed(e)) => {
                     if let Some((status, body, _)) = failure(path, &e) {
                         asked.note_body(status, &body);
@@ -1058,9 +1014,10 @@ fn shared_body(shared: J) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::listen;
+    use crate::http::{STACK, listen, tests::conns};
     use crate::service::Done;
     use std::io::{Read, Write};
+    use std::net::TcpStream;
 
     fn access(keys: &[&str], allowed: &[&str]) -> Access {
         let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -1078,7 +1035,7 @@ mod tests {
                 Some("panic") => panic!("on\npurpose"),
                 Some("late panic") => {
                     conn.start_events()?;
-                    conn.send(b"data: 1\n\n")?;
+                    conn.send("data: 1\n\n")?;
                     panic!("after the start")
                 }
                 Some("busy") => refuse(conn, p, Error::Busy("full".into(), Some(3))),
@@ -1215,7 +1172,7 @@ mod tests {
             assert_eq!(ask(port, "GET", "/status", &[("Host", host)], "").0, 200, "{host}");
         }
         assert!(raw(port, b"GET /health HTTP/1.0\r\n\r\n").starts_with("HTTP/1.0 200 OK\r\n"));
-        assert_eq!(raw(port, b"GET /health\r\n"), "{\"get\": \"/health\"}");
+        assert_eq!(ask(port, "OPTIONS", "/v1/models", &[], "").0, 405);
         let port = start(access(&[], &["strata.example.com", ".home.arpa"]));
         for (host, code) in [("strata.example.com", 200), ("nas.home.arpa:8095", 200), ("evil.example.com", 403)] {
             assert_eq!(ask(port, "GET", "/status", &[("Host", host)], "").0, code);
@@ -1317,7 +1274,7 @@ mod tests {
             for f in std::fs::read_dir(dir).unwrap().flatten().map(|f| f.path()) {
                 if f.extension().is_some_and(|e| kinds.iter().any(|k| *k == e)) {
                     let (head, body) = answer(&format!("{at}{}", f.file_name().unwrap().to_str().unwrap()));
-                    assert!(head.starts_with("HTTP/1.0 200") && head.contains(if at == "/web/" { "no-cache" } else { "max-age=86400" }), "{f:?}");
+                    assert!(head.starts_with("HTTP/1.1 200") && head.contains(if at == "/web/" { "no-cache" } else { "max-age=86400" }), "{f:?}");
                     assert_eq!(body, std::fs::read(&f).unwrap(), "{f:?}");
                     n += 1;
                 }
@@ -1335,10 +1292,10 @@ mod tests {
         let (code, body) = ask(port, "POST", CHAT, &[JSON], r#"{"fail": "panic"}"#);
         assert_eq!((code, body.get("error").and_then(|e| e.get("type"))), (500, Some(&J::from("server_error"))));
         let text = raw(port, b"POST /v1/messages HTTP/1.1\r\nContent-Length: 22\r\n\r\n{\"fail\": \"late panic\"}");
-        assert!(text.starts_with("HTTP/1.0 200 OK\r\n") && text.ends_with("Connection: close\r\n\r\ndata: 1\n\n"), "{text}");
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("data: 1\n\n\r\n"), "{text}");
         assert_eq!(ask(port, "GET", "/health", &[], "").0, 200);
         let text = raw(port, b"POST /v1/messages HTTP/1.1\r\nContent-Length: 16\r\n\r\n{\"fail\": \"busy\"}");
-        assert!(text.contains("503 Service Unavailable\r\n") && text.contains("\r\nRetry-After: 3\r\n"), "{text}");
+        assert!(text.contains("503 Service Unavailable\r\n") && text.contains("\r\nretry-after: 3\r\n"), "{text}");
     }
 
     #[test]
@@ -1472,10 +1429,10 @@ mod tests {
 
     /// A stream of `outs` whose items are the numbers of the steps, and what the client got.
     fn streamed(outs: Vec<Out>, ends: Result<()>, fail_at: Option<usize>, hang_up: bool) -> (std::result::Result<(), Stop>, String, bool, usize) {
-        let l = listen("127.0.0.1", 0).unwrap();
-        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        c.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
-        let mut conn = Conn::accept(l.accept().unwrap().0).unwrap().unwrap();
+        let (port, conns) = conns();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        let mut conn = conns.recv().unwrap();
         let mut client = Some(c);
         if hang_up {
             client = None;
@@ -1503,8 +1460,7 @@ mod tests {
             ends
         };
         let ran = stream(&mut conn, Api::OpenAi, &cancel, vec![J::from("start")], &mut push, run, &|_| {});
-        conn.flush().ok();
-        conn.finish();
+        conn.end().ok();
         let mut text = String::new();
         if let Some(mut c) = client {
             c.read_to_string(&mut text).unwrap();

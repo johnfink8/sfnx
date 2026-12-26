@@ -1,5 +1,5 @@
 //! The command line and the run config: read, checked and refused before anything loads.
-use crate::http::{listen, py_int};
+use crate::http::listen;
 use crate::json;
 use crate::mock::Script;
 use crate::monitor::say;
@@ -273,7 +273,7 @@ pub fn gpu_list(cfg: &J) -> Result<Vec<u32>, String> {
         Some(J::List(l)) => l.iter().map(py_str).collect(),
         Some(v) => py_str(v).split(',').map(str::to_owned).collect(),
     };
-    let card = |x: &String| py_int(x, 10).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("config \"gpu\": {} is not the number of a card", py_quote(x)));
+    let card = |x: &String| x.trim().parse::<u32>().ok().ok_or_else(|| format!("config \"gpu\": {} is not the number of a card", py_quote(x)));
     items.iter().filter(|x| !py_strip(x).is_empty()).map(card).collect()
 }
 
@@ -305,7 +305,7 @@ fn numbers(env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
         }
     }
     for k in ["STRATA_MAX_BODY_MIB", "STRATA_HTTP_BACKLOG"] {
-        if let Some(v) = env(k).filter(|v| !v.is_empty() && py_int(v, 10).is_none()) {
+        if let Some(v) = env(k).filter(|v| !v.is_empty() && v.trim().parse::<usize>().is_err()) {
             return Err(format!("{k}={v}: expected a whole number"));
         }
     }
@@ -556,21 +556,22 @@ pub fn allowed_hosts(value: Option<&J>, env: &str) -> Result<Vec<String>, String
 }
 
 /// Why the server cannot listen. Only an address that is taken says "already in use".
-fn listen_problem(host: &str, port: u16, code: i32, what: &str) -> String {
-    if code == libc::EADDRINUSE {
+fn listen_problem(host: &str, port: u16, e: &std::io::Error) -> String {
+    use std::io::ErrorKind as K;
+    if e.kind() == K::AddrInUse {
         return format!("port {port} is already in use - is sfnx.service (or another server) already running? Stop it, or start this one with a different --port");
     }
-    let hint = match code {
-        libc::EACCES => "no permission to listen there: start this one with a different --port".to_owned(),
-        libc::EADDRNOTAVAIL => format!("{host} is not an address of this machine: check \"host\" in the config or --host"),
+    let hint = match e.kind() {
+        K::PermissionDenied => "no permission to listen there: start this one with a different --port".to_owned(),
+        K::AddrNotAvailable => format!("{host} is not an address of this machine: check \"host\" in the config or --host"),
         _ => "check --host and --port".to_owned(),
     };
-    format!("cannot listen on {host}:{port}: {what} [{code}]. {hint}")
+    format!("cannot listen on {host}:{port}: {e}. {hint}")
 }
 
 /// The listener, or why there is none.
 pub fn listener(host: &str, port: u16) -> Result<std::net::TcpListener, Refusal> {
-    listen(host, port).map_err(|(code, what)| usage_error(&listen_problem(host, port, code, &what)))
+    listen(host, port).map_err(|e| usage_error(&listen_problem(host, port, &e)))
 }
 
 /// Refuses a pack that numbers the format's stop and turn tokens otherwise than the engine built for it.
@@ -666,7 +667,7 @@ fn parse(args: &[String]) -> Result<Args, Refusal> {
                 args.get(i - 1).filter(|v| is_value(v)).cloned().ok_or_else(|| usage_error(&format!("argument {name}: expected one argument")))?
             }
         };
-        let int = |v: &str| py_int(v, 10).ok_or_else(|| usage_error(&format!("argument {name}: invalid int value: {}", py_quote(v))));
+        let int = |v: &str| v.trim().parse().ok().ok_or_else(|| usage_error(&format!("argument {name}: invalid int value: {}", py_quote(v))));
         match name {
             "--engine" => match value.as_str() {
                 "mock" | "sfnx" => a.sfnx = value == "sfnx",
@@ -757,7 +758,7 @@ fn own_batch(cfg: &J) -> Result<Option<String>, String> {
 fn slots(cfg: &J) -> Result<usize, String> {
     let requested = match (cfg.get("parallel"), own_batch(cfg)?) {
         (Some(J::Int(n)), _) => Some(*n),
-        (_, Some(n)) => Some(py_int(&n, 10).ok_or_else(|| format!("config: --batch {} is not a number of slots", py_quote(&n)))?),
+        (_, Some(n)) => Some(n.trim().parse().ok().ok_or_else(|| format!("config: --batch {} is not a number of slots", py_quote(&n)))?),
         _ => None,
     };
     Ok(requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1))
@@ -916,7 +917,7 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     }
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
 
-    if let Some(ctx) = arg("--max-context").filter(|c| py_int(c, 10).is_none_or(|n| n <= 0) || !c.bytes().all(|b| b.is_ascii_digit())) {
+    if let Some(ctx) = arg("--max-context").filter(|c| c.parse::<i128>().map_or(true, |n| n <= 0) || !c.bytes().all(|b| b.is_ascii_digit())) {
         return Err(at(format!("--max-context {} is not a number of positions", py_quote(ctx))));
     }
     let given = [arg("--rope-scale").map(J::from), cfg.get("env").and_then(|e| e.get("FNX_ROPE_SCALE")).filter(|s| !s.is_null()).cloned()];
@@ -1182,10 +1183,11 @@ mod tests {
 
     #[test]
     fn why_it_cannot_listen() {
-        assert!(listen_problem("127.0.0.1", 8080, libc::EADDRINUSE, "in use").contains("already in use"));
-        let t = listen_problem("127.0.0.1", 80, libc::EACCES, "Permission denied");
+        let of = |host: &str, port, code| listen_problem(host, port, &std::io::Error::from_raw_os_error(code));
+        assert!(of("127.0.0.1", 8080, libc::EADDRINUSE).contains("already in use"));
+        let t = of("127.0.0.1", 80, libc::EACCES);
         assert!(!t.contains("already in use") && t.contains("Permission denied") && t.contains("different --port"));
-        assert!(listen_problem("10.9.9.9", 8080, libc::EADDRNOTAVAIL, "cannot assign").contains("10.9.9.9 is not an address of this machine"));
+        assert!(of("10.9.9.9", 8080, libc::EADDRNOTAVAIL).contains("10.9.9.9 is not an address of this machine"));
     }
 
     #[test]

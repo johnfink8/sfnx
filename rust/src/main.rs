@@ -9,7 +9,7 @@ use sfnx_front::telemetry::Telemetry;
 use sfnx_front::template::Template;
 use sfnx_front::tokenizer::Tokenizer;
 use sfnx_front::value::{J, py_repr};
-use sfnx_front::{engine, mock, process, vision};
+use sfnx_front::{engine, http, mock, process, vision};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -33,7 +33,7 @@ impl Started {
             return;
         }
         say("\n[sfnx] stopping (Ctrl+C again to end the engine at once) ...");
-        server::stop_accepting();
+        http::stop_accepting();
         let closed = self.close();
         say("[sfnx] stopped");
         std::process::exit(if closed { 0 } else { 1 });
@@ -222,7 +222,7 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
     let port = listener.local_addr().map_err(|e| stop(e.to_string()))?.port();
     let access = Access { keys: cfg.keys, names: host_names(&cfg.host, &cfg.allowed_hosts), allowed_hosts: cfg.allowed_hosts, monitor: cfg.api_monitor };
     banner(&cfg.host, port, engine.max_context(), images, keyed);
-    server::serve(listener, svc, access)
+    server::serve(listener, svc, access).map(|never| match never {}).map_err(|e| stop(format!("the server cannot run: {e}")))
 }
 
 /// An engine built for another model than the pack's template.
