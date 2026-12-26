@@ -2,6 +2,14 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use sfnx_front::json;
+use sfnx_front::value::J;
+
+fn num(j: &J, key: &str) -> f64 {
+    j.get(key).and_then(J::num).unwrap_or_else(|| panic!("no {key} in {j:?}"))
+}
 
 struct Server {
     child: Child,
@@ -105,6 +113,35 @@ fn the_monitor_keeps_a_request_and_its_end() {
     let (code, body) = s.ask("GET", "/api/requests", "", "");
     assert!(code == 200 && body.contains("\"completed\"") && body.contains("\"error\""), "{body}");
     assert_eq!(s.ask("GET", "/api/requests?id=none", "", "").0, 404);
+}
+
+/// From the first byte of the request, a slow upload included, to the last of the model's output.
+#[test]
+fn the_monitor_times_the_whole_request() {
+    let s = Server::start(&["--script", "ok.</think>\n\nfine"]);
+    let slow = |path: &str, body: &str| {
+        let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(400)); // connected ahead of its request: not counted
+        write!(c, "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        c.write_all(body.as_bytes()).unwrap();
+        c.read_to_string(&mut String::new()).unwrap();
+    };
+    for (path, ask) in [("/v1/chat/completions", HI), ("/v1/messages", HI), ("/v1/responses", r#""input": "hi""#)] {
+        for stream in [false, true] {
+            slow(path, &format!("{{{ask}, \"stream\": {stream}}}"));
+            let records = json::loads(&s.ask("GET", "/api/requests", "", "").1).unwrap();
+            let newest = records.get("requests").and_then(J::list).unwrap().iter().max_by(|a, b| num(a, "started_at").total_cmp(&num(b, "started_at"))).unwrap();
+            let (took, wall) = (num(newest, "request_s"), num(newest, "wallclock_s"));
+            assert!((0.3..0.65).contains(&took) && took <= wall && num(newest, "first_token_s") >= 0.3, "{path} {stream}: {newest:?}");
+            let metrics = json::loads(&s.ask("GET", "/metrics?requests=all", "", "").1).unwrap();
+            let row = metrics.get("requests").and_then(J::list).unwrap().iter().find(|r| r.get("record") == newest.get("id")).unwrap();
+            assert_eq!(row.get("request_s"), newest.get("request_s"));
+        }
+    }
+    slow("/v1/chat/completions", r#"{"messages": 5}"#);
+    let body = s.ask("GET", "/api/requests", "", "").1;
+    assert!(body.contains("\"request_s\": null"), "{body}"); // no output, so no time of its last token
 }
 
 #[test]

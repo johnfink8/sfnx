@@ -39,7 +39,7 @@ function list() {
     row.append(time, tag);
     const endpoint = document.createElement("div"); endpoint.className = "endpoint"; endpoint.textContent = `POST ${r.path}`;
     const meta = document.createElement("div"); meta.className = "small";
-    meta.textContent = `${r.id} · ${seconds(r.wallclock_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
+    meta.textContent = `${r.id} · ${seconds(r.request_s ?? r.wallclock_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
     button.append(row, endpoint, meta);
     button.onclick = async () => { selected = r.id; detail = null; list(); await showDetail(); };
     $("requests").append(button);
@@ -63,6 +63,7 @@ async function showDetail() {
   text("detail-title", `${value.id} · ${value.path}`);
   text("detail-status", value.state); $("detail-status").className = `tag ${value.state}`;
   text("detail-time", new Date(value.started_at * 1000).toLocaleString());
+  text("detail-request", seconds(value.request_s));
   text("detail-wall", seconds(value.wallclock_s ?? ((Date.now() / 1000) - value.started_at)));
   text("detail-load", seconds(value.load_s)); text("detail-queue", seconds(value.queue_s)); text("detail-first", seconds(value.first_token_s));
   text("detail-prompt", value.usage?.prompt_tokens ?? value.usage?.input_tokens ?? "—");
@@ -85,7 +86,7 @@ async function refresh() {
     text("model", status.model); text("count", records.length);
     text("active", inflight ? `${inflight} active / queued` : status.loaded ? "No active requests" : "Starts again with the next request");
     const last = records.find(r => !active(r));
-    text("wall", last ? seconds(last.wallclock_s) : "—"); text("speed", speed(last?.timings?.predicted_per_second));
+    text("wall", last ? seconds(last.request_s) : "—"); text("speed", speed(last?.timings?.predicted_per_second));
     list(); if (selected) await showDetail();
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
     notice("");

@@ -937,8 +937,8 @@ impl Service {
         }
     }
 
-    /// A monitor record for the request (None: the monitor is off).
-    pub fn begin_record(&self, path: &str, req: &J) -> Option<String> {
+    /// A monitor record for the request (None: the monitor is off). Its times count from `arrived`.
+    pub fn begin_record(&self, path: &str, req: &J, arrived: Instant) -> Option<String> {
         if !self.parts.api_monitor {
             return None;
         }
@@ -953,7 +953,7 @@ impl Service {
             j("id", J::from(id.as_str())),
             j("path", J::from(path)),
             j("model", model),
-            j("started_at", J::from(now())),
+            j("started_at", J::from(now() - arrived.elapsed().as_secs_f64())),
             j("state", J::from("queued")),
             j("stream", J::from(req.get("stream").is_some_and(J::truthy))),
             j("response_format", format),
@@ -963,9 +963,10 @@ impl Service {
             j("queue_s", J::from(0.0)),
             j("load_s", J::from(0.0)),
             j("first_token_s", J::Null),
+            j("request_s", J::Null),
         ];
         let mut st = self.state();
-        st.records.push_back(Record { id: id.clone(), clock: Instant::now(), fields });
+        st.records.push_back(Record { id: id.clone(), clock: arrived, fields });
         if st.records.len() > RECORDS {
             st.records.pop_front();
         }
@@ -995,8 +996,12 @@ impl Service {
         });
     }
 
-    pub fn end_record(&self, record: &str) {
+    /// `output_left`: when the last of the model's output went to the client.
+    pub fn end_record(&self, record: &str, output_left: Option<Instant>) {
+        let mut request_s = J::Null;
         self.with_record(Some(record), |r| {
+            request_s = J::from(output_left.map(|t| py_round((t - r.clock).as_secs_f64(), 3)));
+            r.set("request_s", request_s.clone());
             r.set("wallclock_s", J::from(py_round(r.clock.elapsed().as_secs_f64(), 3)));
             r.set("finished_at", J::from(now()));
             let state = match (r.get("error"), r.get("outcome")) {
@@ -1006,6 +1011,10 @@ impl Service {
             };
             r.set("state", state);
         });
+        let mut st = self.state();
+        if let Some(row) = st.history.iter_mut().rev().find(|h| h.get("record").and_then(J::str) == Some(record)) {
+            row.set("request_s", request_s);
+        }
     }
 
     /// The Chat settings every client gets for what it leaves out (a J::Map; empty: none).

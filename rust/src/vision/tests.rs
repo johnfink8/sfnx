@@ -249,7 +249,7 @@ fn an_encoder_that_stops_costs_no_other_picture() {
     assert_eq!(all(&e, &[bmp(1)]).unwrap()[0].1, 7);
     let running = e.running().unwrap();
     // and it is not tried again when the conversation comes back with it
-    assert_eq!(why(all(&e, &[bytes(&[&good[..], b"BAD"].concat())])), "the image could not be read: the vision encoder stopped");
+    assert_eq!(why(all(&e, &[bytes(&[&good[..], b"BAD"].concat())])), "the image was not tried again: the vision encoder stopped on it twice in the last minutes");
     assert!(Arc::ptr_eq(&running, &e.running().unwrap()) && e.alive());
     e.shutdown();
 }

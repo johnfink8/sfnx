@@ -111,6 +111,8 @@ struct Input {
     buf: Vec<u8>,
     at: usize,
     deadline: Option<Instant>,
+    /// When the first byte came.
+    first: Option<Instant>,
 }
 
 impl Input {
@@ -135,6 +137,9 @@ impl Input {
             }
         };
         self.buf.truncate(*n.as_ref().unwrap_or(&0));
+        if !self.buf.is_empty() {
+            self.first.get_or_insert_with(Instant::now);
+        }
         Ok(n? > 0)
     }
 
@@ -308,6 +313,9 @@ pub struct Conn {
     /// Whether a write waits for the client: not inside an event stream.
     waits: bool,
     drain: Duration,
+    /// Model output is among what was given to send and has not all left.
+    output_due: bool,
+    output_left: Option<Instant>,
 }
 
 impl Conn {
@@ -318,7 +326,7 @@ impl Conn {
         stream.set_write_timeout(Some(QUIET))?;
         let peer = stream.peer_addr()?.ip().to_string();
         let stream = Arc::new(stream);
-        let input = Input { stream: stream.clone(), buf: vec![], at: 0, deadline: None };
+        let input = Input { stream: stream.clone(), buf: vec![], at: 0, deadline: None, first: None };
         let mut conn = Conn {
             request: Request::default(),
             answered: false,
@@ -331,6 +339,8 @@ impl Conn {
             late: vec![],
             waits: true,
             drain: DRAIN,
+            output_due: false,
+            output_left: None,
         };
         conn.parsed = conn.parse()?;
         if conn.parsed {
@@ -444,7 +454,30 @@ impl Conn {
         self.wait(true)?;
         let late = std::mem::take(&mut self.late);
         (&*self.stream).write_all(&late)?;
-        (&*self.stream).write_all(bytes)
+        (&*self.stream).write_all(bytes)?;
+        self.note_output();
+        Ok(())
+    }
+
+    /// When the request's first byte came.
+    pub fn arrived(&self) -> Instant {
+        self.input.first.unwrap_or_else(Instant::now)
+    }
+
+    /// The next piece or answer carries model output.
+    pub fn output_next(&mut self) {
+        self.output_due = true;
+    }
+
+    /// When the last model output so far was handed to the socket whole.
+    pub fn output_left(&self) -> Option<Instant> {
+        self.output_left
+    }
+
+    fn note_output(&mut self) {
+        if self.output_due && self.late.is_empty() {
+            (self.output_due, self.output_left) = (false, Some(Instant::now()));
+        }
     }
 
     /// The request's body, at most `STRATA_MAX_BODY_MIB`.
@@ -499,10 +532,12 @@ impl Conn {
             self.late.extend_from_slice(piece);
             let n = self.send_now(&self.late)?;
             self.late.drain(..n);
+            self.note_output();
             return Ok(());
         }
         let n = self.send_now(piece)?;
         self.late.extend_from_slice(&piece[n..]);
+        self.note_output();
         Ok(())
     }
 

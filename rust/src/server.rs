@@ -617,24 +617,24 @@ impl From<io::Error> for Stop {
 type Sink<'a> = &'a mut dyn FnMut(Out) -> Flow;
 
 /// Every item of a reply in order: the ones before it starts, then each step's; None for a keep-alive, which is what a
-/// ping without news gives, and a J::Null among the news.
+/// ping without news gives, and a J::Null among the news. With each, whether an event of the model's made it.
 fn items(
     start: Vec<J>,
     push: &mut dyn FnMut(&Out) -> Result<Vec<J>>,
     run: impl FnOnce(Sink) -> Result<()>,
-    item: &mut dyn FnMut(Option<J>) -> Flow,
+    item: &mut dyn FnMut(Option<J>, bool) -> Flow,
 ) -> Result<()> {
     for j in start {
-        if item(Some(j)) == Flow::Stop {
+        if item(Some(j), false) == Flow::Stop {
             return Ok(());
         }
     }
     let mut failed = None;
     let ran = run(&mut |out| match push(&out) {
-        Ok(new) if new.is_empty() && matches!(out, Out::Ping) => item(None),
+        Ok(new) if new.is_empty() && matches!(out, Out::Ping) => item(None, false),
         Ok(new) => {
             for j in new {
-                if item(Some(j).filter(|j| !j.is_null())) == Flow::Stop {
+                if item(Some(j).filter(|j| !j.is_null()), matches!(out, Out::Event(_))) == Flow::Stop {
                     return Flow::Stop;
                 }
             }
@@ -660,10 +660,15 @@ fn stream(
 ) -> std::result::Result<(), Stop> {
     conn.start_events()?;
     let mut lost = false;
-    let ran = items(start, push, run, &mut |item| {
+    let ran = items(start, push, run, &mut |item, event| {
         let piece = match &item {
             Some(j) => {
                 seen(j);
+                // a checked answer is held back and goes out with the end
+                let (output, reasoning, ..) = api.seen(j);
+                if event || !output.is_empty() || !reasoning.is_empty() {
+                    conn.output_next();
+                }
                 api.frame(j)
             }
             None => ": keep-alive\n\n".to_owned(), // a comment: clients ignore it
@@ -842,13 +847,14 @@ impl Asked<'_> {
             return stream(self.conn, api, cancel, start, push, run, &seen);
         }
         let mut all = vec![];
-        items(start, push, run, &mut |item| {
+        items(start, push, run, &mut |item, _| {
             if let Some(j) = item {
                 seen(&j);
                 all.push(j);
             }
             Flow::Go
         })?;
+        self.conn.output_next();
         self.json(200, &collect(&all))
     }
 
@@ -1052,7 +1058,7 @@ impl Front {
     }
 
     fn post(&self, conn: &mut Conn, path: &str, req: J) -> io::Result<()> {
-        let record = if path == "/v1/messages/count_tokens" { None } else { self.svc.begin_record(path, &req) };
+        let record = if path == "/v1/messages/count_tokens" { None } else { self.svc.begin_record(path, &req, conn.arrived()) };
         let mut asked = Asked { conn, svc: &self.svc, record: record.as_deref() };
         let ran = catch_unwind(AssertUnwindSafe(|| {
             let done = match path {
@@ -1076,7 +1082,7 @@ impl Front {
             asked.note(vec![("error", J::obj([("type", "server_error".into()), ("message", "the server failed on this request".into())]))]);
         }
         if let Some(r) = &record {
-            self.svc.end_record(r);
+            self.svc.end_record(r, asked.conn.output_left());
         }
         // the connection's own handler tells the client
         ran.or_else(|panic| resume_unwind(panic))
