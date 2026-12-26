@@ -1069,7 +1069,10 @@ impl Front {
             };
             match done {
                 Ok(()) => {}
-                Err(Stop::Gone) => asked.note(vec![("outcome", "disconnected".into())]),
+                Err(Stop::Gone) => {
+                    asked.conn.output_lost();
+                    asked.note(vec![("outcome", "disconnected".into())]);
+                }
                 Err(Stop::Failed(e)) => {
                     if let Some((status, body, _)) = failure(path, &e) {
                         asked.note_body(status, &body);

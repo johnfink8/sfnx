@@ -145,6 +145,27 @@ fn the_monitor_times_the_whole_request() {
 }
 
 #[test]
+fn a_client_that_left_has_no_request_time() {
+    let s = Server::start(&["--script", &format!("ok.</think>\n\n{}", "word ".repeat(150)), "--script-delay", "0.05"]);
+    let newest = || json::loads(&s.ask("GET", "/api/requests", "", "").1).unwrap().get("requests").and_then(J::list).unwrap()[0].clone();
+    for stream in [true, false] {
+        let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
+        let body = format!("{{{HI}, \"stream\": {stream}}}");
+        write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        std::thread::sleep(Duration::from_millis(500)); // some of it has been sent
+        drop(c);
+        let t = std::time::Instant::now();
+        while newest().get("finished_at").is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let r = newest();
+        assert!(r.get("state").and_then(J::str) == Some("disconnected") && r.get("request_s") == Some(&J::Null), "{r:?}");
+        assert!(num(&r, "first_token_s") < 0.5);
+    }
+}
+
+#[test]
 #[ignore = "needs the merge"]
 fn a_signal_stops_it_cleanly() {
     let mut s = Server::start(&[]);

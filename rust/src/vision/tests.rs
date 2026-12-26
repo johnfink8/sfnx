@@ -220,6 +220,7 @@ fn a_silent_encoder_is_ended() {
     assert!(why(all(&e, &[bmp(0)])).starts_with("the image could not be read: it said nothing for"));
     // each ended at its limit, the one started for the second try too: the next request starts a fresh one
     assert!(p.wait(Duration::from_secs(5)) && e.running().unwrap().wait(Duration::from_secs(5)) && !e.alive());
+    assert!(why(all(&e, &[bmp(0)])).starts_with("the image was not tried again"));
     assert_eq!(files(&e, ".img"), 0);
     e.shutdown();
 }

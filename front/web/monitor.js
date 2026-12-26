@@ -39,7 +39,7 @@ function list() {
     row.append(time, tag);
     const endpoint = document.createElement("div"); endpoint.className = "endpoint"; endpoint.textContent = `POST ${r.path}`;
     const meta = document.createElement("div"); meta.className = "small";
-    meta.textContent = `${r.id} · ${seconds(r.request_s ?? r.wallclock_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
+    meta.textContent = `${r.id} · ${r.request_s == null ? `${seconds(r.wallclock_s)} wall-clock` : seconds(r.request_s)} · ${r.stream ? "stream" : "JSON response"}${r.http_status ? ` · HTTP ${r.http_status}` : ""}`;
     button.append(row, endpoint, meta);
     button.onclick = async () => { selected = r.id; detail = null; list(); await showDetail(); };
     $("requests").append(button);

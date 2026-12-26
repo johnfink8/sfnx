@@ -469,9 +469,14 @@ impl Conn {
         self.output_due = true;
     }
 
-    /// When the last model output so far was handed to the socket whole.
+    /// When the last of the model's output was handed to the socket whole; None while some of it waits for the client.
     pub fn output_left(&self) -> Option<Instant> {
-        self.output_left
+        self.output_left.filter(|_| !self.output_due)
+    }
+
+    /// The client left without all of it, so there is no such time.
+    pub fn output_lost(&mut self) {
+        (self.output_due, self.output_left) = (false, None);
     }
 
     fn note_output(&mut self) {
@@ -806,19 +811,24 @@ mod tests {
         conn.start_events().unwrap();
         let t = Instant::now();
         let mut want = vec![];
+        let mut first = None;
         for i in 0..4000u32 {
             let piece = format!("data: {i}{}\n\n", "x".repeat(4000)).into_bytes();
+            conn.output_next();
             conn.send(&piece).unwrap();
+            first = first.or(conn.output_left());
             want.extend_from_slice(&piece);
         }
         assert!(t.elapsed() < Duration::from_secs(10));
         assert!(!conn.late.is_empty());
+        assert!(first.is_some() && conn.output_left().is_none()); // the newest output waits behind the rest
         let reader = spawn(move || {
             let mut out = vec![];
             c.read_to_end(&mut out).unwrap();
             out
         });
         conn.flush().unwrap();
+        assert!(conn.output_left() > first);
         conn.finish();
         assert!(reader.join().unwrap().ends_with(&want));
     }

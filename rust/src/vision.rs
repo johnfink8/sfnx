@@ -61,8 +61,8 @@ struct Encoder {
     log: Option<PathBuf>,
     process: Mutex<Option<Arc<Process>>>,
     cache: Mutex<Vec<Kept>>,
-    /// The pictures (the hash of what the client sent) the encoder ended or fell silent on, once for each time.
-    ends: Mutex<Vec<([u8; 32], Instant)>>,
+    /// The pictures (the hash of what the client sent) the encoder ended or fell silent on: how often, and when last.
+    ends: Mutex<Vec<([u8; 32], u32, Instant)>>,
     ready_s: Option<Duration>,
     encode_s: Option<Duration>,
     spawn: fn(&mut Command) -> io::Result<Child>,
@@ -185,7 +185,7 @@ impl Encoder {
         if let Some(e) = self.find(|k| k.sent == Some(hash))? {
             return Ok(e);
         }
-        if lock(&self.ends).iter().filter(|(h, t)| *h == hash && t.elapsed() < REFUSED).count() >= 2 {
+        if lock(&self.ends).iter().any(|(h, n, last)| *h == hash && *n >= 2 && last.elapsed() < REFUSED) {
             return Err(Error::invalid("the image was not tried again: the vision encoder stopped on it twice in the last minutes"));
         }
         let data = normalize(&sent)?;
@@ -201,7 +201,8 @@ impl Encoder {
         let stopped = || Error::EngineDied(STOPPED.into());
         let ended = || {
             let mut ends = lock(&self.ends);
-            ends.push((hash, Instant::now()));
+            let times = ends.iter().position(|(h, ..)| *h == hash).map_or(0, |i| ends.remove(i).1);
+            ends.push((hash, times + 1, Instant::now()));
             let over = ends.len().saturating_sub(KEPT);
             ends.drain(..over);
         };
@@ -229,7 +230,7 @@ impl Encoder {
                 return Err(stopped());
             }
         };
-        lock(&self.ends).retain(|(h, _)| *h != hash);
+        lock(&self.ends).retain(|(h, ..)| *h != hash);
         let encoded = (self.dir.join(out), tokens);
         cache.push(Kept { key, sent: converted.then_some(hash), file: encoded.0.clone(), tokens });
         let mut over = cache.len().saturating_sub(KEPT);
