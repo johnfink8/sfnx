@@ -7,6 +7,7 @@ tokenizer), and Mistral's output parser on its own.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import unittest
 import urllib.request
@@ -23,6 +24,8 @@ TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {
     "type": "object", "properties": {"a": {"type": "integer"}}}}}]
 CONTROLS = {"<s>": 1, "</s>": 2, "[INST]": 3, "[/INST]": 4, "[TOOL_CALLS]": 9, "[ARGS]": 32, "[THINK]": 34,
             "[/THINK]": 35, "[MODEL_SETTINGS]": 36, "[/MODEL_SETTINGS]": 37}
+# tokenizer.chat_template in Unsloth's NemoChonk-Nano-95B-A7B-Preview GGUFs
+UNSLOTH_TEMPLATE_SHA256 = "efbd88e232fd71fa7cdf80842031aa757bc98fe8c97a01c94dd592ee6b57df76"
 
 
 @functools.cache
@@ -44,6 +47,15 @@ class RecordingEngine(MockEngine):
 class Pack(unittest.TestCase):
     def test_the_template_is_nano(self):
         self.assertIs(template_profile(pack()[1]), NANO)
+
+    def test_the_template_is_unsloths_plus_one_break(self):
+        """Without the break, every change of speaker scans to the end of the conversation: seconds a request at
+        1,000 messages.  When Unsloth's template stops there itself, take theirs and drop this test."""
+        ours = (PACK / "chat_template.jinja").read_bytes()
+        stop = b"                {%- set run.open = false -%}\n"
+        patch = b"                {%- break -%}\n"
+        self.assertEqual(ours.count(stop + patch), 1)
+        self.assertEqual(hashlib.sha256(ours.replace(stop + patch, stop)).hexdigest(), UNSLOTH_TEMPLATE_SHA256)
 
     def test_stop_and_turn_ids_are_the_engine_build(self):
         tok = pack()[0]
