@@ -49,6 +49,8 @@ pub struct Tokenizer {
     max_special: usize,
     pub controls: Vec<String>,
     pub n_vocab: usize,
+    text: Vec<u8>, // every token's bytes, one after another
+    ends: Vec<usize>,
 }
 
 /// GPT-2's byte alphabet.
@@ -87,10 +89,13 @@ impl Tokenizer {
         let chars = byte_chars();
         let to_byte: FxHashMap<char, u8> = chars.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
         let mut ids = FxHashMap::default();
+        let (mut text, mut ends) = (vec![], Vec::with_capacity(n_vocab));
         for (i, t) in tokens.iter().enumerate() {
-            if let Some(b) = t.chars().map(|c| to_byte.get(&c).copied()).collect::<Option<Vec<u8>>>() {
-                ids.insert(b, i as u32);
-            }
+            let b = t.chars().map(|c| to_byte.get(&c).copied()).collect::<Option<Vec<u8>>>();
+            let b = b.ok_or_else(|| format!("token {i} contains a character outside the byte alphabet: {t:?}"))?;
+            text.extend_from_slice(&b);
+            ends.push(text.len());
+            ids.insert(b, i as u32);
         }
         let mut byte_ids = [0; 256];
         for b in 0..=255u8 {
@@ -116,7 +121,30 @@ impl Tokenizer {
             special_ids: special.iter().map(|i| *i as u32).collect(),
             controls: (0..n_vocab).filter(|i| types[*i] == 3).map(|i| tokens[i].to_owned()).collect(),
             n_vocab,
+            text,
+            ends,
         })
+    }
+
+    /// One token's bytes (a character can be split across tokens); None for an id outside the vocabulary.
+    pub fn bytes(&self, id: u32) -> Option<&[u8]> {
+        let i = id as usize;
+        let end = *self.ends.get(i)?;
+        Some(&self.text[if i == 0 { 0 } else { self.ends[i - 1] }..end])
+    }
+
+    /// The ids' text, U+FFFD where the bytes are no character; an id outside the vocabulary is an error.
+    pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
+        let mut out = vec![];
+        for id in ids {
+            out.extend_from_slice(self.bytes(*id).ok_or_else(|| format!("token id {id} is outside the vocabulary ({})", self.n_vocab))?);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// The id of the token with this text, special tokens included.
+    pub fn id(&self, token: &str) -> Option<u32> {
+        self.ids.get(token.as_bytes()).copied()
     }
 
     pub fn class(&self, c: u32) -> u8 {
