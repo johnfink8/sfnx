@@ -3,9 +3,11 @@ use crate::contract::{Cancel, Engine, Event, Flow, Vision};
 use crate::convert::Chat;
 use crate::error::Result;
 use crate::profile::Profile;
+use crate::telemetry::Telemetry;
 use crate::template::Template;
 use crate::tokenizer::Tokenizer;
 use crate::value::J;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The run config's settings for requests.
@@ -57,6 +59,23 @@ pub struct Plan {
     pub force: Option<String>,
 }
 
+pub struct Parts {
+    pub engine: Arc<dyn Engine>,
+    pub vision: Option<Arc<dyn Vision>>,
+    pub tok: Arc<Tokenizer>,
+    pub template: Template,
+    pub profile: &'static Profile,
+    pub model: String,
+    pub settings: Settings,
+    pub requested_slots: usize,
+    pub api_monitor: bool,
+    /// A key is asked for: /health says so.
+    pub api_key: bool,
+    pub shared: J,
+    pub shared_path: Option<PathBuf>,
+    pub telemetry: Option<Arc<Telemetry>>,
+}
+
 pub struct Service {
     pub engine: Arc<dyn Engine>,
     pub vision: Option<Arc<dyn Vision>>,
@@ -68,6 +87,13 @@ pub struct Service {
 }
 
 impl Service {
+    pub fn new(_parts: Parts) -> std::result::Result<Arc<Service>, String> {
+        todo!()
+    }
+    /// {"tok_s", "tok_s_mean", "prefill_tok_s_mean"}
+    pub fn rates(&self) -> J {
+        todo!()
+    }
     /// The engine (and the picture encoder) running, started again if one had stopped. `record`: see `run`.
     pub fn load(&self, _record: Option<&str>) -> Result<()> {
         todo!()
