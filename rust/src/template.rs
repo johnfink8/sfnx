@@ -3,10 +3,11 @@ use crate::value::{J, py_json, py_strip};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};
 
-pub struct Template(Environment<'static>);
+pub struct Template(Environment<'static>, String);
 
 impl Template {
     pub fn new(source: &str) -> Result<Template, String> {
+        let text = source.to_owned();
         // transformers' {% generation %} only records spans: the body renders as it is
         let source = source.replace(" generation ", " if true ").replace(" endgeneration ", " endif ");
         let mut env = Environment::new();
@@ -24,7 +25,12 @@ impl Template {
             None => Value::from(py_strip(&v.to_string())),
         });
         env.add_template_owned("chat", source).map_err(|e| format!("{e:#}"))?;
-        Ok(Template(env))
+        Ok(Template(env, text))
+    }
+
+    /// The pack's file as it is.
+    pub fn source(&self) -> &str {
+        &self.1
     }
 
     /// ChatTemplate.render(messages, tools, **kwargs), after dropping the assistant turns that say nothing.

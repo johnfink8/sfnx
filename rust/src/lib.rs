@@ -18,6 +18,7 @@ pub mod reply;
 pub mod responses;
 pub mod server;
 pub mod service;
+pub mod state;
 pub mod structured;
 pub mod telemetry;
 pub mod template;

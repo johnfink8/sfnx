@@ -377,6 +377,11 @@ fn plain_agree(a: &[(usize, usize)], b: &[(usize, usize)], limit: usize) -> usiz
 }
 
 impl Kept {
+    /// The prompt with these ids was refused: it is not kept.
+    pub fn forget(&self, ids: &[u32]) {
+        self.0.lock().unwrap().retain(|e| e.ids != ids);
+    }
+
     pub fn clear(&self) {
         self.0.lock().unwrap().clear();
     }

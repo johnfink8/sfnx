@@ -213,6 +213,66 @@ pub fn py_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// repr(v), as error messages quote a request's value.
+pub fn py_repr(v: &J) -> String {
+    let mut out = String::new();
+    repr(v, &mut out);
+    out
+}
+
+fn repr(v: &J, out: &mut String) {
+    match v {
+        J::Null => out.push_str("None"),
+        J::Bool(b) => out.push_str(if *b { "True" } else { "False" }),
+        J::Int(i) => out.push_str(&i.to_string()),
+        J::Float(f) if f.is_nan() => out.push_str("nan"),
+        J::Float(f) if f.is_infinite() => out.push_str(if *f > 0.0 { "inf" } else { "-inf" }),
+        J::Float(f) => py_float(*f, out),
+        J::Str(s) => {
+            let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+            out.push(quote);
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if c == quote => out.extend(['\\', c]),
+                    c if printable(c) => out.push(c),
+                    c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+                    c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => out.push_str(&format!("\\U{:08x}", c as u32)),
+                }
+            }
+            out.push(quote);
+        }
+        J::List(l) => {
+            out.push('[');
+            for (i, x) in l.iter().enumerate() {
+                out.push_str(if i > 0 { ", " } else { "" });
+                repr(x, out);
+            }
+            out.push(']');
+        }
+        J::Map(m) => {
+            out.push('{');
+            for (i, (k, x)) in m.iter().enumerate() {
+                out.push_str(if i > 0 { ", " } else { "" });
+                repr(&J::from(k.as_str()), out);
+                out.push_str(": ");
+                repr(x, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// str.isprintable() for one character.
+fn printable(c: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup as G, UnicodeGeneralCategory};
+    c == ' ' || !matches!(c.general_category_group(), G::Other | G::Separator)
+}
+
 /// json.dumps(v, ensure_ascii=False).
 pub fn py_json(v: &Value, out: &mut String) -> Result<(), minijinja::Error> {
     let bad = |m: String| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, m);
