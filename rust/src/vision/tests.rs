@@ -186,7 +186,7 @@ fn a_removed_work_folder_is_made_again() {
     assert!(e.dir.is_dir() && lock(&e.cache).is_empty());
     all(&e, &[bmp(0)]).unwrap();
     fs::remove_dir_all(&e.dir).unwrap();
-    assert!(e.find(|_| true).unwrap().is_none() && e.dir.is_dir());
+    assert!(matches!(e.find(|_| true), Err(Error::EngineDied(_))) && e.dir.is_dir()); // the encoder still has the old one
     e.shutdown();
 }
 
@@ -461,4 +461,19 @@ fn start_uses_the_servers_own_spawn() {
     assert_eq!(one[0].0.parent().unwrap(), v.dir());
     v.shutdown();
     assert!(!v.alive() && !v.dir().exists());
+}
+
+/// A temp cleaner takes files by their age, one at a time, or the folder whole.
+#[test]
+fn a_picture_whose_file_was_deleted_is_encoded_again() {
+    let e = started(GOOD);
+    let file = all(&e, &[bmp(1)]).unwrap()[0].0.clone();
+    fs::remove_file(&file).unwrap();
+    let p = e.running().unwrap();
+    assert!(all(&e, &[bmp(1)]).unwrap()[0].0.is_file());
+    assert!(Arc::ptr_eq(&p, &e.running().unwrap()));
+    fs::remove_dir_all(&e.dir).unwrap();
+    assert!(all(&e, &[bmp(1)]).unwrap()[0].0.is_file());
+    assert!(!Arc::ptr_eq(&p, &e.running().unwrap())); // the old one worked in the deleted folder
+    e.shutdown();
 }

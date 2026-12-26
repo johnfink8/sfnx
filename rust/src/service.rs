@@ -92,6 +92,8 @@ struct Pictures {
 
 /// What the files kept for a conversation's next turn may hold in all.
 const JOINED_BYTES: u64 = 1 << 30;
+/// And how many they may be: each is an open file, of the 1,024 a process usually gets.
+const JOINED_FILES: usize = 64;
 
 /// The last prompts' pictures: every turn of a conversation names the same ones again, at ~12 MB each.
 #[derive(Default)]
@@ -112,7 +114,7 @@ impl Joined {
         // a conversation's next turn has the pictures of this one: the shorter file is not asked for again
         kept.retain(|p| !new.keys.starts_with(&p.keys));
         kept.push_back(new.clone());
-        while kept.iter().map(|p| p.bytes).sum::<u64>() > JOINED_BYTES {
+        while kept.len() > JOINED_FILES || kept.iter().map(|p| p.bytes).sum::<u64>() > JOINED_BYTES {
             kept.pop_front();
         }
         Ok(new)
@@ -1542,6 +1544,13 @@ mod tests {
         assert_eq!(read(&path), b"onetwo"); // still the requests'
         drop((first, again));
         assert!(!path.exists());
+        // many small ones: the oldest go
+        for i in 0..JOINED_FILES + 10 {
+            let p = dir.join(format!("p{i}.sve"));
+            fs::write(&p, "x").unwrap();
+            joined.get(&dir, &[(p, 1)]).unwrap();
+        }
+        assert_eq!(joined.0.lock().unwrap().len(), JOINED_FILES);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

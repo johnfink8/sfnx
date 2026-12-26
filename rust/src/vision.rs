@@ -98,13 +98,15 @@ impl Encoder {
         })
     }
 
-    /// A temp cleaner can remove the directory while the server runs: it is made again, without what was in it.
-    fn ensure_dir(&self, cache: &mut Vec<Kept>) -> io::Result<()> {
-        if !self.dir.is_dir() {
+    /// A temp cleaner can remove the directory while the server runs: it is made again, without what was in it. True: it
+    /// was, and an encoder that runs still has the removed one as its own.
+    fn ensure_dir(&self, cache: &mut Vec<Kept>) -> io::Result<bool> {
+        let gone = !self.dir.is_dir();
+        if gone {
             fs::create_dir_all(&self.dir)?;
             cache.clear();
         }
-        Ok(())
+        Ok(gone)
     }
 
     fn running(&self) -> Option<Arc<Process>> {
@@ -166,10 +168,9 @@ impl Encoder {
     /// fault.
     fn encode_surely(&self, source: &ImageSource, keep: &[Encoded]) -> Result<Encoded> {
         match self.encode(source, keep) {
-            Err(Error::EngineDied(_)) => {}
+            Err(Error::EngineDied(why)) => println!("[sfnx] {why}; starting the vision encoder again"),
             r => return r,
         }
-        println!("[sfnx] the vision encoder stopped; starting it again");
         let _ = io::stdout().flush();
         self.restart().map_err(|e| Error::EngineDied(format!("the vision encoder failed to start: {e}")))?;
         self.encode(source, keep).map_err(|e| if let Error::EngineDied(m) = e { Error::Invalid(m) } else { e })
@@ -245,10 +246,13 @@ impl Encoder {
         Ok(encoded)
     }
 
-    /// A kept picture, which becomes the most recently used.
+    /// A kept picture, which becomes the most recently used. One whose file a temp cleaner took is none.
     fn find(&self, wanted: impl Fn(&Kept) -> bool) -> Result<Option<Encoded>> {
         let mut cache = lock(&self.cache);
-        self.ensure_dir(&mut cache).map_err(|e| not_kept(&self.dir, &e))?;
+        if self.ensure_dir(&mut cache).map_err(|e| not_kept(&self.dir, &e))? {
+            return Err(Error::EngineDied(format!("the vision encoder's folder {} was deleted", self.dir.display())));
+        }
+        cache.retain(|k| !wanted(k) || k.file.is_file());
         Ok(cache.iter().position(wanted).map(|i| {
             let k = cache.remove(i);
             let encoded = (k.file.clone(), k.tokens);
