@@ -868,7 +868,7 @@ impl Asked<'_> {
         if tool_choice_of(req.get("tool_choice"))?.0 == "none" {
             chat.tools = J::Null;
         }
-        let force = svc.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
+        let force = svc.parts.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
         let (messages, validator) = prepare_format(req.get("response_format"), std::mem::take(&mut chat.messages), false)?;
         chat.messages = messages;
         if validator.is_some() && chat.tools.truthy() {
@@ -883,7 +883,7 @@ impl Asked<'_> {
         let streamed = req.get("stream").is_some_and(J::truthy);
         let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
         debug.say(&plan);
-        let mut out = openai::Stream::new(&svc.model, plan.ids.len(), validator);
+        let mut out = openai::Stream::new(&svc.parts.model, plan.ids.len(), validator);
         let start = out.start();
         let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut |o| out.push(o), openai::collect);
         let done = if streamed { self.close(Api::OpenAi, ran) } else { ran };
@@ -894,12 +894,12 @@ impl Asked<'_> {
         let svc = self.svc;
         svc.load(self.record)?;
         let req = svc.with_shared(req, true);
-        let mut chat = anthropic_to_messages(&req, svc.settings.anthropic_think_unasked)?;
+        let mut chat = anthropic_to_messages(&req, svc.parts.settings.anthropic_think_unasked)?;
         no_local_images(&self.conn.request, &chat.messages)?;
         if tool_choice_of(req.get("tool_choice"))?.0 == "none" {
             chat.tools = J::Null;
         }
-        let force = svc.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
+        let force = svc.parts.profile.forced_call(req.get("tool_choice"), &chat.tools)?;
         let max_new = token_count(&req, &["max_tokens"])?;
         let req = svc.check_request(req)?;
         let cancel = Cancel::default();
@@ -908,7 +908,7 @@ impl Asked<'_> {
         let streamed = req.get("stream").is_some_and(J::truthy);
         let plan = svc.prepare(chat, req, max_new, force, &cancel)?;
         debug.say(&plan);
-        let mut out = anthropic::Stream::new(&svc.model, plan.ids.len());
+        let mut out = anthropic::Stream::new(&svc.parts.model, plan.ids.len());
         let start = out.start();
         let ran = self.reply(Api::Anthropic, streamed, plan, &cancel, start, &mut |o| Ok(out.push(o)), anthropic::collect);
         let done = if streamed { self.close(Api::Anthropic, ran) } else { ran };
@@ -917,7 +917,7 @@ impl Asked<'_> {
 
     fn count_tokens(&mut self, req: J) -> std::result::Result<(), Stop> {
         let req = self.svc.with_shared(req, true);
-        let chat = anthropic_to_messages(&req, self.svc.settings.anthropic_think_unasked)?;
+        let chat = anthropic_to_messages(&req, self.svc.parts.settings.anthropic_think_unasked)?;
         self.svc.check_request(req)?;
         let n = self.svc.count_tokens(chat)?;
         self.json(200, &J::obj([("input_tokens", n.into())]))
@@ -927,7 +927,7 @@ impl Asked<'_> {
     fn plan_response(&mut self, req: &J, cancel: &Cancel, noted: &Mutex<HashSet<String>>) -> Result<(Plan, responses::Assembler)> {
         let svc = self.svc;
         let shared = svc.shared();
-        let effort = shared.get("reasoning_effort").and_then(J::str).or(svc.settings.reasoning_effort.as_deref());
+        let effort = shared.get("reasoning_effort").and_then(J::str).or(svc.parts.settings.reasoning_effort.as_deref());
         let max_tokens = shared.get("max_tokens").and_then(|n| if let J::Int(n) = n { Some(*n) } else { None });
         let mut r = responses::read(req, effort, max_tokens)?;
         no_local_images(&self.conn.request, &r.chat.messages).map_err(|e| as_param(e, Some("input")))?;
@@ -946,7 +946,7 @@ impl Asked<'_> {
         let debug = Debug::new("responses", &r.req, &r.chat.messages, &r.chat.tools);
         let plan = svc.prepare(r.chat.clone(), r.req.clone(), max_new, None, cancel).map_err(|e| as_param(e, Some("input")))?;
         debug.say(&plan);
-        let events = responses::Assembler::new(&r, &svc.model, plan.ids.len());
+        let events = responses::Assembler::new(&r, &svc.parts.model, plan.ids.len());
         Ok((plan, events))
     }
 
@@ -1030,10 +1030,10 @@ impl Front {
                 None => return conn.json(404, &message("request no longer retained"), &[]),
             },
             "/props" => {
-                if conn.request.query("model").is_some_and(|m| m != svc.model) {
+                if conn.request.query("model").is_some_and(|m| m != svc.parts.model) {
                     return conn.json(404, &message("model not found"), &[]);
                 }
-                if !svc.engine.alive() {
+                if !svc.parts.engine.alive() {
                     return conn.json(503, &message("the engine is not running"), &[]);
                 }
                 svc.props()
