@@ -616,7 +616,8 @@ impl From<io::Error> for Stop {
 
 type Sink<'a> = &'a mut dyn FnMut(Out) -> Flow;
 
-/// Every item of a reply in order: the ones before it starts, then each step's; None for a keep-alive.
+/// Every item of a reply in order: the ones before it starts, then each step's; None for a keep-alive, which is what a
+/// ping without news gives, and a J::Null among the news.
 fn items(
     start: Vec<J>,
     push: &mut dyn FnMut(&Out) -> Result<Vec<J>>,
@@ -633,7 +634,7 @@ fn items(
         Ok(new) if new.is_empty() && matches!(out, Out::Ping) => item(None),
         Ok(new) => {
             for j in new {
-                if item(Some(j)) == Flow::Stop {
+                if item(Some(j).filter(|j| !j.is_null())) == Flow::Stop {
                     return Flow::Stop;
                 }
             }
@@ -892,7 +893,7 @@ impl Asked<'_> {
         debug.say(&plan);
         let mut out = openai::Stream::new(&svc.parts.model, plan.ids.len(), validator);
         let start = out.start();
-        let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut |o| out.push(o), openai::collect);
+        let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut |o| out.push(o).map(|new| if new.is_empty() && out.keep_alive_due() { vec![J::Null] } else { new }), openai::collect);
         let done = if streamed { self.close(Api::OpenAi, ran) } else { ran };
         left(done, &cancel)
     }
