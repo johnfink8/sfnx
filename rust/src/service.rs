@@ -1550,10 +1550,13 @@ mod tests {
         let again = joined.get(&dir, &encoded).unwrap();
         assert!(Arc::ptr_eq(&first, &again));
         let path = first.path.clone();
+        // the path has a descriptor's number, which another test may be given next
+        let file = |p: &Path| fs::metadata(p).ok().map(|m| (std::os::unix::fs::MetadataExt::dev(&m), std::os::unix::fs::MetadataExt::ino(&m)));
+        let was = file(&path);
         joined.clear();
         assert_eq!(read(&path), b"onetwo"); // still the requests'
         drop((first, again));
-        assert!(!path.exists());
+        assert!(was.is_some() && file(&path) != was);
         // many small ones: the oldest go
         for i in 0..JOINED_FILES + 10 {
             let p = dir.join(format!("p{i}.sve"));

@@ -694,6 +694,7 @@ pub mod tests {
         conn.watch(&cancel);
         conn.start_events().unwrap();
         task.abort();
+        assert!(runtime.block_on(task).unwrap_err().is_cancelled());
         assert!(conn.end().is_err() && cancel.is_set() && conn.output_left().is_none());
         drop(c);
     }
