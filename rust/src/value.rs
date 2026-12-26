@@ -1,11 +1,8 @@
-//! A request's JSON values, read from the Python objects, and Python's spelling of them.
+//! A JSON value and Python's spelling of it.
 use minijinja::value::{Value, ValueKind};
-use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum J {
     Null,
     Bool(bool),
@@ -17,34 +14,44 @@ pub enum J {
 }
 
 impl J {
-    pub fn from_py(o: &Bound<'_, PyAny>) -> PyResult<J> {
-        if o.is_none() {
-            return Ok(J::Null);
+    pub fn obj<const N: usize>(items: [(&str, J); N]) -> J {
+        J::Map(items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+    }
+
+    /// Python's `d[key] = v`: in the key's place, else at the end. Panics on a value that is no map.
+    pub fn set(&mut self, key: &str, v: J) {
+        let J::Map(m) = self else { panic!("set {key:?} on a value that is not an object") };
+        match m.iter_mut().find(|(k, _)| k == key) {
+            Some(x) => x.1 = v,
+            None => m.push((key.to_owned(), v)),
         }
-        if let Ok(s) = o.cast::<PyString>() {
-            return Ok(J::Str(s.to_str()?.to_owned()));
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, J::Null)
+    }
+
+    pub fn list(&self) -> Option<&[J]> {
+        match self {
+            J::List(l) => Some(l),
+            _ => None,
         }
-        if let Ok(d) = o.cast::<PyDict>() {
-            let mut out = Vec::with_capacity(d.len());
-            for (k, v) in d.iter() {
-                let k = k.cast::<PyString>().map_err(|_| PyTypeError::new_err("an object's key is not a string"))?;
-                out.push((k.to_str()?.to_owned(), J::from_py(&v)?));
-            }
-            return Ok(J::Map(out));
+    }
+
+    pub fn map(&self) -> Option<&[(String, J)]> {
+        match self {
+            J::Map(m) => Some(m),
+            _ => None,
         }
-        if let Ok(l) = o.cast::<PyList>() {
-            return l.iter().map(|x| J::from_py(&x)).collect::<PyResult<_>>().map(J::List);
+    }
+
+    /// A number, never a bool.
+    pub fn num(&self) -> Option<f64> {
+        match self {
+            J::Int(i) => Some(*i as f64),
+            J::Float(f) => Some(*f),
+            _ => None,
         }
-        if let Ok(b) = o.cast::<PyBool>() {
-            return Ok(J::Bool(b.is_true()));
-        }
-        if o.cast::<PyInt>().is_ok() {
-            return o.extract::<i128>().map(J::Int).map_err(|_| PyValueError::new_err("an integer is wider than 128 bits"));
-        }
-        if let Ok(f) = o.cast::<PyFloat>() {
-            return Ok(J::Float(f.value()));
-        }
-        Err(PyTypeError::new_err(format!("{} is not a JSON value", o.get_type().name()?)))
     }
 
     pub fn get(&self, key: &str) -> Option<&J> {
@@ -87,6 +94,51 @@ impl J {
     }
 }
 
+impl From<&str> for J {
+    fn from(s: &str) -> J {
+        J::Str(s.to_owned())
+    }
+}
+
+impl From<String> for J {
+    fn from(s: String) -> J {
+        J::Str(s)
+    }
+}
+
+impl From<bool> for J {
+    fn from(b: bool) -> J {
+        J::Bool(b)
+    }
+}
+
+impl From<f64> for J {
+    fn from(f: f64) -> J {
+        J::Float(f)
+    }
+}
+
+macro_rules! whole {
+    ($($t:ty),*) => {$(impl From<$t> for J {
+        fn from(n: $t) -> J {
+            J::Int(n as i128)
+        }
+    })*};
+}
+whole!(i32, u16, u32, i64, u64, usize);
+
+impl<T: Into<J>> From<Option<T>> for J {
+    fn from(v: Option<T>) -> J {
+        v.map_or(J::Null, Into::into)
+    }
+}
+
+impl From<Vec<J>> for J {
+    fn from(l: Vec<J>) -> J {
+        J::List(l)
+    }
+}
+
 /// str.isspace(), which str.strip() uses: White_Space and the four separators U+001C..U+001F.
 pub fn py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
@@ -97,14 +149,20 @@ pub fn py_strip(s: &str) -> &str {
 }
 
 /// repr(float), which json.dumps writes.
-fn py_float(f: f64, out: &mut String) {
+pub fn py_float(f: f64, out: &mut String) {
     if f.is_nan() {
         return out.push_str("NaN");
     }
     if f.is_infinite() {
         return out.push_str(if f > 0.0 { "Infinity" } else { "-Infinity" });
     }
-    let sci = format!("{:e}", f.abs());
+    let mut sci = format!("{:e}", f.abs());
+    // halfway between two shortest spellings Python takes the even digit, as rounding to that many digits does
+    let digits = sci.bytes().take_while(|c| *c != b'e').filter(u8::is_ascii_digit).count();
+    let even = format!("{:.*e}", digits - 1, f.abs());
+    if even.parse() == Ok(f.abs()) {
+        sci = even;
+    }
     let (mant, exp) = sci.split_once('e').expect("LowerExp writes an exponent");
     let exp: i32 = exp.parse().expect("LowerExp writes a decimal exponent");
     let digits: String = mant.chars().filter(|c| *c != '.').collect();
@@ -136,7 +194,7 @@ fn py_float(f: f64, out: &mut String) {
     }
 }
 
-fn py_string(s: &str, out: &mut String) {
+pub fn py_string(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {

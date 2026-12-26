@@ -1,19 +1,24 @@
 [package]
-name = "sfnx-prompt"
+name = "sfnx-front"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
 [lib]
-name = "sfnx_prompt"
-crate-type = ["cdylib"]
+name = "sfnx_front"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# the prompt path as a Python module (check.py, bench.py)
+python = ["dep:pyo3"]
 
 [dependencies]
 aho-corasick = "1.1.5"
+libc = "0.2"
 memchr = "2"
 minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "macros", "std_collections", "adjacent_loop_items", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
-pyo3 = { version = "0.30.1", features = ["abi3-py314", "extension-module"] }
+pyo3 = { version = "0.30.1", features = ["abi3-py314", "extension-module"], optional = true }
 rustc-hash = "2"
 serde_json = "1"
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }

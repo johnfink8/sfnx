@@ -211,10 +211,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "sfnx-prompt"
+name = "sfnx-front"
 version = "0.0.0"
 dependencies = [
  "aho-corasick",
+ "libc",
  "memchr",
  "minijinja",
  "minijinja-contrib",

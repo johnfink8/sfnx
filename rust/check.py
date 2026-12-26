@@ -1,7 +1,7 @@
 """The Rust prompt path against Service.encode_prompt, on every pack: random conversations (the ids, turn after turn
 through both sides' kept prompts, or the same refusal), random text, and every character's class.
 
-  python rust/check.py PACK [conversations] [seed]      # from the checkout, with sfnx_prompt importable
+  python rust/check.py PACK [conversations] [seed]      # from the checkout, with sfnx_front importable
 """
 import json
 import random
@@ -16,7 +16,7 @@ if sys.platform != "linux":            # front/lifeline.py needs Linux's prctl; 
     sys.modules["front.lifeline"].popen = None
 
 import regex  # noqa: E402
-import sfnx_prompt  # noqa: E402
+import sfnx_front  # noqa: E402
 from front import server  # noqa: E402
 from front import frontend  # noqa: E402
 
@@ -39,7 +39,7 @@ def python_side(pack):
 
 
 def rust_side(svc, pack):
-    return sfnx_prompt.PromptPath(ROOT / "data" / pack, svc.profile.tool_response_wrap)
+    return sfnx_front.PromptPath(ROOT / "data" / pack, svc.profile.tool_response_wrap)
 
 
 def rust_ids(rs, svc, messages, tools, kwargs, store=True):

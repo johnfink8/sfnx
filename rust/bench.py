@@ -1,7 +1,7 @@
 """Preparing a follow-up turn, from the converted request to the engine's id text: Service.encode_prompt and the Rust
 prompt path, on the same conversations (many short tool turns, all but the last exchange seen before).  CPU only.
 
-  python rust/bench.py PACK      # from the checkout, with sfnx_prompt importable
+  python rust/bench.py PACK      # from the checkout, with sfnx_front importable
 """
 import json
 import random
