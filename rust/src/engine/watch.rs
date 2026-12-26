@@ -153,12 +153,15 @@ mod tests {
     #[test]
     fn a_stopped_request_has_its_own_time() {
         let mut w = Watch::new(1e-9);
+        let tick = || std::thread::sleep(std::time::Duration::from_millis(1)); // past one step of any clock
         w.read_ends();
+        tick();
         assert!(w.expired());
         assert_eq!(w.stops(), 1e-9);
         w.read_ends(); // a token that was on its way
         assert!(!w.expired());
         w.read_starts(0);
+        tick();
         assert!(w.expired());
     }
 

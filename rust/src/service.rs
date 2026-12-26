@@ -80,9 +80,12 @@ pub struct Done {
     pub stop_sequence: Option<String>,
 }
 
-/// The pictures of a prompt in one file, deleted once no request and no later turn needs it.
+/// The pictures of a prompt in one file, gone once no request and no later turn needs it.
 struct Pictures {
+    /// Where the engine opens it.
     path: PathBuf,
+    /// The file itself when it is in memory: it has no name, so it lasts as long as this.
+    memory: Option<fs::File>,
     keys: Vec<String>,
     bytes: u64,
 }
@@ -126,7 +129,8 @@ fn picture_keys(encoded: &[Encoded]) -> Vec<String> {
 
 impl Drop for Pictures {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_file(&self.path)
+        if self.memory.is_none()
+            && let Err(e) = fs::remove_file(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
             say!("could not delete {}: {e}", self.path.display());
@@ -298,32 +302,24 @@ fn check_sampling(req: &mut J) -> Result<()> {
     Ok(())
 }
 
-const SHM_NAME: &str = "sfnx-vision-";
-
-/// The files a server that was killed left in memory.
-fn clear_leftovers() {
-    let Ok(all) = fs::read_dir("/dev/shm") else { return };
-    for f in all.flatten() {
-        let name = f.file_name().to_string_lossy().into_owned();
-        let pid = name.strip_prefix(SHM_NAME).and_then(|r| r.split_once("-req-")).and_then(|(pid, _)| pid.parse::<i32>().ok());
-        let ended = pid.is_some_and(|p| unsafe { libc::kill(p, 0) } != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH));
-        // another user's cannot be deleted, and is that user's
-        if ended && fs::remove_file(f.path()).is_ok() {
-            say!("deleted {}, left by a server that was killed", f.path().display());
-        }
+/// A file in memory without a name, and the path under which the engine opens it. Not in /dev/shm: systemd-logind deletes
+/// a user's files there when the user's last login ends (RemoveIPC), whoever still needs them.
+#[cfg(target_os = "linux")]
+fn memory_file() -> io::Result<(fs::File, PathBuf)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let fd = unsafe { libc::memfd_create(c"sfnx-pictures".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: just made, and nobody else's.
+    let f = unsafe { fs::File::from_raw_fd(fd) };
+    let path = PathBuf::from(format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()));
+    Ok((f, path))
 }
 
-/// A file for a prompt's pictures: in memory when that has room, as it is read back at once, else in `dir`.
-fn pictures_path(dir: &Path, bytes: u64) -> PathBuf {
-    let name = format!("req-{}.sve", hex_id(12));
-    let mut fs: libc::statvfs = unsafe { std::mem::zeroed() };
-    let shm = c"/dev/shm";
-    let room = unsafe { libc::access(shm.as_ptr(), libc::W_OK) == 0 && libc::statvfs(shm.as_ptr(), &mut fs) == 0 };
-    if room && fs.f_bavail as u64 * fs.f_frsize as u64 > 2 * bytes + (16 << 20) {
-        return PathBuf::from(format!("/dev/shm/{SHM_NAME}{}-{name}", std::process::id()));
-    }
-    dir.join(name)
+#[cfg(not(target_os = "linux"))]
+fn memory_file() -> io::Result<(fs::File, PathBuf)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn join_pictures(dir: &Path, encoded: &[Encoded], keys: Vec<String>) -> io::Result<Pictures> {
@@ -332,10 +328,23 @@ fn join_pictures(dir: &Path, encoded: &[Encoded], keys: Vec<String>) -> io::Resu
         bytes += fs::metadata(p)?.len();
     }
     // made first, so a file written half way is deleted as well
-    let out = Pictures { path: pictures_path(dir, bytes), keys, bytes };
-    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&out.path)?;
+    let mut out = Pictures { path: dir.join(format!("req-{}.sve", hex_id(12))), memory: None, keys, bytes };
+    let mut on_disk;
+    let f = match memory_file() {
+        Ok((f, path)) => {
+            out.path = path;
+            out.memory.insert(f)
+        }
+        Err(e) => {
+            if e.kind() != io::ErrorKind::Unsupported {
+                say!("no file in memory for the pictures ({e}): written to {}", out.path.display());
+            }
+            on_disk = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out.path)?;
+            &mut on_disk
+        }
+    };
     for (p, _) in encoded {
-        io::copy(&mut fs::File::open(p)?, &mut f)?;
+        io::copy(&mut fs::File::open(p)?, f)?;
     }
     f.flush()?;
     Ok(out)
@@ -352,7 +361,6 @@ impl Service {
     }
 
     pub fn new(parts: Parts) -> std::result::Result<Arc<Service>, String> {
-        clear_leftovers();
         let mut stops = FxHashMap::default();
         for t in parts.profile.stop_tokens {
             let (id, text) = (encode(&parts.tok, t), encode_plain(&parts.tok, t));
@@ -1494,5 +1502,46 @@ impl Service {
         let engine = &self.parts.engine;
         let log = engine.log().map(|(p, _)| format!(" Its log: {}", p.display())).unwrap_or_default();
         say!("{e}. {} The next request starts the engine again.{log}", engine.death_note());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// What systemd-logind does to this user's files when their last login ends.
+    fn logged_out() {
+        let ours = format!("sfnx-vision-{}-", std::process::id());
+        for f in fs::read_dir("/dev/shm").into_iter().flatten().flatten() {
+            if f.file_name().to_string_lossy().starts_with(&ours) {
+                fs::remove_file(f.path()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_requests_pictures_last_as_long_as_it_does() {
+        let dir = std::env::temp_dir().join(format!("sfnx-pictures-{}", hex_id(12)));
+        fs::create_dir(&dir).unwrap();
+        let encoded: Vec<Encoded> = [("a.sve", "one"), ("b.sve", "two")].map(|(n, text)| (dir.join(n), text.len())).into();
+        for ((p, _), text) in encoded.iter().zip(["one", "two"]) {
+            fs::write(p, text).unwrap();
+        }
+        let joined = Joined::default();
+        let first = joined.get(&dir, &encoded).unwrap();
+        logged_out();
+        // another process, as the engine is
+        let read = |p: &Path| Command::new("cat").arg(p).output().unwrap().stdout;
+        assert_eq!(read(&first.path), b"onetwo");
+        assert_eq!(read(&first.path), b"onetwo"); // from the start again
+        let again = joined.get(&dir, &encoded).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        let path = first.path.clone();
+        joined.clear();
+        assert_eq!(read(&path), b"onetwo"); // still the requests'
+        drop((first, again));
+        assert!(!path.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
