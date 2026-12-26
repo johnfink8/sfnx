@@ -586,6 +586,10 @@ impl Core {
         };
         match verdict {
             Verdict::Fine => {}
+            Verdict::Working if self.lock().run_of(generation).is_some_and(|r| !r.slots.is_empty()) => say(&format!(
+                "[sfnx] the engine has said nothing for {age:.0} s but is still working; it is not ended (with slots there is \
+                 no limit on that). If it is stuck, restart the server."
+            )),
             Verdict::Working => say(&format!(
                 "[sfnx] the engine has said nothing for {age:.0} s but is still working; it is not ended (the limit is \
                  engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower."

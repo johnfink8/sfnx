@@ -119,9 +119,9 @@ def free_port():
 
 
 class Running:
-    """A server on the fake engine, in its own directory."""
+    """A server on the fake engine, in its own directory; `up`: waits until it answers."""
 
-    def __init__(self, command, out, pack, batch=0, more=None, env=None, server_env=None):
+    def __init__(self, command, out, pack, batch=0, more=None, env=None, server_env=None, up=True):
         self.out, self.port = Path(out).resolve(), free_port()
         self.out.mkdir(parents=True, exist_ok=True)
         self.log = self.out / "engine.jsonl"
@@ -135,6 +135,8 @@ class Running:
         self.proc = subprocess.Popen([*command, "--engine", "sfnx", "--config", str(self.out / "config.json"), "--port", str(self.port)],
                                      stdout=self.journal, stderr=subprocess.STDOUT, start_new_session=True, env={**os.environ, **(server_env or {})})
         self.url = f"http://127.0.0.1:{self.port}"
+        if not up:
+            return
         end = time.monotonic() + 60
         while True:
             try:

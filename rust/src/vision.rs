@@ -22,6 +22,7 @@ mod tiff;
 
 /// A picture at a URL is read up to this (the web app attaches pictures of up to 20 MB).
 const IMAGE_URL_MAX: u64 = 32 << 20;
+const IMAGE_FILE_MAX: u64 = 256 << 20;
 /// The pictures whose embeddings are kept.
 const KEPT: usize = 64;
 
@@ -153,7 +154,20 @@ impl Encoder {
         }
     }
 
-    /// `keep`: the pictures this request has already, whose files stay.
+    /// An encoder that ends is started again and gets the picture once more: only one it ends on twice is the picture's
+    /// fault.
+    fn encode_surely(&self, source: &ImageSource, keep: &[Encoded]) -> Result<Encoded> {
+        match self.encode(source, keep) {
+            Err(Error::EngineDied(_)) => {}
+            r => return r,
+        }
+        println!("[sfnx] the vision encoder stopped; starting it again");
+        let _ = io::stdout().flush();
+        self.restart().map_err(|e| Error::EngineDied(format!("the vision encoder failed to start: {e}")))?;
+        self.encode(source, keep).map_err(|e| if let Error::EngineDied(m) = e { Error::Invalid(m) } else { e })
+    }
+
+    /// `keep`: the pictures this request has already, whose files stay. EngineDied: the encoder has ended.
     fn encode(&self, source: &ImageSource, keep: &[Encoded]) -> Result<Encoded> {
         let sent = match source {
             ImageSource::Named(s) => Cow::Owned(load(s)?),
@@ -173,12 +187,12 @@ impl Encoder {
 
         let mut cache = lock(&self.cache);
         let failed = |what: String| Error::Invalid(format!("the image could not be read: {what}"));
+        let stopped = || Error::EngineDied("the image could not be read: the vision encoder stopped".into());
         let (img, out) = (format!("{key}.img"), format!("{key}.sve"));
         let picture = self.dir.join(&img);
-        let line = fs::write(&picture, &data).map_err(|e| failed(format!("{}: {e}", picture.display()))).and_then(|()| {
-            let gone = || failed("the vision encoder stopped".into());
-            let p = self.running().ok_or_else(gone)?;
-            p.send(&format!("ENC {img} {out}\n")).map_err(|_| gone())?;
+        let line = fs::write(&picture, &data).map_err(|e| not_kept(&picture, &e)).and_then(|()| {
+            let p = self.running().ok_or_else(stopped)?;
+            p.send(&format!("ENC {img} {out}\n")).map_err(|_| stopped())?;
             p.line(self.encode_s, "the image could not be read").map_err(Error::Invalid)
         });
         let _ = fs::remove_file(&picture);
@@ -190,7 +204,7 @@ impl Encoder {
                 count.ok_or_else(|| failed(format!("the encoder answered {line:?}")))?
             }
             None if line.starts_with("ERR") => return Err(failed(line.chars().skip(4).collect())),
-            None => return Err(failed("the vision encoder stopped".into())),
+            None => return Err(stopped()),
         };
         let encoded = (self.dir.join(out), tokens);
         cache.push(Kept { key, sent: converted.then_some(hash), file: encoded.0.clone(), tokens });
@@ -209,7 +223,7 @@ impl Encoder {
     /// A kept picture, which becomes the most recently used.
     fn find(&self, wanted: impl Fn(&Kept) -> bool) -> Result<Option<Encoded>> {
         let mut cache = lock(&self.cache);
-        self.ensure_dir(&mut cache).map_err(|e| Error::Invalid(format!("the image could not be read: {}: {e}", self.dir.display())))?;
+        self.ensure_dir(&mut cache).map_err(|e| not_kept(&self.dir, &e))?;
         Ok(cache.iter().position(wanted).map(|i| {
             let k = cache.remove(i);
             let encoded = (k.file.clone(), k.tokens);
@@ -249,10 +263,15 @@ impl Vision for Encoder {
         let mut out = vec![];
         for s in sources {
             still_here(cancel)?;
-            out.push(self.encode(s, &out)?);
+            out.push(self.encode_surely(s, &out)?);
         }
         Ok(out)
     }
+}
+
+/// A file of the server's own could not be written: no fault of the request.
+fn not_kept(path: &Path, e: &io::Error) -> Error {
+    Error::Busy(format!("the image could not be handed to the vision encoder: {}: {e}", path.display()), None)
 }
 
 /// The running encoder. Its lines are read on a thread of their own, so a wait for one can end.
@@ -419,6 +438,10 @@ pub fn load(source: &str) -> Result<Vec<u8>> {
         None => source,
     };
     if !path.is_empty() && Path::new(path).is_file() {
+        let bytes = fs::metadata(path).map_or(0, |m| m.len());
+        if bytes > IMAGE_FILE_MAX {
+            return Err(Error::Invalid(format!("the image could not be read from {path} (larger than {} MiB)", IMAGE_FILE_MAX >> 20)));
+        }
         return fs::read(path).map_err(|e| Error::Invalid(format!("the image could not be read from {path} ({e})")));
     }
     Err(Error::invalid("an image must be a data: URL, an http(s) URL or a local file path"))

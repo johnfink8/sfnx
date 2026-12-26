@@ -5,16 +5,19 @@ use rustc_hash::FxHashMap;
 
 /// Deeper than any request; well inside a connection thread's stack.
 const DEPTH_MAX: usize = 400;
+/// One takes 32 bytes and more, and a request body may hold a hundred million.
+const VALUES_MAX: usize = 5_000_000;
 
 struct Reader<'a> {
     s: &'a str,
     b: &'a [u8],
     at: usize,
+    values: usize,
 }
 
 /// json.loads, with its messages.
 pub fn loads(s: &str) -> Result<J, String> {
-    let mut r = Reader { s, b: s.as_bytes(), at: 0 };
+    let mut r = Reader { s, b: s.as_bytes(), at: 0, values: 0 };
     r.space();
     let v = r.value(0)?;
     r.space();
@@ -49,6 +52,10 @@ impl Reader<'_> {
     fn value(&mut self, depth: usize) -> Result<J, String> {
         if depth > DEPTH_MAX {
             return Err(self.bad("Nested too deeply", self.at));
+        }
+        self.values += 1;
+        if self.values > VALUES_MAX {
+            return Err(self.bad("Too many values", self.at));
         }
         match self.b.get(self.at) {
             Some(b'"') => self.string().map(J::Str),

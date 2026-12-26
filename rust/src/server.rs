@@ -1380,6 +1380,8 @@ mod tests {
         assert_eq!(ask(port, "POST", CHAT, &[JSON], &nest(399)).0, 200);
         let (code, body) = ask(port, "POST", CHAT, &[JSON], &nest(100_000));
         assert!(code == 400 && json::dumps(&body).contains("Nested too deeply"));
+        let (code, body) = ask(port, "POST", CHAT, &[JSON], &format!("{{\"a\": [{}0]}}", "0,".repeat(5_000_000)));
+        assert!(code == 400 && json::dumps(&body).contains("Too many values"));
         // the connection thread's stack also holds the template and the schema checker over a value that deep
         let run = std::thread::Builder::new().stack_size(STACK).spawn(move || {
             let v = json::loads(&nest(399)).unwrap();

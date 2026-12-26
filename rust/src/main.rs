@@ -78,8 +78,18 @@ fn run(args: Vec<String>) -> Result<(), (i32, String)> {
     // before anything slow starts: a signal while the model loads takes the clean way too
     let started = Arc::new(Started::default());
     let at_stop = started.clone();
-    process::on_stop(move || at_stop.stop());
+    process::on_stop(move || {
+        let s = at_stop.clone();
+        // a thread each: the first waits for the engine's end, and the next must get through meanwhile
+        if std::thread::Builder::new().name("stop".into()).spawn(move || s.stop()).is_err() {
+            at_stop.stop();
+        }
+    });
     start(cfg, &started).inspect_err(|_| {
+        // what a stop cut short is no failure: the stop ends the process
+        while started.signals.load(Ordering::SeqCst) > 0 {
+            std::thread::park();
+        }
         started.close();
     })
 }
@@ -150,6 +160,8 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
                 eos: profile.eos_ids.to_vec(),
                 silence_s: cfg.silence_s,
                 gpu_busy: Box::new(move || cards.gpu_busy()),
+            }, |e| {
+                let _ = started.engine.set(e); // known while it loads: a stop then ends it cleanly
             })
             .map_err(|e| stop(e.to_string()))?;
             (engine, vision)

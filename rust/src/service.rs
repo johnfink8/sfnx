@@ -638,6 +638,7 @@ impl Service {
             ids.extend(encode(&self.parts.tok, f));
         }
         let mut encoded = vec![];
+        let mut turn = None;
         if !images.is_empty() {
             let Some(vision) = &self.parts.vision else {
                 return Err(Error::invalid(
@@ -646,11 +647,10 @@ impl Service {
             };
             // downloaded before the turn is taken: a slow server must not hold every other request
             let sources = images.iter().map(|s| Self::fetch(s, &mut fetched, cancel)).collect::<Result<Vec<_>>>()?;
-            {
-                // the encoder and the engine must not both run on the GPU
-                let _turn = self.picture_turn(cancel)?;
-                encoded = vision.encode_all(&sources, cancel)?;
-            }
+            // the encoder and the engine must not both run on the GPU; kept until the files are joined, as another request's
+            // pictures can push these out
+            turn = Some(self.picture_turn(cancel)?);
+            encoded = vision.encode_all(&sources, cancel)?;
             ids = self.place_pictures(ids, &encoded)?;
         }
         let engine = &self.parts.engine;
@@ -695,10 +695,11 @@ impl Service {
         // written once nothing above can refuse the request
         let pictures = match (&self.parts.vision, encoded.is_empty()) {
             (Some(v), false) => {
-                Some(self.joined.get(&v.dir(), &encoded).map_err(|e| Error::Invalid(format!("the pictures could not be handed to the engine: {e}")))?)
+                Some(self.joined.get(&v.dir(), &encoded).map_err(|e| Error::Busy(format!("the pictures could not be handed to the engine: {e}"), None))?)
             }
             _ => None,
         };
+        drop(turn);
         if let J::Map(m) = &mut req {
             m.retain(|(k, _)| !matches!(k.as_str(), "messages" | "tools" | "input" | "system" | "instructions"));
         }

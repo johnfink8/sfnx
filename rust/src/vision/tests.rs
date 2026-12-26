@@ -225,14 +225,34 @@ fn a_silent_encoder_is_ended() {
 
 #[test]
 fn the_encoders_refusal_and_its_end() {
-    let e = started("echo READY; read a; echo 'ERR no image chunk'; read a; echo OK; read a; exit");
+    let e = started("echo READY; read a; echo 'ERR no image chunk'; read a; echo OK; read a");
     assert_eq!(why(all(&e, &[bmp(0)])), "the image could not be read: no image chunk");
     assert!(why(all(&e, &[bmp(0)])).contains("the encoder answered"));
-    assert_eq!(why(all(&e, &[bmp(0)])), "the image could not be read: the vision encoder stopped");
-    assert!(e.running().unwrap().wait(Duration::from_secs(5)));
-    // its pipe is gone now
-    assert_eq!(why(all(&e, &[bmp(1)])), "the image could not be read: the vision encoder stopped");
+    // it stops, and the one started in its place refuses the picture
+    assert_eq!(why(all(&e, &[bmp(0)])), "the image could not be read: no image chunk");
     assert_eq!(files(&e, ".img"), 0);
+    e.shutdown();
+}
+
+#[test]
+fn an_encoder_that_stops_costs_no_other_picture() {
+    // the first one stops at its first picture, whichever that is
+    let e = started("echo READY; read a; [ -e once ] || { touch once; exit; }; echo 'OK 7'; read a; echo 'OK 8'; read a");
+    assert_eq!(all(&e, &[bmp(0), bmp(1)]).unwrap().iter().map(|p| p.1).collect::<Vec<_>>(), [7, 8]);
+    e.shutdown();
+
+    // a picture it always stops on is refused, and the next one is read
+    let e = started("echo READY; while read a; do set -- $a; grep -q BAD $2 && exit; echo 'OK 7'; done");
+    let ImageSource::Bytes(good) = bmp(0) else { unreachable!() };
+    assert_eq!(why(all(&e, &[bytes(&[&good[..], b"BAD"].concat())])), "the image could not be read: the vision encoder stopped");
+    assert_eq!(all(&e, &[bmp(1)]).unwrap()[0].1, 7);
+    e.shutdown();
+}
+
+#[test]
+fn an_encoder_that_does_not_come_back_is_the_servers_fault() {
+    let e = started("[ -e once ] && exit; touch once; echo READY; read a");
+    assert!(matches!(all(&e, &[bmp(0)]), Err(Error::EngineDied(m)) if m.starts_with("the vision encoder failed to start: ")));
     e.shutdown();
 }
 
@@ -278,11 +298,11 @@ fn restart_unload_and_shutdown() {
     e.unload();
     assert!(!e.alive() && file.exists());
     assert!(fs::read_to_string(e.dir.join("lines")).unwrap().ends_with("QUIT  \n"));
-    // the cached picture needs no encoder; a new one does
+    // the cached picture needs no encoder; a new one starts it
     all(&e, &[bmp(0)]).unwrap();
-    why(all(&e, &[bmp(1)]));
-    e.restart().unwrap();
+    assert!(!e.alive());
     all(&e, &[bmp(1)]).unwrap();
+    assert!(e.alive());
     e.shutdown();
     assert!(!e.alive() && !e.dir.exists());
 }

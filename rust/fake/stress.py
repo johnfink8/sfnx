@@ -255,6 +255,31 @@ def killed(s):
     gone(engine)
 
 
+def second_stop(s):
+    """A second Ctrl+C ends an engine that ignores the first."""
+    engine = int((s.out / "engine.pid").read_text())
+    s.proc.send_signal(signal.SIGINT)
+    time.sleep(1)
+    assert s.proc.poll() is None, "the engine did not ignore QUIT"
+    s.proc.send_signal(signal.SIGINT)
+    s.proc.wait(5)
+    gone(engine)
+
+
+def stops_while_loading(s):
+    """A stop while the model loads waits for the engine's own end."""
+    end, engine = time.monotonic() + 10, s.out / "engine.pid"
+    while not engine.exists():
+        assert time.monotonic() < end, "no engine"
+        time.sleep(0.05)
+    time.sleep(0.3)
+    s.proc.send_signal(signal.SIGTERM)
+    assert s.proc.wait(15) == 0
+    gone(int(engine.read_text()), 0.2)
+    said = (s.out / "server.log").read_text()
+    assert said.rstrip().endswith("stopped") and "not start" not in said, said
+
+
 def quietly(s):
     try:
         Client(s, body("slow"))
@@ -276,7 +301,7 @@ def gone(pid, within=5.0):
 TESTS = [(yields_to_short, 2), (yields_beside_a_slot, 3), (long_long_short, 2), (many_share_the_slots, 4), (many_share_the_slots, 0),
          (a_slot_refused, 4), (leaves, 4), (leaves, 0), (leaves_the_queue, 0), (crash, 4), (crash, 0), (crash_for_good, 4),
          (crash_for_good, 0), (hangs, 4), (hangs, 0), (chaos, 4), (chaos, 2), (chaos, 0), (stops_while_busy, 4), (stops_while_busy, 0),
-         (killed, 4), (killed, 0)]
+         (killed, 4), (killed, 0), (second_stop, 4), (stops_while_loading, 4)]
 
 
 def one(test, batch):
@@ -284,7 +309,12 @@ def one(test, batch):
     out = Path(sys.argv[1]) / re.sub(r"\W+", "-", name)
     env = {"FAKE_TOKEN_S": "0.002"}
     server = {"STRATA_ENGINE_STALL_S": "4"} if test is hangs else {}
-    s = Running(sys.argv[sys.argv.index("--") + 1:], out, option("--pack"), batch, {"api_monitor": True}, env, server)
+    if test is second_stop:
+        env["FAKE_DEAF"] = "1"
+    if test is stops_while_loading:
+        env["FAKE_READY_S"] = "4"
+        (out / "engine.pid").unlink(missing_ok=True)
+    s = Running(sys.argv[sys.argv.index("--") + 1:], out, option("--pack"), batch, {"api_monitor": True}, env, server, up=test is not stops_while_loading)
     late = threading.Timer(DEADLINE_S, lambda: os.killpg(s.proc.pid, signal.SIGKILL))
     late.start()
     try:

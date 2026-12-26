@@ -98,10 +98,12 @@ fn trace(what: &[&str]) {
 }
 
 /// Starts the engine and waits for READY.
-pub fn start(spawn: Spawn) -> Result<Arc<dyn Engine>> {
-    let engine = Resident::new(spawn, Limits::default());
+/// `made`: gets it before it starts.
+pub fn start(spawn: Spawn, made: impl FnOnce(Arc<dyn Engine>)) -> Result<Arc<dyn Engine>> {
+    let engine = Arc::new(Resident::new(spawn, Limits::default()));
+    made(engine.clone());
     engine.first_start()?;
-    Ok(Arc::new(engine))
+    Ok(engine)
 }
 
 /// The engine's process and everyone who waits for it. Dropping it ends the process.

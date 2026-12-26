@@ -342,6 +342,31 @@ pub fn engine_silence_s(cfg: &J) -> Result<f64, String> {
     }
 }
 
+/// reasoning_close_retry, answer_room and fit_max_tokens.
+fn switches(cfg: &J) -> Result<(bool, bool, bool), String> {
+    let on = |k: &str, default: bool| match cfg.get(k) {
+        None | Some(J::Null) => Ok(default),
+        Some(J::Bool(b)) => Ok(*b),
+        Some(v) => Err(format!("\"{k}\" must be true or false, not {}", py_repr(v))),
+    };
+    Ok((on("reasoning_close_retry", false)?, on("answer_room", true)?, on("fit_max_tokens", true)?))
+}
+
+/// The environment's numbers, which are read where they are used: one that is no number is refused at the start.
+fn numbers(env: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    for k in ["STRATA_ENGINE_READY_S", "STRATA_ENGINE_STALL_S", "STRATA_VISION_READY_S", "STRATA_VISION_ENCODE_S"] {
+        if let Some(v) = env(k).filter(|v| !v.is_empty() && v.trim().parse::<f64>().map_or(true, f64::is_nan)) {
+            return Err(format!("{k}={v}: expected a number of seconds"));
+        }
+    }
+    for k in ["STRATA_MAX_BODY_MIB", "STRATA_HTTP_BACKLOG"] {
+        if let Some(v) = env(k).filter(|v| !v.is_empty() && py_int(v, 10).is_none()) {
+            return Err(format!("{k}={v}: expected a whole number"));
+        }
+    }
+    Ok(())
+}
+
 /// The config's own arguments, and --batch for "parallel".
 pub fn engine_args(cfg: &J) -> Result<Vec<String>, String> {
     let mut args = strings(cfg, "args")?;
@@ -795,8 +820,8 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         slots = requested.and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
     }
     let silence_s = engine_silence_s(&cfg).map_err(config)?;
-
-    let on = |k: &str, default: bool| if default { cfg.get(k) != Some(&J::Bool(false)) } else { cfg.get(k) == Some(&J::Bool(true)) };
+    numbers(env).map_err(stop)?;
+    let (close_retry, answer_room, fit) = switches(&cfg).map_err(config)?;
     let effort = J::obj([("reasoning_effort", cfg.get("reasoning_effort").cloned().unwrap_or_default())]);
     let effort = clean_shared(&effort).map_err(config)?.get("reasoning_effort").and_then(J::str).map(str::to_owned);
     let allowed_hosts = allowed_hosts(cfg.get("allowed_hosts"), &env("STRATA_ALLOWED_HOSTS").unwrap_or_default()).map_err(config)?;
@@ -843,9 +868,9 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
             sampling,
             reasoning_effort: effort,
             reasoning_budget_tokens: budget.max(0),
-            reasoning_close_retry: on("reasoning_close_retry", false),
-            answer_room: on("answer_room", true),
-            fit_max_tokens: a.fit || (!a.no_fit && on("fit_max_tokens", true)),
+            reasoning_close_retry: close_retry,
+            answer_room,
+            fit_max_tokens: a.fit || (!a.no_fit && fit),
             repeat_stop_tokens: usize::try_from(repeat_stop).unwrap_or(usize::MAX),
             anthropic_think_unasked: mode == "model",
         },
@@ -883,6 +908,7 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     let args = engine_args(&cfg)?;
     sampling_defaults(&cfg)?;
     engine_silence_s(&cfg).map_err(at)?;
+    switches(&cfg).map_err(at)?;
     child_env(&cfg, vec![], &[]).map_err(at)?;
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
 
@@ -1233,11 +1259,24 @@ mod tests {
             ("\"high\"", "\"max\"", "reasoning_effort: none, low"),
             ("\"port\": 0", "\"port\": 70000", "0..65535"),
             ("\"port\": 0", "\"port\": 0, \"api_monitor\": 1", "\"api_monitor\" must be true or false, not 1"),
+            ("\"fit_max_tokens\": false", "\"fit_max_tokens\": \"false\"", "\"fit_max_tokens\" must be true or false, not 'false'"),
+            ("\"answer_room\": false", "\"answer_room\": 0", "\"answer_room\" must be true or false, not 0"),
             ("\"tok\"", "\"gone\"", "the model's tokenizer is missing"),
             ("\"args\": [", "\"args\": [7, ", "list of strings, not 7"),
         ] {
             d.put("cfg.json", &cfg.replace(from, to));
             assert!(refusal(run(&[])).1.contains(why), "{why}");
+        }
+    }
+
+    #[test]
+    fn an_environment_number_is_a_number() {
+        let given = |k: &'static str, v: &'static str| numbers(&move |name: &str| (name == k).then(|| v.to_owned()));
+        for (k, v) in [("STRATA_ENGINE_STALL_S", "5m"), ("STRATA_VISION_ENCODE_S", "nan"), ("STRATA_MAX_BODY_MIB", "1GB"), ("STRATA_HTTP_BACKLOG", "lots")] {
+            assert!(given(k, v).unwrap_err().starts_with(&format!("{k}={v}: expected a ")));
+        }
+        for (k, v) in [("STRATA_ENGINE_STALL_S", " 0.5 "), ("STRATA_ENGINE_READY_S", "0"), ("STRATA_MAX_BODY_MIB", "64"), ("STRATA_HTTP_BACKLOG", "")] {
+            given(k, v).unwrap();
         }
     }
 

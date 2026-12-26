@@ -7,7 +7,8 @@ be tested on any machine. Every request line it is sent is written to FAKE_LOG a
 A reply's options: token_s and read_s (seconds per token, seconds to read the prompt), err (refuse with this text),
 die_after (exit after so many tokens), die_reading, hang (say nothing more), refuse (that many BGENs find their slot
 taken). @@echo-WORD@@ is answered with WORD twenty times. A file named broken in the working directory: it does not start.
-Environment: FAKE_TOKEN_S (every token's time), FAKE_READY_S (time to load), FAKE_NO_RAW=1 (an engine without raw_ids)."""
+Environment: FAKE_TOKEN_S (every token's time), FAKE_READY_S (time to load), FAKE_NO_RAW=1 (an engine without raw_ids),
+FAKE_DEAF=1 (one that ignores QUIT)."""
 import hashlib
 import json
 import os
@@ -109,6 +110,8 @@ class Engine:
                 continue
             with self.cv:
                 if words[0] == "QUIT":
+                    if os.environ.get("FAKE_DEAF") == "1":
+                        time.sleep(60)
                     break
                 if words[0] in ("STOP", "BSTOP", "BYIELD"):
                     self.note(signal=words[0])

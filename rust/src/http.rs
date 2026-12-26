@@ -102,6 +102,9 @@ fn limit_of(mib: Option<&str>) -> usize {
     usize::try_from(mib).ok().and_then(|n| n.checked_mul(1 << 20)).unwrap_or(usize::MAX)
 }
 
+/// How long a client may neither send what it announced nor take what is sent before its connection ends.
+const QUIET: Duration = Duration::from_secs(300);
+
 /// The connection's bytes, read ahead.
 struct Input {
     stream: Arc<TcpStream>,
@@ -311,6 +314,8 @@ impl Conn {
     /// Reads the request line and headers; None when there is no request to answer (or it was answered with a 4xx).
     pub fn accept(stream: TcpStream) -> io::Result<Option<Conn>> {
         stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(QUIET))?;
+        stream.set_write_timeout(Some(QUIET))?;
         let peer = stream.peer_addr()?.ip().to_string();
         let stream = Arc::new(stream);
         let input = Input { stream: stream.clone(), buf: vec![], at: 0, deadline: None };
@@ -448,8 +453,8 @@ impl Conn {
     }
 
     fn body_within(&mut self, limit: usize) -> Result<Vec<u8>> {
-        self.body_read = true;
         if self.request.chunked() {
+            self.body_read = true;
             return self.input.chunks(limit, true);
         }
         let Some(length) = py_int(self.request.header("Content-Length").unwrap_or("0"), 10).filter(|n| *n >= 0) else {
@@ -459,6 +464,7 @@ impl Conn {
         if length > limit {
             return Err(Error::Body(413, format!("the request body is larger than {} MiB (STRATA_MAX_BODY_MIB raises the limit)", limit >> 20)));
         }
+        self.body_read = true;
         let mut out = vec![];
         self.input.take(length, Some(&mut out)).map_err(gone)?;
         Ok(out)
