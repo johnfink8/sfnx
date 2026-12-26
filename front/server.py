@@ -570,6 +570,7 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    giveway_new = False                  # config "giveway_new_tokens": a read gives way by the tokens left to read (#656)
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -1221,9 +1222,28 @@ class StrataEngine:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
     def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to.
+        With giveway_new both sides are the tokens to read: the waiters' from _wait_len, this read's from _read_left."""
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
+
+    def _wait_len(self, prompt: list[int]) -> int:
+        """What a request waiting for the control lines registers for #656: its prompt's length, or with giveway_new
+        the tokens it would read - its prompt less the longest start of it a slot holds (a conversation's next turn
+        reads only the new part, however long the conversation is)."""
+        if not self.giveway_new:
+            return len(prompt)
+        with self.slot_cv:
+            held = max((self._held_prefix(b, prompt) for b in range(self.batch)), default=0)
+        return max(1, len(prompt) - held)
+
+    def _read_left(self, prompt: list[int], seen) -> int:
+        """The reading side of #656: its prompt's length, or with giveway_new what is left of this read by its last PP
+        line (`seen`: (read, total) as this request last saw it; the shared self.progress is reset when a request
+        arrives), its whole length before the first."""
+        if not self.giveway_new or not seen or seen[1] != len(prompt) or not 0 <= seen[0] <= seen[1]:
+            return len(prompt)
+        return seen[1] - seen[0]
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1244,7 +1264,7 @@ class StrataEngine:
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt))
+        ok = yield from self._take_control(cancel, self._wait_len(prompt))
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1258,7 +1278,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, self._wait_len(prompt))
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1275,10 +1295,14 @@ class StrataEngine:
                         with self.slot_cv:
                             return self.waiting > 0
 
+                    seen = None       # this read's last (read, total) from PP lines (_read_left)
+
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
-                        nonlocal reserved
+                        nonlocal reserved, seen
+                        if self.progress:
+                            seen = self.progress
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(self._read_left(prompt, seen))):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -1357,7 +1381,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, self._wait_len(prompt))
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1369,7 +1393,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, self._wait_len(prompt), after_epoch=epoch)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1385,11 +1409,14 @@ class StrataEngine:
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
                     asked = False
+                    seen = None       # this admission's last (read, total) from PP lines (_read_left)
 
                     def ask():        # as give_way above, for the slot this admission reads into
-                        nonlocal asked
+                        nonlocal asked, seen
+                        if self.progress:
+                            seen = self.progress
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._shorter_waiting(self._read_left(prompt, seen))):
                             self._send(f"BYIELD {slot}")
                             asked = True
 
@@ -1581,25 +1608,25 @@ class StrataEngine:
         free = [b for b in range(self.batch) if not self.slot_busy[b]]
         if not free:
             return None
-
-        def held_prefix(b):
-            # what of `prompt` the slot's cache serves: the slot's whole held stream (the prompt and what it decoded)
-            # when this prompt continues it, else its turn checkpoint - the engine takes one at the last <|im_start|> of
-            # a prompt (the next request of the chat renders the history again, but not the reply it decoded or the
-            # assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
-            # too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another
-            # slot and the request in that slot had overwritten the chat whose cache the next one needed)
-            h = self.slot_held[b]
-            if not h:
-                return 0
-            if len(h) < len(prompt) and prompt[:len(h)] == h:
-                return len(h)
-            k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
-            return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
-        best = max(free, key=held_prefix)
-        if held_prefix(best) >= 1:
+        best = max(free, key=lambda b: self._held_prefix(b, prompt))
+        if self._held_prefix(best, prompt) >= 1:
             return best
         return min(free, key=lambda b: (bool(self.slot_held[b]), self.slot_used[b]))
+
+    def _held_prefix(self, b: int, prompt: list[int]) -> int:
+        """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
+        and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the last
+        <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it decoded
+        or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's next turn
+        too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to another slot
+        and the request in that slot had overwritten the chat whose cache the next one needed)."""
+        h = self.slot_held[b]
+        if not h:
+            return 0
+        if len(h) < len(prompt) and prompt[:len(h)] == h:
+            return len(h)
+        k = len(h) - 1 - h[::-1].index(self.TURN_ID) if self.TURN_ID in h else 0
+        return k if 0 < k < len(prompt) and prompt[:k] == h[:k] else 0
 
     def slots_view(self) -> list[dict]:
         """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading (how far, how fast)
@@ -4849,7 +4876,9 @@ CONFIG_KEYS = frozenset((
     "tokenizer", "model_name", "host", "port", "api_key", "allowed_hosts", "api_monitor",
     # requests
     "sampling", "reasoning_effort", "reasoning_budget_tokens", "reasoning_close_retry", "answer_room",
-    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking"))
+    "fit_max_tokens", "repeat_stop_tokens", "anthropic_thinking",
+    # admission
+    "giveway_new_tokens"))
 # the "vision" section's keys (Vision.reader_args, vision_env and the CPU fallback read them)
 VISION_KEYS = frozenset(("exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens",
                          "cuda_device"))
@@ -5283,6 +5312,7 @@ def main(argv=None) -> int:
             and requested > 0 else 1
     svc.answer_room = cfg.get("answer_room") is not False
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    StrataEngine.giveway_new = cfg.get("giveway_new_tokens") is True          # #656 by tokens to read: opt-in, off by default
     if cfg.get("reasoning_effort") is not None:         # #1641: the thinking level of requests that name none
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": cfg["reasoning_effort"]}).get("reasoning_effort")
