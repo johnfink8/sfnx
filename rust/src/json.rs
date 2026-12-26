@@ -178,11 +178,6 @@ pub fn pretty(v: &J) -> String {
     write(v, PrettyFormatter::new()).expect(ALWAYS)
 }
 
-/// A template's value as `dumps` writes it.
-pub fn dumps_value(v: &minijinja::Value) -> serde_json::Result<String> {
-    write(v, Python(", ", ": "))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

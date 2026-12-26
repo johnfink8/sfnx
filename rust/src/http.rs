@@ -12,8 +12,8 @@ use hyper::{Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
-use std::pin::Pin;
+use std::net::{Shutdown, SocketAddr, TcpListener, ToSocketAddrs};
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, ready};
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Sleep, timeout};
 
 /// The longest an unread body is read and dropped.
@@ -72,7 +72,10 @@ fn limit_of(mib: Option<&str>) -> usize {
 struct Seen {
     /// When the request's first byte came.
     first: Option<Instant>,
-    /// Model output is among what was taken to be sent and has not all left.
+    /// How many pieces of the answer were taken to be sent, and how many of them the socket has whole.
+    taken: usize,
+    flushed: usize,
+    /// Model output is among those that the socket does not have whole.
     output_due: bool,
     /// When the last of the model's output was handed to the socket whole.
     output_left: Option<Instant>,
@@ -83,31 +86,62 @@ struct Seen {
 }
 
 #[derive(Default)]
-struct Wire(Mutex<Seen>, Condvar);
+struct Wire {
+    seen: Mutex<Seen>,
+    ended: Condvar,
+    /// Told when a hang-up is to be watched for.
+    watched: Notify,
+}
 
 impl Wire {
     fn seen(&self) -> MutexGuard<'_, Seen> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    fn end(&self, whole: bool) {
-        let mut seen = self.seen();
-        seen.ended = Some(whole);
-        if let Some(cancel) = seen.cancel.as_ref().filter(|_| !whole) {
+/// Tells the request's thread that its connection has ended, also when the connection's task is dropped or panics.
+struct Ending {
+    wire: Arc<Wire>,
+    whole: bool,
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let mut seen = self.wire.seen();
+        seen.ended = Some(self.whole);
+        if let Some(cancel) = seen.cancel.as_ref().filter(|_| !self.whole) {
             cancel.set();
         }
-        self.1.notify_all();
+        self.wire.ended.notify_all();
+    }
+}
+
+/// Comes back when a client that is watched has closed its side.
+async fn hung_up(stream: &TcpStream, wire: &Wire) {
+    wire.watched.notified().await;
+    while stream.peek(&mut [0]).await.is_ok_and(|n| n > 0) {
+        tokio::time::sleep(Duration::from_millis(500)).await; // bytes nobody asked for
     }
 }
 
 /// The socket, which notes its times and ends a connection whose client takes nothing for `QUIET`.
 struct Socket {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     wire: Arc<Wire>,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl Socket {
+    fn write(&self, cx: &mut Context, with: impl Fn(&TcpStream) -> io::Result<usize>) -> Poll<io::Result<usize>> {
+        loop {
+            ready!(self.stream.poll_write_ready(cx))?;
+            match with(&self.stream) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                wrote => return Poll::Ready(wrote),
+            }
+        }
+    }
+
     fn unless_stalled(&mut self, cx: &mut Context, wrote: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
         if wrote.is_ready() {
             self.stalled = None;
@@ -119,43 +153,54 @@ impl Socket {
 }
 
 impl AsyncRead for Socket {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
-        let had = buf.filled().len();
-        let read = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if buf.filled().len() > had {
-            self.wire.seen().first.get_or_insert_with(Instant::now);
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        loop {
+            ready!(self.stream.poll_read_ready(cx))?;
+            match self.stream.try_read(buf.initialize_unfilled()) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                read => {
+                    let n = read?;
+                    buf.advance(n);
+                    if n > 0 {
+                        self.wire.seen().first.get_or_insert_with(Instant::now);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+            }
         }
-        read
     }
 }
 
 impl AsyncWrite for Socket {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context, b: &[u8]) -> Poll<io::Result<usize>> {
-        let wrote = Pin::new(&mut self.stream).poll_write(cx, b);
+        let wrote = self.write(cx, |s| s.try_write(b));
         self.unless_stalled(cx, wrote)
     }
 
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context, b: &[io::IoSlice]) -> Poll<io::Result<usize>> {
-        let wrote = Pin::new(&mut self.stream).poll_write_vectored(cx, b);
+        let wrote = self.write(cx, |s| s.try_write_vectored(b));
         self.unless_stalled(cx, wrote)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
+        true
     }
 
     /// hyper calls it once the socket has taken all it had.
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
         let mut seen = self.wire.seen();
+        seen.flushed = seen.taken;
         if std::mem::take(&mut seen.output_due) {
             seen.output_left = Some(Instant::now());
         }
-        drop(seen);
-        Pin::new(&mut self.stream).poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(match socket2::SockRef::from(&*self.stream).shutdown(Shutdown::Write) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()), // the client, who has it all, closed first
+            done => done,
+        })
     }
 }
 
@@ -185,9 +230,10 @@ impl Body for Pieces {
         }
         match ready!(self.from.poll_recv(cx)) {
             Some(Ok(p)) => {
-                if p.output {
-                    self.wire.seen().output_due = true;
-                }
+                let mut seen = self.wire.seen();
+                seen.taken += 1;
+                seen.output_due |= p.output;
+                drop(seen);
                 Poll::Ready(Some(Ok(Frame::data(p.bytes))))
             }
             Some(Err(e)) => {
@@ -218,6 +264,10 @@ pub struct Conn {
     runtime: Handle,
     drain: Duration,
     output_next: bool,
+    /// Pieces of the answer so far.
+    sent: usize,
+    /// The client was sent the whole answer.
+    delivered: bool,
 }
 
 /// An event stream nobody ended was cut short, and the client must not take it for whole.
@@ -240,10 +290,9 @@ impl Conn {
         self.output_next = true;
     }
 
-    /// When the last of the model's output was handed to the socket whole; None while some of it waits for the client.
+    /// When the last of the model's output was handed to the socket whole; None unless the whole answer was.
     pub fn output_left(&self) -> Option<Instant> {
-        let seen = self.wire.seen();
-        seen.output_left.filter(|_| seen.ended == Some(true))
+        self.wire.seen().output_left.filter(|_| self.delivered)
     }
 
     /// The request's body, at most `STRATA_MAX_BODY_MIB`.
@@ -268,8 +317,7 @@ impl Conn {
                         }
                         out.extend_from_slice(&data);
                     }
-                    Err(e) if e.is_parse() || e.is_body_write_aborted() => return Err(Error::Body(400, format!("the request body could not be read: {e}"))),
-                    Err(_) => return Err(Error::ClientGone),
+                    Err(e) => return Err(unread(&e)),
                 }
             }
             Ok(())
@@ -312,7 +360,9 @@ impl Conn {
     /// Never waits for the client. The engine runs behind this call, and a client that stopped reading must not hold it.
     pub fn send(&mut self, piece: impl Into<Bytes>) -> io::Result<()> {
         let piece = Piece { bytes: piece.into(), output: std::mem::take(&mut self.output_next) };
-        self.pieces.as_ref().and_then(|p| p.send(Ok(piece)).ok()).ok_or_else(gone)
+        self.pieces.as_ref().and_then(|p| p.send(Ok(piece)).ok()).ok_or_else(gone)?;
+        self.sent += 1;
+        Ok(())
     }
 
     /// Nothing more comes; waits until the client has taken it all.
@@ -325,24 +375,31 @@ impl Conn {
         {
             let _ = self.runtime.block_on(async { timeout(self.drain, async { while let Some(Ok(_)) = body.frame().await {} }).await });
         }
-        let mut seen = self.wire.seen();
-        loop {
-            match seen.ended {
-                Some(true) => return Ok(()),
-                Some(false) => return Err(gone()),
-                None => seen = self.wire.1.wait(seen).unwrap_or_else(PoisonError::into_inner),
-            }
-        }
+        let seen = self.wire.ended.wait_while(self.wire.seen(), |seen| seen.ended.is_none()).unwrap_or_else(PoisonError::into_inner);
+        // a client may close on the last event, before the mark that ends the stream
+        self.delivered = seen.ended == Some(true) || (self.sent > 0 && seen.flushed == self.sent);
+        if self.delivered { Ok(()) } else { Err(gone()) }
     }
 
-    /// Sets `cancel` when the client closes the connection before it has the whole answer.
+    /// Sets `cancel` when the client closes the connection, or its side of it, before it has the whole answer.
     pub fn watch(&self, cancel: &Cancel) {
         let mut seen = self.wire.seen();
         if seen.ended == Some(false) {
             cancel.set();
         }
         seen.cancel = Some(cancel.clone());
+        self.wire.watched.notify_one();
     }
+}
+
+/// Why a body did not come whole.
+fn unread(e: &hyper::Error) -> Error {
+    use io::ErrorKind as K;
+    let cause = std::error::Error::source(e);
+    if cause.and_then(|c| c.downcast_ref::<io::Error>()).is_some_and(|e| matches!(e.kind(), K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::TimedOut)) {
+        return Error::ClientGone;
+    }
+    Error::Body(400, format!("the request body could not be read: {}", cause.map_or_else(|| e.to_string(), ToString::to_string)))
 }
 
 fn gone() -> io::Error {
@@ -383,8 +440,9 @@ async fn connection(stream: TcpStream, peer: SocketAddr, handler: Handler) {
     if let Err(e) = stream.set_nodelay(true) {
         return say(&format!("[sfnx] a connection was lost as it began: {e}"));
     }
-    let wire = Arc::new(Wire::default());
-    let socket = Socket { stream, wire: wire.clone(), stalled: None };
+    let (stream, wire) = (Arc::new(stream), Arc::new(Wire::default()));
+    let mut ending = Ending { wire: wire.clone(), whole: false };
+    let socket = Socket { stream: stream.clone(), wire: wire.clone(), stalled: None };
     let service = service_fn(|request: hyper::Request<Incoming>| {
         let (answer, answered) = oneshot::channel();
         let (head, body) = request.into_parts();
@@ -404,6 +462,8 @@ async fn connection(stream: TcpStream, peer: SocketAddr, handler: Handler) {
             runtime: Handle::current(),
             drain: DRAIN,
             output_next: false,
+            sent: 0,
+            delivered: false,
         };
         let handler = handler.clone();
         if let Err(e) = std::thread::Builder::new().name("request".into()).stack_size(STACK).spawn(move || handler(conn)) {
@@ -411,18 +471,24 @@ async fn connection(stream: TcpStream, peer: SocketAddr, handler: Handler) {
         }
         answered // dropped unanswered: hyper closes the connection
     });
+    // hyper is told to take a client's closed side for no hang-up: `hung_up` tells, for the requests that are watched
     let served = http1::Builder::new()
         .keep_alive(false)
+        .half_close(true)
         .timer(TokioTimer::new())
         .header_read_timeout(QUIET)
-        .serve_connection(TokioIo::new(socket), service)
-        .await;
-    wire.end(served.is_ok());
+        .serve_connection(TokioIo::new(socket), service);
+    let (mut served, mut left) = (pin!(served), pin!(hung_up(&stream, &wire)));
+    ending.whole = std::future::poll_fn(|cx| match served.as_mut().poll(cx) {
+        Poll::Ready(done) => Poll::Ready(done.is_ok()),
+        Poll::Pending => left.as_mut().poll(cx).map(|()| false),
+    })
+    .await;
 }
 
 /// STRATA_HTTP_BACKLOG, at least 5; 256 without it.
 fn backlog() -> i32 {
-    std::env::var("STRATA_HTTP_BACKLOG").ok().and_then(|v| v.trim().parse().ok()).filter(|n| *n != 0).unwrap_or(256).max(5)
+    std::env::var("STRATA_HTTP_BACKLOG").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n != 0).map_or(256, |n| n.clamp(5, i32::MAX as usize) as i32)
 }
 
 /// Listens on an IPv4 address or name ("": every address).
@@ -490,8 +556,10 @@ pub mod tests {
         assert_eq!(body_of("Content-Length: 5\r\n", b"hello", 4), Err(413));
         assert_eq!(body_of("Content-Length: 9000000000\r\n", b"", 1 << 20), Err(413));
         assert_eq!(body_of("", b"", 99).unwrap(), b"");
-        // one the client did not finish is no body
-        assert!(body_of("Content-Length: 50\r\n", b"short", 99).is_err() && body_of(TE, b"10\r\n{}", 99).is_err() && body_of(TE, b"zz\r\n{}\r\n", 99).is_err());
+        // one the client did not finish, or spelled wrong, is no body
+        for (head, body) in [("Content-Length: 50\r\n", &b"short"[..]), (TE, b"10\r\n{}"), (TE, b"zz\r\n{}\r\n"), (TE, b"2\r\n{}zz0\r\n\r\n")] {
+            assert_eq!(body_of(head, body, 99), Err(400), "{}", String::from_utf8_lossy(body));
+        }
         assert_eq!([None, Some("junk"), Some("0"), Some("-3"), Some(" 1 ")].map(limit_of), [256 << 20, 256 << 20, 256 << 20, 256 << 20, 1 << 20]);
     }
 
@@ -568,6 +636,66 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_client_that_closes_its_side_still_gets_its_answer() {
+        let (port, conns) = conns();
+        for raw in [&b"GET /health HTTP/1.1\r\n\r\n"[..], b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"] {
+            for _ in 0..50 {
+                let c = client(port, raw);
+                c.shutdown(Shutdown::Write).unwrap();
+                let mut conn = conns.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+                conn.body().unwrap();
+                conn.json(200, &J::Map(vec![]), &[]).unwrap();
+                assert!(rest(c).ends_with(b"\r\n\r\n{}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_client_that_leaves_on_the_last_event_had_it_all() {
+        let (port, conns) = conns();
+        for watched in [false, true] {
+            let mut c = client(port, b"GET / HTTP/1.1\r\n\r\n");
+            let mut conn = conns.recv().unwrap();
+            if watched {
+                conn.watch(&Cancel::default());
+            }
+            conn.start_events().unwrap();
+            conn.output_next();
+            conn.send("data: last\n\n").unwrap();
+            let (mut got, mut b) = (vec![], [0; 500]);
+            while !got.ends_with(b"last\n\n\r\n") {
+                let n = c.read(&mut b).unwrap();
+                got.extend(&b[..n]);
+            }
+            drop(c);
+            std::thread::sleep(Duration::from_millis(100));
+            conn.end().unwrap();
+            assert!(conn.output_left().is_some());
+        }
+    }
+
+    #[test]
+    fn a_connection_whose_task_is_dropped_frees_its_request() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let l = listen("127.0.0.1", 0).unwrap();
+        let c = client(l.local_addr().unwrap().port(), b"GET / HTTP/1.1\r\n\r\n");
+        let (stream, peer) = l.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let handler: Handler = Arc::new(move |c| tx.lock().unwrap().send(c).unwrap());
+        let task = runtime.spawn(async move { connection(tokio::net::TcpStream::from_std(stream).unwrap(), peer, handler).await });
+        let mut conn = rx.recv().unwrap();
+        let cancel = Cancel::default();
+        conn.watch(&cancel);
+        conn.start_events().unwrap();
+        task.abort();
+        assert!(conn.end().is_err() && cancel.is_set() && conn.output_left().is_none());
+        drop(c);
     }
 
     #[test]

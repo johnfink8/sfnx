@@ -2,6 +2,7 @@
 use crate::json;
 use crate::value::{J, py_strip};
 use minijinja::syntax::SyntaxConfig;
+use minijinja::value::ValueKind;
 use minijinja::{AutoEscape, Environment, Error, ErrorKind, Value};
 
 pub struct Template {
@@ -20,11 +21,7 @@ impl Template {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", |m: String| -> Result<Value, Error> { Err(Error::new(ErrorKind::InvalidOperation, m)) });
         env.add_filter("tojson", |v: Value| -> Result<String, Error> {
-            let bad = |m: String| Error::new(ErrorKind::InvalidOperation, m);
-            if v.is_undefined() {
-                return Err(bad("tojson of a value that is not there".into()));
-            }
-            json::dumps_value(&v).map_err(|e| bad(e.to_string()))
+            Ok(json::dumps(&plain(&v)?))
         });
         env.add_filter("trim", |v: Value| match v.as_str() {
             Some(s) => Value::from(py_strip(s)),
@@ -58,6 +55,27 @@ impl Template {
     }
 }
 
+/// A template's value as the JSON it stands for. What JSON has no word for must not reach the prompt as a null.
+fn plain(v: &Value) -> Result<J, Error> {
+    let bad = |m: String| Error::new(ErrorKind::InvalidOperation, m);
+    Ok(match v.kind() {
+        ValueKind::None => J::Null,
+        ValueKind::Bool => J::Bool(v.is_true()),
+        ValueKind::Number if v.is_integer() => J::Int(i128::try_from(v.clone())?),
+        ValueKind::Number => match f64::try_from(v.clone())? {
+            f if f.is_finite() => J::Float(f),
+            f => return Err(bad(format!("tojson of the number {f}"))),
+        },
+        ValueKind::String => J::Str(v.as_str().ok_or_else(|| bad("tojson of a string that is not text".into()))?.to_owned()),
+        ValueKind::Seq | ValueKind::Iterable => J::List(v.try_iter()?.map(|x| plain(&x)).collect::<Result<_, _>>()?),
+        ValueKind::Map => {
+            let entry = |k: Value| Ok((k.as_str().ok_or_else(|| bad("tojson of an object with a key that is not a string".into()))?.to_owned(), plain(&v.get_item(&k)?)?));
+            J::Map(v.try_iter()?.map(entry).collect::<Result<_, Error>>()?)
+        }
+        k => return Err(bad(format!("tojson of a value that is {k}"))),
+    })
+}
+
 fn empty_reply(m: &J) -> bool {
     let is = |p: &J, kinds: &[&str]| p.get("type").and_then(J::str).is_some_and(|t| kinds.contains(&t));
     let blank = match m.get("content") {
@@ -70,4 +88,21 @@ fn empty_reply(m: &J) -> bool {
         _ => false,
     };
     m.get("role").and_then(J::str) == Some("assistant") && blank && !m.get("tool_calls").is_some_and(J::truthy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tojson_writes_pythons_json_and_no_null_for_what_is_missing() {
+        let show = |expr: &str| {
+            let t = Template::new(&format!("{{{{ {expr} }}}}")).unwrap();
+            t.render(vec![crate::json::loads(r#"{"role": "user", "content": {"z": [1, 2.0, null, "é"], "a": 1e-7}}"#).unwrap()], J::Null, vec![], true)
+        };
+        assert_eq!(show("messages[0].content | tojson").unwrap(), r#"{"z": [1, 2.0, null, "é"], "a": 1e-07}"#);
+        for bad in ["nope", "{'a': nope}", "[messages[0].nope]", "{1: 2}", "1e308 * 10", "[[{'a': [nope]}]]", "messages[0].items"] {
+            assert!(show(&format!("({bad}) | tojson")).is_err(), "{bad}: {:?}", show(&format!("({bad}) | tojson")));
+        }
+    }
 }

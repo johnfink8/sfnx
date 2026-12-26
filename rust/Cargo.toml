@@ -19,7 +19,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 jsonschema = { version = "0.48", default-features = false }
 libc = "0.2"
 memchr = "2"
-minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "serde", "macros", "std_collections", "adjacent_loop_items", "loop_controls", "preserve_order"] }
+minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "macros", "std_collections", "adjacent_loop_items", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 regex = "1"
 rustc-hash = "2"

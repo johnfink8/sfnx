@@ -788,7 +788,9 @@ impl Asked<'_> {
             }
             Err(gone) => return Err(gone),
         };
-        self.conn.send(last)?;
+        if !last.is_empty() {
+            self.conn.send(last)?;
+        }
         Ok(self.conn.end()?)
     }
 
@@ -818,8 +820,7 @@ impl Asked<'_> {
         let mut out = openai::Stream::new(&svc.parts.model, plan.ids.len(), validator);
         let start = out.start();
         let ran = self.reply(Api::OpenAi, streamed, plan, &cancel, start, &mut |o| out.push(o).map(|new| if new.is_empty() && out.keep_alive_due() { vec![J::Null] } else { new }), openai::collect);
-        let done = if streamed { self.close(Api::OpenAi, ran) } else { ran };
-        left(done, &cancel)
+        if streamed { self.close(Api::OpenAi, ran) } else { ran }
     }
 
     fn messages(&mut self, req: J) -> std::result::Result<(), Stop> {
@@ -843,8 +844,7 @@ impl Asked<'_> {
         let mut out = anthropic::Stream::new(&svc.parts.model, plan.ids.len());
         let start = out.start();
         let ran = self.reply(Api::Anthropic, streamed, plan, &cancel, start, &mut |o| Ok(out.push(o)), anthropic::collect);
-        let done = if streamed { self.close(Api::Anthropic, ran) } else { ran };
-        left(done, &cancel)
+        if streamed { self.close(Api::Anthropic, ran) } else { ran }
     }
 
     fn count_tokens(&mut self, req: J) -> std::result::Result<(), Stop> {
@@ -899,7 +899,7 @@ impl Asked<'_> {
         let mut push = |out: &Out| {
             let new = match out {
                 Out::Ping if last.elapsed() >= IN_PROGRESS => vec![asm.in_progress()],
-                Out::Done(d) if d.finish == "cancel" || cancel.is_set() => vec![],
+                Out::Done(d) if d.finish == "cancel" || cancel.is_set() => return Err(Error::ClientGone),
                 out => asm.push(out)?,
             };
             if !new.is_empty() {
@@ -915,8 +915,8 @@ impl Asked<'_> {
                 Error::Structured(m) => (m.clone(), "structured_output_failed", 502),
                 e => (e.to_string(), "server_error", 500),
             },
-            Ok(()) if streamed => return left(self.conn.end().map_err(Stop::from), &cancel),
-            _ => return left(ran, &cancel),
+            Ok(()) if streamed => return Ok(self.conn.end()?),
+            _ => return ran,
         };
         if !streamed {
             return self.json(status, &server(&text, code));
@@ -926,11 +926,6 @@ impl Asked<'_> {
         self.conn.send(Api::Responses.frame(&e))?;
         Ok(self.conn.end()?)
     }
-}
-
-/// An answer given to a client that had left was given to nobody.
-fn left(done: std::result::Result<(), Stop>, cancel: &Cancel) -> std::result::Result<(), Stop> {
-    if done.is_ok() && cancel.is_set() { Err(Stop::Gone) } else { done }
 }
 
 impl Front {

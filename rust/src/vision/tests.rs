@@ -129,6 +129,8 @@ fn a_format_that_is_not_read_is_named() {
 fn damaged_and_giant_pictures_are_refused() {
     let turned = jpeg(64, 64, Some(6));
     assert!(why(normalize(&turned[..turned.len() - 30])).contains("truncated"));
+    // a film after the picture, as phones append it, is not the picture's
+    assert!(normalize(&[&turned[..], b"ftyp\xff\xda\0\x02film"].concat()).is_ok());
     let w = webp(300, 200);
     why(normalize(&w[..w.len() / 2]));
     // a chunk that says it is 2 GiB long

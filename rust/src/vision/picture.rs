@@ -4,7 +4,6 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, RgbImage};
-use memchr::memmem;
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -61,12 +60,28 @@ fn turned_jpeg(data: &[u8]) -> Result<Option<Vec<u8>>, String> {
         return Ok(None);
     }
     sized(&d)?;
-    // the decoder paints what is missing grey; a preview inside the EXIF block ends before the picture's own scan starts
-    if memmem::rfind(data, b"\xff\xd9") < memmem::rfind(data, b"\xff\xda") {
+    // the decoder paints what is missing grey
+    if !jpeg_ends(data) {
         return Err("the file is truncated".into());
     }
     let im = DynamicImage::from_decoder(d).map_err(|e| e.to_string())?;
     png(im.into_rgb8(), turn).map(Some)
+}
+
+/// Whether the picture's own scans end with an end-of-image marker. A preview lies inside its segment, and what a phone
+/// appends (a film, a second picture) comes after the end.
+fn jpeg_ends(data: &[u8]) -> bool {
+    let mut at = 2;
+    while let Some(ff) = data.get(at..).and_then(|d| memchr::memchr(0xff, d)).map(|i| at + i) {
+        at = match data.get(ff + 1) {
+            None => return false,
+            Some(0xd9) => return true,
+            Some(0xff) => ff + 1,
+            Some(0..=0xbf | 0xd0..=0xd8) => ff + 2,
+            Some(_) => ff + 2 + data.get(ff + 2..ff + 4).map_or(0, |s| u16::from_be_bytes([s[0], s[1]]) as usize),
+        };
+    }
+    false
 }
 
 /// Whether every chunk is as long as it says: the decoder makes room for one before it reads it.

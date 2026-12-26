@@ -46,9 +46,9 @@ the verification and the settings.
 - **`tools/`**: `sfnx.cpp` is the engine process (a line protocol on stdin, `sfnx_input.hpp`); `fnx_run.cpp` is the
   lab harness; `fnx_hold` / `fnx_lab` + `lab.sh` are the lab; the `*_test` programs and `*_check.sh` scripts are the
   checks (they share `labenv.sh`); the `*_probe` / `*_bench` programs measured the hardware the design rests on.
-- **`rust/`**: the server, `bin/sfnx-front` (chat completions, responses, `/v1/messages`, tools, pictures in): threads, no
-  async; `service.rs` runs a request, `engine/` holds the engine process and its slots. `rust/fake/` is a scripted engine
-  with the checks that need one. Ported from Strata's `serve/` (MIT, `front/LICENSE`).
+- **`rust/`**: the server, `bin/sfnx-front` (chat completions, responses, `/v1/messages`, tools, pictures in): a thread a
+  request, async only in `http.rs` (hyper); `service.rs` runs a request, `engine/` holds the engine process and its
+  slots. `rust/fake/` is a scripted engine with the checks that need one. Ported from Strata's `serve/` (MIT, `front/LICENSE`).
 - **`front/`**: the web UI (`front/web/`), compiled into the server.
 - **`serve/`**: configs (`sfnx.json` is prod; `sfnx-q8.json`, `sfnx-gap.json`, `sfnx-pool.json` for the checks), the
   systemd unit, run scripts and served tests.
