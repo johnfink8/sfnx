@@ -156,7 +156,7 @@ class Engine:
             return reply, all[len(rest):]
         k = min(k + 1, len(reply["ids"]) - 1)
         self.sessions.append((name, k, ids))
-        return reply, reply["ids"][k]
+        return reply, list(reply["ids"][k])
 
     def read(self, r, reply):
         """PP lines while the prompt is read; how far it got when it was ended early, else None."""
