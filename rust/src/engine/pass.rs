@@ -538,8 +538,7 @@ impl<'a> Pass<'a> {
             if !r.slots.is_empty() {
                 return self.core.limits.drain.as_secs_f64();
             }
-            r.watch.touch();
-            std::mem::take(&mut r.watch.allow) // from here the stop's own time counts
+            r.watch.stops()
         });
         let line = slot.map_or("STOP\n".to_owned(), |b| format!("BSTOP {b}\n"));
         let _ = self.core.send(proc, line.as_bytes()); // a failure ends the engine: the next line says so
