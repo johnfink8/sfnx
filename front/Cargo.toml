@@ -1,0 +1,36 @@
+[package]
+name = "sfnx-front"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+name = "sfnx_front"
+
+[dependencies]
+aho-corasick = "1.1.5"
+base64 = "0.23"
+form_urlencoded = "1.2.3"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+jsonschema = { version = "0.48", default-features = false }
+libc = "0.2"
+memchr = "2"
+minijinja = { version = "3.1.0", default-features = false, features = ["builtins", "macros", "std_collections", "adjacent_loop_items", "loop_controls", "preserve_order"] }
+minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
+regex = "1"
+rustc-hash = "2"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+sha2 = "0.11"
+socket2 = "0.6"
+tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync", "time"] }
+ureq = "3"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

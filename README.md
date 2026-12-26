@@ -27,7 +27,7 @@ split tensors assume NVLink, and split attention by heads, which needs 2, 4 or 8
 
 ## Speed
 
-Q8_0 at prod's config (`serve/sfnx.json`), one request through `front/` (`serve/solo_decode.sh` on prod) unless the
+Q8_0 at prod's config (`serve/sfnx.json`), one request through the server (`serve/solo_decode.sh` on prod) unless the
 row says otherwise. Every run behind these numbers, with its method:
 [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b).
 
@@ -44,6 +44,10 @@ within the widest gap between llama.cpp's own ways of running it on every prompt
 ([docs/verification.md](docs/verification.md#the-35b)). Its other quants: [below](#the-35bs-quants). The headline's 497 is the top of
 three greedy code-edit runs; a range is the spread across runs, not a confidence interval.
 
+**Follow-up turns.** The server is Rust (`front/`), which matters most to agents that send many small turns over a long
+cached conversation. On Mistral 5 Nano, the first token of such a turn comes after 106 ms at 30k tokens and 126 ms at 74k;
+the Python server before it took 219 and 378 ms ([docs/benchmarks.md](docs/benchmarks.md#cached-follow-ups-and-the-servers-own-time)).
+
 **Coming from Flash-Next:** `make` builds the 35B and `serve/sfnx.json` serves it. Flash-Next is
 `make FNX_MODEL=fnx` with `serve/sfnx-fnx.json` (`make install CONFIG=serve/sfnx-fnx.json` for the unit); the
 `q8`, `2card`, `4card`, `gap` and `pool` configs are its too. A build loads only its own model's GGUFs, and says so.
@@ -51,7 +55,7 @@ three greedy code-edit runs; a range is the spread across runs, not a confidence
 ## Flash-Next
 
 Qwen3.8-Flash-Next UD-Q4_K_XL at its config (`serve/sfnx-fnx.json`, prod until 2026-12-04), one request through
-`front/` unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
+the server unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
 27B's, measure Flash-Next.
 
 | Workload | |
@@ -225,8 +229,8 @@ byte the same.
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked
 out (or linked) as `llama.cpp/` (`make LLAMA=path` for elsewhere) and, for the 35B's picture encoder and references,
-llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the front end's venv (`.venv`, from
-`pyproject.toml`; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
+llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), Rust 1.88 or later
+(the server; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
 For Nano, point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` and link llama.cpp `3ea58b12` as
@@ -241,8 +245,7 @@ links at start and refuses to run otherwise ([docs/config.md](docs/config.md#boo
 
 ```bash
 ln -s /path/to/Qwen4-35B-A3B models
-python3.14 -m venv .venv && .venv/bin/pip install .   # the front end's packages (pyproject.toml)
-make -j32                    # bin/sfnx and the picture encoder; ~2 min from scratch on this box
+make -j32                    # bin/sfnx, the picture encoder and the server; ~5 min from scratch on this box, the server ~4 of them
 make install                 # the systemd unit for this checkout and user: port 8080, enabled at boot
 sudo systemctl start sfnx    # ~80 s to load; the API is on port 8080
 ```
@@ -260,7 +263,7 @@ and the files they read: [docs/config.md](docs/config.md).
 | --- | --- |
 | `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B, `nano_engine.cu` and `nano_prefill.cu` for Nano), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
-| `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
+| `front/` | the server (`bin/sfnx-front`) and its web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
 | `vision/` | the picture encoder, on llama.cpp's mtmd (and Nano's [three-card split patch](vision/split/README.md)) |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |

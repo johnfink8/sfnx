@@ -1,7 +1,7 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
-#   make            the engine and the picture encoder (bin/sfnx, bin/sfnx-vision; llama.cpp's libraries first if missing)
-#                   for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
-#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/fnx_run and its contract's
+#   make            the engine, the picture encoder and the server (bin/sfnx, bin/sfnx-vision, bin/sfnx-front; llama.cpp's
+#                   libraries first if missing) for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
+#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/sfnx-front, bin/fnx_run and its contract's
 #                   programs; the Qwen layers' programs are refused)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
@@ -44,11 +44,17 @@ tools/trace/libcupti_trace.so: tools/trace/cupti_trace.cpp
 # the kernels_p% rule then compiles with FNX_KPART=0.d ("floating constant in preprocessor expression")
 MAKEFLAGS += --no-builtin-rules
 .SUFFIXES:
-build: bin/sfnx bin/sfnx-vision
+build: bin/sfnx bin/sfnx-vision bin/sfnx-front
+# the server (front/): any model's, any card's. cargo 1.88 or later, a distribution's or rustup's
+CARGO ?= cargo
+bin/sfnx-front: $(shell find front/src -name '*.rs') front/Cargo.toml front/Cargo.lock $(wildcard front/web/*)
+	@command -v $(CARGO) > /dev/null || { echo "bin/sfnx-front: no $(CARGO): install Rust 1.88 or later (https://rustup.rs, or the distribution's cargo)" >&2; exit 1; }
+	$(CARGO) build --release --locked --manifest-path front/Cargo.toml --target-dir build/front
+	mkdir -p bin && install -m 755 build/front/release/sfnx-front $@
 test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
 CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
-# The config is checked as the front end checks it before loading anything (front.check_config), so a config it would
+# The config is checked as the server checks it before loading anything (--check-config), so a config it would
 # refuse stops the install rather than a boot; what needs the model (the context against its trained length) the engine
 # refuses when it starts. Its path is made absolute but a link is kept a link (repointing it then
 # switches configs at the next restart), and it may hold only what sed and systemd's ExecStart take as is. The unit is
@@ -57,7 +63,7 @@ install: build
 	cfg=$$(realpath -s "$(CONFIG)") && [ -f "$$cfg" ] || { echo "install: no config $(CONFIG)" >&2; exit 1; }; \
 	for p in "$$cfg" "$(CURDIR)"; do case "$$p" in *[!A-Za-z0-9._/+-]*) \
 	    echo "install: $$p has characters a unit's ExecStart cannot hold as is (letters, digits, . _ / + - only)" >&2; exit 1;; esac; done; \
-	.venv/bin/python -m front.check_config "$$cfg" && \
+	bin/sfnx-front --check-config "$$cfg" && \
 	sed -e "s|@ROOT@|$(CURDIR)|g" -e "s|@CONFIG@|$$cfg|" -e "s|@USER@|$$(id -un)|" -e "s|@GROUP@|$$(id -gn)|" \
 	    serve/sfnx.service.in > build/sfnx.service && \
 	if grep -n '@[A-Z]*@' build/sfnx.service; then echo "install: build/sfnx.service has unfilled fields" >&2; exit 1; fi && \
@@ -118,14 +124,14 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
 # name, and the bare make makes the contract's programs, the engine and the encoder
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
-NANO_GOALS := nano install bin/sample_test $(NANO_BIN) bin/nano_pair bin/sfnx bin/sfnx-vision bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+NANO_GOALS := nano install bin/sample_test $(NANO_BIN) bin/nano_pair bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
 .DEFAULT_GOAL := nano
 endif
 .PHONY: nano
-nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/fnx_run
+nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))

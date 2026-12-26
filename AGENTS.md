@@ -46,8 +46,10 @@ the verification and the settings.
 - **`tools/`**: `sfnx.cpp` is the engine process (a line protocol on stdin, `sfnx_input.hpp`); `fnx_run.cpp` is the
   lab harness; `fnx_hold` / `fnx_lab` + `lab.sh` are the lab; the `*_test` programs and `*_check.sh` scripts are the
   checks (they share `labenv.sh`); the `*_probe` / `*_bench` programs measured the hardware the design rests on.
-- **`front/`**: the Python serving layer (chat completions, responses, `/v1/messages`, tools, pictures in) and the web UI
-  (`front/web/`). Ported from Strata's `serve/` (MIT, `front/LICENSE`).
+- **`front/`**: the server, `bin/sfnx-front` (chat completions, responses, `/v1/messages`, tools, pictures in): a thread a
+  request, async only in `http.rs` (hyper); `service.rs` runs a request, `engine/` holds the engine process and its
+  slots. `fake/` is a scripted engine with the checks that need one; `web/` is the web UI, compiled in. Ported
+  from Strata's `serve/` (MIT, `front/LICENSE`).
 - **`serve/`**: configs (`sfnx.json` is prod; `sfnx-q8.json`, `sfnx-gap.json`, `sfnx-pool.json` for the checks), the
   systemd unit, run scripts and served tests.
 - **`vision/`**: the picture encoder process, on llama.cpp's mtmd.
@@ -99,7 +101,7 @@ make trace                                             # the CUPTI tracer (tools
   wire stamp: the running holder refuses new workers until `tools/lab.sh unload` + `start`.
 - Made locally, not in git: `models` and `llama.cpp` (links), `data/mtp-rt/` (the draft layer's runtime files,
   `tools/mtp_experts.py` from the BF16 checkpoint), `ref/lgr/` (llama.cpp's logits, `make ref` then
-  `ref/fnx_logref`), `.venv` (the front end's). A second worktree links all five from the main checkout.
+  `ref/fnx_logref`), `.venv` (the helper scripts'). A second worktree links all five from the main checkout.
 
 ## The GPUs: one user at a time
 
@@ -139,11 +141,11 @@ Its llama.cpp references (docs/verification.md, "The 27B") are made locally like
 | `bin/topk_test`, `bin/batch_plan_test`, `bin/sfnx_input_test`, `bin/pf_ring_plan_test`, `bin/rope_test`, `bin/card_check_test`, `tools/build_guards_check.sh` | the top-k ties, the batched row planner, the engine's stdin handling, the prompt path's ring steps on every supported count, YaRN's constants against ggml's, the card checks at load against real cards' numbers and sysfs, the link probe's report and failure text, the Makefile's checks of ARCH and FNX_NCARD (the last six CPU only) | non-zero exit |
 | `bin/ple_test MODEL.gguf ref/long64.bin ref/edit1.bin` | `FNX_NGRAM=disk`'s rows against the mapping's, byte for byte (CPU, beside a serving engine) | `MISMATCH`, exit 1 |
 | `serve/api_smoke.py`, `serve/image_test.py` | the API surface and pictures through the front end | `N failed` |
-| `.venv/bin/python -m pytest -q front/` | the front end (CPU only) | pytest |
+| `cargo test --manifest-path front/Cargo.toml -- --include-ignored`, `front/fake/stress.py` | the server (CPU only) | non-zero exit |
 
 CI (`.github/workflows/ci.yml`, every PR and push to main, no GPU) builds `lab bin/sfnx test-bin` for sm_70 on every
 card count, sm_86 on three and four and every other arch on three, the 35B on sm_70 and every card count, the 27B's
-programs (`make FNX_MODEL=27b`) on sm_70 and two, three and four cards, and runs the CPU-only checks above and the front end's tests (a skipped test fails it). The GPU rows stay the author's and the lead's to run.
+programs (`make FNX_MODEL=27b`) on sm_70 and two, three and four cards, and runs the CPU-only checks above and the server's tests. The GPU rows stay the author's and the lead's to run.
 
 Bases live in `/tmp/fnx-lab-$UID`, which a reboot empties: regenerate them with the previous build before judging a
 new one.

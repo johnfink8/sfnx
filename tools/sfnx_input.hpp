@@ -5,16 +5,36 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <iostream>
 #include <mutex>
 #include <string>
-#include <utility>
+#include <vector>
 
 namespace sfnx {
 
 constexpr int MAX_SLOTS = 8;
+constexpr long MAX_RAW_IDS = 1L << 24;
+
+// a queued line and its request number (0: not a request). A request line that ends in raw=N has its token ids right
+// behind it, N little-endian int32 with nothing after them
+struct Line {
+    std::string text;
+    long n = 0;
+    std::vector<int32_t> ids;
+};
+
+// the N of a request line's closing raw=N, 0: it has none, -1: one that is no count
+inline long raw_count(const std::string& line) {
+    const size_t at = line.rfind(" raw=");
+    if (at == std::string::npos) return 0;
+    const std::string v = line.substr(at + 5);
+    if (v.empty() || v.size() > 9 || v.find_first_not_of("0123456789") != std::string::npos) return -1;
+    const long n = std::stol(v);
+    return n >= 1 && n <= MAX_RAW_IDS ? n : -1;
+}
 
 // stdin: STOP, BSTOP <slot> and BYIELD <slot> act the moment they arrive; every other line is queued with its number
 // (request lines are counted in arrival order). A flag holds the number of the latest request it is for, so nothing ever
@@ -26,8 +46,9 @@ constexpr int MAX_SLOTS = 8;
 struct Input {
     std::mutex mu;
     std::condition_variable cv;
-    std::deque<std::pair<std::string, long>> lines;
+    std::deque<Line> lines;
     bool eof = false;
+    std::string broken;   // why the input cannot be read any further (with eof; under mu)
     long seq = 0;       // request lines queued (under mu)
     long running = 0;   // the request the engine is on (begin / end; under mu), 0: none
     // the reader's own: the numbers of the latest GEN / GENI and of each slot's latest BGEN / BGENI
@@ -70,6 +91,22 @@ struct Input {
             }
             const std::string cmd = line.substr(0, line.find(' '));
             const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
+            std::vector<int32_t> ids;
+            if (request) {
+                const long raw = raw_count(line);
+                if (raw > 0) {
+                    ids.resize((size_t) raw);
+                    is.read(reinterpret_cast<char*>(ids.data()), (std::streamsize) (ids.size() * sizeof(int32_t)));
+                }
+                // what follows can no longer be told from token ids
+                if (raw < 0 || (raw > 0 && !is)) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    broken = cmd + (raw < 0 ? ": raw= is not a number of token ids" : ": the input ended inside the token ids");
+                    eof = true;
+                    cv.notify_one();
+                    return;
+                }
+            }
             std::lock_guard<std::mutex> lk(mu);
             long n = 0;
             if (request) {
@@ -78,28 +115,30 @@ struct Input {
                 else if (std::sscanf(line.c_str() + cmd.size(), " %d", &slot) == 1 && slot >= 0 && slot < MAX_SLOTS)
                     slot_seq[slot] = n;
             }
-            lines.emplace_back(line, n);
+            lines.push_back({line, n, std::move(ids)});
             cv.notify_one();
         }
         std::lock_guard<std::mutex> lk(mu);
         eof = true;
         cv.notify_one();
     }
-    // the next queued line and its request number (0: not a request): waiting for one (at most `most`) when wait, else
-    // only if one is there
-    bool next(std::string& line, long& n, bool wait, std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
+    // the next queued line: waiting for one (at most `most`) when wait, else only if one is there
+    bool next(Line& line, bool wait, std::chrono::milliseconds most = std::chrono::milliseconds::max()) {
         std::unique_lock<std::mutex> lk(mu);
         if (wait && most == std::chrono::milliseconds::max()) cv.wait(lk, [&] { return !lines.empty() || eof; });
         else if (wait) cv.wait_for(lk, most, [&] { return !lines.empty() || eof; });
         if (lines.empty()) return false;
-        line = std::move(lines.front().first);
-        n = lines.front().second;
+        line = std::move(lines.front());
         lines.pop_front();
         return true;
     }
     bool closed() {
         std::lock_guard<std::mutex> lk(mu);
         return eof && lines.empty();
+    }
+    std::string why_broken() {
+        std::lock_guard<std::mutex> lk(mu);
+        return broken;
     }
     // the engine starts on request n / is done with it (stop_now follows STOP for it in between)
     void begin(long n) {

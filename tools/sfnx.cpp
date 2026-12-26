@@ -52,7 +52,7 @@ namespace {
 using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
-// the reply's end and the token that opens each message (the turn checkpoints): front/engine_limits.py ENGINE_IDS
+// the reply's end and the token that opens each message (the turn checkpoints): front/src/profile.rs eos_ids and turn_id
 #if FNX_NANO
 const std::vector<int> EOS{2};   // </s>
 constexpr int TURN = 3;          // [INST]
@@ -226,7 +226,7 @@ std::vector<std::string> split_commas(const std::string& s) {
     return out;
 }
 
-GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool images) {
+GenReq parse_gen(const std::string& line, const std::vector<int32_t>& raw, int vocab, int pad, bool batch, bool images) {
     std::istringstream is(line);
     std::string cmd, word;
     GenReq r;
@@ -270,6 +270,10 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
             r.s.seed = std::stoull(v);
         }
         else if (k == "logit_bias") throw std::runtime_error(cmd + ": logit_bias is not supported");
+        else if (k == "raw") {   // the ids came behind the line (sfnx_input.hpp)
+            ids = word;
+            break;
+        }
         else if (k == "keep") r.hints.keep = field_int(cmd, k, v);
         else if (k == "ckpt") {
             if (v != "0" && v != "1") throw std::runtime_error(cmd + ": ckpt=" + v + " is not 0 or 1");
@@ -296,7 +300,11 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
     } catch (const std::runtime_error& ex) {
         throw std::runtime_error(cmd + ": " + ex.what());
     }
-    for (const std::string& t : split_commas(ids)) {
+    for (const int32_t t : raw) {
+        if (t < 0 || t >= vocab) throw std::runtime_error(cmd + ": token id " + std::to_string(t) + " outside the vocabulary");
+    }
+    r.ids.assign(raw.begin(), raw.end());
+    if (raw.empty()) for (const std::string& t : split_commas(ids)) {
         long long v = 0;
         if (!fnx::parse_whole(t.c_str(), v)) throw std::runtime_error(cmd + ": token id '" + t + "' is not a whole number");
         if (v < 0 || v >= vocab) throw std::runtime_error(cmd + ": token id " + t + " outside the vocabulary");
@@ -1086,16 +1094,19 @@ struct Server {
     }
 
     void run() {
-        std::string line;
-        long seq = 0;
+        sfnx::Line got;
         for (;;) {
             // requests first; the decoding slots' window when none is waiting
             upkeep();
-            if (!in.next(line, seq, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
-                if (in.closed()) return;
+            if (!in.next(got, !any_decoding(), std::chrono::duration_cast<std::chrono::milliseconds>(UPKEEP))) {
+                if (in.closed()) {
+                    if (const std::string why = in.why_broken(); !why.empty()) throw std::runtime_error(why);
+                    return;
+                }
                 decode_step();
                 continue;
             }
+            const std::string& line = got.text;
             if (line.empty()) continue;
             const std::string cmd = line.substr(0, line.find(' '));
             if (cmd == "QUIT") return;
@@ -1114,9 +1125,9 @@ struct Server {
             }
             GenReq r;
             try {
-                r = parse_gen(line, m.vocab, (int) m.ple_image, batch, images);
+                r = parse_gen(line, got.ids, m.vocab, (int) m.ple_image, batch, images);
                 if ((long) r.ids.size() + r.max_new + 8 > a.max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
-                r.seq = seq;
+                r.seq = got.n;
             } catch (const std::exception& ex) {
                 say(std::string("ERR ") + ex.what());
                 continue;
@@ -1201,7 +1212,7 @@ int main(int argc, char** argv) {
         if (fnx::NCARD > 3)
             std::fprintf(stderr, "sfnx: %d cards builds and passes the CPU checks but has not been validated on hardware "
                                  "(docs/verification.md, \"Other card counts\")\n", fnx::NCARD);
-        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) +
+        say("INFO engine=sfnx version=0.2 spec=" + std::to_string(a.K) + " conversation_cache_mib=" + std::to_string(a.cache_mib) + " turn=" + std::to_string(TURN) + " raw_ids=1" +
             (a.batch > 1 ? " batch_slots=" + std::to_string(a.batch) + " slot_cache=1" : ""));
         say("READY " + std::to_string(a.max_ctx) + " stop");
         std::thread reader([&] { in.run(); });

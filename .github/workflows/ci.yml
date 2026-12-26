@@ -1,6 +1,6 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the server's tests pass. Not built: the
 # picture encoder link and reference tools, which need llama.cpp's CUDA libraries. Nano's encoder objects compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
@@ -130,13 +130,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - name: Install
-        run: python -m venv .venv && .venv/bin/pip install -q '.[test]'
-      - name: node (front/test_web_sampling.py runs the web page's functions in it)
-        run: node --version
-      - run: .venv/bin/python -m pytest -q front/
-        env:
-          FNX_NO_SKIPS: "1"
+      - run: make bin/sfnx-front
+      - run: cargo test --locked --manifest-path front/Cargo.toml --target-dir build/front -- --include-ignored
+      - name: the server against a scripted engine (clients that leave, crashes, hangs)
+        run: python3 front/fake/stress.py build/stress --pack data/tokenizer-nano -- bin/sfnx-front
+      - run: node --test front/web_sampling.test.mjs

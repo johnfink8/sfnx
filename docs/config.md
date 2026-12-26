@@ -30,7 +30,7 @@ user can read), starting from a copy of `serve/sfnx.json`: its relative paths st
 wherever the file lives, so a pull never conflicts with it. `serve/run.sh /etc/sfnx/sfnx.json` tries it;
 `make install CONFIG=/etc/sfnx/sfnx.json` makes it the service's from its next restart
 (`sudo systemctl restart sfnx`), after checking it as a start would before touching the cards: its JSON and keys, the
-sampling values, and the tokenizer, engine and vision files it names (`python -m front.check_config FILE` runs the same
+sampling values, and the tokenizer, engine and vision files it names (`bin/sfnx-front --check-config FILE` runs the same
 check alone). A link stays a link, so repointing it switches configs at the next restart. The path may hold letters,
 digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repository's configs are this
 box's prod and the checks'.
@@ -43,15 +43,44 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+`anthropic_thinking`. Each has one type, as in the shipped configs: a value of another one (`"true"` for `true`, `100.0`
+for a count, a number in `env`) stops the start too. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`,
+`gpu`, `threads`, `max_tokens`, `min_tokens`, `cuda_device`, `cache_mib`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
+engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
+put together again; its pictures aren't encoded again while the encoder has them (its last 64).
+
+What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
+deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
+on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says so.
+
+A field of the wrong type or out of its range is a 400 that names it, on every API: nothing is converted (`"5"` is no
+number, `"false"` no boolean). So are the things the server has no way to do: `n` above 1, `logprobs`, a `tool_choice` no
+tool answers, `functions`, audio answers, `previous_response_id` and stored prompts, a picture in the system message, Anthropic's `output_config.format` and its own client
+tools (`bash_…`, `text_editor_…`: send them with an `input_schema`). A field no API knows is ignored. What differs from
+OpenAI's and Anthropic's servers without a refusal:
+
+- files, PDFs and audio aren't read: the prompt says in their place that they were left out;
+- `strict` on a chat completions tool is accepted and not enforced; the Responses API checks a strict tool's arguments;
+- `store: true` is accepted and nothing is kept: the answer says `store: false`;
+- `/v1/messages` works without `max_tokens`: the reply may then fill the context;
+- a tool result with `is_error` says to the model that the call failed;
+- hosted tools (web search and the like) are left out of the prompt, and the journal says so;
+- `parallel_tool_calls: false` ends the reply after its first call;
+- a JSON answer that fails its schema is a 502; one cut off by the token limit comes back as it is, `finish_reason`
+  `length`;
+- Anthropic's deferred tools are shown to the model where a tool result refers to them.
+
+An engine that has said nothing for `STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch`
+too; `engine_silence_s` counts only without it. A client that takes or sends nothing for 5 minutes is let go.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
 quoted in a code span ends the reply after all), `STRATA_PARALLEL_SOLO=0` (a lane left alone stays in its batch slot),
 `STRATA_KEEP_EMPTY_TURNS=1` (keep empty assistant turns in the prompt), `STRATA_ENGINE_READY_S`,
 `STRATA_ENGINE_STALL_S`, `STRATA_VISION_READY_S`, `STRATA_VISION_ENCODE_S` (watchdogs, 0 = off),
-`STRATA_MAX_BODY_MIB` (default 256), `STRATA_HTTP_BACKLOG` (default 256), `STRATA_BATCH_TRACE=1` (batch-slot trace).
+`STRATA_MAX_BODY_MIB` and `STRATA_HTTP_BACKLOG` (default 256, at least 1), `STRATA_BATCH_TRACE=1` (batch-slot trace).
 
 ## Card count
 
@@ -377,5 +406,8 @@ toolkit outside the library path, `"lib_dirs"`.
 - Not there: disk sessions (`POST /slots/0?action=save|restore`), `POST /v1/vram`, image generation, the MCP
   endpoint, Prometheus metrics, load/unload and idle unloading, model aliases, CORS, the settings view (`/config`).
   `GET /metrics` is the Monitor tab's JSON.
+- The monitor's times (`/api-monitor`, `GET /api/requests`) count from the request's first byte. `request_s` ends when
+  the last of the model's output was handed to the network, and is null when none was or the client left before it;
+  `/metrics` has it for each finished request while the monitor is on.
 - A request's `strata_prefix`, `strata_tune` and `experimental_speed_projection` are not read.
 - An engine that crashes is started again by the next request; there is no other loading or unloading.
