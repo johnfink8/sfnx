@@ -241,8 +241,9 @@ struct Up {
         return (uint8_t*) hp;
     }
     // routed experts (h from expert_buf: every expert's matrix, stride bytes apart): to VRAM at p, or with an
-    // ExpertCache each one's address in host_of (the layer's row of the card's host addresses)
-    void place(DW& w, uint8_t* h, size_t bytes, size_t stride, const char** host_of) {
+    // ExpertCache each one's address in host_of (the layer's row of the card's host addresses); order (if given) is
+    // the expert id at each host-copy position p, so a cold-first layout lets staging copy its prefix contiguously
+    void place(DW& w, uint8_t* h, size_t bytes, size_t stride, const char** host_of, const int* order = nullptr) {
         if (!host_of) {
             w.p = put<uint8_t>(h, bytes);
 #ifdef FNX_MX_BAND
@@ -258,7 +259,7 @@ struct Up {
 #endif
         if (store) dp = (void*) h;   // the shared host memory has one address for the CPU and the cards
         else ck(cudaHostGetDevicePointer(&dp, (void*) h, 0), "place: mapped pointer");
-        for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = (const char*) dp + e * stride;
+        for (size_t p = 0; p < bytes / stride; ++p) host_of[order ? (size_t) order[p] : p] = (const char*) dp + p * stride;
     }
     // the card's ExpertCache: a slot for each resident expert (res) in its size's pool, filled from its host copy; the
     // layers' tables. With arena_score (FNX_ARENA) the largest pool's slots go coldest first and are neither allocated
@@ -685,7 +686,7 @@ struct Up {
             throw std::runtime_error(t.name + ": rows [" + std::to_string(r0) + ", " + std::to_string(r1) + ") asked for, it has " +
                                      std::to_string(t.ne[1]) + " a matrix");
     }
-    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride, const char** host_of = nullptr) {
+    DW expert_rows(const Tensor& t, int r0, int r1, size_t& stride, const char** host_of = nullptr, const int* order = nullptr) {
         row_range(t, r0, r1);
         DW w;
         w.type = t.type;
@@ -697,8 +698,12 @@ struct Up {
         const size_t bytes = (size_t) t.ne[2] * stride;
         std::vector<uint8_t> tmp;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t.ne[2]; ++e) std::memcpy(&h[e * stride], t.data + e * src_mat + (size_t) r0 * w.row_bytes, stride);
-        place(w, h, bytes, stride, host_of);
+        if (order && host_of)
+            for (int64_t p = 0; p < t.ne[2]; ++p)
+                std::memcpy(&h[(size_t) p * stride], t.data + (size_t) order[p] * src_mat + (size_t) r0 * w.row_bytes, stride);
+        else
+            for (int64_t e = 0; e < t.ne[2]; ++e) std::memcpy(&h[e * stride], t.data + e * src_mat + (size_t) r0 * w.row_bytes, stride);
+        place(w, h, bytes, stride, host_of, order);
         return w;
     }
     // per expert: rows [r0, r1) of t1 then of t2 (gate; up), expert-major
@@ -734,7 +739,7 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
-    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr, const int* order = nullptr) {
         if (ks_type(t.type)) return expert_cols_ks(t, b0, b1, stride, host_of);
         const TypeInfo ti = block32(t);
         DW w;
@@ -750,10 +755,16 @@ struct Up {
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t.ne[2] * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
-        for (int64_t e = 0; e < t.ne[2]; ++e)
-            for (int r = 0; r < w.n_out; ++r)
-                std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
-        place(w, h, bytes, stride, host_of);
+        if (order && host_of)
+            for (int64_t p = 0; p < t.ne[2]; ++p)
+                for (int r = 0; r < w.n_out; ++r)
+                    std::memcpy(&h[(size_t) p * stride + (size_t) r * w.row_bytes],
+                                t.data + (size_t) order[p] * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+        else
+            for (int64_t e = 0; e < t.ne[2]; ++e)
+                for (int r = 0; r < w.n_out; ++r)
+                    std::memcpy(&h[e * stride + (size_t) r * w.row_bytes], t.data + e * src_mat + (size_t) r * src_row + (size_t) b0 * ti.bytes, w.row_bytes);
+        place(w, h, bytes, stride, host_of, order);
         return w;
     }
     // expert_cols of a Q5_K / Q6_K tensor: its 256-value superblocks don't split at a card's 32-column boundaries, so
@@ -916,7 +927,7 @@ float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx)
 // streams, its residual streams' reads, writes and mixes (the draft block has none)
 void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
                      int slot, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
-                     const char** host_dn = nullptr) {
+                     const char** host_dn = nullptr, const int* order = nullptr) {
     const int g = c.ngh, GH = nano::GH;
     if (streams) {
         std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
@@ -986,8 +997,8 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
         w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
         w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), s.out_r));
-        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up);
-        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn);
+        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up, host_up ? order : nullptr);
+        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn, host_dn ? order : nullptr);
         w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), s.fe_r));
         w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), s.fe_b));
         nano_q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
@@ -1004,7 +1015,8 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
 
 // resident: the routed experts VRAM holds (Model::resident; empty: all of them). With some out, every routed expert gets a
 // copy in mapped page-locked RAM and the card an ExpertCache of slots for the resident ones
-void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident) {
+void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident,
+                    const std::vector<std::vector<int>>& host_order) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c};
     const NanoSlices s = nano_slices(c);
@@ -1016,10 +1028,16 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
     for (int l = 0; l < NL; ++l) {
         const std::string blk = "blk." + std::to_string(l) + ".";
         const bool host = !resident.empty() && nano_moe(l);
+        const int* order = nullptr;
+        if (host) {
+            if ((int) host_order.size() != NL || (int) host_order[(size_t) l].size() != NEXP)
+                throw std::runtime_error("nano: block " + std::to_string(l) + "'s experts have no host order");
+            order = host_order[(size_t) l].data();
+        }
         nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l) ? nano_slot(l) : -1,
                         nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
                         "block " + std::to_string(l) + "'s ", host ? &c.ec_host_gu[(size_t) l * NEXP] : nullptr,
-                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr);
+                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr, order);
         st.done(l);
     }
     if (!resident.empty()) up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
@@ -1102,7 +1120,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                nano_load_card(st, cards[(size_t) c], resident);
+                nano_load_card(st, cards[(size_t) c], resident, host_order);
             } catch (const std::exception& e) {
                 errs[(size_t) c] = e.what();
                 if (std::strstr(e.what(), "out of memory"))
@@ -1123,6 +1141,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 // data/expert-routes-nano.bin): decode and prompt picks weighted equally, per byte
 void Model::choose_residency() {
     resident.clear();
+    host_order.clear();
     const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB");
     if (!ram_s) {
         if (std::getenv("FNX_EXPERT_PROFILE")) throw std::runtime_error("nano: FNX_EXPERT_PROFILE is set without FNX_EXPERT_RAM_GIB, which it ranks for");
@@ -1178,6 +1197,15 @@ void Model::choose_residency() {
         ++n;
     }
     if (n == (int) order.size()) throw std::runtime_error("nano: FNX_EXPERT_RAM_GIB=" + std::string(ram_s) + " puts every routed expert in RAM; a window needs slots");
+    host_order.assign(NL, {});
+    for (int l = 0; l < NL; ++l) {
+        if (!nano_moe(l)) continue;
+        std::vector<int>& h = host_order[(size_t) l];
+        h.resize(NEXP);
+        for (int e = 0; e < NEXP; ++e) h[(size_t) e] = e;
+        const size_t base = (size_t) l * NEXP;
+        std::stable_sort(h.begin(), h.end(), [&](int a, int b) { return score[base + (size_t) a] < score[base + (size_t) b]; });
+    }
     std::fprintf(stderr, "nano: %d of %zu routed experts (%.1f GiB) in RAM, ranked by %s\n", n, order.size(), moved / (1ull << 30), prof.c_str());
 }
 void Model::place_experts() { throw std::runtime_error("nano: no lab workers (plain loads only)"); }

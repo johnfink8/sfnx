@@ -187,8 +187,10 @@ Point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` (holding th
 `mtp-…-Q8_0.gguf` and `mmproj-F16.gguf`) and link an unmodified llama.cpp checkout at `3ea58b12` as `llama.cpp-nano/`.
 `bin/sfnx-vision` stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
 [vision/split/mtmd.patch](../vision/split/README.md) and compiles it against that checkout's llama and ggml libraries
-without modifying `llama.cpp-nano/`. With the defaults (`ARCH=70 FNX_NCARD=3`), `make FNX_MODEL=nano` selects the three-card V100 schedule in
-`src/nano_v100/` and links cuBLASLt automatically; other architectures and card counts use the portable Nano kernels.
+without modifying `llama.cpp-nano/`. On three V100s (the defaults, `ARCH=70 FNX_NCARD=3`) and on two (`FNX_NCARD=2`),
+`make FNX_MODEL=nano` builds the V100 kernels and prompt schedule in `src/nano_v100/`; three cards add its compiled row
+graph and window sums, and link cuBLASLt. Other architectures and card counts build the portable Nano kernels, as
+`FNX_NANO_PORTABLE=1` does on V100s (to test them there).
 
 ```sh
 PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano
@@ -197,27 +199,36 @@ make FNX_MODEL=nano install              # installs the systemd unit for serve/s
 ```
 
 `make install CONFIG=serve/sfnx-nano.json` selects `FNX_MODEL=nano` automatically; for a renamed config, pass
-`FNX_MODEL=nano`. `serve/sfnx-nano.json` specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to
-`false` and `vision.exe` to `bin/sfnx-vision` in a copy of the config to force CPU encoding). For a two-card or
-non-`sm_70` box, make a copy of `serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_KV_SPLIT`,
-`FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`) and size `--max-context` to the cards' VRAM. The encoder splits over the cards it
-sees (two cards measured, other archs never run); `vision.cuda_device` puts it on one.
+`FNX_MODEL=nano` (and `FNX_NCARD=2` for two cards). The config specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to `false` and
+`vision.exe` to `bin/sfnx-vision` in a copy of the config to force CPU encoding). On two cards, or on cards other than
+V100s, start from a copy without the three-card V100 flags (`FNX_NANO_MIX` and its two companions,
+`FNX_NANO_SHARED_ROWS`) and size `--max-context` to the cards' VRAM. Two V100-32GB (`FNX_NCARD=2`, `"gpu": [0, 1]`) hold
+262,144 positions beside the picture encoder with `FNX_EXPERT_RAM_GIB=8`, `FNX_KV_RESERVE_MIB=1024` and no
+`FNX_NANO_DENSE_CACHE`. The encoder splits over the cards it sees (two cards measured, other archs never run);
+`vision.cuda_device` puts it on one.
 
-**Nano settings** (all enabled in `serve/sfnx-nano.json`):
+**Nano settings** (`serve/sfnx-nano.json` enables all but the stage sizes):
 
 - `FNX_NANO_DENSE_CACHE=1`: keeps dense weights converted for prompt products; with split K/V the owner caches all query
   rows and output slices for each attention layer while verification-only copies stay Q8_0. `FNX_NANO_SHARED_ROWS=1`
   divides full chunks of the shared FFN by token row (requires the three-card `sm_70` build and `FNX_NANO_DENSE_CACHE=1`).
-- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (three cards only). With `FNX_NANO_SEGMENTS=1`,
-  the engine can copy a long lane's pages to the other cards for parallel verification when the reply budget pays for
-  it, reclaiming those copies under pressure. Set `FNX_NANO_KV_SPLIT=0` to replicate K/V for faster long-prompt prefill
-  with a smaller pool ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (two or three cards). Set it to 0 to replicate K/V
+  for faster long-prompt prefill with a smaller pool ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+- `FNX_NANO_SEGMENTS=1`: one captured graph a row count serves every split of a batched window's rows among the lanes.
+  Unset, each split has a graph of its own (up to 32 held, a capture for each new one). On three V100s with split K/V it
+  also lets the engine copy a long lane's pages to the other cards for parallel verification when the reply budget pays
+  for it, reclaiming those copies under pressure.
 - `FNX_NANO_MIX=1`: reserves separate prompt buffers so active lanes can decode during a prompt pass (three-card `sm_70`
   build, resident experts only). `FNX_NANO_MIX_WINDOWS=12` sets the decode window budget per 4,096-token pass;
   `FNX_NANO_MIX_PRIORITY=1` puts decode streams at higher CUDA priority. `FNX_PROMPT_CHECKPOINT=1` keeps a rolling
   checkpoint just before the prompt's last token for rewritten tool calls.
 - `FNX_NANO_DRAFT_BATCH=1` batches draft predictions by depth across lanes, `FNX_NANO_SAMPLE_BATCH=1` extends it to
   sampled lanes, and `FNX_NANO_LANE_GRAPHS=1` captures CUDA graphs for additional lanes.
+- `FNX_NANO_STAGE_MIB=N` and `FNX_NANO_STAGE_BUFS=2..4`: the VRAM that prompt passes copy experts in RAM through
+  (below), at most N MiB a buffer (at least 8; 0: none). With neither set, three buffers of the size the experts in RAM
+  need, or as much as fits beside the context's K/V and `FNX_KV_RESERVE_MIB`. A size set by hand gets two buffers (or as
+  many of `FNX_NANO_STAGE_BUFS` as fit) and is never shrunk: one too large leaves no room for the K/V, and the engine
+  refuses to start. Refused by the three-card V100 build, which has none.
 
 `SFNX_VISION_SPLIT=1` is for llama.cpp's encoder on the GPUs (`vision.exe` as `bin/sfnx-vision`): it puts Pixtral's 30
 layers 9 / 9 / 12 on GPUs 0, 1 and 2 (requires `vision.cuda_device` unset so the encoder sees all three GPUs).
@@ -226,17 +237,19 @@ layers 9 / 9 / 12 on GPUs 0, 1 and 2 (requires `vision.cuda_device` unset so the
   `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8
   build and have never run. A file whose dense matrices are not Q8_0, or whose experts are not MXFP4, is refused as it
   loads, naming the tensor.
-- **Its prompt path** reads passes of two 2,048-row chunks, the second on buffers of its own, each layer's sums on the
-  copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a window's or a chunk's
-  stages on card 0 (chunks then run one at a time).
+- **Its prompt path** reads passes of two 2,048-row chunks (2,560 on two cards), the second on buffers of its own, each
+  layer's sums on the copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a
+  window's or a chunk's stages on card 0 (chunks then run one at a time).
 - **Draft prefill** with `--mtp` fills the draft K/V and indexer keys on each chunk's stream. The two projections
   keep the window's integer products. Only [the cache check](verification.md#mistral-5-nano) runs full draft windows
   over the prompt to verify those values.
 - **Experts in RAM**: `FNX_EXPERT_RAM_GIB=G` (default 0: every expert in VRAM) keeps the coldest G GiB in page-locked RAM,
   ranked by `FNX_EXPERT_PROFILE` (default `data/expert-routes-nano.bin`: Nano's picks over 45 code-review requests of this
-  repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache); a prompt
-  chunk reads them in place. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the
-  K/V pool does not borrow expert slots).
+  repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache). A prompt
+  pass of more than 256 rows copies each layer's into staging buffers while the layers before compute; shorter passes, the
+  three-card V100 build and an engine with no room for the buffers (it says so as it starts) read them in place, which is
+  slower. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the K/V pool does not
+  borrow expert slots).
 - **Pictures**: `--vision` with a `vision` section naming `mmproj-F16.gguf` (Pixtral): each picture is a run of `[IMG]`
   cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` runs
   `bin/sfnx-vision-nano`, every layer split across the cards ([vision/nano/](../vision/nano/README.md); it refuses

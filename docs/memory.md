@@ -82,19 +82,20 @@ buffers — int8 K/V, a 64 GiB conversation cache. Lab decode at 58 GiB with loo
 ## Nano K/V placement
 
 Nano shares a pool of 256-position pages across lanes. Each position holds
-fp16 keys and values. By default each card keeps a copy. On three cards,
+fp16 keys and values. By default each card keeps a copy. On two or three cards,
 `FNX_NANO_KV_SPLIT=1` assigns each attention layer to one card. This frees
 space for longer conversations but adds communication during prompt reads.
 
-With `FNX_NANO_SEGMENTS=1` and split K/V, the engine may copy a long lane's
+On three V100s with `FNX_NANO_SEGMENTS=1` and split K/V, the engine may copy a long lane's
 history to the other cards so they can verify different rows in parallel.
 It estimates whether the remaining reply can pay for the copies. It can start
 copying completed pages during prefill and reclaim the copies under pressure.
 
 The context limit applies to one request; the pool size printed at startup is shared across all lanes. On three V100s,
-`serve/sfnx-nano.json` leaves 1,096,448 positions free with split vision (1,113,088 total), so one 1,048,576-token
-history leaves at most 47,872 positions for the other lanes. The encoder, other GPU allocations and the per-card
-reserve all affect the pool size ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+`serve/sfnx-nano.json` leaves 1,107,200 positions free with split vision (1,123,840 total), so one 1,048,576-token
+history leaves at most 58,624 positions for the other lanes. Two V100s with 8 GiB of experts in RAM leave 360,448 (375,808
+total) at a 262,144 limit, which does not fit beside the picture encoder with every expert in VRAM. The encoder, other
+GPU allocations and the per-card reserve all affect the pool size ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 ## The n-gram table on disk
 

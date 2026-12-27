@@ -194,37 +194,36 @@ port 8080, 1,048,576 context): its dense matrices Q8_0, its 14,336 experts MXFP4
 It runs on the shared engine (six lanes, drafts from its draft block, lookup drafts, the conversation cache, pictures
 through its Pixtral mmproj), with Nano's layers of its own: three residual streams, a gated delta rule of three updates
 a token, single-K/V-head attention with an indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide
-latent ([docs/config.md](docs/config.md#mistral-5-nano)). On three `sm_70` cards the build selects the V100 schedule in
-`src/nano_v100/` automatically; other architectures and card counts use the portable Nano kernels.
+latent ([docs/config.md](docs/config.md#mistral-5-nano)). On two or three `sm_70` cards the build selects the V100 kernels
+and prompt schedule in `src/nano_v100/` automatically; other architectures and card counts use the portable Nano kernels.
 
-| Workload, through the server (`serve/sfnx-nano.json`) unless the row says otherwise | three cards | two cards |
+| Workload, through the server unless the row says otherwise | three cards (`serve/sfnx-nano.json`) | two cards (262,144 context, 8 GiB of experts in RAM) |
 | --- | --- | --- |
-| Code edit, greedy | 548–563 tok/s | 490–503 tok/s |
-| New code, greedy | 251–260 tok/s | |
-| Prose, the model's sampling | 181–198 tok/s (209.5 on `nano_pair`, seeds 1–5) | ~150 tok/s |
-| Six conversations decoding at once (`serve/peak_rate.py 6`) | 563 tok/s combined (745 best 3 s) | |
-| One token a window, no drafts (`fnx_run rows`) | 6.37 ms (157 tok/s) | 7.85 ms (127 tok/s) |
-| Prompt reading with drafts, 8k / 32k / 64k / 114k / 131k (`fnx_run prompt_mtp`) | 6,584 / 6,202 / 5,929 / 5,531 / 5,413 tok/s | |
+| Code edit, greedy | 597–618 tok/s | 459–508 tok/s |
+| New code, greedy | 252–290 tok/s | 216–237 tok/s |
+| Prose, the model's sampling | 194–214 tok/s (225.4 on `nano_pair`, seeds 1–5) | 158–176 tok/s |
+| Six conversations decoding at once (`serve/peak_rate.py 6`) | 752 tok/s combined (825 best 3 s) | 544 tok/s combined (681 best 3 s) |
+| One token a window, no drafts (`fnx_run rows`) | 6.24 ms (160 tok/s) | 6.88 ms (145 tok/s); 7.74 ms with 8 GiB of experts in RAM |
+| Prompt reading with drafts, 8k / 32k / 64k / 114k / 131k (`fnx_run prompt_mtp`) | 6,690 / 6,282 / 6,030 / 5,596 / 5,473 tok/s | 5,227 / 5,117 / 4,950 / 4,624 / 4,564 tok/s; 4,606 / 4,713 / 4,673 / 4,420 / 4,356 with 8 GiB of experts in RAM |
 | Prompt reading with drafts, replicated K/V (`FNX_NANO_KV_SPLIT=0`), 8k / 32k / 64k / 114k / 131k | 7,131 / 6,980 / 6,823 / 6,613 / 6,549 tok/s | |
 | Prompt reading with drafts through the API, ~8.6k / ~37.4k | 5,983–6,069 / 6,083–6,176 tok/s | |
-| Prompt reading without drafts, 8k / 32k (`fnx_run prompt`) | | 3,234 / 3,230 tok/s |
 
 `serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (every layer across the three cards,
 [vision/nano/](vision/nano/README.md): a 1080p page is encoded in 180 ms, 1,366 ms with llama.cpp's encoder), leaving
-**1,096,448 K/V positions** free at startup across all six lanes at a 1,048,576-token
+**1,107,200 K/V positions** free at startup across all six lanes at a 1,048,576-token
 per-request limit (a cold 1,047,942-token HTTP request read in 619.2 s and generated 94 tokens in 0.87 s). With
 `FNX_NANO_MIX=1`, active lanes keep decoding during a long prompt pass (up to 12 decode windows per 4,096-token pass)
 instead of waiting for the pass to finish. Nano fills the draft cache during prefill and starts predicting drafts at
 decode; [docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano) has every run, the paired comparison against main
-(4,096-token prefill 3,854 → 6,774 tok/s, sampled prose 194.6 → 209.5 tok/s) and the image timings.
+(4,096-token prefill 6,788 → 6,856 tok/s, sampled prose 208.4 → 225.4 tok/s) and the image timings.
 
-Nano always thinks, and the server's thinking budget splits a request in
-two engine calls: the new-code and prose rows are the engine's rate over both. Its logits sit within the gap between
-llama.cpp's CPU and CUDA backends on Nano (the bar) on a code edit and a 6k prompt, on three cards and on two, by
-windows and by the prompt path ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM,
-`FNX_EXPERT_RAM_GIB` keeps the coldest experts in RAM by `data/expert-routes-nano.bin`: on two cards, 8 / 16 GiB out
-costs a window 5% / 26% and the prompt path reads them in place (1,154 tok/s at 32k with 16 GiB out), logits byte for
-byte the same.
+Nano always thinks, and the server's thinking budget splits a request in two engine calls: the new-code and prose rows
+are the engine's rate over both. Its logits sit within the gap between llama.cpp's CPU and CUDA backends on Nano (the
+bar) on a code edit and a 6k prompt, on three cards and on two, the prompt read by the prompt path and the reply in
+windows ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM, `FNX_EXPERT_RAM_GIB` keeps the
+coldest experts in RAM by `data/expert-routes-nano.bin`: on two cards, 8 GiB out costs a one-token window 12% and a long
+prompt 5–12%, as passes copy the experts to the cards ahead of the layers that use them, and the 6k prompt's logits stay
+within the same bar.
 
 ## Running it
 

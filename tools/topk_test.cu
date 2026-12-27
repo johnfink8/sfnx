@@ -61,8 +61,8 @@ bool run(const std::string& name, const std::vector<std::vector<float>>& rows, i
         h_n[(size_t) t] = (int) p.tok.size();
         for (size_t i = 0; i < p.tok.size(); ++i) h_tok[(size_t) t * stride + i] = p.tok[i], h_cnt[(size_t) t * stride + i] = p.cnt[i];
     }
-    float *d_l, *d_par, *d_v;
-    int *d_tok, *d_cnt, *d_n, *d_i;
+    float *d_l, *d_par, *d_v, *d_part_v;
+    int *d_tok, *d_cnt, *d_n, *d_i, *d_part_i;
     unsigned* d_err;
     ck(cudaMalloc(&d_l, h_l.size() * 4), "malloc");
     ck(cudaMalloc(&d_par, h_par.size() * 4), "malloc");
@@ -71,6 +71,8 @@ bool run(const std::string& name, const std::vector<std::vector<float>>& rows, i
     ck(cudaMalloc(&d_n, h_n.size() * 4), "malloc");
     ck(cudaMalloc(&d_v, (size_t) T * TOPK_N * 4), "malloc");
     ck(cudaMalloc(&d_i, (size_t) T * TOPK_N * 4), "malloc");
+    ck(cudaMalloc(&d_part_v, (size_t) T * TOPK_BLOCKS * TOPK_N * 4), "malloc");
+    ck(cudaMalloc(&d_part_i, (size_t) T * TOPK_BLOCKS * TOPK_N * 4), "malloc");
     ck(cudaMalloc(&d_err, 4), "malloc");
     ck(cudaMemcpy(d_l, h_l.data(), h_l.size() * 4, cudaMemcpyHostToDevice), "copy");
     ck(cudaMemcpy(d_par, h_par.data(), h_par.size() * 4, cudaMemcpyHostToDevice), "copy");
@@ -78,7 +80,7 @@ bool run(const std::string& name, const std::vector<std::vector<float>>& rows, i
     ck(cudaMemcpy(d_cnt, h_cnt.data(), h_cnt.size() * 4, cudaMemcpyHostToDevice), "copy");
     ck(cudaMemcpy(d_n, h_n.data(), h_n.size() * 4, cudaMemcpyHostToDevice), "copy");
     ck(cudaMemset(d_err, 0, 4), "memset");
-    top_tokens(d_l, n, T, v0, d_tok, d_cnt, d_n, stride, d_par, d_v, d_i, d_err, nullptr);
+    top_tokens(d_l, n, T, v0, d_tok, d_cnt, d_n, stride, d_par, d_v, d_i, d_err, d_part_v, d_part_i, nullptr);
     ck(cudaDeviceSynchronize(), "top_tokens");
     std::vector<float> got_v((size_t) T * TOPK_N);
     std::vector<int> got_i((size_t) T * TOPK_N);
@@ -86,7 +88,8 @@ bool run(const std::string& name, const std::vector<std::vector<float>>& rows, i
     ck(cudaMemcpy(got_v.data(), d_v, got_v.size() * 4, cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(got_i.data(), d_i, got_i.size() * 4, cudaMemcpyDeviceToHost), "copy");
     ck(cudaMemcpy(&err, d_err, 4, cudaMemcpyDeviceToHost), "copy");
-    for (void* p : {(void*) d_l, (void*) d_par, (void*) d_tok, (void*) d_cnt, (void*) d_n, (void*) d_v, (void*) d_i, (void*) d_err}) cudaFree(p);
+    for (void* p : {(void*) d_l, (void*) d_par, (void*) d_tok, (void*) d_cnt, (void*) d_n, (void*) d_v, (void*) d_i, (void*) d_part_v,
+                    (void*) d_part_i, (void*) d_err}) cudaFree(p);
     bool ok = err == 0;
     if (err) std::printf("%s: err bits %#x\n", name.c_str(), err);
     for (int t = 0; t < T && ok; ++t) {

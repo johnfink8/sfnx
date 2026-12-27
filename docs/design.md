@@ -155,7 +155,7 @@ decode is ~3x slower a row than Flash-Next's and the drafts carry it the same wa
 
 ## Mistral 5 Nano
 
-On three V100s the build selects the schedule in `src/nano_v100/`. The loader
+On two or three V100s the build selects the schedule in `src/nano_v100/`. The loader
 repacks MXFP4 experts once from the original GGUF. During prefill, expert
 computation can run alongside the reduction of the mixer outputs across PCIe.
 The draft block stores the cells needed for the first reply without predicting

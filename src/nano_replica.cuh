@@ -21,17 +21,15 @@ void row_mqa(CardBuf& b, const LayerW& L, int slot, int card, int T, float eps) 
     const int cols = L.a_q.n_out;
     mv(b, L.a_q, (const uint8_t*) b.xq + first * q8_1_bytes(N), b.aq, cols, count);
     const float* x = b.x + first * N;
-    nano_ln(x, L.idx_qn_w, L.idx_qn_b, b.iln, N, count, eps, b.st);
-    quantize_q8_1(b.iln, b.ilq, N, count, b.st);
+    nano_ln_q8(x, L.idx_qn_w, L.idx_qn_b, b.ilq, N, count, eps, b.st);
     mv(b, L.idx_qb, b.ilq, b.iq, nano::IDX_H * nano::IDX_D, count);
     mv32(b, L.idx_proj, x, b.iw, nano::IDX_H, count);
     nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, b.row_pos + first, nullptr, queries, b.iscore,
                     b.iscore_w, b.isel, count, b.st, {}, b.apart);
     nano_attn(b.aq, cols, nano::NQH, (const uint16_t*) b.pool, slot, b.row_pos + first, nullptr, queries,
-              b.isel, b.apart, b.att, count, b.st);
-    quantize_q8_1(b.att, b.attq, cols, count, b.st);
-    k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, NANO_BO, false, b.err);
-    nano_mqa_out(L, b.attq, b.bo + first * NANO_BO, count, NANO_BO, b.err, b.st);
+              b.isel, b.apart, b.att, count, b.st, b.attq);
+    k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, NANO_BO, false, 0, b.err);
+    nano_mqa_out(L, b.attq, b.bo + first * NANO_BO, count, NANO_BO, card, b.err, b.st);
 }
 } // namespace
 

@@ -249,7 +249,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         for (int i = 0; i < n; ++i) {
             if (!out[i].eos && keep[i] < limit[i]) continue;
             e_.use_lane(lanes[i]->lane);
-            e_.draft(keep[i], true, r0[i], got[i], e_.pos() - keep[i]);
+            e_.draft_seed(keep[i], r0[i], got[i], e_.pos() - keep[i]);
         }
     }
 #endif
@@ -293,15 +293,20 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         }
     }
     const int ng = (int) going.size();
+    bool batch = false;
 #if FNX_NANO
     const bool sample = samp_drafts_ && std::any_of(going.begin(), going.end(), [&](int i) {
         return lanes[i]->s.temperature > 0.f;
     });
-    const bool batch = mtp && ng > 1 && env_flag("FNX_NANO_DRAFT_BATCH") &&
+    batch = mtp && ng > 1 && env_flag("FNX_NANO_DRAFT_BATCH") &&
         (!sample || env_flag("FNX_NANO_SAMPLE_BATCH")) &&
         std::none_of(going.begin(), going.end(), [&](int i) { return pen_drafts_ && penalizes(lanes[i]->s); });
 #endif
-    const double base = cost_.round_ms + cost_.rows_ms(ng) + (mtp ? cost_.call_ms * ng : 0.0);
+    // FNX_NANO_DRAFT_BATCH runs one draft-layer call at each chain depth for every lane in it: base carries that one
+    // first call, and the plan prices each further depth once (else every lane's first draft is a call of its own)
+    RowCost cost = cost_;
+    cost.batched = batch;
+    const double base = cost.round_ms + cost.rows_ms(ng) + (mtp ? cost.call_ms * (batch ? 1 : ng) : 0.0);
     std::vector<int> plan;
     if (fixed_ >= 0) {
         for (const RowOffer& of : offers) plan.push_back(std::min(fixed_, of.avail));
@@ -309,11 +314,18 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        // Nano's verify_rows() static layout graphs depend on the lanes' row-count groups (the sorted counts), not on
+        // which lane or order holds them: any permutation of a held layout runs without a capture
+#if FNX_NANO
+        constexpr bool unordered_held = true;
+#else
+        constexpr bool unordered_held = false;
+#endif
+        plan = choose_rows(offers, MAXT, base, cost, held, capture_ms_ / horizon_, unordered_held);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost, held, 0.0, unordered_held);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;

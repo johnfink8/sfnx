@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <cerrno>
@@ -1021,11 +1022,11 @@ static bool args_ok(int argc, char** argv) {
     if (mode == "cache_replay" && (argc == 5 || (argc == 6 && (std::string(argv[5]) == "pair" || std::string(argv[5]) == "compare")))) return true;
     if (mode == "check_cache" && argc == 5) return true;
     if (mode == "kv_probe" && argc == 6) return true;
-    if ((mode == "check_hybrid" || mode == "check_mix" || mode == "check_drafts") && argc == 5) return true;
+    if ((mode == "check_hybrid" || mode == "check_mix" || mode == "check_drafts" || mode == "check_lanes") && argc == 5) return true;
     // the lab modes read Flash-Next's prompts, draft vocabulary, stop tokens and references
     if (lab_mode(mode) && mode != "compare") {
         std::fprintf(stderr, "fnx_run: %s is Flash-Next's (its prompts, draft vocabulary, stop tokens and references); a Nano build "
-                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt, prompt_mtp, check_mtp, check_drafts, check_mix, check_hybrid, kv_probe, check_cache, cache_replay and compare\n",
+                             "runs check, gen, rows, bench, bench_step, mtp, spec, logits, lanes_greedy, prompt, prompt_mtp, check_mtp, check_drafts, check_lanes, check_mix, check_hybrid, kv_probe, check_cache, cache_replay and compare\n",
                      mode.c_str());
         return false;
     }
@@ -1038,7 +1039,7 @@ static bool args_ok(int argc, char** argv) {
 #if FNX_NANO
                "  cache_replay TRACE MTP.gguf [pair|compare] | check_cache REF.bin MTP.gguf\n"
                "  kv_probe REF.bin MTP.gguf OUT | check_drafts REF.bin MTP.gguf | check_hybrid REF.bin MTP.gguf | check_mix REF.bin MTP.gguf\n"
-               "  prompt_mtp REF.bin MTP.gguf N [N...] | check_mtp REF.bin MTP.gguf N [N...]\n"
+               "  prompt_mtp REF.bin MTP.gguf N [N...] | check_mtp REF.bin MTP.gguf N [N...] | check_lanes REF.bin MTP.gguf\n"
 #endif
                "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
                stderr);
@@ -1048,6 +1049,7 @@ static bool args_ok(int argc, char** argv) {
 
 #if FNX_NANO
 #include "nano_draft_check.hpp"
+#include "nano_lane_check.hpp"
 #include "nano_mix_check.hpp"
 #include "nano_hybrid_check.hpp"
 #include "cache_replay.hpp"
@@ -1067,10 +1069,15 @@ void check_draft_cache(Engine& e, const std::vector<int>& p, int after) {
         if (!nano_owns(NANO_SLOTS - 1, c)) continue;
         if (fast->bytes[c] != ref->bytes[c] || fast->bytes[c] < pages) throw std::runtime_error("check_mtp: saved state size");
         for (int t = 0; t < n; ++t) {
-            const size_t cell = (size_t) (t / NANO_PP) * nano_page() + (nano_split() ? NANO_LOCAL - 1 : NANO_SLOTS - 1) * NANO_SLOT + (t % NANO_PP) * NANO_KVW;
-            const size_t off = fast->bytes[c] - pages + cell * sizeof(uint16_t);
-            if (std::memcmp((char*) fast->host[c] + off, (char*) ref->host[c] + off, NANO_KVW * sizeof(uint16_t)))
-                throw std::runtime_error("check_mtp: draft cache differs on card " + std::to_string(c) + " at row " + std::to_string(t));
+            const size_t slot = (size_t) (t / NANO_PP) * nano_page() + (nano_split() ? NANO_LOCAL - 1 : NANO_SLOTS - 1) * NANO_SLOT;
+            const size_t row = (size_t) (t % NANO_PP);
+            for (const auto& [at, n16, what] : {std::tuple{slot + row * (2 * HD), (size_t) 2 * HD, "K/V"},
+                                                std::tuple{slot + NANO_KEYS + row * nano::IDX_D, (size_t) nano::IDX_D, "indexer key"}}) {
+                const size_t off = fast->bytes[c] - pages + at * sizeof(uint16_t);
+                if (std::memcmp((char*) fast->host[c] + off, (char*) ref->host[c] + off, n16 * sizeof(uint16_t)))
+                    throw std::runtime_error("check_mtp: the draft cache's " + std::string(what) + " differs on card " + std::to_string(c) +
+                                             " at row " + std::to_string(t));
+            }
         }
     }
     std::printf("check_mtp: %d rows on %d owners identical\n", n, nano_split() ? 1 : NCARD);
@@ -1088,7 +1095,7 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     std::optional<fnx::Mtp> mtp_mode;   // the draft layer, made before the engine
     if (mode == "mtp" && argc >= 7) mtp_mode.emplace(m, argv[3], argc > 7 ? argv[7] : "");
 #if FNX_NANO
-    if (mode == "prompt_mtp" || mode == "check_mtp" || mode == "check_drafts" || mode == "check_mix" || mode == "check_hybrid" || mode == "kv_probe" ||
+    if (mode == "prompt_mtp" || mode == "check_mtp" || mode == "check_drafts" || mode == "check_lanes" || mode == "check_mix" || mode == "check_hybrid" || mode == "kv_probe" ||
         mode == "check_cache" || mode == "cache_replay") mtp_mode.emplace(m, argv[4], "");
 #endif
     fnx::Engine e(m, (int) fnx::env_int("FNX_MAX_CTX", 4096),
@@ -1184,6 +1191,10 @@ extern "C" int fnx_run_cmd(fnx::Model* model, int argc, char** argv) {
     }
     if (mode == "check_drafts") {
         fnx::check_nano_drafts(e, *mtp_mode, ref_tokens(argv[3]));
+        return 0;
+    }
+    if (mode == "check_lanes") {
+        fnx::check_nano_lanes(e, *mtp_mode, ref_tokens(argv[3]));
         return 0;
     }
 #endif

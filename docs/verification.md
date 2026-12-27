@@ -347,21 +347,24 @@ expert in VRAM.
 | Prompt | | Top-1 agrees | KL mean |
 | --- | --- | --- | --- |
 | Code edit | the bar: llama.cpp CPU against CUDA | | 3.31e-3 |
-| | sFNX, three cards, against CPU | 98.44% | 1.98e-3 |
-| | sFNX, three cards, against CUDA | 96.88% | 2.52e-3 |
-| | sFNX, two cards, against CPU | 98.44% | 2.20e-3 (windows), 2.08e-3 (prompt path) |
+| | sFNX, three cards, against CPU | 96.88% | 2.21e-3 |
+| | sFNX, three cards, against CUDA | 95.31% | 1.25e-3 |
+| | sFNX, two cards, against CPU | 98.44% | 1.47e-3 |
+| | sFNX, two cards, against CUDA | 96.88% | 1.82e-3 |
 | 6k prompt | the bar: llama.cpp CPU against CUDA | | 3.76e-3 |
-| | sFNX, three cards, against CPU | 95.31% | 3.14e-3 |
-| | sFNX, three cards, against CUDA | 96.88% | 3.19e-3 |
-| | sFNX, two cards, against CPU | 98.44% / 100% | 3.53e-3 (windows), 3.59e-3 (prompt path) |
+| | sFNX, three cards, against CPU | 98.44% | 2.85e-3 |
+| | sFNX, three cards, against CUDA | 100% | 1.40e-3 |
+| | sFNX, two cards, against CPU | 96.88% | 2.90e-3 |
+| | sFNX, two cards, against CUDA | 98.44% | 3.44e-3 |
+| | sFNX, two cards, 8 GiB of experts in RAM, against CPU | 98.44% | 3.04e-3 |
+| | sFNX, two cards, 8 GiB of experts in RAM, against CUDA | 100% | 1.49e-3 |
 
-The prompt path (two 2,048-row chunks a pass, the indexer's scores and attention on the tensor cores) against sFNX's own
-windows over the same prompt: KL 2.04e-3 on the edit (64 of 64 top-1) and 3.17e-3 on the 6k prompt (62 of 64). On the
-three-card V100 schedule (`src/nano_v100/`), `bin/nano_pair` matched main's five full-vocabulary follow-up logit
-snapshots and six seeded prose sequences byte for byte ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+Measured 2026-12-27 on the V100 kernels (`src/nano_v100/`), the prompt read by the prompt path (`FNX_PREFILL=1`) and the
+64 steps in windows of 5.
 
-- **Experts in RAM** (`FNX_EXPERT_RAM_GIB=16` on two cards): logits byte for byte those of every expert in VRAM, on both
-  prompts, by windows and by the prompt path.
+- **Experts in RAM** on two cards: a prompt's last pass of at most 2,048 rows is read as one chunk instead of two, so the
+  logits are not byte for byte those of every expert in VRAM; the stages (`FNX_NANO_STAGE_MIB=0` or not) do not change
+  them.
 - **Lanes** (`fnx_run lanes_greedy`, 6 lanes of `nano_long6k` rotated, 24 tokens each): every lane's tokens as alone.
 - **The indexer's top 2,048** (`bin/nano_top_test`): the selection kernel against a CPU stable sort on 36 cases with
   ties, negatives and signed zeros, plus attention tile reads across 64-key boundaries and at the native context limit.
@@ -383,6 +386,7 @@ tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 1
 tools/s27.sh bin/fnx_run "$MODEL" check_hybrid ref/nano_long6k.bin "$MTP"
 FNX_BATCH_FIXED=2 tools/s27.sh bin/fnx_run "$MODEL" check_mix ref/nano_long6k.bin "$MTP"
 tools/s27.sh bin/fnx_run "$MODEL" check_drafts ref/nano_long6k.bin "$MTP"
+tools/s27.sh bin/fnx_run "$MODEL" check_lanes ref/nano_long6k.bin "$MTP"
 FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 6 24
 ```
 
@@ -398,12 +402,18 @@ tools/s27.sh "$PWD/bin/nano_pair" "$MODEL" "$MTP" /tmp/nano-current
   with a cold read; checks that the donor scan rejects an incompatible prompt end, exact reuse counts and logits on
   earlier boundaries, parked rollbacks/extensions, final draft cells, distinct parked endings and edits inside long
   system/tools prefixes.
-- `check_mtp`: compares cache-only draft prefill against full draft windows byte for byte on each cell's owner across
-  all 17 lengths (uneven chunks, page boundaries, second pass).
+- `check_mtp`: compares cache-only draft prefill (K, V and indexer keys) against full draft windows byte for byte on
+  each cell's owner across all 17 lengths (uneven chunks, page boundaries, second pass).
 - `check_hybrid`: compares logits through restores, lane-layout changes and eviction with split K/V and segments.
 - `check_mix` and `check_drafts`: fixed proposal depth so timing cannot change sampling; compares proposals and tokens.
+- `check_lanes`: a lane's windows give the same logits when other lanes step between them (their graphs share the
+  pointer tables), and a prompt with a picture reads as it does alone after other lanes decoded, with their windows
+  between its passes and (`FNX_NANO_MIX`) beside them. After those windows and prompts the head's read of each card's
+  residual streams must be the same bytes on all, since each card picks its experts from its own. Run it again with
+  `FNX_EXPERT_RAM_GIB=16` (without the `FNX_NANO_MIX` settings): decoding then moves experts in and out of VRAM between
+  the reads.
 - `tools/nano_pressure.py`: caps the pool at 837 pages and verifies a 196,580-token read completes while another lane
-  decodes (270 tokens alongside the read on 2026-12-22).
+  decodes (267 tokens alongside the read on 2026-12-27).
 - `bin/sample_test`: six-lane adaptive drafts against plain sampling over 600 seeds per mode (32 position checks passed;
   omit `SAMPLE_TEST_LANES=6` for the full panel including mixed greedy and sampled lanes).
 - `bin/nano_pair`: writes `.logits` and `.tokens` files for `cmp` against another build.

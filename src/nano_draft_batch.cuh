@@ -46,7 +46,7 @@ std::vector<int> Engine::draft_batch(const std::vector<DraftRow>& rows, bool fro
         if (candidates) {
             const auto& mc = mtp_->cards[c];
             fnx::top_tokens(b.mtp_logits, mc.dv1 - mc.dv0, T, mc.dv0, b.mtp_zero, b.mtp_zero, b.mtp_zero, 0,
-                            b.mtp_pen_par, b.mtp_tk_v, b.mtp_tk_i, b.err, b.st);
+                            b.mtp_pen_par, b.mtp_tk_v, b.mtp_tk_i, b.err, b.mtp_part_v, b.mtp_part_i, b.st);
             const size_t offset = c * MAXT * TOPK_N;
             ck(cudaMemcpyAsync(h_.mtp_tk_v + offset, b.mtp_tk_v, T * TOPK_N * sizeof(float), cudaMemcpyDeviceToHost, b.st),
                "draft batch candidate scores");

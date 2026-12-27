@@ -65,9 +65,9 @@ struct CardBuf {
     float* parts = nullptr;
     void* attq = nullptr;
     float *aq = nullptr, *akv = nullptr, *att = nullptr, *apart = nullptr;   // MQA: q, K | V | indexer key, output, splits
-    // the indexer (contexts past IDX_TOP): the LayerNorm of the read and its q8_1 rows, the query heads, the head weights,
+    // the indexer (contexts past IDX_TOP): its q8_1 rows after the LayerNorm, the query heads, the head weights,
     // every position's score a row (iscore_w wide, iscore_rows rows), the picks [NANO_PFR][IDX_TOP]
-    float *iln = nullptr, *iq = nullptr, *iw = nullptr, *iscore = nullptr;
+    float *iq = nullptr, *iw = nullptr, *iscore = nullptr;
     void* ilq = nullptr;
     int* isel = nullptr;
     int iscore_w = 0, iscore_rows = 0;   // the scores' width (the context) and rows (a window's, or more for prompt chunks)
@@ -79,6 +79,7 @@ struct CardBuf {
     float* lat = nullptr;     // [MAXT][LAT]
     void* latq = nullptr;     // q8_1 rows of LAT
     float* eh = nullptr;      // [MAXT][TOPK][ffs]: the experts' up, activated
+    size_t eh_n = 0;          // eh's floats; the two-card prompt products read it as f16 halves (b.eh_n * 2)
     void* ehq = nullptr;      // its q8_1 rows
     float* h = nullptr;       // [MAXT][max(ffs, fds)]: the shared expert's or the dense FFN's up, activated
     void* hq = nullptr;       // its q8_1 rows, with a twin
@@ -90,6 +91,8 @@ struct CardBuf {
     float* head_logits = nullptr;
     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()
     float* tk_v = nullptr;
+    float *tk_part_v = nullptr;       // top_tokens()'s per-slice candidates
+    int* tk_part_i = nullptr;
     unsigned* tk_err = nullptr;
     float* tk_par = nullptr;
     float* best_v = nullptr;
@@ -112,9 +115,17 @@ struct CardBuf {
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
         std::vector<int> key;
+        // layout_graphs: the last window's lane order and its counts per lane, mapped back to a requesting lane order
+        std::vector<int> lanes_used, counts_used;
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(2 * MAXT + 1);
+    // verify_rows()'s static natural-layout graphs (not dynamic, not replica): one slot per held layout key, bounded;
+    // more than one layout of a row total is held so a plan or active-lane change does not re-capture
+    std::vector<GraphSlot> layout_graphs;
+    std::vector<std::vector<int>> layout_loaded = std::vector<std::vector<int>>(MAXT + 1);   // key whose tables T holds
+    std::vector<unsigned long long> layout_used;   // last use tick of each layout slot (least recently used goes first)
+    unsigned long long layout_tick = 0;
     // a prompt pass of two chunks (Engine::nano_layers): this set's mixer of layer l done
     std::vector<cudaEvent_t> pass_ev;
     // a prompt chunk's sums on the copy engines (pf_common.cuh's pf_ring_run): f16 rows of NANO_BO (a card's share of
@@ -146,6 +157,8 @@ struct CardBuf {
     float* mtp_pen_par = nullptr;
     float* mtp_tk_v = nullptr;
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
+    float *mtp_part_v = nullptr;   // top_tokens()'s per-slice candidates
+    int* mtp_part_i = nullptr;
     unsigned* mtp_tk_err = nullptr;
     // the draft block's rows: [rms(e) | rms(h)] and its q8_1, the projection x, x + the attention, its output (the next
     // step's h)

@@ -16,6 +16,7 @@
 #                   ./llama.cpp-nano for nano
 #   ARCH=86         the cards' compute capability: 70 (V100, prod, the default), 86 (RTX 3090), or 80, 89, 90, 100, 120
 #                   (build, never run)
+#   FNX_NANO_PORTABLE=1  Nano on V100s with the kernels every other arch and card count gets (0, the V100s' own, is the default)
 #   CUDA=path       the CUDA toolkit, /usr/local/cuda by default: nvcc, CUPTI and llama.cpp's build all come from it
 .DEFAULT_GOAL := build
 .PHONY: build install test-bin ref trace
@@ -113,6 +114,11 @@ $(if $(and $(filter 27b,$(FNX_MODEL)),$(filter-out 2 3 4,$(FNX_NCARD))),$(error 
 FNX_27B := $(if $(filter 27b,$(FNX_MODEL)),1,0)
 FNX_35B := $(if $(filter 35b,$(FNX_MODEL)),1,0)
 FNX_NANO := $(if $(filter nano,$(FNX_MODEL)),1,0)
+# FNX_NANO_PORTABLE=1: Nano on sm_70 with the kernels every other arch and card count gets, to test those on V100s
+FNX_NANO_PORTABLE ?= 0
+override FNX_NANO_PORTABLE := $(strip $(FNX_NANO_PORTABLE))
+$(if $(filter 0 1,$(FNX_NANO_PORTABLE)),,$(error FNX_NANO_PORTABLE: 0 or 1, not '$(FNX_NANO_PORTABLE)'))
+$(if $(and $(filter 1,$(FNX_NANO_PORTABLE)),$(filter 0,$(FNX_NANO))),$(error FNX_NANO_PORTABLE=1: make FNX_MODEL=nano))
 MODEL_DEFS := -DFNX_27B=$(FNX_27B) -DFNX_35B=$(FNX_35B) -DFNX_NANO=$(FNX_NANO)
 NVFLAGS += $(MODEL_DEFS)
 # the 27B's own programs (make FNX_MODEL=27b), and the lab, which holds Flash-Next or the 35B (the 27B loads plain); refused
@@ -141,6 +147,7 @@ $(shell mkdir -p build)
 $(call stamp,build/ncard,$(FNX_NCARD))
 $(call stamp,build/arch,$(ARCH))
 $(call stamp,build/model,$(FNX_MODEL))
+$(if $(filter 1,$(FNX_NANO)),$(call stamp,build/nano_portable,$(FNX_NANO_PORTABLE)))
 # nvcc's last version line, "none" when there is none: the CPU tests still build, anything CUDA fails at its first nvcc.
 # (Running it takes CUDA's path through a shell, as every recipe here does)
 NVCC_VERSION := $(shell "$(NVCC)" --version 2>/dev/null | tail -1)
@@ -148,7 +155,7 @@ NVCC_ID := $(NVCC) $(or $(NVCC_VERSION),none)
 $(if $(NVCC_VERSION),,$(if $(wildcard $(NVCC)),$(warning nvcc at $(NVCC) gave no version: anything CUDA will fail),\
     $(warning no nvcc at $(NVCC) (CUDA=$(CUDA)): only the CPU tests can build)))
 $(call stamp,build/cuda,$(NVCC_ID))
-STAMPS := build/ncard build/arch build/cuda build/model
+STAMPS := build/ncard build/arch build/cuda build/model $(if $(filter 1,$(FNX_NANO)),build/nano_portable)
 
 bin/gguf_test: tools/gguf_test.cpp src/gguf.cpp src/gguf.hpp src/rope_gguf.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 $(MODEL_DEFS) -o $@ tools/gguf_test.cpp src/gguf.cpp
@@ -167,8 +174,8 @@ bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 bin/picture_rows_test: tools/picture_rows_test.cpp tools/picture_rows.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/picture_rows_test.cpp
 # the batched drafts' row plan, on the CPU alone
-bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
-	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
+bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/ncard build/model
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
 # the prompt path's ring plan against the two- and three-card sequences, and every supported count's sum, on the CPU
 bin/pf_ring_plan_test: tools/pf_ring_plan_test.cpp src/moe_schedule.hpp src/pf_ring_plan.hpp src/card_split.hpp src/model.hpp src/gguf.hpp build/ncard build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -DFNX_NCARD=$(FNX_NCARD) $(MODEL_DEFS) -o $@ tools/pf_ring_plan_test.cpp
@@ -188,22 +195,29 @@ KERN_OBJ := $(foreach p,$(KPARTS),build/kernels_p$(p).o)
 # nano_prefill.cu with its kernels; everything else links shared
 ENG_MODEL := $(if $(filter 1,$(FNX_27B)),s27_,$(if $(filter 1,$(FNX_NANO)),nano_,))
 ENG_EXTRA := $(if $(filter 1,$(FNX_NANO)),build/nano_kernels.o build/nano_model.o,)
-# Fixed schedule and weight layout measured on three PCIe V100s.
-ifeq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD),nano-70-3)
+# Nano on two or three V100s: kernels, a prompt schedule and an expert layout (32-row bands, src/mx_layout.cuh) measured
+# on PCIe cards. Every other arch and card count, and FNX_NANO_PORTABLE=1, builds the portable kernels
+NANO_V100 := $(if $(filter 1,$(FNX_NANO_PORTABLE)),,$(filter nano-70-2 nano-70-3,$(FNX_MODEL)-$(ARCH)-$(FNX_NCARD)))
+ifneq ($(NANO_V100),)
 ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
+NANO_V100_OBJ := build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/nano_experts.o build/kernels_p6.o build/moe_mma.o
+$(NANO_V100_OBJ): private NVFLAGS += -Isrc/nano_v100 -Isrc
+# whoever writes or reads the experts' bytes agrees on their layout
+build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o build/moe_mma.o: private NVFLAGS += -DFNX_MX_BAND=32
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15 -DFNX_GDP_GRAPH
+build/nano_engine.o: private NVFLAGS += -DFNX_NANO_INDEX=1 -DFNX_RING_PRIORITY=2
+build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
+build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
+build/nano_prefill.o build/kernels_p6.o: private NVFLAGS += -DFNX_SEED_ROWS=2
+build/kernels_p6.o: private NVFLAGS += -DFNX_DENSE_PLAN
+# the flags above are not in the stamps: an object built with an older Makefile's may hold another expert layout
+$(NANO_V100_OBJ) build/model.o build/mx_layout.o: Makefile
+endif
+# three cards add the compiled row graph, the window ring and the peer index exchange
+ifeq ($(NANO_V100),nano-70-3)
 NANO_LIB := -lcublasLt
 build/model.o: private NVFLAGS += -DFNX_ATTENTION_COSTS
-build/nano_engine.o: private NVFLAGS += -DFNX_GRAPH -DFNX_RING_PRIORITY=2 -DFNX_WINDOW_RING -DFNX_INDEX_PEER -DFNX_NANO_INDEX=1
-build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
-build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
-build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
-build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
-build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o: private NVFLAGS += -DFNX_MX_BAND=32
-build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
-build/kernels_p6.o build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_ROWS=2
-build/kernels_p6.o: private NVFLAGS += -DFNX_DENSE_PLAN
-# Existing three-card builds may still have objects using the original expert layout.
-build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o build/kernels_p6.o: Makefile
+build/nano_engine.o: private NVFLAGS += -DFNX_GRAPH -DFNX_WINDOW_RING -DFNX_INDEX_PEER
 endif
 ENG_OBJ := build/gguf.o build/model.o build/ple_io.o build/store.o $(KERN_OBJ) build/moe_mma.o build/$(ENG_MODEL)engine.o build/engine_common.o build/peer_probe.o build/$(ENG_MODEL)prefill.o build/session.o build/batch.o $(ENG_EXTRA)
 PIC := -Xcompiler -fPIC

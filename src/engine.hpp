@@ -32,6 +32,7 @@ enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+void stage_mark(int c, CardBuf& b, const char* name);   // one stage's event on card 0 (c: 0 marks, others mark nothing)
 #endif
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
@@ -57,6 +58,11 @@ public:
     void commit(int n);
     // the last window's head logits, T rows of the whole vocabulary (the cards' slices put together)
     std::vector<float> last_logits(int T) const;
+#if FNX_NANO
+    // every card keeps residual streams of its own and picks its experts from them: throws unless the head's read of the
+    // last window's rows (prompt: of a full pass's two chunks) is the same bytes on every card
+    void check_cards(int rows, bool prompt) const;
+#endif
     // the sampler's penalties for top_tokens(): per row, each penalized token once with its count in the row's window
     struct Penalties {
         struct Row {
@@ -110,6 +116,9 @@ public:
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
 #if FNX_NANO
+    // only the draft layer's K/V cells for rows src_row.. of the last verify window's final residuals (its attention,
+    // experts and head are skipped): for keeping the draft cells current when the draft result itself is not wanted
+    void draft_seed(int T, int src_row, const std::vector<int>& tokens, int pos0);
     struct DraftRow {
         int lane, pos, source, token;
     };
@@ -174,7 +183,8 @@ public:
     std::vector<int> verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     void commit_rows(const std::vector<int>& keep);
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
-    // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
+    // with one of these layouts runs without a capture (last_capture_ms: the cost of one without). Nano's static
+    // layout bank keys by the sorted row counts, and any assignment of those counts to the lanes is held
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
@@ -219,6 +229,7 @@ public:
 private:
     Model& m_;
     int max_ctx_, pos_ = 0;
+    int extra_pages_ = 0;   // the extra lanes' K/V pages (Nano's K/V pool floor)
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;
@@ -340,6 +351,7 @@ private:
     void embed_rows(int p0, int T, const std::function<int(int)>& tok_at, float* emb, float* ple) const;
     void ple_dequant(int p0, int T, const std::function<int(int)>& tok_at, float* ple) const;   // Flash-Next: embed_rows' PLE half
     void embed_token(int tok, int cell, float* out) const;   // one token's embedding (N); an image cell's row
+    void embed_token(int tok, int cell, float* out, int lane) const;   // its picture that lane's (else the current one's)
     std::vector<int> graph_key(const std::vector<int>& lanes) const;   // a window graph's: the lanes, their tables, cache_live()
     // the expert cache can miss: experts in RAM, or an arena lending (with nothing lent every expert is in a slot and
     // the windows skip the plan and copy)
@@ -404,8 +416,16 @@ private:
     // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_)
     void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
-    // sums cross the cards while the other computes
-    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget);
+    // sums cross the cards while the other computes; its rows embedded already in the pinned sets pset, pset + 1, and
+    // `between` (the next pass's rows) on a worker of its own while the cards run it. The first chunk's rows are
+    // uploaded already when rows_ahead_ (the previous pass's end, or this pass's first chunk pipelined with the second's
+    // embedding); at this pass's end the next pass's first chunk nca rows (with its extra row when nda >= 0) are copied
+    // from pf_emb_[npset] on the first chunk's streams, beside the second chunk's tail
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
+                          int nca, int nda, int npset, const std::function<void()>& between);
+    bool rows_ahead_ = false;   // the next pass's first chunk rows are in cb_'s R; a window's rows overwrite them (rows_upload)
+    void nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int c, int next_token, int pset, int lane);
+    void pf_upload_chunk0(int pset, int C, bool draft);
     friend void check_hybrid(Engine&, const Mtp&, const std::vector<int>&);
     // Only fnx_run's cache check replays full draft windows over the same prompt chunks.
     friend void check_draft_cache(Engine&, const std::vector<int>&, int);
@@ -413,6 +433,34 @@ private:
     int mix_windows_ = 0;
     std::vector<CardBuf*> cbp_;   // optional first prompt stream, disjoint from decode scratch
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
+    // D VRAM stages a card for the non-resident experts of a prompt pass's layers (ec.n_slots only), layer l in buffer
+    // l % D, copied on a stream of their own D-1 layers ahead while the layer before computes (sizes: nano_stages_alloc).
+    // Gate|up and down copies have separate ready events (ev_ready, ev_ready_dn): a layer's experts wait for gate|up
+    // only before their up projection and for down only before their down projection, so the router, the latent's
+    // down projection and the route run beside the gate|up copy and the down copy overlaps the up projection.
+    struct NanoStageCopy {
+        const char* src;
+        char* dst;
+        size_t n;
+    };
+    struct NanoStage {
+        char* buf[4] = {};
+        size_t buf_bytes[4] = {};   // each buffer's bytes: its layer residue's widest non-resident layer
+        int nbuf = 0;
+        cudaStream_t cs = nullptr;
+        cudaEvent_t ev_ready[4] = {}, ev_ready_dn[4] = {}, ev_done[4] = {};
+        cudaEvent_t ev_use[NL][2] = {};
+        const char **ep_gu = nullptr, **ep_dn = nullptr;
+        const char **ep_hgu = nullptr, **ep_hdn = nullptr;
+        int* slot_h = nullptr;
+        std::vector<std::vector<NanoStageCopy>> copies, copies_dn;   // [NL]: gate|up then down runs
+        bool active() const { return buf[0] || buf[1] || buf[2] || buf[3]; }
+    };
+    std::vector<NanoStage> stage_;
+    bool stage_dirty_ = true;   // a window ran, and so may have planned slots, since the stages' last prepare
+    void nano_stages_alloc();
+    void nano_stage_prepare();
+    void nano_stage_in(int l);
 #endif
 };
 

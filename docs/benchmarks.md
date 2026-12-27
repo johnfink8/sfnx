@@ -23,10 +23,11 @@ accepted at prod's sampling, 34% at temperature 1.0. That difference is most of 
 
 ## Mistral 5 Nano
 
-Measured 2026-12-22 on three Tesla V100-32GB cards on PCIe Gen3, no NVLink, with `make FNX_MODEL=nano` (the three-card
-`sm_70` schedule in `src/nano_v100/`) and `serve/sfnx-nano.json`: NemoChonk-Nano-95B-A7B UD-Q4_K_XL, every expert in
-VRAM, Q8_0 draft block, 1,048,576 context, six lanes, split K/V, overlapping prefill and decode, and Pixtral split
-9 / 9 / 12 across GPUs 0 / 1 / 2 with a 2,048 MiB K/V reserve per card.
+Measured 2026-12-27 (rows that say otherwise on their own date) on three Tesla V100-32GB cards on PCIe Gen3, no NVLink,
+with `make FNX_MODEL=nano` (the three-card `sm_70` schedule in `src/nano_v100/`) and `serve/sfnx-nano.json`:
+NemoChonk-Nano-95B-A7B UD-Q4_K_XL, every expert in VRAM, Q8_0 draft block, 1,048,576 context, six lanes, split K/V,
+overlapping prefill and decode, and Pixtral with every layer split across the three cards, with a 2,048 MiB K/V reserve
+per card.
 
 **One request through the front end** (`serve/solo_decode.sh` on `serve/sfnx-nano.json`, port 8080; Nano always thinks,
 so the thinking budget splits new code and prose across two engine calls and the rates below are the engine's total over
@@ -34,34 +35,36 @@ both):
 
 | Workload | tok/s | Per round / notes |
 | --- | --- | --- |
-| Code edit (`ref/edit1`), greedy (3 runs) | 548–563 | 15.3–15.8 ms a round, 575–583 drafts accepted of 650–663 |
-| New code (`ref/code1`), greedy (3 runs) | 251–260 | 9.9–11.4 ms a round over both calls |
-| Prose reasoning (`ref/prose2`), model's sampling (5 runs) | 181–198 | 9.4–10.6 ms a round over both calls |
-| Six conversations decoding at once (`serve/peak_rate.py 6 1000 1000`) | 562.8 combined | 745.1 best 3 s, 775.1 best 1 s; GPUs 88%, 137–154 W |
-| One token a window, no drafts (`fnx_run rows`) | 157 | 6.37 ms median wall, 6.34 ms GPU |
+| Code edit (`ref/edit1`), greedy (3 runs) | 597–618 | 14.8–15.0 ms a round, 579 drafts accepted of 649–658 |
+| New code (`ref/code1`), greedy (6 runs) | 252–290 | 9.5–10.7 ms a round over both calls; the spread is how many drafts a run's reply accepts |
+| Prose reasoning (`ref/prose2`), model's sampling (5 runs) | 194–214 | 8.8–9.8 ms a round over both calls |
+| Six conversations decoding at once (`serve/peak_rate.py 6 1000 1000`) | 752.0 combined | 825.2 best 3 s, 837.7 best 1 s |
+| One token a window, no drafts (`fnx_run rows`) | 160 | 6.24 ms median wall, 6.21 ms GPU |
 
 **Paired comparison against main** (`bin/nano_pair`, single lane, 16,384 context, `serve/sfnx-nano.json`'s kernel
 settings): five cold 4,096-token reads from `ref/nano_long6k.bin` (first read excluded) and five 512-token sampled
-prose runs (`ref/nano_prose.bin`, temperature 1.0, min-p 0.005, seeds 1–5 after a 128-token warmup). All five
-full-vocabulary follow-up logit snapshots and six token sequences matched byte for byte.
+prose runs (`ref/nano_prose.bin`, temperature 1.0, min-p 0.005, seeds 1–5 after a 128-token warmup). Attention sums its
+rows in another order than main's, so the logits are not byte for byte main's; both are inside the llama.cpp bar
+([docs/verification.md](verification.md#mistral-5-nano)).
 
 | Build | 4,096-token prefill (tok/s) | Sampled prose (tok/s) |
 | --- | ---: | ---: |
-| Main (`a4f2eec`) | 3,854 | 194.6 |
-| Three-card V100 schedule | 6,774 | 209.5 |
+| Main (`35835e8`) | 6,788 | 208.4 |
+| This version | 6,856 | 225.4 |
 
 **Prompts** (`fnx_run prompt_mtp` on `ref/nano_long6k.bin` cycled to length, six lanes, 2,048 MiB reserve per card,
 no vision loaded; warm-up 8,192-token read discarded):
 
-| Prompt length | Split K/V (default, 1,585,920 pos) | Replicated K/V (`FNX_NANO_KV_SPLIT=0`, 548,096 pos) |
+| Prompt length | Split K/V (default, 1,613,824 pos) | Replicated K/V (`FNX_NANO_KV_SPLIT=0`, 548,096 pos; 2026-12-22) |
 | --- | ---: | ---: |
-| 8,192 tokens | 6,584 tok/s (1.24 s) | 7,131 tok/s (1.15 s) |
-| 32,768 | 6,202 tok/s (5.28 s) | 6,980 tok/s (4.70 s) |
-| 65,536 | 5,929 tok/s (11.05 s) | 6,823 tok/s (9.61 s) |
-| 114,688 | 5,531 tok/s (20.74 s) | 6,613 tok/s (17.34 s) |
-| 131,072 | 5,413 tok/s (24.22 s) | 6,549 tok/s (20.01 s) |
+| 8,192 tokens | 6,690 tok/s (1.22 s) | 7,131 tok/s (1.15 s) |
+| 32,768 | 6,282 tok/s (5.22 s) | 6,980 tok/s (4.70 s) |
+| 65,536 | 6,030 tok/s (10.87 s) | 6,823 tok/s (9.61 s) |
+| 114,688 | 5,596 tok/s (20.49 s) | 6,613 tok/s (17.34 s) |
+| 131,072 | 5,473 tok/s (23.95 s) | 6,549 tok/s (20.01 s) |
 
-Through the HTTP API (`serve/sfnx-nano.json`, cold random-word prompts, 16 generated tokens, GPUs 83–87%, 167–174 W):
+Through the HTTP API (2026-12-22, `serve/sfnx-nano.json`, cold random-word prompts, 16 generated tokens, GPUs 83–87%,
+167–174 W):
 ~8.6k-token prompts (8,559–8,574 new tokens, three runs) read at **5,983–6,069 tok/s** in the engine (first token in
 1.47–1.50 s, 5,736–5,831 tok/s); ~37.4k-token prompts (37,343–37,396 new tokens, two runs) read at
 **6,083–6,176 tok/s** in the engine (first token in 6.22–6.33 s, 5,914–6,007 tok/s). At the full 1,048,576-token limit
@@ -97,6 +100,35 @@ arrive one after another (two runs each, 2026-12-26):
 | --- | ---: | ---: | ---: |
 | `bin/sfnx-vision-nano` | 8.2–8.4 s | 12.4–12.5 s | 0.63 s |
 | llama.cpp's, 9 / 9 / 12 layers | 8.1–8.4 s | 21.4 s | 2.5 s |
+
+### Two cards
+
+Measured 2026-12-27 on two of the same cards with `make FNX_MODEL=nano FNX_NCARD=2`, split K/V, six lanes. Served with
+262,144 context, 8 GiB of experts in RAM and Pixtral split across both cards (the two-card settings in
+[docs/config.md](config.md#mistral-5-nano); 375,808 K/V positions, 360,448 free at startup), the scripts and prompts as
+above:
+
+| Workload | tok/s | Per round / notes |
+| --- | --- | --- |
+| Code edit, greedy (3 runs) | 459–508 | 17.6–19.7 ms a round, 578–584 drafts accepted of 654–677 |
+| New code, greedy (3 runs) | 216–237 | 11.9–13.2 ms a round over both calls |
+| Prose reasoning, model's sampling (5 runs) | 158–176 | 10.2–12.1 ms a round over both calls |
+| Six conversations decoding at once | 543.8 combined | 680.6 best 3 s, 720.7 best 1 s |
+
+What keeping experts in RAM costs (`fnx_run rows` and `prompt_mtp`, no vision loaded, 768 MiB reserve):
+
+| | Every expert in VRAM | 8 GiB of experts in RAM |
+| --- | ---: | ---: |
+| One token a window, no drafts | 6.88 ms | 7.74 ms |
+| Prompt of 8,192 tokens | 5,227 tok/s | 4,606 tok/s |
+| 32,768 | 5,117 | 4,713 |
+| 65,536 | 4,950 | 4,673 |
+| 114,688 | 4,624 | 4,420 |
+| 131,072 | 4,564 | 4,356 |
+| K/V positions, 262,144 context | does not fit with vision | 375,808 with vision |
+
+A read of over 256 rows copies the experts in RAM to the cards first, so a short one pays for all of them: ~530 new
+tokens take ~0.5 s with 8 GiB in RAM, where three cards with every expert in VRAM take 0.17 s.
 
 ### Cached follow-ups and the server's own time
 

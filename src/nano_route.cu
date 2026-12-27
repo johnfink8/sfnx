@@ -1,6 +1,5 @@
 #define EXPERTS 512
 #define PICKS 10
-#define MAX_ROWS 2048
 #define ENTRY route_512_10_2048_512_1
 #define TILE 512
 #define WARPS 1
@@ -112,7 +111,7 @@ __global__ void scatter(const int* ids, int n, const unsigned* ranges, BigJob* u
 
 extern "C" cudaError_t ENTRY(const int* ids, int rows, int* off, int* list, fnx::BigJob* up, fnx::BigJob* down,
                              int* jobs, cudaStream_t stream) {
-    if (rows < 1 || rows > MAX_ROWS || !ids || !off || !list || !jobs || !up || !down) return cudaErrorInvalidValue;
+    if (rows < 1 || rows > fnx::ROUTE_ROWS || !ids || !off || !list || !jobs || !up || !down) return cudaErrorInvalidValue;
     int n = rows * K;
     // Below E picks, borrow off for the sole histogram. Prefix consumes
     // each count before overwriting it. No tile needs an offset then.

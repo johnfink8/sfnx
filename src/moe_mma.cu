@@ -13,6 +13,10 @@
 
 #include "ggml.h"
 
+#ifdef FNX_MX_BAND
+#include "mx_layout.cuh"
+#endif
+
 namespace fnx {
 
 namespace {

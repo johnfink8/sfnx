@@ -65,7 +65,7 @@ int run(int T, int pos0, int kind, unsigned seed) {
     ok(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice), "copy");
     ok(cudaMemset(dsel, 0xff, (size_t) T * top * 4), "memset");
     float* scratch = nullptr;
-    if (fnx::nano_split() && T <= fnx::MAXT)
+    if (T <= fnx::MAXT)
         ok(cudaMalloc(&scratch, fnx::nano_attn_part_floats() * sizeof(float)), "selection scratch");
     fnx::nano_idx_top(ds, smax, dpos, dsel, T, nullptr, scratch);
     ok(cudaDeviceSynchronize(), "run");
@@ -115,7 +115,7 @@ void check_tiles() {
     std::fill_n(pool, nano_page(), 0);
     std::fill_n(q, heads * HD, 0.f);
     for (int i = 0; i < NANO_PP; ++i)
-        std::fill_n(pool + i * NANO_KVW + HD, HD, __half_as_ushort(__float2half(float(i / 64))));
+        std::fill_n(pool + i * 2 * HD + HD, HD, __half_as_ushort(__float2half(float(i / 64))));
     for (int n : {64, 65, 128, 129, 192, 255, 256}) {
         *pos = n - 1;
         float sum = 0;
@@ -149,7 +149,7 @@ void check_lanes() {
     for (int i = 0; i < 4 * pages; ++i)
         for (int j = 0; j < NANO_PP; ++j)
             for (int k = 0; k < D; ++k)
-                pool[i * nano_page() + j * NANO_KVW + 2 * HD + k] =
+                pool[i * nano_page() + NANO_KEYS + j * D + k] =
                     __half_as_ushort(__float2half(((int) (rng() % 257) - 128) / 128.f));
     for (int i = 0; i < T * H * D; ++i) q[i] = ((int) (rng() % 257) - 128) / 128.f;
     for (int i = 0; i < T * H; ++i) w[i] = (rng() % 257) / 256.f;
@@ -164,7 +164,7 @@ void check_lanes() {
     for (int t = 0; t < T; ++t)
         nano_idx_select(q + t * H * D, w + t * H, pool, slot, positions + t, table + pages * lane[t], {},
                         scores + t * width, width, sel + t * K, 1, nullptr);
-    float* scratch = nano_split() ? managed<float>(nano_attn_part_floats()) : nullptr;
+    float* scratch = managed<float>(nano_attn_part_floats());
     nano_idx_select(q, w, pool, slot, nullptr, nullptr, {ctl, pt}, scores + T * width, width, sel + T * K, T, nullptr, {}, scratch);
     ok(cudaDeviceSynchronize(), "batched index");
     if (std::memcmp(scores, scores + T * width, T * width * sizeof(float)) ||
