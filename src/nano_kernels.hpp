@@ -122,12 +122,13 @@ constexpr int NANO_KV_ROWS = 2 * HD + nano::IDX_D;
 void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const float* kn_w,
                    const float* kn_b, float eps_ln, int T, cudaStream_t st);
 // attention of nq query heads (q rows at stride qs, nq * 256 a row) over each row's positions 0 .. its own, into
-// att [T][nq * 256] (split K/V: T contiguous rows per output group). Past IDX_TOP positions a row attends
+// att [T][nq * 256] (split K/V: T contiguous rows per output group), or quantized straight into its q8_1 rows when
+// attq is given (att then unused). Past IDX_TOP positions a row attends
 // only to the indexer's picks, sel [T][IDX_TOP] (nano_idx_select; null when no row can see that many)
 inline size_t nano_attn_part_floats() { return (size_t) MAXT * (nano_split() ? nano::NQH : NANO_NQ_MAX) * NANO_ASPLIT * (HD + 2); }
 void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, unsigned* err, cudaStream_t st);
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
-               float* part, float* att, int T, cudaStream_t st);
+               float* part, float* att, int T, cudaStream_t st, void* attq = nullptr);
 // the same for a prompt chunk of one sequence (rows at *pos0 + t, on page table pt; 8 or 16 heads) on the tensor cores:
 // Q, K, V and the softmax's weights as f16, the sums f32
 void nano_attn_rows(const float* q, const uint16_t* pool, int slot, const int* pos0, const int* pt, const int* sel,
@@ -135,8 +136,9 @@ void nano_attn_rows(const float* q, const uint16_t* pool, int slot, const int* p
 void nano_attn_pf(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt, const int* sel, float* att,
                   int T, cudaStream_t st);
 
-// LayerNorm as llama.cpp's (the mean and variance, then * w + b) over n values a row, rows contiguous
-void nano_ln(const float* x, const float* w, const float* b, float* y, int n, int T, float eps, cudaStream_t st);
+// LayerNorm as llama.cpp's (the mean and variance, then * w + b) over n values a row, rows contiguous, quantized
+// directly into its q8_1 rows: a block a row, a warp a 32-value block
+void nano_ln_q8(const float* x, const float* w, const float* b, void* q, int n, int T, float eps, cudaStream_t st);
 // the indexer, for the rows that see more than IDX_TOP positions (others are left alone): scores of every position a row
 // sees, Σ_h relu(iq_h · key) iw_h / sqrt(512) (iq [T][IDX_H][IDX_D], iw [T][IDX_H] as the projection gives them; the
 // keys the pool holds at slot), into scores [T][smax], then the IDX_TOP highest into sel [T][IDX_TOP] in position order

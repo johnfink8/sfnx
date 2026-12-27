@@ -409,8 +409,11 @@ private:
     // TA rows on cb_ (a window, or a prompt chunk); with TB, a second prompt chunk of TB rows on the twins (cbh_)
     void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
-    // sums cross the cards while the other computes
-    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget);
+    // sums cross the cards while the other computes; its rows embedded already in the pinned sets pset, pset + 1, and
+    // `between` (the next pass's rows) on a worker of its own while the cards run it
+    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
+                          const std::function<void()>& between);
+    void nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int ca, int cb, int draft_after, int pset);
     friend void check_hybrid(Engine&, const Mtp&, const std::vector<int>&);
     // Only fnx_run's cache check replays full draft windows over the same prompt chunks.
     friend void check_draft_cache(Engine&, const std::vector<int>&, int);
@@ -421,7 +424,8 @@ private:
     // FNX_NANO_STAGE_MIB (unset: the widest layer's non-resident experts; 0 off; N: at most N MiB) and
     // FNX_NANO_STAGE_BUFS (2 to 4: 3 with the auto size, else 2, clamped to the VRAM beside the K/V pool's floor):
     // D VRAM stages a card for the non-resident experts of a prompt pass's layers, copied on a stream of their own
-    // D-1 layers ahead while the layer before computes (ec.n_slots only; decode's ExpertCache untouched)
+    // D-1 layers ahead while the layer before computes (ec.n_slots only; decode's ExpertCache untouched). Layer l uses
+    // buffer l % D, so each buffer is sized to its residue's widest layer (the auto size is their sum, not D x widest).
     struct NanoStageCopy {
         const char* src;
         char* dst;
@@ -429,8 +433,8 @@ private:
     };
     struct NanoStage {
         char* buf[4] = {};
+        size_t buf_bytes[4] = {};   // each buffer's bytes: its layer residue's widest non-resident layer
         int nbuf = 0;
-        size_t bytes = 0;
         cudaStream_t cs = nullptr;
         cudaEvent_t ev_ready[4] = {}, ev_done[4] = {};
         cudaEvent_t ev_use[NL][2] = {};
@@ -438,7 +442,7 @@ private:
         const char **ep_hgu = nullptr, **ep_hdn = nullptr;
         int* slot_h = nullptr;
         std::vector<std::vector<NanoStageCopy>> copies;   // [NL]
-        bool active() const { return buf[0] != nullptr; }
+        bool active() const { return buf[0] || buf[1] || buf[2] || buf[3]; }
     };
     std::vector<NanoStage> stage_;
     bool stage_dirty_ = true;   // a window planned slots since the stages' last prepare

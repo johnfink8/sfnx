@@ -82,7 +82,7 @@ buffers — int8 K/V, a 64 GiB conversation cache. Lab decode at 58 GiB with loo
 ## Nano K/V placement
 
 Nano shares a pool of 256-position pages across lanes. Each position holds
-fp16 keys and values. By default each card keeps a copy. On three cards,
+fp16 keys and values. By default each card keeps a copy. On two or three cards,
 `FNX_NANO_KV_SPLIT=1` assigns each attention layer to one card. This frees
 space for longer conversations but adds communication during prompt reads.
 

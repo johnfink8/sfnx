@@ -768,7 +768,9 @@ __device__ __forceinline__ int att_head(int t, int h, int T, int nq) {
     return start * T + t * (end - start) + h - start;
 }
 
-__global__ void __launch_bounds__(HD) k_nano_merge(const float* part, int nq, float* att) {
+// Q8: each warp of HD = 256 threads is one 32-value q8_1 block of its head, written straight from the merge.
+template<bool Q8>
+__global__ void __launch_bounds__(HD) k_nano_merge(const float* part, int nq, float* att, block_q8_1* attq) {
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
     const float* ps = part + ((size_t) t * nq + h) * NANO_ASPLIT * (HD + 2);
     float M = -INFINITY;
@@ -781,7 +783,18 @@ __global__ void __launch_bounds__(HD) k_nano_merge(const float* part, int nq, fl
         a = fmaf(p[d], e, a);
         L = fmaf(p[HD + 1], e, L);
     }
-    att[att_head(t, h, gridDim.x, nq) * HD + d] = a / L;
+    const float y = a / L;
+    if constexpr (Q8) {
+        const int lane = d & 31;
+        const float amax = wmax(fabsf(y)), sum = wsum(y);
+        const float scale = amax / 127.0f;
+        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(y / scale);
+        block_q8_1& o = attq[(size_t) att_head(t, h, gridDim.x, nq) * (HD / 32) + (d >> 5)];
+        o.qs[lane] = qv;
+        if (lane == 0) o.ds = make_half2(__float2half(scale), __float2half(sum));
+    } else {
+        att[att_head(t, h, gridDim.x, nq) * HD + d] = y;
+    }
 }
 
 #ifndef FNX_COMPACT_ATTN
@@ -937,8 +950,9 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
 }
 
 // ---------------------------------------------------------------- the indexer
-// LayerNorm as llama.cpp's CUDA norm_f32 (the sum and the sum of squares in one pass), then * w + b: a block a row
-__global__ void __launch_bounds__(1024) k_nano_ln(const float* x, const float* w, const float* b, float* y, int n, float eps) {
+// LayerNorm as llama.cpp's CUDA norm_f32 (the sum and the sum of squares in one pass), then * w + b, quantized into
+// q8_1 rows as quantize_q8_1 writes them: a block a row, a warp a 32-value block
+__global__ void __launch_bounds__(1024) k_nano_ln_q8(const float* x, const float* w, const float* b, block_q8_1* q, int n, float eps) {
     __shared__ float sh[2][32];
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const float* xr = x + (size_t) t * n;
@@ -955,7 +969,17 @@ __global__ void __launch_bounds__(1024) k_nano_ln(const float* x, const float* w
     s = lane < (int) (blockDim.x >> 5) ? sh[1][lane] : 0.f;
     a = wsum(a), s = wsum(s);
     const float mean = a / n, var = s / n - mean * mean, inv = rsqrtf(var + eps);
-    for (int i = tid; i < n; i += blockDim.x) y[(size_t) t * n + i] = (xr[i] - mean) * inv * w[i] + b[i];
+    const int nb = n / 32, nw = blockDim.x >> 5;
+    for (int blk = warp; blk < nb; blk += nw) {
+        const int i = blk * 32 + lane;
+        const float yi = (xr[i] - mean) * inv * w[i] + b[i];
+        const float amax = wmax(fabsf(yi)), sum = wsum(yi);
+        const float d = amax / 127.0f;
+        const int8_t qv = amax == 0.0f ? 0 : (int8_t) roundf(yi / d);
+        block_q8_1& o = q[(size_t) t * nb + blk];
+        o.qs[lane] = qv;
+        if (lane == 0) o.ds = make_half2(__float2half(d), __float2half(sum));
+    }
 }
 
 constexpr int IDX_SCORE_BLOCKS = 160;   // blocks over a row's positions, a thread a position
@@ -1902,15 +1926,19 @@ void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, u
 }
 
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
-               float* part, float* att, int T, cudaStream_t st) {
-    need(T >= 1 && T <= MAXT && (nano_split() ? nq == nano::NQH : nq >= 1 && nq <= NANO_NQ_MAX) && nano_valid_slot(slot) && qs >= nq * HD,
+               float* part, float* att, int T, cudaStream_t st, void* attq) {
+    need(T >= 1 && T <= MAXT && (nano_split() ? nq == nano::NQH : nq >= 1 && nq <= NANO_NQ_MAX) && nano_valid_slot(slot) && qs >= nq * HD &&
+             (attq ? nq == nano::NQH : att != nullptr),
          "nano_attn: rows, heads, slot or query stride out of range");
     if (nq <= NANO_NQ_MAX)
         k_nano_attn_heads<<<dim3(NANO_ASPLIT, T), nq * 32, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
     else
         k_nano_attn<<<dim3(nq, NANO_ASPLIT, T), 128, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
     ck("nano_attn");
-    k_nano_merge<<<dim3(T, nq), HD, 0, st>>>(part, nq, att);
+    if (attq)
+        k_nano_merge<true><<<dim3(T, nq), HD, 0, st>>>(part, nq, nullptr, (block_q8_1*) attq);
+    else
+        k_nano_merge<false><<<dim3(T, nq), HD, 0, st>>>(part, nq, att, nullptr);
     ck("nano_attn merge");
 }
 
@@ -1940,10 +1968,10 @@ void nano_attn_pf(const float* q, int qs, int nq, const uint16_t* pool, int slot
     ck("nano_attn_pf");
 }
 
-void nano_ln(const float* x, const float* w, const float* b, float* y, int n, int T, float eps, cudaStream_t st) {
-    need(T >= 1 && T <= NANO_PFR && n > 0, "nano_ln: rows out of range");
-    k_nano_ln<<<T, 1024, 0, st>>>(x, w, b, y, n, eps);
-    ck("nano_ln");
+void nano_ln_q8(const float* x, const float* w, const float* b, void* q, int n, int T, float eps, cudaStream_t st) {
+    need(T >= 1 && T <= NANO_PFR && n > 0 && n % 32 == 0, "nano_ln_q8: rows or width out of range");
+    k_nano_ln_q8<<<T, 1024, 0, st>>>(x, w, b, (block_q8_1*) q, n, eps);
+    ck("nano_ln_q8");
 }
 
 static void window_top(const float* scores, int stride, const int* pos0, LaneRows lr, int* sel, int T, cudaStream_t st, float* scratch) {

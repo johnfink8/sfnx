@@ -197,14 +197,15 @@ build/nano_engine.o build/nano_kernels.o build/nano_prefill.o build/model.o buil
 endif
 # Portable Nano kernels on two sm_70 cards: the card-count-agnostic half of the
 # three-card schedule with the compiled experts and the 32-row MX band layout.
-# The row graph, split K/V, window ring and peer index exchange stay three-card-only.
+# Split K/V is enabled at runtime (FNX_NANO_KV_SPLIT=1); the row graph, window
+# ring and peer index exchange stay three-card-only.
 ifeq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD),nano-70-2)
 ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
 build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o build/moe_mma.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
 build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
 build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
 build/nano_engine.o: private NVFLAGS += -DFNX_NANO_INDEX=1 -DFNX_RING_PRIORITY=2
-build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE
+build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
 build/model.o build/nano_kernels.o build/nano_experts.o build/mx_layout.o build/moe_mma.o: private NVFLAGS += -DFNX_MX_BAND=32
 build/nano_prefill.o: private NVFLAGS += -DFNX_SEED_SPLIT
 build/nano_prefill.o build/kernels_p6.o: private NVFLAGS += -DFNX_SEED_ROWS=2

@@ -68,6 +68,17 @@ inline int dense_rows(int rows, int cols, int window) {
         constexpr int widths[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2};
         return window >= 1 && window <= 16 ? widths[window - 1] : 0;
     }
+
+    // two cards' 9264 x 3072 (GDP input, 12 heads): the three-card 6176 x 3072 plan scaled to 1.5x rows
+    if (rows == 9264 && cols == 3072) {
+        constexpr int widths[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    // two cards' 6144 x 3072 (dense FFN up): nearly the three-card 6176 x 3072 shape, same plan
+    if (rows == 6144 && cols == 3072) {
+        constexpr int widths[] = {2, 1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
     if (rows == 87380 && cols == 3072) {
         constexpr int widths[] = {1, 1, 2, 1, 4, 4, 1, 4, 4, 1, 4, 4, 4, 4, 1, 2};
         return window >= 1 && window <= 16 ? widths[window - 1] : 0;

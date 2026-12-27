@@ -169,18 +169,18 @@ make FNX_MODEL=nano install              # installs the systemd unit for serve/s
 `make install CONFIG=serve/sfnx-nano.json` selects `FNX_MODEL=nano` automatically; for a renamed config, pass
 `FNX_MODEL=nano`. `serve/sfnx-nano.json` specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to
 `false` in a copy of the config to force CPU encoding). For a two-card or non-`sm_70` box, make a copy of
-`serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_KV_SPLIT`, `FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`,
-`SFNX_VISION_SPLIT`), pin `vision.cuda_device` to the last card (or disable GPU vision), and size `--max-context` to
-the cards' VRAM.
+`serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`, `SFNX_VISION_SPLIT`),
+pin `vision.cuda_device` to the last card (or disable GPU vision), and size `--max-context` to the cards' VRAM;
+`FNX_NANO_KV_SPLIT` works on two V100s too (see below, and `docs/memory.md` for the VRAM it frees).
 
 **Nano settings** (all enabled in `serve/sfnx-nano.json`):
 
 - `FNX_NANO_DENSE_CACHE=1`: keeps dense weights converted for prompt products; with split K/V the owner caches all query
   rows and output slices for each attention layer while verification-only copies stay Q8_0. `FNX_NANO_SHARED_ROWS=1`
   divides full chunks of the shared FFN by token row (requires the three-card `sm_70` build and `FNX_NANO_DENSE_CACHE=1`).
-- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (three cards only). With `FNX_NANO_SEGMENTS=1`,
-  the engine can copy a long lane's pages to the other cards for parallel verification when the reply budget pays for
-  it, reclaiming those copies under pressure. Set `FNX_NANO_KV_SPLIT=0` to replicate K/V for faster long-prompt prefill
+- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (two or three cards). With `FNX_NANO_SEGMENTS=1`
+  (three-card builds), the engine can copy a long lane's pages to the other cards for parallel verification when the reply
+  budget pays for it, reclaiming those copies under pressure. Set `FNX_NANO_KV_SPLIT=0` to replicate K/V for faster long-prompt prefill
   with a smaller pool ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 - `FNX_NANO_MIX=1`: reserves separate prompt buffers so active lanes can decode during a prompt pass (three-card `sm_70`
   build, resident experts only). `FNX_NANO_MIX_WINDOWS=12` sets the decode window budget per 4,096-token pass;

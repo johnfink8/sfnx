@@ -65,9 +65,9 @@ struct CardBuf {
     float* parts = nullptr;
     void* attq = nullptr;
     float *aq = nullptr, *akv = nullptr, *att = nullptr, *apart = nullptr;   // MQA: q, K | V | indexer key, output, splits
-    // the indexer (contexts past IDX_TOP): the LayerNorm of the read and its q8_1 rows, the query heads, the head weights,
+    // the indexer (contexts past IDX_TOP): its q8_1 rows after the LayerNorm, the query heads, the head weights,
     // every position's score a row (iscore_w wide, iscore_rows rows), the picks [NANO_PFR][IDX_TOP]
-    float *iln = nullptr, *iq = nullptr, *iw = nullptr, *iscore = nullptr;
+    float *iq = nullptr, *iw = nullptr, *iscore = nullptr;
     void* ilq = nullptr;
     int* isel = nullptr;
     int iscore_w = 0, iscore_rows = 0;   // the scores' width (the context) and rows (a window's, or more for prompt chunks)
