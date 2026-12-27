@@ -266,8 +266,14 @@ impl Vision for Encoder {
 
     /// The pictures encoded so far stay.
     fn restart(&self) -> Result<()> {
-        if let Some(p) = lock(&self.process).take() {
+        let old = lock(&self.process).take();
+        if let Some(p) = old {
             p.kill();
+            // its memory on the cards is free only once it has ended
+            if !p.wait(Duration::from_secs(10)) {
+                println!("[sfnx] the old vision encoder has not ended 10 s after it was killed; its memory may be missing for the new one");
+                let _ = io::stdout().flush();
+            }
         }
         self.start()
     }

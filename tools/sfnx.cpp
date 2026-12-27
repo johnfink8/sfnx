@@ -45,6 +45,7 @@
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
 #include "../src/session.hpp"
+#include "picture_rows.hpp"
 #include "sfnx_input.hpp"
 
 namespace {
@@ -120,12 +121,10 @@ struct GenReq {
     fnx::Sampling s;
     fnx::ReadHints hints;
     std::vector<int> ids;
-    std::vector<float> img_rows;   // every image's rows, in prompt order (hints.images point into it)
+    sfnx::PictureRows pictures;   // hints.images point into it
     GenReq() = default;
-    GenReq(GenReq&&) = default;   // a vector's move keeps its buffer, so hints.images stay valid
+    GenReq(GenReq&&) = default;   // the pictures' rows stay where they are, so hints.images stay valid
     GenReq& operator=(GenReq&&) = default;
-    GenReq(const GenReq&) = delete;   // a copy's hints.images would point into the original's img_rows
-    GenReq& operator=(const GenReq&) = delete;
 };
 
 uint64_t mix64(uint64_t x) {   // splitmix64's finalizer
@@ -142,34 +141,12 @@ uint64_t fnv1a(const void* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
     return h;
 }
 
-// the images of a GENI prompt: the file's records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
-// order, each on its run of n image-pad tokens. Each picture's cells get ids of their own from its key (the server's
-// hash of the picture, else its rows') and grid, so the conversation cache matches a picture by what it is
+// the images of a GENI prompt: the file's pictures (picture_rows.hpp), each on its run of n image-pad tokens. Each
+// picture's cells get ids of their own from its key (the server's hash of the picture, else its rows') and grid, so the
+// conversation cache matches a picture by what it is
 void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_t>& keys, int pad) {
-    struct Rec {
-        int n, nx, ny;
-        size_t off;
-    };
-    std::vector<Rec> recs;
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) throw std::runtime_error("GENI: cannot open " + path);
-    for (;;) {
-        int32_t h[5];
-        const size_t got = std::fread(h, 4, 5, f);
-        if (got == 0) break;
-        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != fnx::N) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: bad embeddings file (expected sfnx-vision records of width " + std::to_string(fnx::N) + ")");
-        }
-        const size_t off = r.img_rows.size(), cnt = (size_t) h[1] * fnx::N;
-        r.img_rows.resize(off + cnt);
-        if (std::fread(r.img_rows.data() + off, 4, cnt, f) != cnt) {
-            std::fclose(f);
-            throw std::runtime_error("GENI: short embeddings file");
-        }
-        recs.push_back({h[1], h[2], h[3], off});
-    }
-    std::fclose(f);
+    r.pictures = sfnx::PictureRows(path, fnx::N);
+    const std::vector<sfnx::PictureRows::Picture>& recs = r.pictures.pictures();
     if (!keys.empty() && keys.size() != recs.size()) throw std::runtime_error("GENI: img_keys and the file's images differ in number");
     size_t k = 0;
     for (size_t i = 0; i < r.ids.size();) {
@@ -178,22 +155,21 @@ void attach_images(GenReq& r, const std::string& path, const std::vector<uint64_
             continue;
         }
         if (k >= recs.size()) throw std::runtime_error("GENI: the prompt has more images than the embeddings file");
-        const Rec& im = recs[k];
+        const sfnx::PictureRows::Picture& im = recs[k];
         const int64_t grid[3] = {im.n, im.nx, im.ny};
         uint64_t key = fnv1a(grid, sizeof grid);
-        key = keys.empty() ? fnv1a(r.img_rows.data() + im.off, (size_t) im.n * fnx::N * 4, key) : fnv1a(&keys[k], 8, key);
+        key = keys.empty() ? fnv1a(im.rows, (size_t) im.n * fnx::N * 4, key) : fnv1a(&keys[k], 8, key);
         for (int j = 0; j < im.n; ++j) {
             if (i + j >= r.ids.size() || r.ids[i + j] != pad)
                 throw std::runtime_error("GENI: image " + std::to_string(k + 1) + " has " + std::to_string(im.n) + " rows but fewer image-pad tokens");
             r.ids[i + j] = fnx::Engine::IMAGE_TOK | (int) (mix64(key + (uint64_t) j) & (fnx::Engine::IMAGE_TOK - 1));
         }
-        r.hints.images.push_back(fnx::Engine::Image{(int) i, im.n, im.nx, im.ny, nullptr});
+        r.hints.images.push_back(fnx::Engine::Image{(int) i, im.n, im.nx, im.ny, im.rows});
         i += im.n;
         ++k;
     }
     if (k != recs.size()) throw std::runtime_error("GENI: the embeddings file has more images than the prompt");
     if (r.ids.back() >= fnx::Engine::IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
-    for (size_t j = 0; j < recs.size(); ++j) r.hints.images[j].rows = r.img_rows.data() + recs[j].off;
 }
 
 // a request line's fields, each parsed whole (the field named in the error): an int, a float, a 64-bit hex key

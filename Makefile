@@ -1,12 +1,13 @@
 # fnx build: CUDA 12.9, sm_70, gcc-14 (prod's V100s; ARCH=86 for RTX 3090s, other arches below)
 #   make            the engine, the picture encoder and the server (bin/sfnx, bin/sfnx-vision, bin/sfnx-front; llama.cpp's
 #                   libraries first if missing) for Qwen4-35B-A3B; FNX_MODEL=fnx for Qwen3.8-Flash-Next, FNX_MODEL=27b for Qwen3.8-27B;
-#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/sfnx-front, bin/fnx_run and its contract's
+#                   FNX_MODEL=nano for Mistral 5 Nano (bin/sfnx, bin/sfnx-vision, bin/sfnx-vision-nano (its encoder split
+#                   across the cards), bin/sfnx-front, bin/fnx_run and its contract's
 #                   programs; the Qwen layers' programs are refused)
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
-#                   bin/topk_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
+#                   bin/topk_test, bin/sfnx_input_test, bin/picture_rows_test, bin/batch_plan_test, bin/stage_test,
 #                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
@@ -51,7 +52,7 @@ bin/sfnx-front: $(shell find front/src -name '*.rs') front/Cargo.toml front/Carg
 	@command -v $(CARGO) > /dev/null || { echo "bin/sfnx-front: no $(CARGO): install Rust 1.88 or later (https://rustup.rs, or the distribution's cargo)" >&2; exit 1; }
 	$(CARGO) build --release --locked --manifest-path front/Cargo.toml --target-dir build/front
 	mkdir -p bin && install -m 755 build/front/release/sfnx-front $@
-test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
+test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/picture_rows_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
 CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the server checks it before loading anything (--check-config), so a config it would
@@ -120,18 +121,19 @@ S27_BIN := bin/s27_run bin/s27_probe bin/s27_ring_test bin/s27_bw_probe
 FNX_BIN := lab bin/fnx_lab bin/fnx_hold build/libfnx_lab.so
 $(if $(and $(filter 0,$(FNX_27B)),$(filter $(S27_BIN),$(MAKECMDGOALS))),$(error $(filter $(S27_BIN),$(MAKECMDGOALS)): make FNX_MODEL=27b))
 $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error $(filter $(FNX_BIN),$(MAKECMDGOALS)): Flash-Next's and the 35B's, not FNX_MODEL=27b's))
-# what a Nano build makes: its contract's programs, the engine process, the picture encoder and fnx_run, the
+# what a Nano build makes: its contract's programs, the engine process, the picture encoders and fnx_run, the
 # model-free CPU tests and the reference tools; every other goal (the lab, the Qwen layers' tests) is refused by
-# name, and the bare make makes the contract's programs, the engine and the encoder
+# name, and the bare make makes the contract's programs, the engine and the encoders
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
-NANO_GOALS := nano install bin/sample_test $(NANO_BIN) bin/nano_pair bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
-$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS))),$(error $(filter $(NANO_BIN) bin/nano_pair,$(MAKECMDGOALS)): make FNX_MODEL=nano))
+NANO_ONLY := $(NANO_BIN) bin/nano_pair bin/sfnx-vision-nano bin/nano_vision_check
+NANO_GOALS := nano install bin/sample_test $(NANO_ONLY) bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/picture_rows_test bin/rope_test ref/fnx_logref ref/fnx_ref
+$(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_ONLY),$(MAKECMDGOALS))),$(error $(filter $(NANO_ONLY),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
 .DEFAULT_GOAL := nano
 endif
 .PHONY: nano
-nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run
+nano: $(NANO_BIN) bin/sfnx bin/sfnx-vision bin/sfnx-vision-nano bin/sfnx-front bin/fnx_run
 # the stamps, written with make's own $(file) (4.2 and later), not a shell, so no setting's text runs as one; and only
 # when their text changes, as a rewritten stamp rebuilds everything. stamp(file,text)
 stamp = $(if $(and $(findstring x$(2)x,x$(file <$(1))x),$(findstring x$(file <$(1))x,x$(2)x)),,$(file >$(1),$(2)))
@@ -162,6 +164,8 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_index.hpp src/nano
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
+bin/picture_rows_test: tools/picture_rows_test.cpp tools/picture_rows.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/picture_rows_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp
@@ -315,6 +319,33 @@ nano-vision-build: $(VISION_LIB) | llama-check
 	cmake --build build/nano-vision --target sfnx-vision
 bin/sfnx-vision: nano-vision-build
 	mkdir -p bin && cmake -E copy_if_different build/nano-vision/sfnx-vision $@
+# the encoder split across the cards (vision/nano/). Not with NVFLAGS: --use_fast_math would round the pictures' resize
+# otherwise than mtmd does. The picture decoder is llama.cpp's vendored wuffs
+build: bin/sfnx-vision-nano
+WUFFS := $(LU)/vendor/wuffs
+NENC := build/nano-encoder
+# whose sources the objects below hold: another llama.cpp's may be older than they are
+$(call stamp,build/llama-nano,$(realpath $(LU)))
+NENC_FLAGS := -O3 -std=c++17 -Isrc $(MODEL_DEFS)
+NENC_LINK := -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcublas -lcudart -pthread
+$(NENC)/encoder.o: vision/nano/encoder.cu $(STAMPS)
+	@mkdir -p $(NENC)
+	$(NVCC) -arch=sm_$(ARCH) -ccbin g++-14 -Wno-deprecated-gpu-targets $(NENC_FLAGS) -MD -MF $(NENC)/encoder.d -c -o $@ $<
+$(NENC)/main.o $(NENC)/picture.o: $(NENC)/%.o: vision/nano/%.cpp $(STAMPS) build/llama-nano
+	@mkdir -p $(NENC)
+	g++-14 $(NENC_FLAGS) -Wall -I$(WUFFS) -MD -MF $(NENC)/$*.d -c -o $@ $<
+$(NENC)/check.o: vision/nano/check.cpp $(STAMPS) build/llama-nano | llama-check
+	@mkdir -p $(NENC)
+	g++-14 $(NENC_FLAGS) -ffunction-sections -fdata-sections -I$(LU)/tools/mtmd -I$(LU)/include -I$(LU)/ggml/include -I$(LU)/src -I$(LU)/vendor \
+	    -MD -MF $(NENC)/check.d -c -o $@ $<
+$(NENC)/wuffs-image.o $(NENC)/wuffs-v0.4-impl.o: $(NENC)/%.o: $(wildcard $(WUFFS)/*.c $(WUFFS)/*.h) $(STAMPS) build/llama-nano
+	@mkdir -p $(NENC)
+	gcc-14 -O3 -c -o $@ $(WUFFS)/$*.c
+-include $(wildcard $(NENC)/*.d)
+bin/sfnx-vision-nano: $(addprefix $(NENC)/,encoder.o main.o picture.o wuffs-image.o wuffs-v0.4-impl.o) build/gguf.o
+	mkdir -p bin && g++-14 -o $@ $^ $(NENC_LINK)
+bin/nano_vision_check: $(addprefix $(NENC)/,check.o encoder.o picture.o) build/gguf.o
+	mkdir -p bin && g++-14 -o $@ $^ -Wl,--gc-sections -L$(LU)/build/bin -Wl,-rpath,$(LU)/build/bin -lggml-base $(NENC_LINK)
 else
 bin/sfnx-vision: vision/sfnx_vision.cpp vision/*.h $(LU)/build/bin/libmtmd.so build/arch build/model | llama-check
 	mkdir -p bin && g++-14 -O2 -std=c++17 -I$(LU)/include -I$(LU)/ggml/include -I$(LU)/tools/mtmd -o $@ vision/sfnx_vision.cpp \

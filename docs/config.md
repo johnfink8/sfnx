@@ -16,7 +16,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
-| `serve/sfnx-nano.json` | Mistral 5 Nano UD-Q4_K_XL on three V100s, for an engine built with `make FNX_MODEL=nano` ([Mistral 5 Nano](#mistral-5-nano)): 1,048,576 context, 6 lanes, f16 split K/V, its Q8_0 draft block (`--mtp`), `--spec 3`, `--lookup 15`, overlapping prefill and decode, Pixtral split 9 / 9 / 12 across GPUs 0 / 1 / 2 with 2 GiB a card kept from the K/V pool (`FNX_KV_RESERVE_MIB`), port 8080. `models` must point at the directory containing `NemoChonk-Nano-95B-A7B/` |
+| `serve/sfnx-nano.json` | Mistral 5 Nano UD-Q4_K_XL on three V100s, for an engine built with `make FNX_MODEL=nano` ([Mistral 5 Nano](#mistral-5-nano)): 1,048,576 context, 6 lanes, f16 split K/V, its Q8_0 draft block (`--mtp`), `--spec 3`, `--lookup 15`, overlapping prefill and decode, every layer of Pixtral split across the three cards (`bin/sfnx-vision-nano`) with 2 GiB a card kept from the K/V pool (`FNX_KV_RESERVE_MIB`), port 8080. `models` must point at the directory containing `NemoChonk-Nano-95B-A7B/` |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -179,12 +179,13 @@ shared engine with layers of its own (`src/nano_*`). Its shapes and how it divid
 `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a gated delta rule of 3 updates a token, 24 heads, split by heads) and
 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer keeping 2,048 positions; query heads split, the K/V
 replicated or split by layer), 28 with 512 experts (top 10, MXFP4, in a 768-wide latent; each expert's FF width split)
-and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision`, `bin/fnx_run`,
-its contract's programs and tests, and refuses every other program by name.
+and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision-nano` (the picture
+encoder), `bin/sfnx-vision` (its CPU fallback), `bin/fnx_run`, its contract's programs and tests, and refuses every other
+program by name.
 
 Point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` (holding the `UD-Q4_K_XL/` shards,
 `mtp-…-Q8_0.gguf` and `mmproj-F16.gguf`) and link an unmodified llama.cpp checkout at `3ea58b12` as `llama.cpp-nano/`.
-Nano's encoder stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
+`bin/sfnx-vision` stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
 [vision/split/mtmd.patch](../vision/split/README.md) and compiles it against that checkout's llama and ggml libraries
 without modifying `llama.cpp-nano/`. With the defaults (`ARCH=70 FNX_NCARD=3`), `make FNX_MODEL=nano` selects the three-card V100 schedule in
 `src/nano_v100/` and links cuBLASLt automatically; other architectures and card counts use the portable Nano kernels.
@@ -197,10 +198,10 @@ make FNX_MODEL=nano install              # installs the systemd unit for serve/s
 
 `make install CONFIG=serve/sfnx-nano.json` selects `FNX_MODEL=nano` automatically; for a renamed config, pass
 `FNX_MODEL=nano`. `serve/sfnx-nano.json` specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to
-`false` in a copy of the config to force CPU encoding). For a two-card or non-`sm_70` box, make a copy of
-`serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_KV_SPLIT`, `FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`,
-`SFNX_VISION_SPLIT`), pin `vision.cuda_device` to the last card (or disable GPU vision), and size `--max-context` to
-the cards' VRAM.
+`false` and `vision.exe` to `bin/sfnx-vision` in a copy of the config to force CPU encoding). For a two-card or
+non-`sm_70` box, make a copy of `serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_KV_SPLIT`,
+`FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`) and size `--max-context` to the cards' VRAM. The encoder splits over the cards it
+sees (two cards measured, other archs never run); `vision.cuda_device` puts it on one.
 
 **Nano settings** (all enabled in `serve/sfnx-nano.json`):
 
@@ -217,8 +218,9 @@ the cards' VRAM.
   checkpoint just before the prompt's last token for rewritten tool calls.
 - `FNX_NANO_DRAFT_BATCH=1` batches draft predictions by depth across lanes, `FNX_NANO_SAMPLE_BATCH=1` extends it to
   sampled lanes, and `FNX_NANO_LANE_GRAPHS=1` captures CUDA graphs for additional lanes.
-- `SFNX_VISION_SPLIT=1`: splits Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 (requires `vision.cuda_device`
-  unset so the encoder sees all three GPUs).
+
+`SFNX_VISION_SPLIT=1` is for llama.cpp's encoder on the GPUs (`vision.exe` as `bin/sfnx-vision`): it puts Pixtral's 30
+layers 9 / 9 / 12 on GPUs 0, 1 and 2 (requires `vision.cuda_device` unset so the encoder sees all three GPUs).
 
 - **What it runs**: Unsloth's UD-Q4_K_XL (dense matrices Q8_0, experts MXFP4) with its draft block from
   `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8
@@ -236,9 +238,9 @@ the cards' VRAM.
   chunk reads them in place. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the
   K/V pool does not borrow expert slots).
 - **Pictures**: `--vision` with a `vision` section naming `mmproj-F16.gguf` (Pixtral): each picture is a run of `[IMG]`
-  cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` splits the
-  encoder 9 / 9 / 12 across GPUs 0 / 1 / 2 (`SFNX_VISION_SPLIT=1`) and keeps 2 GiB a card beside the K/V pool
-  (`FNX_KV_RESERVE_MIB`).
+  cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` runs
+  `bin/sfnx-vision-nano`, every layer split across the cards ([vision/nano/](../vision/nano/README.md); it refuses
+  `vision.min_tokens`), and keeps 2 GiB a card beside the K/V pool (`FNX_KV_RESERVE_MIB`).
 - **The front end** knows Nano's chat template (mistral_common v15): no way to turn thinking off (a client's "none" gets
   its low level), the effort in `[MODEL_SETTINGS]`, its `[TOOL_CALLS]name[ARGS]{…}` calls, and the GGUF's sampling
   (temperature 1.0, min_p 0.005) when nothing else sets one.
