@@ -464,6 +464,9 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     const int rg = warp % WR, tg = warp / WR;
     const bool split = small || (WT > 1 && nt <= TT);
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
+    // A warp's tokens come in 16-token slices (tb is its first; a split's warps both start at 0): an odd nt's last
+    // warp takes only the slice it needs rather than TT.
+    const int tt = min(TT, max(0, nt - tb));
     // the warp's 32 rows x 16 TT tokens on HMMA.884 (mma_884): quad-pair q (lanes 4q..4q+3, 4q+16..4q+19) takes rows
     // 16 (q >> 1) and tokens 8 TT (q & 1) of them, as 2 x TT tiles of 8 x 8; this lane loads row / token `rl` of a tile
     const int lane = threadIdx.x & 31, q = (lane >> 2) & 3, rl = (lane & 3) + ((lane >> 4) & 1) * 4;
@@ -471,7 +474,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     // quad-pair 1's lanes take token rl ^ 4 of a tile: their loads share wavefronts with quad-pair 0's, whose rows are rl,
     // and rows 8 apart share banks (a 144-byte stride); its output columns are swizzled back below
     const int sw4 = (q & 1) << 2;
-    const __half* bcol = sx + (tb * 16 + (q & 1) * 8 * TT + (rl ^ sw4)) * MM_LD;   // + 8 MM_LD per token tile
+    const __half* bcol = sx + (tb * 16 + (q & 1) * 8 * tt + (rl ^ sw4)) * MM_LD;   // + 8 MM_LD per token tile
     float acc[2][TT][8];
 #pragma unroll
     for (int a = 0; a < 2; ++a)
@@ -498,7 +501,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
             for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn);
             xt.fetch(x, ldx, k0 + MM_KC, kn);
         }
-        if (tb < nt) {
+        if (tt > 0) {
             const int kt0 = split ? tg : 0, kts = split ? WT : 1;
 #pragma unroll
             for (int i = 0; i < MM_KC / 16; ++i) {
@@ -511,15 +514,18 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
                     for (int h = 0; h < 2; ++h) a[r][h] = *reinterpret_cast<const uint4*>(arow + r * 8 * MM_LD + kk + h * 8);
 #pragma unroll
-                for (int t = 0; t < TT; ++t)
+                for (int t = 0; t < TT; ++t) {
+                    if (t >= tt) continue;
 #pragma unroll
                     for (int h = 0; h < 2; ++h) b[t][h] = *reinterpret_cast<const uint4*>(bcol + t * 8 * MM_LD + kk + h * 8);
+                }
 #pragma unroll
                 for (int k4 = 0; k4 < 4; ++k4)
 #pragma unroll
                     for (int r = 0; r < 2; ++r)
 #pragma unroll
                         for (int t = 0; t < TT; ++t) {
+                            if (t >= tt) continue;
                             const uint4& A = a[r][k4 >> 1];
                             const uint4& B = b[t][k4 >> 1];
                             mma_884(acc[r][t], k4 & 1 ? A.z : A.x, k4 & 1 ? A.w : A.y, k4 & 1 ? B.z : B.x, k4 & 1 ? B.w : B.y);
@@ -540,13 +546,15 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
 #pragma unroll
     for (int r = 0; r < 2; ++r)
 #pragma unroll
-        for (int t = 0; t < TT; ++t)
+        for (int t = 0; t < TT; ++t) {
+            if (t >= tt) continue;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int row = r * 8 + r0 + ((j >> 1) & 1) * 2;
-                const int tok = (q & 1) * 8 * TT + t * 8 + ((cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
+                const int tok = (q & 1) * 8 * tt + t * 8 + ((cb + (j & 1) + ((j >> 2) & 1) * 4) ^ sw4);
                 sob[tok * SLD + row] = acc[r][t][j];
             }
+        }
     __syncthreads();
     // Adjacent rows of one token share the same job lookup and split order.
     constexpr int V = Pairs ? 2 : 1;
