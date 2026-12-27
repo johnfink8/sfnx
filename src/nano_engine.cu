@@ -1358,10 +1358,13 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
     // Two cards: a prompt MoE chunk's mixer sum splits into an N-wide ring (its result read by the FFN read while the
     // routed experts compute) and a LAT-wide ring (read by latent_up while the shared expert computes), each on the
     // prompt ring beside the chunk's compute: the three-card compiled row graph's schedule
-    // (src/nano_v100/generated_graph.hpp). FNX_NANO_SPLIT_RING=1 turns it on; it hangs startup in warm_graphs' 1100-token
-    // prefill on v100 (not yet root-caused), so it stays off by default.
-    const bool split_env = NCARD == 2 && env_int("FNX_NANO_SPLIT_RING", 0) != 0 && !head && !lanes && !dumps &&
+    // (src/nano_v100/generated_graph.hpp). On by default on two cards; FNX_NANO_SPLIT_RING=0 keeps the one-ring path.
+    // The first MoE layer runs the one-ring path (split_layer below): CUDA may synchronize a card to load the route
+    // and expert modules on first use, and a mixer-only ring wait issued before experts() (whose peer ring is not yet
+    // submitted on the other card) would then never be satisfied; the three-card schedule's expert_ready guards this.
+    const bool split_env = NCARD == 2 && env_int("FNX_NANO_SPLIT_RING", 1) != 0 && !head && !lanes && !dumps &&
                            !stage_marks().on;
+    bool moe_loaded = false;   // the split schedule starts after one MoE layer loaded the route and expert modules
 #else
     const bool staging = false;
     const bool split_env = false;
@@ -1396,7 +1399,8 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
 #ifdef FNX_GRAPH
     bool expert_ready = false;
 #endif
-    auto split_chunk = [&](bool moe, int rows) { return split_env && moe && rows > MAXT; };
+    bool split_layer = false;   // per layer: the split schedule once a MoE layer has run
+    auto split_chunk = [&](int rows) { return split_env && split_layer && rows > MAXT; };
     for (int l = 0; l < NL; ++l) {
         if (staging && !sel && l + stage_depth - 1 < NL) nano_stage_in(l + stage_depth - 1);
         if (cuts && (cuts & (1ULL << l))) {
@@ -1415,6 +1419,13 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
                 throw std::logic_error("mixed decode changed the prompt lane or left an open window");
         }
         const bool moe = nano_moe(l), ffn = !nano_noffn(l);
+#ifndef FNX_GRAPH
+        // The first MoE layer runs the one-ring path: its experts() launch loads the route and expert modules before
+        // the mixer-only ring wait below (CUDA may synchronize a card to load a module on first use, and that wait's
+        // peer ring is not submitted until this card's layer is enqueued).
+        split_layer = split_env && moe_loaded && moe;
+        moe_loaded |= moe;
+#endif
         // a block's mixer from its read (b.xq): attention or the GDP core, into the mixer's partial (b.bo's first N)
         auto mix_part = [&](int c, CardBuf& b, const CardW& w, const LayerW& L, int Tk, int hk, int mkc) {
             // a prompt pass's second chunk: its mixer once the first chunk's has run (that wrote the state and history it
@@ -1565,7 +1576,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
                 side_end(b, T);
                 if (sp) ck(cudaEventRecord(sp->ev_use[l][half == 1 ? 1 : 0], b.st), "stage use");
             };
-            if (split_chunk(moe, T)) {
+            if (split_chunk(T)) {
                 // the mixer's N sum crosses the cards beside the routed experts (they write bo + N, disjoint from the
                 // summed columns); the latent sum crosses beside the shared expert; the shared expert's sum crosses
                 // beside latent_up. All three joins are waited in stream order below, and the FFN write stays pending
@@ -1619,7 +1630,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         pl = l, pffn = false;
         if (!ffn) continue;
         each([&](int c, CardBuf& b, const CardW& w) {
-            if (split_chunk(moe, T)) return;
+            if (split_chunk(T)) return;
             const LayerW& L = w.L[(size_t) l];
             const Write p = pending(b, w);
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, stage_enabled(OMIT_UNUSED, T) ? nullptr : b.x, b.xq, b.xtq, b.xtd};
