@@ -219,6 +219,7 @@ public:
 private:
     Model& m_;
     int max_ctx_, pos_ = 0;
+    int extra_pages_ = 0;   // the extra lanes' K/V pages (Nano's K/V pool floor)
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;
@@ -413,18 +414,21 @@ private:
     int mix_windows_ = 0;
     std::vector<CardBuf*> cbp_;   // optional first prompt stream, disjoint from decode scratch
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
-    // FNX_NANO_STAGE_MIB (default 256): two VRAM stages a card for the non-resident experts of a prompt pass's layers,
-    // copied on a stream of their own while the layer before computes (ec.n_slots only; decode's ExpertCache untouched)
+    // FNX_NANO_STAGE_MIB (unset: the widest layer's non-resident experts; 0 off; N: at most N MiB) and
+    // FNX_NANO_STAGE_BUFS (2 to 4: 3 with the auto size, else 2, clamped to the VRAM beside the K/V pool's floor):
+    // D VRAM stages a card for the non-resident experts of a prompt pass's layers, copied on a stream of their own
+    // D-1 layers ahead while the layer before computes (ec.n_slots only; decode's ExpertCache untouched)
     struct NanoStageCopy {
         const char* src;
         char* dst;
         size_t n;
     };
     struct NanoStage {
-        char* buf[2] = {};
+        char* buf[4] = {};
+        int nbuf = 0;
         size_t bytes = 0;
         cudaStream_t cs = nullptr;
-        cudaEvent_t ev_ready[2] = {}, ev_done[2] = {};
+        cudaEvent_t ev_ready[4] = {}, ev_done[4] = {};
         cudaEvent_t ev_use[NL][2] = {};
         const char **ep_gu = nullptr, **ep_dn = nullptr;
         const char **ep_hgu = nullptr, **ep_hdn = nullptr;

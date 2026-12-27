@@ -63,6 +63,8 @@ struct CardBuf {
     float* head_logits = nullptr;
     int *tk_pen_tok = nullptr, *tk_pen_cnt = nullptr, *tk_pen_n = nullptr, *tk_i = nullptr;   // top_tokens()
     float* tk_v = nullptr;
+    float *tk_part_v = nullptr;       // top_tokens()'s per-slice candidates
+    int* tk_part_i = nullptr;
     unsigned* tk_err = nullptr;
     float* tk_par = nullptr;
     float* best_v = nullptr;
@@ -110,6 +112,8 @@ struct CardBuf {
     float* mtp_pen_par = nullptr;
     float* mtp_tk_v = nullptr;
     int *mtp_tk_i = nullptr, *mtp_zero = nullptr;
+    float *mtp_part_v = nullptr;   // top_tokens()'s per-slice candidates
+    int* mtp_part_i = nullptr;
     unsigned* mtp_tk_err = nullptr;
 };
 

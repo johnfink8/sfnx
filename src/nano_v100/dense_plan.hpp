@@ -76,5 +76,15 @@ inline int dense_rows(int rows, int cols, int window) {
         constexpr int widths[] = {1, 1, 2, 1, 4, 4, 1, 4, 4, 1, 4, 4, 4, 4, 1, 2};
         return window >= 1 && window <= 16 ? widths[window - 1] : 0;
     }
+    // two cards' 2048 x 3072 (MQA query, shared expert up): two rows a warp from window 3
+    if (rows == 2048 && cols == 3072) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 2, 1, 2, 1, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
+    // two cards' 3072 x 2048 (MQA output, shared expert down)
+    if (rows == 3072 && cols == 2048) {
+        constexpr int widths[] = {1, 1, 2, 2, 2, 1, 1, 1, 2, 1, 2, 2, 2, 1, 2, 2};
+        return window >= 1 && window <= 16 ? widths[window - 1] : 0;
+    }
     return 0;
 }

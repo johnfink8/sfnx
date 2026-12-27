@@ -235,8 +235,9 @@ void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool refere
     const int base = pos_;
     // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
     // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them. On two
-    // cards with experts in RAM (an ExpertCache), a chunk reads every cold expert it routes from host memory, so a
-    // lone remainder of at most NANO_PFR rows stays one chunk rather than splitting into two and reading them twice
+    // cards with experts in RAM (an ExpertCache), a lone remainder of at most 2,048 rows (the old chunk size, where a
+    // pass's two chunks would double the cold experts read from host memory without hiding a full chunk's sum
+    // exchange) stays one chunk; longer remainders split into two chunks that overlap the sums with compute
     const bool lone = env_int("FNX_NANO_STAGES", 0) == 1;
     const bool ram_experts = NCARD == 2 && m_.cards[0].ec.n_slots > 0;
     for (size_t i = 0, e = 0; i < nt; i = e) {
@@ -244,7 +245,7 @@ void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool refere
         size_t ca, cb;
         if (lone) ca = std::min(left, (size_t) NANO_PFR), cb = 0;
         else if (left >= (size_t) 2 * NANO_PFR) ca = cb = NANO_PFR;
-        else if (ram_experts && left <= (size_t) NANO_PFR) ca = left, cb = 0;
+        else if (ram_experts && left <= (size_t) 2048) ca = left, cb = 0;
         else if (left < (size_t) 2 * MAXT) ca = left, cb = 0;
         else ca = (left + 1) / 2, cb = left - ca;
         e = i + ca + cb;

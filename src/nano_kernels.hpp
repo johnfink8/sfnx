@@ -19,7 +19,11 @@ namespace fnx {
 constexpr int NANO_NS = nano::NSTREAM;   // residual streams
 constexpr int NANO_ROW = NANO_NS * N;     // a window row: the streams side by side
 constexpr int NANO_BO = N + LAT;          // the mixer's sum row: its partial, then the routed latent's
-constexpr int NANO_PFR = 2048;            // rows of a prompt chunk: the layers' row buffers hold this many (windows: MAXT)
+// rows of a prompt chunk: the layers' row buffers hold this many (windows: MAXT). Two cards keep two
+// full chunks a pass (their twin buffers): 2,560 rows a chunk makes a pass 5,120 rows, so a 13.4k
+// prompt reads in three passes instead of four and the experts' 64-row jobs are fuller; three cards
+// keep 2,048 (their compiled experts and shared-row kernels are laid out for it).
+constexpr int NANO_PFR = NCARD == 2 ? 2560 : 2048;
 static_assert(NANO_PFR % 128 == 0 && 128 % MAXT == 0, "a prompt chunk is whole 128-row runs, each whole windows' rows");
 
 // the GDP input projection of a card's g heads: q [g][128] | k [3][g][128] | v [3][g][64] | gate [g][64] | alpha [g] | beta [3][g]

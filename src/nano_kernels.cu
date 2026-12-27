@@ -642,6 +642,70 @@ __global__ void __launch_bounds__(128) k_nano_attn(const float* q, int qs, int n
     }
 }
 
+// Decode attention's query heads share one K/V head (MQA). A block covers a (position split, row) pair with one warp
+// per query head, so the split's keys and values pass through shared memory once instead of once per head: the tile
+// is fetched from global in 16-byte words by the whole block, then every head reads it from shared memory. Chunks of
+// a split are at most 64 positions, so two 32-key tiles cover them, and a warp handles its whole share without the
+// cross-warp combine of k_nano_attn.
+constexpr int NANO_ATTN_TILE = 32;   // positions of a shared K/V tile: the chunk (at most 64) is read in two of them
+__global__ void __launch_bounds__(NANO_NQ_MAX * 32) k_nano_attn_heads(const float* q, int qs, int nq, const __half* pool, int slot,
+                                                                     const int* pos0, const int* pt0, LaneRows lr, const int* sel,
+                                                                     float* part) {
+    constexpr int U4 = 2 * HD / 8;   // 16-byte words of one position's K and V
+    static_assert(NANO_ATTN_TILE == (nano::IDX_TOP + NANO_ASPLIT - 1) / NANO_ASPLIT / 2, "two tiles cover a split's chunk");
+    __shared__ __align__(16) __half kv[NANO_ATTN_TILE][2 * HD];
+    const int sp = blockIdx.x, t = blockIdx.y, h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int len = row_pos(lr, pos0, t) + 1;
+    const int* ps = sel && len > nano::IDX_TOP ? sel + (size_t) t * nano::IDX_TOP : nullptr;   // the indexer's picks
+    const int n = ps ? nano::IDX_TOP : len, chunk = (n + NANO_ASPLIT - 1) / NANO_ASPLIT;
+    const int* pt = lr.pt ? lr.pt[t] : pt0;
+    const int p0 = sp * chunk, p1 = min(n, p0 + chunk);
+    const float* qr = q + (size_t) t * qs + h * HD + lane * 8;
+    float qv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qv[j] = qr[j] * 0.0625f;   // 1 / sqrt(HD)
+    float m = -INFINITY, l = 0.f, acc[8] = {};
+    for (int j0 = p0; j0 < p1; j0 += NANO_ATTN_TILE) {
+        const int nk = min(NANO_ATTN_TILE, p1 - j0);
+        for (int i = threadIdx.x; i < nk * U4; i += blockDim.x) {
+            const int k = i / U4, c = i % U4;
+            const size_t at = nano_kv_at(pt, slot, ps ? ps[j0 + k] : j0 + k);
+            *reinterpret_cast<uint4*>(&kv[k][c * 8]) = *reinterpret_cast<const uint4*>(pool + at + c * 8);
+        }
+        __syncthreads();
+        for (int k = 0; k < nk; ++k) {
+            const uint4 kr = *reinterpret_cast<const uint4*>(&kv[k][lane * 8]);
+            const __half2* k2 = reinterpret_cast<const __half2*>(&kr);
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(k2[j]);
+                d = fmaf(qv[2 * j], f.x, fmaf(qv[2 * j + 1], f.y, d));
+            }
+            d = wsum(d);
+            const float mn = fmaxf(m, d), c = expf(m - mn), e = expf(d - mn);
+            const uint4 vr = *reinterpret_cast<const uint4*>(&kv[k][HD + lane * 8]);
+            const __half2* v2 = reinterpret_cast<const __half2*>(&vr);
+            l = l * c + e;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(v2[j]);
+                acc[2 * j] = fmaf(acc[2 * j], c, e * f.x);
+                acc[2 * j + 1] = fmaf(acc[2 * j + 1], c, e * f.y);
+            }
+            m = mn;
+        }
+        __syncthreads();
+    }
+    float* out = part + (((size_t) t * nq + h) * NANO_ASPLIT + sp) * (HD + 2);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out[lane * 8 + j] = acc[j];
+    if (lane == 0) {
+        out[HD] = m;
+        out[HD + 1] = l;
+    }
+}
+
 // For short windows a warp computes one output from all three groups. Each
 // group follows q8s_gemv's lane assignment and XOR tree, then the ring rounds
 // its partial before adding the next one.
@@ -1749,7 +1813,10 @@ void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, c
                float* part, float* att, int T, cudaStream_t st) {
     need(T >= 1 && T <= MAXT && (nano_split() ? nq == nano::NQH : nq >= 1 && nq <= NANO_NQ_MAX) && nano_valid_slot(slot) && qs >= nq * HD,
          "nano_attn: rows, heads, slot or query stride out of range");
-    k_nano_attn<<<dim3(nq, NANO_ASPLIT, T), 128, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
+    if (nq <= NANO_NQ_MAX)
+        k_nano_attn_heads<<<dim3(NANO_ASPLIT, T), nq * 32, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
+    else
+        k_nano_attn<<<dim3(nq, NANO_ASPLIT, T), 128, 0, st>>>(q, qs, nq, (const __half*) pool, slot, pos0, pt0, lr, sel, part);
     ck("nano_attn");
     k_nano_merge<<<dim3(T, nq), HD, 0, st>>>(part, nq, att);
     ck("nano_attn merge");

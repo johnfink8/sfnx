@@ -1551,10 +1551,12 @@ void ring_sum(const Ring& r, float* x, int T, const unsigned* tag, int call, voi
 }
 
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
-                const float* pen_par, float* out_v, int* out_i, unsigned* err, void* st) {
+                const float* pen_par, float* out_v, int* out_i, unsigned* err, float* part_v, int* part_i, void* st) {
     if (n < TOPK_N) throw std::runtime_error("top_tokens: a vocabulary slice smaller than the candidates");
-    k_topk_rows<<<T, TOPK_THREADS, 0, (cudaStream_t) st>>>(logits, n, v0, pen_tok, pen_cnt, pen_n, pen_stride, pen_par,
-                                                         out_v, out_i, err);
+    const int blocks = std::min(TOPK_BLOCKS, std::max(1, n / TOPK_N));
+    k_topk_parts<<<dim3(blocks, T), TOPK_THREADS, 0, (cudaStream_t) st>>>(logits, n, v0, blocks, pen_tok, pen_cnt, pen_n, pen_stride,
+                                                                         pen_par, part_v, part_i, err);
+    k_topk_merge<<<T, TOPK_THREADS, 0, (cudaStream_t) st>>>(part_v, part_i, blocks, out_v, out_i);
     ck_launch("top_tokens");
 }
 

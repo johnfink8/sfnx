@@ -1271,6 +1271,8 @@ void Engine::mtp_attach(const Mtp& mtp) {
         b.mtp_pen_par = dalloc<float>(3);
         b.mtp_tk_v = dalloc<float>(TOPK_N);
         b.mtp_tk_i = dalloc<int>(TOPK_N);
+        b.mtp_part_v = dalloc<float>(TOPK_BLOCKS * TOPK_N);
+        b.mtp_part_i = dalloc<int>(TOPK_BLOCKS * TOPK_N);
         b.mtp_tk_err = dalloc<unsigned>(1);
         b.mtp_zero = dalloc<int>(1);
         ck(cudaMemset(b.mtp_zero, 0, 4), "mtp zero");

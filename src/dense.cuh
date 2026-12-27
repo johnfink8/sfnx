@@ -122,18 +122,40 @@ __device__ __forceinline__ void q8s_block(const Q8Segs& g, int rows, int cols, c
                 da[t] = __low2float(yb->ds);
             }
         }
+        if constexpr (T <= 4) {
+            // every row's weight loaded before the dp4as: the plain loop below breaks between them, leaving
+            // one row's load in flight a warp; at 1-4 rows up to four loads of the same step can overlap
+            int4 w[Q8S_R];
+            float dw[Q8S_R];
 #pragma unroll
-        for (int r = 0; r < Q8S_R; ++r) {
-            if (row0 + r >= rows) break;
-            const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
-            const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+            for (int r = 0; r < Q8S_R; ++r) {
+                w[r] = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+                dw[r] = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+            }
 #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                int s = __dp4a(w.x, a[t][0], 0);
-                s = __dp4a(w.y, a[t][1], s);
-                s = __dp4a(w.z, a[t][2], s);
-                s = __dp4a(w.w, a[t][3], s);
-                acc[r][t] = fmaf(dw * da[t], (float) s, acc[r][t]);
+            for (int r = 0; r < Q8S_R; ++r)
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    int s = __dp4a(w[r].x, a[t][0], 0);
+                    s = __dp4a(w[r].y, a[t][1], s);
+                    s = __dp4a(w[r].z, a[t][2], s);
+                    s = __dp4a(w[r].w, a[t][3], s);
+                    acc[r][t] = fmaf(dw[r] * da[t], (float) s, acc[r][t]);
+                }
+        } else {
+#pragma unroll
+            for (int r = 0; r < Q8S_R; ++r) {
+                if (row0 + r >= rows) break;
+                const int4 w = __ldg(reinterpret_cast<const int4*>(wq(r) + c));
+                const float dw = __half2float(__ushort_as_half(__ldg(wd(r) + b)));
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    int s = __dp4a(w.x, a[t][0], 0);
+                    s = __dp4a(w.y, a[t][1], s);
+                    s = __dp4a(w.z, a[t][2], s);
+                    s = __dp4a(w.w, a[t][3], s);
+                    acc[r][t] = fmaf(dw * da[t], (float) s, acc[r][t]);
+                }
             }
         }
     }
