@@ -506,33 +506,43 @@ __global__ void __launch_bounds__(Threads) k_moe_mma(MoeW w, const BigJob* __res
         }
         if (tt > 0) {
             const int kt0 = split ? tg : 0, kts = split ? WT : 1;
+            // Full token tiles run unguarded; a partial last group (an odd job's tail) runs its own tiles without
+            // predicating each mma.sync: ptxas puts a WARPSYNC around every predicated mma.sync, one per HMMA group.
+            auto tiles = [&](auto full) {
+                constexpr int NT = decltype(full)::value;
 #pragma unroll
-            for (int i = 0; i < MM_KC / 16; ++i) {
-                const int kt = kt0 + i * kts, kk = kt * 16;
-                if (kt >= kc / 16) break;
-                // 16 k: a 16-byte load per tile row (8 k) twice; each 4 k of it is one HMMA's operand
-                uint4 a[2][2], b[TT][2];
-#pragma unroll
-                for (int r = 0; r < 2; ++r)
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) a[r][h] = *reinterpret_cast<const uint4*>(arow + r * 8 * MM_LD + kk + h * 8);
-#pragma unroll
-                for (int t = 0; t < TT; ++t) {
-                    if (t >= tt) continue;
-#pragma unroll
-                    for (int h = 0; h < 2; ++h) b[t][h] = *reinterpret_cast<const uint4*>(bcol + t * 8 * MM_LD + kk + h * 8);
-                }
-#pragma unroll
-                for (int k4 = 0; k4 < 4; ++k4)
+                for (int i = 0; i < MM_KC / 16; ++i) {
+                    const int kt = kt0 + i * kts, kk = kt * 16;
+                    if (kt >= kc / 16) break;
+                    // 16 k: a 16-byte load per tile row (8 k) twice; each 4 k of it is one HMMA's operand
+                    uint4 a[2][2], b[NT][2];
 #pragma unroll
                     for (int r = 0; r < 2; ++r)
 #pragma unroll
-                        for (int t = 0; t < TT; ++t) {
-                            if (t >= tt) continue;
-                            const uint4& A = a[r][k4 >> 1];
-                            const uint4& B = b[t][k4 >> 1];
-                            mma_884(acc[r][t], k4 & 1 ? A.z : A.x, k4 & 1 ? A.w : A.y, k4 & 1 ? B.z : B.x, k4 & 1 ? B.w : B.y);
-                        }
+                        for (int h = 0; h < 2; ++h) a[r][h] = *reinterpret_cast<const uint4*>(arow + r * 8 * MM_LD + kk + h * 8);
+#pragma unroll
+                    for (int t = 0; t < NT; ++t)
+#pragma unroll
+                        for (int h = 0; h < 2; ++h) b[t][h] = *reinterpret_cast<const uint4*>(bcol + t * 8 * MM_LD + kk + h * 8);
+#pragma unroll
+                    for (int k4 = 0; k4 < 4; ++k4)
+#pragma unroll
+                        for (int r = 0; r < 2; ++r)
+#pragma unroll
+                            for (int t = 0; t < NT; ++t) {
+                                const uint4& A = a[r][k4 >> 1];
+                                const uint4& B = b[t][k4 >> 1];
+                                mma_884(acc[r][t], k4 & 1 ? A.z : A.x, k4 & 1 ? A.w : A.y, k4 & 1 ? B.z : B.x, k4 & 1 ? B.w : B.y);
+                            }
+                }
+            };
+            if constexpr (TT == 1) tiles(std::integral_constant<int, 1>{});
+            else if (tt == TT) tiles(std::integral_constant<int, TT>{});
+            else if constexpr (TT == 2) tiles(std::integral_constant<int, 1>{});
+            else if constexpr (TT == 4) {
+                if (tt == 3) tiles(std::integral_constant<int, 3>{});
+                else if (tt == 2) tiles(std::integral_constant<int, 2>{});
+                else tiles(std::integral_constant<int, 1>{});
             }
         }
         __syncthreads();

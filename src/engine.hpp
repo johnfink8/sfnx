@@ -434,6 +434,9 @@ private:
     // FNX_NANO_STAGE_SELECTIVE=1 (default 0, two cards): run each layer's chunks' routers before its mixer, then stage
     // only the non-resident experts the chunks' picks name (on card 0's pick masks) while the mixers compute; falls
     // back to the bulk staging whenever a pass does not qualify (a short chunk, dumps, split ring, or an inactive stage).
+    // Gate|up and down copies have separate ready events (ev_ready, ev_ready_dn): a layer's experts wait for gate|up
+    // only before their up projection and for down only before their down projection, so the router, the latent's
+    // down projection and the route run beside the gate|up copy and the down copy overlaps the up projection.
     struct NanoStageCopy {
         const char* src;
         char* dst;
@@ -444,14 +447,14 @@ private:
         size_t buf_bytes[4] = {};   // each buffer's bytes: its layer residue's widest non-resident layer
         int nbuf = 0;
         cudaStream_t cs = nullptr;
-        cudaEvent_t ev_ready[4] = {}, ev_done[4] = {};
+        cudaEvent_t ev_ready[4] = {}, ev_ready_dn[4] = {}, ev_done[4] = {};
         cudaEvent_t ev_use[NL][2] = {};
         cudaEvent_t ev_route[2] = {};      // selective: each chunk's router (and pick mask) done on card 0
         unsigned* pick_mask[2] = {};       // selective: each chunk's picked experts' bitmap on card 0
         const char **ep_gu = nullptr, **ep_dn = nullptr;
         const char **ep_hgu = nullptr, **ep_hdn = nullptr;
         int* slot_h = nullptr;
-        std::vector<std::vector<NanoStageCopy>> copies;   // [NL]
+        std::vector<std::vector<NanoStageCopy>> copies, copies_dn;   // [NL]: gate|up then down runs
         bool active() const { return buf[0] || buf[1] || buf[2] || buf[3]; }
     };
     std::vector<NanoStage> stage_;

@@ -402,55 +402,85 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
 // k_gdp's arithmetic in three passes: every row and head's conv, SiLU, L2 norms and gates at once (prep: q [128],
 // k [3][128], v [3][64], exp(g), the three betas); the delta steps, a warp per head and GDP_PF_CG of its value columns
 // walking the rows (a column's state is its own: the k . S sums and updates touch only it); the gate, norm and q8_1 rows
-// at once. The history left: the chunk's last three conv inputs (before it, the history read)
+// at once. The history left: the chunk's last three conv inputs (and before it, the history read), written by prep from
+// the gin rows it already reads: a block of the chunk's last three rows owns them, and shorter chunks their last blocks
 constexpr int GDP_PF_CG = 4, GDP_PF_P = 8, GDP_PF_R = GK_ / GDP_PF_P;   // a warp: 4 value columns x 8 parts of 16 key rows
+constexpr int GDP_PF_ROWS = 4, GDP_PF_TAPS = 4;   // prep rows a block; the conv's taps (GCONV)
 static_assert(GDP_PF_CG * GDP_PF_P == 32 && GV % GDP_PF_CG == 0, "a warp's columns and parts");
 // where key row i of q or a k sits in its prep vector: part-interleaved (row r of part p at r * 8 + p), so a warp's
 // eight parts read eight banks
 __device__ __forceinline__ int gdp_pf_at(int i) { return (i % GDP_PF_R) * GDP_PF_P + i / GDP_PF_R; }
 
-__global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __restrict__ gin, const float* __restrict__ hist0,
+__global__ void __launch_bounds__(GDP_THREADS) k_gdp_pf_prep(const float* __restrict__ gin, float* __restrict__ hist0,
                                                             const float* __restrict__ convw, const float* __restrict__ dt,
                                                             const float* __restrict__ ssm_a, const int* __restrict__ ctl, float* __restrict__ prep,
-                                                            int g) {
-    const int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+                                                            int g, int T) {
+    const int t0 = blockIdx.x * GDP_PF_ROWS, h = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nr = T - t0 < GDP_PF_ROWS ? T - t0 : GDP_PF_ROWS;
     const int ch = gdp_ch(g), gs = gdp_gin(g);
-    const float* hin = hist0 + (size_t) (((const unsigned*) ctl)[1] & 1u) * 3 * ch;
+    const unsigned par = ((const unsigned*) ctl)[1] & 1u;
+    const float* hin = hist0 + (size_t) par * 3 * ch;
+    float* hout = hist0 + (size_t) (par ^ 1u) * 3 * ch;
     auto xin = [&](int r, int c) { return r < 0 ? hin[(size_t) (3 + r) * ch + c] : gin[(size_t) r * gs + c]; };
-    __shared__ float y[GDP_HCH], red[GDP_THREADS / 32];
+    __shared__ float y[GDP_PF_ROWS][GDP_HCH], red[GDP_PF_ROWS][GDP_THREADS / 32];
+    const int nt = nr + GDP_PF_TAPS - 1;   // the conv taps the block's rows read: t0 - 3 .. t0 + nr - 1
     for (int c = tid; c < GDP_HCH; c += GDP_THREADS) {
         const int cc = gdp_card_ch(c, h, g);
-        const float* w = convw + (size_t) cc * 4;
-        y[c] = silu__(w[0] * xin(t - 3, cc) + w[1] * xin(t - 2, cc) + w[2] * xin(t - 1, cc) + w[3] * xin(t, cc));
+        const float* w = convw + (size_t) cc * GDP_PF_TAPS;
+        float x[GDP_PF_ROWS + GDP_PF_TAPS - 1];
+#pragma unroll
+        for (int k = 0; k < GDP_PF_ROWS + GDP_PF_TAPS - 1; ++k) x[k] = k < nt ? xin(t0 - 3 + k, cc) : 0.0f;
+#pragma unroll
+        for (int r = 0; r < GDP_PF_ROWS; ++r)
+            if (r < nr) y[r][c] = silu__(w[0] * x[r] + w[1] * x[r + 1] + w[2] * x[r + 2] + w[3] * x[r + 3]);
+        // the history the chunk leaves: its last three conv inputs, each owned by the block that holds it
+#pragma unroll
+        for (int k = 0; k < GR; ++k) {
+            const int rp = T - 3 + k, own = rp < 0 ? 0 : rp - rp % GDP_PF_ROWS;
+            if (t0 == own) hout[(size_t) k * ch + cc] = xin(rp, cc);
+        }
     }
     __syncthreads();
-    // q and the three k: x * rsqrt(Σx² / 128 + 1e-6 / 128) / sqrt(128), a vector two warps (as k_gdp)
+    // q and the three k: x * rsqrt(Σx² / 128 + 1e-6 / 128) / sqrt(128), a vector two warps (as k_gdp), a row at a time
     const int v = warp >> 1, half = warp & 1;
-    const float a = y[v * GK_ + half * 64 + lane], b = y[v * GK_ + half * 64 + 32 + lane];
-    const float ss = wsum(a * a + b * b);
-    if (lane == 0) red[warp] = ss;
+    float a[GDP_PF_ROWS], b[GDP_PF_ROWS];
+#pragma unroll
+    for (int r = 0; r < GDP_PF_ROWS; ++r) {
+        a[r] = r < nr ? y[r][v * GK_ + half * 64 + lane] : 0.0f;
+        b[r] = r < nr ? y[r][v * GK_ + half * 64 + 32 + lane] : 0.0f;
+        const float ss = wsum(a[r] * a[r] + b[r] * b[r]);
+        if (lane == 0) red[r][warp] = ss;
+    }
     __syncthreads();
-    const float sc = rsqrtf((red[2 * v] + red[2 * v + 1]) / (float) GK_ + 1e-6f / (float) GK_) * (1.0f / sqrtf((float) GK_));
-    float* out = prep + ((size_t) t * g + h) * GDP_PREP;
-    out[v * GK_ + gdp_pf_at(half * 64 + lane)] = a * sc;
-    out[v * GK_ + gdp_pf_at(half * 64 + 32 + lane)] = b * sc;
-    for (int c = GK_ * (1 + GR) + tid; c < GDP_HCH; c += GDP_THREADS) out[c] = y[c];
-    if (tid == 0) {
-        const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
-        const float sp = x > 20.0f ? x : log1pf(expf(x));
-        out[GDP_HCH] = expf(sp * ssm_a[h]);
-    } else if (tid <= GR) {
-        out[GDP_HCH + tid] = sigmoid_(gin[(size_t) t * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
+#pragma unroll
+    for (int r = 0; r < GDP_PF_ROWS; ++r) {
+        if (r >= nr) continue;
+        const int t = t0 + r;
+        const float sc = rsqrtf((red[r][2 * v] + red[r][2 * v + 1]) / (float) GK_ + 1e-6f / (float) GK_) * (1.0f / sqrtf((float) GK_));
+        float* out = prep + ((size_t) t * g + h) * GDP_PREP;
+        out[v * GK_ + gdp_pf_at(half * 64 + lane)] = a[r] * sc;
+        out[v * GK_ + gdp_pf_at(half * 64 + 32 + lane)] = b[r] * sc;
+        for (int c = GK_ * (1 + GR) + tid; c < GDP_HCH; c += GDP_THREADS) out[c] = y[r][c];
+        if (tid == 0) {
+            const float x = gin[(size_t) t * gs + gdp_alpha_off(g) + h] + dt[h];
+            const float sp = x > 20.0f ? x : log1pf(expf(x));
+            out[GDP_HCH] = expf(sp * ssm_a[h]);
+        } else if (tid <= GR) {
+            out[GDP_HCH + tid] = sigmoid_(gin[(size_t) t * gs + gdp_beta_off(g) + (tid - 1) * g + h]);
+        }
     }
 }
 
 // grid (g, GV / GDP_PF_CG), a warp: lane = 8 j + part, column cg * GDP_PF_CG + j, key rows [16 part, 16 part + 16). A
-// row's prep goes global -> registers two rows ahead -> shared memory one row ahead
+// row's prep goes global -> registers two rows ahead -> shared memory one row ahead. The row's decay is applied at the
+// end of the row before, and its output (q . S) dot is evaluated at the start of the next row's iteration, so the
+// output's warp reduction runs beside that row's delta steps instead of waiting at the end of the chain: the warp's
+// per-row latency is the three delta reductions alone (the block's shared-row staging also fills their stalls)
 __global__ void __launch_bounds__(32) k_gdp_pf_rec(const float* __restrict__ prep, float* __restrict__ S, float* __restrict__ o, int g, int T) {
     constexpr int R = GDP_PF_R, NV = (GDP_PREP / 4 + 31) / 32;   // key rows a lane; float4s a lane carries of a row
     const int h = blockIdx.x, lane = threadIdx.x, j = lane >> 3, part = lane & 7, col = blockIdx.y * GDP_PF_CG + j;
     float* st = S + (size_t) h * GK_ * GV + (size_t) part * R * GV + col;
-    float s[R];
+    float s[R], q[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) s[r] = st[(size_t) r * GV];
     const float oscale = 1.0f / sqrtf((float) GK_);
@@ -466,21 +496,8 @@ __global__ void __launch_bounds__(32) k_gdp_pf_rec(const float* __restrict__ pre
 #pragma unroll
         for (int m = 0; m < NV; ++m) buf[k][lane + 32 * m] = nx[m];
     };
-    fetch(0);
-    put(0);
-    if (T > 1) fetch(1);
-    __syncwarp();
-#if FNX_GDP_UNROLL == 2
-#pragma unroll 2
-#endif
-    for (int t = 0; t < T; ++t) {
-        const int cur = t & 1;
-        if (t + 1 < T) put(cur ^ 1);       // row t + 1, fetched an iteration ago
-        if (t + 2 < T) fetch(t + 2);
-        const float* p = reinterpret_cast<const float*>(buf[cur]);
-        const float gate = p[GDP_HCH];
-#pragma unroll
-        for (int r = 0; r < R; ++r) s[r] *= gate;
+    // a row's three delta steps on the decayed state s
+    auto steps = [&](const float* p) {
 #pragma unroll
         for (int s3 = 0; s3 < GR; ++s3) {
             const float* k = p + GK_ + s3 * GK_ + part;
@@ -500,22 +517,59 @@ __global__ void __launch_bounds__(32) k_gdp_pf_rec(const float* __restrict__ pre
 #pragma unroll
             for (int r = 0; r < R; ++r) s[r] += k[r * GDP_PF_P] * delta;
         }
-        const float* q = p + part;
+    };
+    // the row just stepped's output: the q held from that row against the state it left
+    auto project = [&](float* dst) {
         float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
 #pragma unroll
         for (int r = 0; r < R; r += 4) {
-            a0 += s[r] * q[r * GDP_PF_P];
-            a1 += s[r + 1] * q[(r + 1) * GDP_PF_P];
-            a2 += s[r + 2] * q[(r + 2) * GDP_PF_P];
-            a3 += s[r + 3] * q[(r + 3) * GDP_PF_P];
+            a0 += s[r] * q[r];
+            a1 += s[r + 1] * q[r + 1];
+            a2 += s[r + 2] * q[r + 2];
+            a3 += s[r + 3] * q[r + 3];
         }
         float ov = (a0 + a1) + (a2 + a3);
         ov += __shfl_xor_sync(0xffffffffu, ov, 1);
         ov += __shfl_xor_sync(0xffffffffu, ov, 2);
         ov += __shfl_xor_sync(0xffffffffu, ov, 4);
-        if (part == 0) o[(size_t) t * g * GV + h * GV + col] = ov * oscale;
+        if (part == 0) *dst = ov * oscale;
+    };
+    fetch(0);
+    put(0);
+    if (T > 1) fetch(1);
+    __syncwarp();
+    {   // row 0: its decay, its q (for the next iteration's output), its delta steps
+        const float* p = reinterpret_cast<const float*>(buf[0]);
+        const float gate = p[GDP_HCH];
+#pragma unroll
+        for (int r = 0; r < R; ++r) s[r] *= gate;
+#pragma unroll
+        for (int r = 0; r < R; ++r) q[r] = p[part + r * GDP_PF_P];
+        steps(p);
+    }
+    float* od = o + h * GV + col;   // the next output row's column, the first at row 0
+    if (T > 1) put(1);
+    if (T > 2) fetch(2);
+    __syncwarp();
+#if FNX_GDP_UNROLL == 2
+#pragma unroll 2
+#endif
+    for (int t = 1; t < T; ++t) {
+        const int cur = t & 1;
+        if (t + 1 < T) put(cur ^ 1);       // row t + 1, fetched an iteration ago
+        if (t + 2 < T) fetch(t + 2);
+        const float* p = reinterpret_cast<const float*>(buf[cur]);
+        project(od);
+        od += (size_t) g * GV;
+        const float gate = p[GDP_HCH];
+#pragma unroll
+        for (int r = 0; r < R; ++r) s[r] *= gate;
+#pragma unroll
+        for (int r = 0; r < R; ++r) q[r] = p[part + r * GDP_PF_P];
+        steps(p);
         __syncwarp();
     }
+    project(od);   // the last row's output
 #pragma unroll
     for (int r = 0; r < R; ++r) st[(size_t) r * GV] = s[r];
 }
@@ -537,20 +591,6 @@ __global__ void k_gdp_pf_out(const float* __restrict__ o, const float* __restric
     } else {
         const size_t b = (size_t) t * (g * GV / 32) + h * 2 + w;
         q8_put(y * sc * nw[i], (block_q8_1*) yq + b, tq ? tq + b * 32 : nullptr, td ? td + b : nullptr);
-    }
-}
-
-// the history the chunk leaves: its last three conv inputs (fewer than three rows: the history read before them)
-__global__ void k_gdp_pf_hist(const float* __restrict__ gin, float* __restrict__ hist, const int* __restrict__ ctl, int g, int T) {
-    const int ch = gdp_ch(g), gs = gdp_gin(g), c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= ch) return;
-    const unsigned par = ((const unsigned*) ctl)[1] & 1u;
-    const float* hin = hist + (size_t) par * 3 * ch;
-    float* hout = hist + (size_t) (par ^ 1u) * 3 * ch;
-#pragma unroll
-    for (int k = 0; k < 3; ++k) {
-        const int r = T - 3 + k;
-        hout[(size_t) k * ch + c] = r < 0 ? hin[(size_t) (3 + r) * ch + c] : gin[(size_t) r * gs + c];
     }
 }
 
@@ -795,8 +835,8 @@ template<int Heads> struct AttentionTile {
 };
 
 // Each group of eight heads uses the original m8n32k16 fragments and softmax order.
-// With two groups the same K and V loads feed both. Delay V until the score barrier
-// to reduce register pressure on Volta.
+// With two groups the same K and V loads feed both. V is fetched before the score
+// products so its global reads overlap the QK^T block, not only the softmax.
 template<int Heads>
 __global__ void __launch_bounds__(Heads * 32, APF_COMPACT && Heads == 8 ? 2 : 1)
 k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, const int* pos0,
@@ -850,7 +890,7 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
         put(kr);
         if (!APF_COMPACT && k0 + APF_KEYS < n) positions(k0 + APF_KEYS, kpos[cur ^ 1]);
         __syncthreads();
-        if constexpr (Heads == 8) fetch(kpos[APF_COMPACT ? 0 : cur], HD, vr);
+        fetch(kpos[APF_COMPACT ? 0 : cur], HD, vr);
         if (warp < Heads / 4) {
             const int head = (warp / 2) * 8, key = (warp % 2) * 32;
             wmma::fragment<wmma::matrix_a, 8, 32, 16, __half, wmma::row_major> a;
@@ -866,7 +906,9 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
             wmma::store_matrix_sync(s + head * APF_SLD + key, c, APF_SLD, wmma::mem_row_major);
         }
         __syncthreads();
-        if constexpr (Heads == 16) fetch(kpos[APF_COMPACT ? 0 : cur], HD, vr);
+        // Every warp's V fetch read kpos before the barrier, so the next tile's positions can be staged now; the
+        // compact path reuses its single kpos row and needs no extra barrier for it.
+        if (APF_COMPACT && k0 + APF_KEYS < n) positions(k0 + APF_KEYS, kpos[0]);
         {   // warp h the head h, a lane 2 keys
             const int h = warp;
             const float v0 = 2 * lane < nk ? s[h * APF_SLD + 2 * lane] : -INFINITY;
@@ -887,11 +929,6 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
                 lh[h] = lh[h] * c + sum;
                 mh[h] = mn;
             }
-        }
-        if (APF_COMPACT && k0 + APF_KEYS < n) {
-            // The 16-head path reads V after the score barrier. All warps share kpos.
-            if constexpr (Heads == 16) __syncthreads();
-            positions(k0 + APF_KEYS, kpos[0]);
         }
         put(vr);
         __syncthreads();
@@ -1153,7 +1190,7 @@ __device__ __forceinline__ int idx_rank(bool f, int* wsum_sh, int& total) {
 // cdf[id][bin] counts all positions in stripe id with a digit at
 // least as high as bin. Bin zero is the highest (complemented key).
 struct IndexStripe {
-    static constexpr int Parts = 16, Bins = 2048, Limit = 8192, Min = 24576;
+    static constexpr int Parts = 16, Bins = 2048, Limit = 8192, Min = NANO_IDX_STRIPE_MIN;
     int cdf[Parts][Bins], count;
     float score[Limit];
     int pos[Limit];
@@ -1602,8 +1639,11 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
 }
 
 constexpr int DN_ROWS = 4;   // output rows a block of k_nano_down
-// grid (LAT / DN_ROWS, T), a warp an expert: its DN_ROWS rows of the card's down slice, lanes over each row's blocks;
-// the experts' weighted rows summed in expert order
+// grid (T, LAT / DN_ROWS), a warp an expert: its DN_ROWS rows of the card's down slice, lanes over each row's blocks;
+// the experts' weighted rows summed in expert order. The token runs in the innermost dimension, so the T blocks for
+// one output-row tile are adjacent and resident together: an expert two tokens of the window pick has its 4-row tile
+// read from L2 by the later block instead of DRAM (the up kernel's grid (T * TOPK, ffs / 32) already orders the same
+// expert's band next to itself).
 template<int Blocks>
 __global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size_t stride, const char* const* ep, int ffs, const int* topi, const float* topw,
                                                          const block_q8_1* hq, float* out, int os) {
@@ -1613,7 +1653,7 @@ __global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size
     static_assert(HQ_CHUNK % 16 == 0, "a chunk of q8_1 blocks is whole 16-byte vectors");
     __shared__ __align__(16) uint8_t hq_stage[TOPK][Blocks && Blocks % 32 == 0 ? HQ_CHUNK : 1];
 #endif
-    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, nb = Blocks ? Blocks : ffs / 32, o0 = blockIdx.x * DN_ROWS;
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.x, nb = Blocks ? Blocks : ffs / 32, o0 = blockIdx.y * DN_ROWS;
     const int tk = t * TOPK + k;
     const uint8_t* w = ep ? (const uint8_t*) ep[topi[tk]] : dn + (size_t) topi[tk] * stride;
     const block_q8_1* y = hq + (size_t) tk * nb;
@@ -1874,7 +1914,7 @@ void gdp_core_pf(const float* gin, float* hist, const float* convw, const float*
     need(g >= 1 && g <= nano::GH && T >= 1 && T <= NANO_PFR && prep && o, "gdp_core_pf: heads or rows out of range, or no scratch");
     need(!half_output || T > MAXT, "gdp_core_pf: half output for a prompt chunk only");
     auto prepare = [&] {
-        k_gdp_pf_prep<<<dim3(T, g), GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, ctl, prep, g);
+        k_gdp_pf_prep<<<dim3((T + GDP_PF_ROWS - 1) / GDP_PF_ROWS, g), GDP_THREADS, 0, st>>>(gin, hist, convw, dt, a, ctl, prep, g, T);
         ck("gdp_pf_prep");
     };
     auto recur = [&] {
@@ -1887,10 +1927,6 @@ void gdp_core_pf(const float* gin, float* hist, const float* convw, const float*
         else
             k_gdp_pf_out<false><<<T, g * GV, 0, st>>>(o, gin, nw, yq, tq, td, g, eps);
         ck("gdp_pf_out");
-    };
-    auto save_history = [&] {
-        k_gdp_pf_hist<<<(gdp_ch(g) + 255) / 256, 256, 0, st>>>(gin, hist, ctl, g, T);
-        ck("gdp_pf_hist");
     };
     if (pass.history || pass.state || pass.second) {
 #ifdef FNX_GDP_GRAPH
@@ -1905,7 +1941,6 @@ void gdp_core_pf(const float* gin, float* hist, const float* convw, const float*
         prepare();
         recur();
         project();
-        save_history();
     }
 }
 
@@ -2125,7 +2160,7 @@ void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, 
     need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT && os >= LAT, "nano_experts_down: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows, output rows of the latent");
     static_assert(LAT % DN_ROWS == 0, "the latent's rows split over the blocks");
     auto launch = [&](auto blocks) {
-        k_nano_down<decltype(blocks)::value><<<dim3(LAT / DN_ROWS, T), TOPK * 32, 0, st>>>(
+        k_nano_down<decltype(blocks)::value><<<dim3(T, LAT / DN_ROWS), TOPK * 32, 0, st>>>(
             (const uint8_t*) dn, dn_stride, ep, ffs, topi, topw, (const block_q8_1*) hq, out, os);
     };
 #ifdef FNX_PACKED_DOWN
@@ -2195,7 +2230,7 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st) {
 
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
                   float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
-                  const char* const* ep_up, const char* const* ep_dn) {
+                  const char* const* ep_up, const char* const* ep_dn, cudaEvent_t wait_up, cudaEvent_t wait_dn) {
     need(T >= 1 && T <= NANO_PFR && os >= LAT && g.jup && g.jdn && g.njobs && g.x16 && g.h16, "nano_moe_mma: rows out of range, or no scratch");
     need(up.type == T_MXFP4 && dn.type == T_MXFP4 && up.n_in == LAT && up.n_out == ffs && dn.n_in == ffs && dn.n_out == LAT &&
              up.row_bytes == (size_t) LAT / 32 * 17 && dn.row_bytes == (size_t) ffs / 32 * 17,
@@ -2218,16 +2253,24 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
 #ifdef FNX_COMPILED_EXPERTS
     static_assert(region_rows == NANO_PFR);
     const ExpertRegion region{u, d, up_stride, dn_stride, g.jup, g.jdn, g.njobs, lat, topw,
-                              reinterpret_cast<uint16_t*>(g.x16), reinterpret_cast<uint16_t*>(g.h16), h, g.part, out, T, os, st};
+                              reinterpret_cast<uint16_t*>(g.x16), reinterpret_cast<uint16_t*>(g.h16), h, g.part, out, T, os, st,
+                              wait_up, wait_dn};
     return compiled_experts(region);
 #endif
 #ifndef FNX_COMPILED_EXPERTS
     const size_t nl = (size_t) T * LAT, nh = (size_t) T * TOPK * ffs;
     k_nano_f32_f16<<<(unsigned) std::min<size_t>((nl + 255) / 256, 1024), 256, 0, st>>>(lat, nl, g.x16);
     ck("nano_f32_f16");
+    auto wait_stage = [&](cudaEvent_t e, const char* what) {
+        if (!e) return;
+        const cudaError_t ce = cudaStreamWaitEvent(st, e, 0);
+        if (ce != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(ce));
+    };
+    wait_stage(wait_up, "expert up stage");
     moe_gate_up_mma(u, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16), h, st);
     k_nano_act_h16<<<(unsigned) std::min<size_t>((nh + 255) / 256, 4096), 256, 0, st>>>(h, nh, g.h16);
     ck("nano_act_h16");
+    wait_stage(wait_dn, "expert down stage");
     moe_down_mma(d, dn_stride, g.jdn, g.njobs + 1, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.h16), g.part, st);
     k_nano_down_sum<<<dim3(LAT / 256, T), 256, 0, st>>>(g.part, topw, out, os);
     ck("nano_moe_mma");

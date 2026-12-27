@@ -1521,7 +1521,11 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
             if (slot >= b->mtp_graphs.size()) b->mtp_graphs.resize(slot + 1);
     }
 #endif
-    const std::vector<int> key = graph_key({cur_});
+    std::vector<int> key = graph_key({cur_});
+#if FNX_NANO
+    // the draft block's own indexer stage: its rows end at pos0 + T <= pos0 + MAXT
+    key.push_back((pos0 + MAXT > nano::IDX_TOP ? 1 : 0) | (pos0 + MAXT >= NANO_IDX_STRIPE_MIN ? 2 : 0));
+#endif
     if (cb_[0]->mtp_graphs[slot].key != key || !cb_[0]->mtp_graphs[slot].exec) {   // capturing queues no work
         for (CardBuf* b : cb_) {
             ck(cudaSetDevice(b->dev), "set");

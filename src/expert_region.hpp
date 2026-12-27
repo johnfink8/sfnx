@@ -15,6 +15,8 @@ struct ExpertRegion {
     float *hidden, *partial, *output;
     int rows, stride;
     cudaStream_t stream;
+    // optional stage readiness: waited on the stream before the up projection and before the down projection
+    cudaEvent_t wait_up = nullptr, wait_dn = nullptr;
 };
 
 using ExpertLaunch = void(const ExpertRegion&);

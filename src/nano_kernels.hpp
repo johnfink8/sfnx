@@ -147,7 +147,9 @@ void nano_ln_q8(const float* x, const float* w, const float* b, void* q, int n, 
 // sees, Σ_h relu(iq_h · key) iw_h / sqrt(512) (iq [T][IDX_H][IDX_D], iw [T][IDX_H] as the projection gives them; the
 // keys the pool holds at slot), into scores [T][smax], then the IDX_TOP highest into sel [T][IDX_TOP] in position order
 // (ties: the lowest positions). For windows with split KV, scratch can borrow
-// nano_attn_part_floats() floats until attention runs. Null selects directly.
+// nano_attn_part_floats() floats until attention runs. Null selects directly. The stripe top-k compacts the scores
+// once a row sees this many positions.
+constexpr int NANO_IDX_STRIPE_MIN = 24576;
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
                      float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {}, float* scratch = nullptr);
 // the same for rows of a prompt chunk (at *pos0 + t, page table pt; scores [T][smax]): the scores on the tensor cores
@@ -188,7 +190,8 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st);
 // part in k order (rows at stride os)
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
                   float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
-                  const char* const* ep_up = nullptr, const char* const* ep_dn = nullptr);
+                  const char* const* ep_up = nullptr, const char* const* ep_dn = nullptr,
+                  cudaEvent_t wait_up = nullptr, cudaEvent_t wait_dn = nullptr);
 // q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 
