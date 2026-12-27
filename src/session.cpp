@@ -471,18 +471,29 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
     std::vector<int> r;
     if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return r;
     const size_t n0 = ctx.size() - LOOKUP_N;
+    auto make_r = [&](size_t s) {
+        int m = LOOKUP_N;
+        while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
+        const int k = std::min(lk, std::max(LOOKUP_MIN, m));
+        r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
+    };
+    auto erase_image = [&]() {   // an image cell is never a draft (nor anything after it)
+        r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
+    };
     for (size_t s = n0; s-- > 0;)
         if (std::equal(ctx.begin() + s, ctx.begin() + s + LOOKUP_N, ctx.begin() + n0)) {
-            if (s + LOOKUP_N < ctx.size() && (d1 < 0 || ctx[s + LOOKUP_N] == d1)) {
-                int m = LOOKUP_N;
-                while (m < lk && (size_t) (m - LOOKUP_N) < s && ctx[s - 1 - (m - LOOKUP_N)] == ctx[n0 - 1 - (m - LOOKUP_N)]) ++m;
-                const int k = std::min(lk, std::max(LOOKUP_MIN, m));
-                r.assign(ctx.begin() + s + LOOKUP_N, ctx.begin() + std::min(ctx.size(), s + LOOKUP_N + k));
+            if (d1 >= 0) {
+                // d1 rejects this continuation: keep looking back for an occurrence that agrees with it
+                if (s + LOOKUP_N >= ctx.size() || ctx[s + LOOKUP_N] != d1) continue;
+                make_r(s);
+                erase_image();
+                if (!r.empty()) return r;   // truncated to nothing past an image: try older occurrences
+                continue;
             }
+            if (s + LOOKUP_N < ctx.size()) make_r(s);
             break;
         }
-    // an image cell is never a draft (nor anything after it)
-    r.erase(std::find_if(r.begin(), r.end(), [](int t) { return t >= Engine::IMAGE_TOK; }), r.end());
+    erase_image();
     return r;
 }
 
@@ -649,7 +660,7 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
         if (done) {
 #if FNX_NANO
             // A continuation can reuse the terminal window, including its draft cells.
-            e_.draft(used, true, 0, std::vector<int>(o.begin(), o.begin() + used), p);
+            e_.draft_seed(used, 0, std::vector<int>(o.begin(), o.begin() + used), p);
 #endif
             break;
         }

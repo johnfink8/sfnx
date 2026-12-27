@@ -30,7 +30,7 @@ void row_mqa(CardBuf& b, const LayerW& L, int slot, int card, int T, float eps) 
     nano_attn(b.aq, cols, nano::NQH, (const uint16_t*) b.pool, slot, b.row_pos + first, nullptr, queries,
               b.isel, b.apart, b.att, count, b.st);
     quantize_q8_1(b.att, b.attq, cols, count, b.st);
-    k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, NANO_BO, false, b.err);
+    k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, NANO_BO, false, 0, b.err);
     nano_mqa_out(L, b.attq, b.bo + first * NANO_BO, count, NANO_BO, b.err, b.st);
 }
 } // namespace

@@ -65,7 +65,7 @@ int run(int T, int pos0, int kind, unsigned seed) {
     ok(cudaMemcpy(dpos, &pos0, 4, cudaMemcpyHostToDevice), "copy");
     ok(cudaMemset(dsel, 0xff, (size_t) T * top * 4), "memset");
     float* scratch = nullptr;
-    if (fnx::nano_split() && T <= fnx::MAXT)
+    if (T <= fnx::MAXT)
         ok(cudaMalloc(&scratch, fnx::nano_attn_part_floats() * sizeof(float)), "selection scratch");
     fnx::nano_idx_top(ds, smax, dpos, dsel, T, nullptr, scratch);
     ok(cudaDeviceSynchronize(), "run");
@@ -164,7 +164,7 @@ void check_lanes() {
     for (int t = 0; t < T; ++t)
         nano_idx_select(q + t * H * D, w + t * H, pool, slot, positions + t, table + pages * lane[t], {},
                         scores + t * width, width, sel + t * K, 1, nullptr);
-    float* scratch = nano_split() ? managed<float>(nano_attn_part_floats()) : nullptr;
+    float* scratch = managed<float>(nano_attn_part_floats());
     nano_idx_select(q, w, pool, slot, nullptr, nullptr, {ctl, pt}, scores + T * width, width, sel + T * K, T, nullptr, {}, scratch);
     ok(cudaDeviceSynchronize(), "batched index");
     if (std::memcmp(scores, scores + T * width, T * width * sizeof(float)) ||

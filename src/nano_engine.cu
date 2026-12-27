@@ -178,12 +178,14 @@ void ffn_slice(CardBuf& b, const DW& up, const DW& dn, int T) {
 // Match the ring's starting card and fp16 rounding at every hop. The window
 // ring partitions triples across a row, the prompt ring partitions whole rows.
 // Only the owner contributes to the actual ring, which also sums the MoE latent.
-static __global__ void k_mqa_sum(const float* parts, float* bo, int T, int width, bool prompt, unsigned* err) {
+// Two cards exchange every partial in one hop, so a card's own output slice is
+// added last; their prompt ring still partitions whole rows.
+static __global__ void k_mqa_sum(const float* parts, float* bo, int T, int width, bool prompt, int card, unsigned* err) {
     const int nt = (width + 2) / 3;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < T * N; i += blockDim.x * gridDim.x) {
         const int r = i / N, j = i % N;
         const int pos = prompt ? r : j / 3, len = prompt ? T : nt;
-        const int first = (pos >= len / NCARD) + (pos >= 2 * len / NCARD);
+        const int first = NCARD == 2 && !prompt ? 1 - card : (pos >= len / NCARD) + (pos >= 2 * len / NCARD);
         float v = 0;
         if (parts)
             for (int k = 0; k < NCARD; ++k) {
@@ -208,7 +210,7 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
                  const std::vector<CardBuf*>* cards = nullptr, int card = -1, const Model* model = nullptr, int layer = -1) {
     const bool split = nano_split();
     if (!nano_owns(slot, w.dev)) {
-        k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, width, prompt, b.err);
+        k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, width, prompt, w.dev, b.err);
         return;
     }
     slot = nano_storage_slot(slot);
@@ -263,7 +265,7 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
         mv32(b, L.idx_proj, b.x, b.iw, nano::IDX_H, T);
         stage_mark(c, b, "mqa idx proj");
         if (T <= MAXT)
-            nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st, {}, split ? b.apart : nullptr);
+            nano_idx_select(b.iq, b.iw, (const uint16_t*) b.pool, slot, pos0, b.pt, lr, b.iscore, b.iscore_w, b.isel, T, b.st, {}, b.apart);
         else   // groups of iscore_rows rows (whole windows' rows), each at its first window's position
             for (int g0 = begin; g0 < stop; g0 += scores.rows) {
                 nano_idx_select_pf(b.iq + (size_t) g0 * nano::IDX_H * nano::IDX_D, b.iw + (size_t) g0 * nano::IDX_H, (const uint16_t*) b.pool, slot,
@@ -289,12 +291,12 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
     stage_mark(c, b, "mqa attn");
     auto* q = static_cast<uint8_t*>(split ? b.attq : b.xq);
     quantize_q8_1(b.att, q, cols, T, b.st);
-    if (split && !prompt && T <= 4) return nano_mqa_out(L, q, b.bo, T, width, b.err, b.st);
+    if (split && !prompt && T <= 4 && NCARD == 3) return nano_mqa_out(L, q, b.bo, T, width, b.err, b.st);
     for (int i = 0; i < (split ? NCARD : 1); ++i) {
         mv(b, L.a_out[i], q, split ? b.parts + i * T * N : b.bo, split ? N : NANO_BO, T);
         q += T * q8_1_bytes(L.a_out[i].n_in);
     }
-    if (split) k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(b.parts, b.bo, T, width, prompt, b.err);
+    if (split) k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(b.parts, b.bo, T, width, prompt, w.dev, b.err);
 }
 
 // the routed experts' partial of the latent into b.bo + N from the routed read (b.sx, b.sq): the router, the latent's
@@ -676,7 +678,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     nano_stages_alloc();
     // the K/V pool: as many pages as every card's free VRAM holds beside FNX_KV_RESERVE_MIB (default 1024), at least the
     // whole context and the extra lanes' blocks. A page: NANO_PP positions of the eight MQA blocks and the draft block,
-    // K, V and the indexer's key, f16 (11520 bytes per position per card, or 3840 with split pages)
+    // K, V and the indexer's key, f16 (11520 bytes per position per card; 6400 on two and 3840 on three with split pages)
     const long long reserve_mib = env_int("FNX_KV_RESERVE_MIB", 1024);
     if (reserve_mib < 0) throw std::runtime_error("FNX_KV_RESERVE_MIB: want MiB >= 0, got " + std::to_string(reserve_mib));
     const size_t page_bytes = nano_page() * sizeof(__half);
@@ -920,6 +922,7 @@ void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { n
 // their ExpertCache slot and the rest to the stage (or their mapped host copy past the cap); decode's ExpertCache stays
 // untouched. The auto size and any FNX_NANO_STAGE_BUFS are clamped to the VRAM beside the K/V pool's floor.
 void Engine::nano_stages_alloc() {
+    stage_dirty_ = true;
     stage_.resize(NCARD);
 #if defined(FNX_GRAPH) || defined(FNX_COMPILED_EXPERTS)
     // the compiled row graph and compiled experts keep their own expert path; stages stay off there
@@ -996,7 +999,12 @@ void Engine::nano_stages_alloc() {
 #endif
 }
 
+// The stages' tables and copy lists follow ExpertCache's slots: a window (prepare_experts with a layer) is the only
+// thing that plans them, and it marks stage_dirty_, so a prompt's later passes skip the snapshot (a stream sync), the
+// host rebuild and the table's copy entirely. Each layer's copies are listed per matrix (all gate|up runs, then all
+// down runs): consecutive staged experts merge into one DMA instead of alternating between the two matrices.
 void Engine::nano_stage_prepare() {
+    if (!stage_dirty_) return;
     for (int c = 0; c < NCARD; ++c) {
         NanoStage& st = stage_[c];
         if (!st.active()) continue;
@@ -1032,18 +1040,27 @@ void Engine::nano_stage_prepare() {
                 } else if (k < fit) {
                     st.ep_hgu[i] = gu_at + (size_t) k * gs;
                     st.ep_hdn[i] = dn_at + (size_t) k * ds;
-                    add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
-                    add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
                     ++k;
                 } else {
                     st.ep_hgu[i] = w.ec_host_gu[i];
                     st.ep_hdn[i] = w.ec_host_dn[i];
                 }
             }
+            k = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + (size_t) e;
+                if (st.slot_h[i] < 0 && k < fit) add(w.ec_host_gu[i], gu_at + (size_t) k++ * gs, gs);
+            }
+            k = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + (size_t) e;
+                if (st.slot_h[i] < 0 && k < fit) add(w.ec_host_dn[i], dn_at + (size_t) k++ * ds, ds);
+            }
         }
         ck(cudaMemcpyAsync(st.ep_gu, st.ep_hgu, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, st.cs), "stage tables");
         ck(cudaMemcpyAsync(st.ep_dn, st.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, st.cs), "stage tables");
     }
+    stage_dirty_ = false;
 }
 
 void Engine::nano_stage_in(int l) {
@@ -1291,6 +1308,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
                 routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c),
                                sp ? (const char* const*) (sp->ep_gu + (size_t) l * NEXP) : nullptr,
                                sp ? (const char* const*) (sp->ep_dn + (size_t) l * NEXP) : nullptr);
+                if (head && l >= 0 && w.ec.n_slots) stage_dirty_ = true;   // prepare_experts planned this layer's slots
                 side_end(b, T);
                 if (sp) ck(cudaEventRecord(sp->ev_use[l][half == 1 ? 1 : 0], b.st), "stage use");
             }
@@ -1523,6 +1541,46 @@ void Engine::mtp_enqueue(int T, bool batch) {
         if (!batch) penalize_row(b.mtp_logits, nv, b.mtp_pen, b.mtp_pen_par, b.st);
         argmax(b.mtp_logits, nv, heads, mc.dv0, b.mtp_bv, b.mtp_bi, b.am_keys, b.err, b.st);
     });
+}
+
+// only the draft layer's K/V cells for T rows of the last verify window's final residuals, from src_row on, paired
+// with the tokens after them, at cells pos0 .. pos0 + T - 1: its attention, experts and head are skipped
+void Engine::draft_seed(int T, int src_row, const std::vector<int>& tokens, int pos0) {
+    if (!mtp_) throw std::runtime_error("draft_seed: no draft layer attached");
+    if (!h_.R0) throw std::runtime_error("draft_seed: no window has run (it seeds from a window's rows)");
+    if (src_row < 0 || src_row + T > MAXT) throw std::runtime_error("draft_seed: source rows out of range");
+    if (T < 1 || T > MAXT || (int) tokens.size() != T) throw std::runtime_error("draft_seed: 1..MAXT rows, one token each");
+    if (pos0 < 0 || pos0 + T > max_ctx_) throw std::runtime_error("draft_seed: cells out of the context");
+    ensure_pages(pos0 + T);
+    if (!h_.mtp_emb) throw std::runtime_error("draft_seed: mtp_attach first");
+    for (int t = 0; t < T; ++t) embed_token(tokens[t], pos0 + t + 1, h_.mtp_emb + (size_t) t * N);
+    h_.mtp_ctl[0] = pos0;
+    const int slot_raw = NANO_SLOTS - 1;
+    on_cards([&](int c) {
+        CardBuf& b = *cb_[c];
+        const CardW& w = m_.cards[c];
+        const MtpCard& mc = mtp_->cards[c];
+        ck(cudaSetDevice(w.dev), "set");
+        if (!nano_owns(slot_raw, w.dev)) return;
+        const int slot = nano_storage_slot(slot_raw);
+        ck(cudaMemcpyAsync(b.mtp_emb, h_.mtp_emb, (size_t) T * N * 4, cudaMemcpyHostToDevice, b.st), "draft seed embeddings");
+        ck(cudaMemcpyAsync(b.mtp_ctl, h_.mtp_ctl, 4, cudaMemcpyHostToDevice, b.st), "draft seed ctl");
+        nano_rms(b.mtp_emb, N, mc.enorm, b.mtp_cat, 2 * N, N, T, m_.eps, b.st);
+        nano_rms(draft_src(b, true) + (size_t) src_row * ROW_W, N, mc.hnorm, b.mtp_cat + N, 2 * N, N, T, m_.eps, b.st);
+        quantize_q8_1(b.mtp_cat, b.mtp_catq, 2 * N, T, b.st);
+        mv(b, mc.eh, b.mtp_catq, b.mtp_x, N, T);
+        nano_rms(b.mtp_x, N, mc.L.attn_norm, b.x, N, N, T, m_.eps, b.st);
+        quantize_q8_1(b.x, b.xq, N, T, b.st);
+        mv(b, mc.L.a_kv, b.xq, b.akv, NANO_KV_ROWS, T);
+        nano_kv_store(b.akv, NANO_KV_ROWS, (uint16_t*) b.pool, slot, b.mtp_ctl, b.pt, LaneRows{}, mc.L.idx_kn_w, mc.L.idx_kn_b,
+                      m_.eps_ln, T, b.st);
+        ck(cudaGetLastError(), "draft seed");
+    });
+    for (int c = 0; c < NCARD; ++c) {
+        ck(cudaSetDevice(cb_[c]->dev), "set");
+        ck(cudaStreamSynchronize(cb_[c]->st), "draft seed sync");
+    }
+    if (pos0 + T == pos_) lanes_[(size_t) cur_].draft_after = tokens.back();
 }
 
 }  // namespace fnx

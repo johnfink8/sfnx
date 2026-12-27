@@ -1209,15 +1209,19 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         ck(cudaMemcpy(b.seg_row0[(size_t) T], srow0.data(), srow0.size() * sizeof(int), cudaMemcpyHostToDevice), "segment rows");
     };
 #if FNX_NANO
-    // Static natural layouts are held in a bank keyed by their whole layout: one graph a row total re-captured when the
-    // plan's counts, the active lanes or a lane's order changed. Dynamic and replica graphs keep batch_graphs.
+    // Static natural layouts are held in a bank keyed by their row-count groups (the sorted counts): the captured graph
+    // binds the lanes' pointer tables and row positions as data, so a lane-order or count assignment change reuses the
+    // graph (uploading the tables) instead of re-capturing. Dynamic and replica graphs keep batch_graphs.
     const bool banked = !dynamic && !row_attention_;
     size_t bslot = 0;
     bool bhit = false;
+    std::vector<int> bkey;
     if (banked) {
+        bkey = counts;
+        std::sort(bkey.begin(), bkey.end());
         const auto& lg = cb_[0]->layout_graphs;
         for (int i = 0; i < (int) lg.size(); ++i)
-            if (lg[i].exec && lg[i].key == key) {
+            if (lg[i].exec && lg[i].key == bkey) {
                 bslot = (size_t) i;
                 bhit = true;
                 break;
@@ -1263,10 +1267,12 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
             each([&](int, CardBuf& b, const CardW&) {
                 cudaGraph_t g;
                 ck(cudaStreamEndCapture(b.st, &g), "end capture");
-                install_graph(b.layout_graphs[bslot], g, key);
+                install_graph(b.layout_graphs[bslot], g, bkey);
             });
             last_capture_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
         }
+        cb_[0]->layout_graphs[bslot].lanes_used = lanes;
+        cb_[0]->layout_graphs[bslot].counts_used = counts;
     } else
 #endif
     if (refresh || cb_[0]->batch_graphs[graph].key != key || !cb_[0]->batch_graphs[graph].exec) {
@@ -1358,13 +1364,26 @@ std::vector<std::vector<int>> Engine::held_layouts(const std::vector<int>& lanes
 #endif
     std::vector<std::vector<int>> out;
 #if FNX_NANO
-    // the static natural layouts held in the bank, where a replica graph would not take this window
+    // the static natural layouts held in the bank (keyed by sorted row counts), where a replica graph would not take
+    // this window; map the last window's per-lane counts onto the requested lane order when the lanes match
     for (const CardBuf::GraphSlot& s : cb_[0]->layout_graphs) {
-        if (!s.exec || s.key.size() != pre.size() + lanes.size() || !std::equal(pre.begin(), pre.end(), s.key.begin())) continue;
+        if (!s.exec || (int) s.key.size() != (int) lanes.size()) continue;
         int T = 0;
-        for (size_t k = pre.size(); k < s.key.size(); ++k) T += s.key[k];
+        for (int k : s.key) T += k;
         if (use_replica(lanes, T)) continue;
-        out.emplace_back(s.key.begin() + (long) pre.size(), s.key.end());
+        std::vector<int> c;
+        if (s.lanes_used.size() == lanes.size()) {
+            for (int lane : lanes) {
+                const auto it = std::find(s.lanes_used.begin(), s.lanes_used.end(), lane);
+                if (it == s.lanes_used.end()) {
+                    c.clear();
+                    break;
+                }
+                c.push_back(s.counts_used[(size_t) (it - s.lanes_used.begin())]);
+            }
+        }
+        if (c.empty()) out.push_back(s.key);
+        else out.emplace_back(std::move(c));
     }
 #endif
     for (int T = (int) lanes.size(); T <= MAXT; ++T) {

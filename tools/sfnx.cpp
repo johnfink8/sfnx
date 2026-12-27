@@ -1055,7 +1055,7 @@ struct Server {
         // another window can overwrite the hidden row.
         if (dec && fnx::batch_drafts() == fnx::BatchDrafts::mtp) {
             e.use_lane(sl.lane);
-            e.draft(1, true, 0, {tok}, e.pos() - 1);
+            e.draft_seed(1, 0, {tok}, e.pos() - 1);
         }
 #endif
         say("T " + std::to_string(tok));

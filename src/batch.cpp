@@ -249,7 +249,7 @@ std::vector<BatchDecoder::Emitted> BatchDecoder::window(const std::vector<BatchL
         for (int i = 0; i < n; ++i) {
             if (!out[i].eos && keep[i] < limit[i]) continue;
             e_.use_lane(lanes[i]->lane);
-            e_.draft(keep[i], true, r0[i], got[i], e_.pos() - keep[i]);
+            e_.draft_seed(keep[i], r0[i], got[i], e_.pos() - keep[i]);
         }
     }
 #endif
@@ -309,11 +309,18 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
         std::vector<int> ids;
         for (int i : going) ids.push_back(lanes[(size_t) i]->lane);
         const std::vector<std::vector<int>> held = e_.held_layouts(ids);
-        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_);
+        // Nano's verify_rows() static layout graphs depend on the lanes' row-count groups (the sorted counts), not on
+        // which lane or order holds them: any permutation of a held layout runs without a capture
+#if FNX_NANO
+        constexpr bool unordered_held = true;
+#else
+        constexpr bool unordered_held = false;
+#endif
+        plan = choose_rows(offers, MAXT, base, cost_, held, capture_ms_ / horizon_, unordered_held);
         // what the plan would be with captures free: the same one blocked by the capture's charge SWITCH_AFTER windows
         // in a row is a lasting preference (the first windows' priors can hold a layout that never pays), so it goes in
         // and the capture is paid once
-        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0);
+        const std::vector<int> free_plan = choose_rows(offers, MAXT, base, cost_, held, 0.0, unordered_held);
         if (free_plan != plan) {
             blocked_streak_ = free_plan == blocked_ ? blocked_streak_ + 1 : 1;
             blocked_ = free_plan;

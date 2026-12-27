@@ -143,9 +143,11 @@ inline double plan_rate(const std::vector<RowOffer>& lanes, const std::vector<in
 // capture: plan_rows' plan, the uniform plans (k drafts a lane, fewer where a lane offers fewer) and each held layout
 // within the offers and max_rows, each charged capture_ms (this window's share of a capture) unless held; the most
 // expected tokens per ms (plan_rate: row counts and groups) wins. Explorers get their draft more where that layout is
-// held too or the window captures anyway
+// held too or the window captures anyway. With unordered_held a held layout stands for every assignment of its counts
+// to the lanes, as Nano's verify_rows() graph depends on the counts' groups (their sorted multiset), not on which lane
+// or order holds which count; lane pointers and row positions are uploaded as data
 inline std::vector<int> choose_rows(const std::vector<RowOffer>& lanes, int max_rows, double base_ms, const RowCost& c,
-                                    const std::vector<std::vector<int>>& held, double capture_ms) {
+                                    const std::vector<std::vector<int>>& held, double capture_ms, bool unordered_held = false) {
     const size_t n = lanes.size();
     // a held layout's drafts, if it fits these offers (else empty)
     auto drafts_of = [&](const std::vector<int>& counts) {
@@ -159,9 +161,24 @@ inline std::vector<int> choose_rows(const std::vector<RowOffer>& lanes, int max_
         }
         return rows <= max_rows ? d : std::vector<int>{};
     };
+    std::vector<std::vector<int>> held_sorted;
+    if (unordered_held)
+        for (const std::vector<int>& h : held) {
+            std::vector<int> s(h);
+            std::sort(s.begin(), s.end());
+            held_sorted.push_back(std::move(s));
+        }
     auto is_held = [&](const std::vector<int>& d) {
-        for (const std::vector<int>& h : held)
-            if (drafts_of(h) == d) return true;
+        if (!unordered_held) {
+            for (const std::vector<int>& h : held)
+                if (drafts_of(h) == d) return true;
+            return false;
+        }
+        std::vector<int> s(d.size());
+        for (size_t i = 0; i < d.size(); ++i) s[i] = d[i] + 1;
+        std::sort(s.begin(), s.end());
+        for (const std::vector<int>& h : held_sorted)
+            if (h == s) return true;
         return false;
     };
     std::vector<int> best = plan_rows(lanes, max_rows, base_ms, c);

@@ -110,6 +110,9 @@ public:
     int draft(int T, bool from_main, int src_row, const std::vector<int>& tokens, int pos0, const Penalties::Row* pen = nullptr,
               bool cands = false);
 #if FNX_NANO
+    // only the draft layer's K/V cells for rows src_row.. of the last verify window's final residuals (its attention,
+    // experts and head are skipped): for keeping the draft cells current when the draft result itself is not wanted
+    void draft_seed(int T, int src_row, const std::vector<int>& tokens, int pos0);
     struct DraftRow {
         int lane, pos, source, token;
     };
@@ -174,7 +177,8 @@ public:
     std::vector<int> verify_rows(const std::vector<int>& lanes, const std::vector<int>& counts, const std::vector<int>& tokens);
     void commit_rows(const std::vector<int>& keep);
     // the row counts of each verify_rows() graph held for these lanes in this order (one graph a row total): a window
-    // with one of these layouts runs without a capture (last_capture_ms: the cost of one without)
+    // with one of these layouts runs without a capture (last_capture_ms: the cost of one without). Nano's static
+    // layout bank keys by the sorted row counts, and any assignment of those counts to the lanes is held
     std::vector<std::vector<int>> held_layouts(const std::vector<int>& lanes) const;
     const std::vector<int>& lane_history(int i) const { return i == cur_ ? history_ : lanes_[(size_t) i].history; }
     int pos() const { return pos_; }
@@ -437,6 +441,7 @@ private:
         bool active() const { return buf[0] != nullptr; }
     };
     std::vector<NanoStage> stage_;
+    bool stage_dirty_ = true;   // a window planned slots since the stages' last prepare
     void nano_stages_alloc();
     void nano_stage_prepare();
     void nano_stage_in(int l);

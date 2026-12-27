@@ -114,6 +114,8 @@ struct CardBuf {
     struct GraphSlot {
         cudaGraphExec_t exec = nullptr;
         std::vector<int> key;
+        // layout_graphs: the last window's lane order and its counts per lane, mapped back to a requesting lane order
+        std::vector<int> lanes_used, counts_used;
     };
     std::vector<GraphSlot> win_graphs = std::vector<GraphSlot>(MAXT + 1), mtp_graphs = std::vector<GraphSlot>(MAXT + 1),
                            batch_graphs = std::vector<GraphSlot>(2 * MAXT + 1);

@@ -758,11 +758,11 @@ __global__ void k_mqa_out(Q8S a, Q8S b, Q8S c, const block_q8_1* x, float* bo, i
     }
 }
 
-// Pack each output projection's rows together. The three GEMMs keep their
+// Pack each output projection's rows together. The GEMMs keep their
 // original column ranges even when the attention tiles cut across them.
 __device__ __forceinline__ int att_head(int t, int h, int T, int nq) {
     if (nq != nano::NQH) return t * nq + h;
-    constexpr int a = nano::run_lo(nano::NQH, 3, 1), b = nano::run_lo(nano::NQH, 3, 2);
+    constexpr int a = nano::run_lo(nano::NQH, NCARD, 1), b = nano::run_lo(nano::NQH, NCARD, 2);
     const int start = h < a ? 0 : h < b ? a : b;
     const int end = h < a ? a : h < b ? b : nano::NQH;
     return start * T + t * (end - start) + h - start;
@@ -925,8 +925,9 @@ k_nano_attn_pf(const float* q, int qs, int nq, const __half* pool, int slot, con
         const float y = o[i / HD * APF_LD + i % HD] / lh[i / HD];
         if constexpr (Heads == 16) {
             // Each warp quantizes one aligned block for its output projection.
-            const int lo = i < 6 * HD ? 0 : i < 11 * HD ? 6 * HD : 11 * HD;
-            const int width = lo == 0 ? 6 * HD : 5 * HD;
+            constexpr int g0 = nano::run_lo(nano::NQH, NCARD, 1) * HD, g1 = nano::run_lo(nano::NQH, NCARD, 2) * HD;
+            const int lo = i < g0 ? 0 : i < g1 ? g0 : g1;
+            const int width = i < g0 ? g0 : i < g1 ? g1 - g0 : nano::NQH * HD - g1;
             if (packed) packed[lo * gridDim.x + t * width + i - lo] = qhalf(y);
             else att[att_head(t, i / HD, gridDim.x, nq) * HD + i % HD] = y;
         } else {
@@ -959,61 +960,91 @@ __global__ void __launch_bounds__(1024) k_nano_ln(const float* x, const float* w
 
 constexpr int IDX_SCORE_BLOCKS = 160;   // blocks over a row's positions, a thread a position
 
+// One position's key against the block's N rows. The key is converted from f16 once for every row and head (the dot's
+// arithmetic order is the same as scoring each row on its own). QB key vectors are fetched together to keep the loads
+// in flight.
+template <int N>
+__device__ __forceinline__ void idx_score_at(const uint4* kp, const float2* q2, const float* ws, const int* lens, int nt, int p, int t0, float* scores,
+                                             int smax) {
+    constexpr int H = nano::IDX_H, D = nano::IDX_D;
+    constexpr int QB = N <= 4 ? 4 : 1, NQ = D / 8 / QB;
+    float d[N][H] = {};
+    for (int qb = 0; qb < NQ; ++qb) {
+        uint4 kv[QB];
+#pragma unroll
+        for (int u = 0; u < QB; ++u) kv[u] = kp[qb * QB + u];
+#pragma unroll
+        for (int u = 0; u < QB; ++u) {
+            const __half2* k2 = reinterpret_cast<const __half2*>(&kv[u]);
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) {
+                const float2 f = __half22float2(k2[jj]);
+                const int j = (qb * QB + u) * 4 + jj;
+#pragma unroll
+                for (int r = 0; r < N; ++r) {
+                    if constexpr (N > 2)
+                        if (r >= nt) continue;
+#pragma unroll
+                    for (int h = 0; h < H; ++h) {
+                        const float2 qv = q2[(r * H + h) * (D / 2) + j];
+                        d[r][h] = fmaf(qv.x, f.x, fmaf(qv.y, f.y, d[r][h]));
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        if constexpr (N > 2)
+            if (r >= nt) continue;
+        if (lens[r] <= nano::IDX_TOP || p >= lens[r]) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < H; ++h) sc += fmaxf(d[r][h], 0.f) * ws[r * H + h];
+        scores[(size_t) (t0 + r) * smax + p] = sc;
+    }
+}
+
 // score[t][p] = Σ_h relu(iq_h · key_p) iw_h / sqrt(512) for the positions p of the rows that see more than IDX_TOP
-// (others skip). A thread a position, its key read once for every row the block serves: all T when they share one page
-// table (one sequence's window), or pairs of adjacent rows of the same lane
-template <bool Lane>
+// (others skip). A thread a position, its key read once for up to R rows of one page table: all T when they share one
+// page table (one sequence's window), else groups of up to R adjacent rows of the same lane.
+template <bool Lane, int R>
 __global__ void __launch_bounds__(256) k_nano_idx_score(const float* iq, const float* iw, const __half* pool, int slot, const int* pos0,
                                                         const int* pt0, LaneRows lr, float* scores, int smax, int T) {
     constexpr int H = nano::IDX_H, D = nano::IDX_D;
-    constexpr int rows = Lane ? 2 : MAXT;
-    __shared__ float qs[rows][H * D];
-    __shared__ float ws[rows][H];
-    __shared__ int lens[rows];
-    const int t0 = Lane ? blockIdx.y : 0;
-    int nt = T;
+    __shared__ __align__(16) float qs[R][H * D];
+    __shared__ float ws[R][H];
+    __shared__ int lens[R];
+    const int t0 = Lane ? blockIdx.y : blockIdx.y * R;
+    int nt;
     if constexpr (Lane) {
-        // Draft lengths vary inside a captured graph. Use the live page table
-        // pointers to pair rows, leaving the odd tail to read its own keys.
+        // Draft lengths vary inside a captured graph. Group adjacent rows by their live page table pointers, starting
+        // groups at the run's first row and then every R rows.
         int begin = t0;
         while (begin && lr.pt[begin - 1] == lr.pt[t0]) --begin;
-        if ((t0 - begin) & 1) return;
-        nt = t0 + 1 < T && lr.pt[t0 + 1] == lr.pt[t0] ? 2 : 1;
-    }
+        if ((t0 - begin) % R) return;
+        nt = 0;
+        while (t0 + nt < T && nt < R && lr.pt[t0 + nt] == lr.pt[t0]) ++nt;
+    } else
+        nt = min(R, T - t0);
     int lmax = 0;
     for (int r = 0; r < nt; ++r) {
         const int len = row_pos(lr, pos0, t0 + r) + 1;
         if (len > nano::IDX_TOP) lmax = max(lmax, len);
     }
-    if (lmax == 0) return;
+    if (lmax == 0 || blockIdx.x * blockDim.x >= lmax) return;
     for (int i = threadIdx.x; i < nt * H * D; i += blockDim.x) qs[i / (H * D)][i % (H * D)] = iq[(size_t) t0 * H * D + i];
     for (int i = threadIdx.x; i < nt * H; i += blockDim.x)
         ws[i / H][i % H] = iw[(size_t) t0 * H + i] * (1.0f / sqrtf((float) (H * D)));   // as llama.cpp scales them
     if (threadIdx.x < nt) lens[threadIdx.x] = row_pos(lr, pos0, t0 + threadIdx.x) + 1;
     __syncthreads();
     const int* pt = Lane ? lr.pt[t0] : pt0;
+    const float2* q2 = reinterpret_cast<const float2*>(qs);
     for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < lmax; p += gridDim.x * blockDim.x) {
         const uint4* kp = reinterpret_cast<const uint4*>(pool + nano_kv_at(pt, slot, p) + 2 * HD);
-        uint4 kr[D / 8];
-#pragma unroll
-        for (int j = 0; j < D / 8; ++j) kr[j] = kp[j];
-        const __half2* k2 = reinterpret_cast<const __half2*>(kr);
-        for (int r = 0; r < nt; ++r) {
-            if (lens[r] <= nano::IDX_TOP || p >= lens[r]) continue;
-            float sc = 0.f;
-#pragma unroll
-            for (int h = 0; h < H; ++h) {
-                const float* q = qs[r] + h * D;
-                float d = 0.f;
-#pragma unroll
-                for (int j = 0; j < D / 2; ++j) {
-                    const float2 f = __half22float2(k2[j]);
-                    d = fmaf(q[2 * j], f.x, fmaf(q[2 * j + 1], f.y, d));
-                }
-                sc += fmaxf(d, 0.f) * ws[r][h];
-            }
-            scores[(size_t) (t0 + r) * smax + p] = sc;
-        }
+        if (nt == 1) idx_score_at<1>(kp, q2, &ws[0][0], lens, nt, p, t0, scores, smax);
+        else if (nt == 2) idx_score_at<2>(kp, q2, &ws[0][0], lens, nt, p, t0, scores, smax);
+        else if constexpr (R > 2) idx_score_at<R>(kp, q2, &ws[0][0], lens, nt, p, t0, scores, smax);
     }
 }
 
@@ -1121,13 +1152,13 @@ __device__ __forceinline__ int idx_rank(bool f, int* wsum_sh, int& total) {
 // least as high as bin. Bin zero is the highest (complemented key).
 struct IndexStripe {
     static constexpr int Parts = 16, Bins = 2048, Limit = 8192, Min = 24576;
-    int cdf[Parts][Bins], offset[Parts], count;
-    unsigned threshold;
+    int cdf[Parts][Bins], count;
     float score[Limit];
     int pos[Limit];
 };
 // The split attention partials are dead until selection finishes.
 static_assert(sizeof(IndexStripe) <= nano::NQH * NANO_ASPLIT * (HD + 2) * sizeof(float));
+static_assert((size_t) MAXT * sizeof(IndexStripe) <= (size_t) MAXT * NANO_NQ_MAX * NANO_ASPLIT * (HD + 2) * sizeof(float));
 
 __global__ void k_index_hist(const float* scores, int stride, const int* pos0, LaneRows lr, IndexStripe* work) {
     constexpr int B = IndexStripe::Bins;
@@ -1172,47 +1203,49 @@ __global__ void k_index_hist(const float* scores, int stride, const int* pos0, L
     for (int j = 0; j < 4; ++j) work[t].cdf[id][4 * tid + j] = before + prefix[j];
 }
 
-__global__ void k_index_cut(const int* pos0, LaneRows lr, IndexStripe* work) {
-    const int t = blockIdx.x, id = threadIdx.x;
-    if (row_pos(lr, pos0, t) + 1 < IndexStripe::Min) return;
-    auto& r = work[t];
-    int lo = 0, hi = IndexStripe::Bins - 1;
-    while (lo < hi) {
-        const int mid = (lo + hi) / 2;
-        int n = r.cdf[id][mid];
-#pragma unroll
-        for (int k = 8; k; k >>= 1) n += __shfl_xor_sync(0xffffu, n, k, 16);
-        if (n < nano::IDX_TOP) lo = mid + 1;
-        else hi = mid;
-    }
-    const int n = r.cdf[id][lo];
-    int inc = n;
-#pragma unroll
-    for (int k = 1; k < 16; k *= 2) {
-        const int x = __shfl_up_sync(0xffffu, inc, k, 16);
-        if (id >= k) inc += x;
-    }
-    r.offset[id] = inc - n;
-    if (id == 15) {
-        r.count = inc;
-        r.threshold = (unsigned) (IndexStripe::Bins - 1 - lo) << 21;
-    }
-}
-
+// Every block finds the threshold bin from the stripe histograms (the histogram kernel ran before): its warp's
+// lanes 0..15 hold the stripes (both half-warps, so the shuffles stay in step). Then it compacts its stripe.
 __global__ void k_index_pack(const float* scores, int stride, const int* pos0, LaneRows lr, IndexStripe* work) {
-    const int t = blockIdx.y, id = blockIdx.x;
+    constexpr int B = IndexStripe::Bins, P = IndexStripe::Parts;
+    const int t = blockIdx.y, id = blockIdx.x, tid = threadIdx.x;
     const int len = row_pos(lr, pos0, t) + 1;
-    if (len < IndexStripe::Min || work[t].count > IndexStripe::Limit) return;
-    const int chunk = (len + IndexStripe::Parts - 1) / IndexStripe::Parts;
+    if (len < IndexStripe::Min) return;
+    auto& r = work[t];
+    __shared__ int s_cnt, s_off;
+    __shared__ unsigned s_thr;
+    if (tid < 32) {
+        const int lane = tid & 15;
+        int lo = 0, hi = B - 1;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            int n = r.cdf[lane][mid];
+#pragma unroll
+            for (int k = 8; k; k >>= 1) n += __shfl_xor_sync(0xffffffffu, n, k, 16);
+            if (n < nano::IDX_TOP) lo = mid + 1;
+            else hi = mid;
+        }
+        const int v = r.cdf[lane][lo];
+        int inc = v;
+#pragma unroll
+        for (int k = 1; k < 16; k *= 2) {
+            const int x = __shfl_up_sync(0xffffffffu, inc, k, 16);
+            if (lane >= k) inc += x;
+        }
+        if (tid == 15) s_cnt = inc, s_thr = (unsigned) (B - 1 - lo) << 21;
+        if (tid == id) s_off = inc - v;
+    }
+    __syncthreads();
+    if (tid == 0 && id == 0) r.count = s_cnt;
+    if (s_cnt > IndexStripe::Limit) return;
+    const int chunk = (len + P - 1) / P;
     const int end = min(len, (id + 1) * chunk);
     const float* s = scores + (size_t) t * stride;
-    auto& r = work[t];
-    int out = r.offset[id];
+    int out = s_off;
     __shared__ int ws[65];
     for (int i = id * chunk; i < end; i += 1024) {
         int p = i + threadIdx.x, total;
         float x = p < end ? s[p] : 0.f;
-        bool keep = p < end && idx_key(x) >= r.threshold;
+        bool keep = p < end && idx_key(x) >= s_thr;
         int k = out + idx_rank(keep, ws, total);
         if (keep) r.score[k] = x, r.pos[k] = p;
         out += total;
@@ -1413,31 +1446,16 @@ __global__ void __launch_bounds__(NEXP) k_nano_route(const float* lg, int ls, co
 }
 
 // ---------------------------------------------------------------- MXFP4 experts
-// one MXFP4 block against one q8_1 block: the integer sum, scaled as llama.cpp's vec_dot_mxfp4_q8_1 scales it
-__device__ __forceinline__ float mx_dot(const uint8_t* base, int row, int block, int nb, const block_q8_1* y) {
-#ifndef FNX_MX_BAND
-    const auto* w = reinterpret_cast<const block_mxfp4*>(base) + (size_t) row * nb + block;
-#endif
+#ifdef FNX_NANO_MX_WORDS
+// the integer dot of a block's four payload words (the band layout's aligned 16 bytes) and its
+// e8m0 exponent against one q8_1 block, scaled as llama.cpp's vec_dot_mxfp4_q8_1 scales it
+__device__ __forceinline__ float mx_words_dot(const uint4& v, unsigned e, const block_q8_1* y) {
     const int* q8 = (const int*) y->qs;
     int sumi = 0;
-#ifdef FNX_NANO_MX_WORDS
-#ifdef FNX_MX_BAND
-    unsigned e;
-    const uint4 v = mx::fetch(base, row, block, nb, e);
     const unsigned words[] = {v.x, v.y, v.z, v.w};
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const unsigned q = words[l];
-#else
-    // MXFP4 stores an exponent and sixteen packed bytes. The expert starts and ends on word
-    // boundaries. Five aligned words cover this block even when its exponent is at byte three.
-    const unsigned offset = (uintptr_t) w & 3;
-    const auto* words = (const unsigned*) ((const char*) w - offset);
-    const unsigned e = (words[0] >> (8 * offset)) & 255;
-#pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const unsigned q = __byte_perm(words[l], words[l + 1], 0x4321 + offset * 0x1111);
-#endif
         const unsigned select = 0x32103210 | ((q & 0x88888888u) >> 1);
         // Select signed e2m1 magnitudes in nibble order. Interleave the activation halves
         // to match. Only the order of terms inside the exact integer dot product changes.
@@ -1446,12 +1464,51 @@ __device__ __forceinline__ float mx_dot(const uint8_t* base, int row, int block,
             const unsigned z = q >> (16 * i);
             const unsigned pos = __byte_perm(0x03020100, 0x0c080604, z);
             const unsigned neg = __byte_perm(0xfdfeff00, 0xf4f8fafc, z);
-            const int v = (int) __byte_perm(pos, neg, select >> (16 * i));
+            const int vi = (int) __byte_perm(pos, neg, select >> (16 * i));
             const int a = (int) __byte_perm(q8[l], q8[l + 4], i ? 0x7362 : 0x5140);
-            sumi = ggml_cuda_dp4a(v, a, sumi);
+            sumi = ggml_cuda_dp4a(vi, a, sumi);
         }
     }
+    return ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds) * (float) sumi;
+}
+#endif
+// one MXFP4 block against one q8_1 block: the integer sum, scaled as llama.cpp's vec_dot_mxfp4_q8_1 scales it
+__device__ __forceinline__ float mx_dot(const uint8_t* base, int row, int block, int nb, const block_q8_1* y) {
+#ifndef FNX_MX_BAND
+    const auto* w = reinterpret_cast<const block_mxfp4*>(base) + (size_t) row * nb + block;
+#endif
+#ifdef FNX_NANO_MX_WORDS
+#ifdef FNX_MX_BAND
+    unsigned e;
+    const uint4 v = mx::fetch(base, row, block, nb, e);
+    return mx_words_dot(v, e, y);
 #else
+    // MXFP4 stores an exponent and sixteen packed bytes. The expert starts and ends on word
+    // boundaries. Five aligned words cover this block even when its exponent is at byte three.
+    const int* q8 = (const int*) y->qs;
+    int sumi = 0;
+    const unsigned offset = (uintptr_t) w & 3;
+    const auto* words = (const unsigned*) ((const char*) w - offset);
+    const unsigned e = (words[0] >> (8 * offset)) & 255;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const unsigned q = __byte_perm(words[l], words[l + 1], 0x4321 + offset * 0x1111);
+        const unsigned select = 0x32103210 | ((q & 0x88888888u) >> 1);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned z = q >> (16 * i);
+            const unsigned pos = __byte_perm(0x03020100, 0x0c080604, z);
+            const unsigned neg = __byte_perm(0xfdfeff00, 0xf4f8fafc, z);
+            const int vi = (int) __byte_perm(pos, neg, select >> (16 * i));
+            const int a = (int) __byte_perm(q8[l], q8[l + 4], i ? 0x7362 : 0x5140);
+            sumi = ggml_cuda_dp4a(vi, a, sumi);
+        }
+    }
+    return ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds) * (float) sumi;
+#endif
+#else
+    const int* q8 = (const int*) y->qs;
+    int sumi = 0;
     const unsigned e = w->e;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
@@ -1459,36 +1516,59 @@ __device__ __forceinline__ float mx_dot(const uint8_t* base, int row, int block,
         sumi = ggml_cuda_dp4a(v.x, q8[l], sumi);
         sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
     }
-#endif
     return ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds) * (float) sumi;
+#endif
 }
 
 constexpr int MX_WARPS = 8;
 constexpr int UP_ROWS = 4;   // rows a warp of k_nano_up: their UP_ROWS * 24 blocks, three a lane
-// grid (T * TOPK, rows / (MX_WARPS * UP_ROWS)): a warp UP_ROWS rows of the card's slice (contiguous blocks), each lane
-// three of them; each row's 24 blocks summed in block order
+// grid (T * TOPK, ffs / 32): a warp UP_ROWS rows of the card's slice (contiguous blocks), each lane
+// three of them; each row's 24 blocks summed in block order. Every band holds MX_WARPS * UP_ROWS = 32
+// full rows (ffs is a whole number of blocks), so a block is one band of the packed expert whose
+// payload words and exponents are affine in the lane: no bounds checks or branches.
 template<class Output>
 __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, size_t stride, const char* const* ep, int ffs, const int* topi, const block_q8_1* latq,
                                                            Output* h) {
     constexpr int NB = LAT / 32, NW = UP_ROWS * NB;
     static_assert(NW % 32 == 0, "a warp's blocks split evenly over its lanes");
+    static_assert(MX_WARPS * UP_ROWS == 32, "a block covers one 32-row band");
     __shared__ float part[MX_WARPS][NW];
     const int tk = blockIdx.x, wi = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
     const int t = tk / TOPK, e = topi[tk];
-    const int nrow = min(UP_ROWS, ffs - r0);
-    if (nrow <= 0) return;
     const uint8_t* w = ep ? (const uint8_t*) ep[e] : up + (size_t) e * stride;
     const block_q8_1* y = latq + (size_t) t * NB;
+#ifdef FNX_MX_BAND
+#ifdef FNX_NANO_MX_WORDS
+    static_assert(NB % 2 == 0, "the band's exponents pair an even block count");
+    constexpr int n = 32 * NB;   // blocks in a band
+    const uint8_t* band = w + (size_t) blockIdx.y * 17 * n;
+    const auto* pay = reinterpret_cast<const uint4*>(band);
+    const uint8_t* exp = band + 16 * n;
+#pragma unroll
+    for (int m = 0; m < NW / 32; ++m) {
+        const int j = lane + 32 * m, rb = j / NB, blk = j % NB;
+        const unsigned ex = exp[32 * (blk & ~1) + 2 * (wi * UP_ROWS + rb) + (blk & 1)];
+        part[wi][j] = mx_words_dot(pay[wi * NW + j], ex, y + blk);
+    }
+#else
+    const int r0 = blockIdx.y * 32 + wi * UP_ROWS;
 #pragma unroll
     for (int m = 0; m < NW / 32; ++m) {
         const int j = lane + 32 * m;
-        part[wi][j] = j < nrow * NB ? mx_dot(w, r0 + j / NB, j % NB, NB, y + j % NB) : 0.f;
+        part[wi][j] = mx_dot(w, r0 + j / NB, j % NB, NB, y + j % NB);
     }
+#endif
+#else
+    const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
+#pragma unroll
+    for (int m = 0; m < NW / 32; ++m) {
+        const int j = lane + 32 * m;
+        part[wi][j] = mx_dot(w, r0 + j / NB, j % NB, NB, y + j % NB);
+    }
+#endif
     if constexpr (std::is_same_v<Output, block_q8_1>) {
         // A whole CTA produces one Q8 block. Warp zero sums all 32 rows
         // in the original block order and quantizes without a float store.
-        static_assert(MX_WARPS * UP_ROWS == 32);
         __syncthreads();
         if (wi == 0) {
             float x = 0.f;
@@ -1497,9 +1577,11 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
             q8_put(act_(x), h + (size_t) tk * (ffs / 32) + blockIdx.y, nullptr, nullptr);
         }
     } else {
+        const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
         __syncwarp();
-        if (lane < nrow) {
+        if (lane < UP_ROWS) {
             float x = 0.f;
+#pragma unroll
             for (int b = 0; b < NB; ++b) x += part[wi][lane * NB + b];
             h[(size_t) tk * ffs + r0 + lane] = act_(x);
         }
@@ -1518,7 +1600,17 @@ __global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size
     const uint8_t* w = ep ? (const uint8_t*) ep[topi[tk]] : dn + (size_t) topi[tk] * stride;
     const block_q8_1* y = hq + (size_t) tk * nb;
     float a[DN_ROWS] = {};
-    if constexpr (Blocks) {
+    if constexpr (Blocks && Blocks % 32 == 0) {
+        // Whole blocks: a fixed number of lane passes, unrolled, so the loop has no
+        // trip count and every block is a constant offset in the band.
+        static_assert(Blocks >= 32, "whole blocks");
+#pragma unroll
+        for (int m = 0; m < Blocks / 32; ++m) {
+            const int b = lane + 32 * m;
+#pragma unroll
+            for (int r = 0; r < DN_ROWS; ++r) a[r] += mx_dot(w, o0 + r, b, nb, y + b);
+        }
+    } else if constexpr (Blocks) {
         // Pair two short tails in a warp. Return each product to its original lane
         // before wsum so that neither the additions nor the expert order changes.
         constexpr int tail = Blocks - 32;
@@ -1860,8 +1952,6 @@ static void window_top(const float* scores, int stride, const int* pos0, LaneRow
         const dim3 grid(IndexStripe::Parts, T);
         k_index_hist<<<grid, 512, 0, st>>>(scores, stride, pos0, lr, rows);
         ck("index histogram");
-        k_index_cut<<<T, 16, 0, st>>>(pos0, lr, rows);
-        ck("index cut");
         k_index_pack<<<grid, 1024, 0, st>>>(scores, stride, pos0, lr, rows);
         ck("index pack");
         k_nano_idx_top<true, true, true><<<T, 1024, 0, st>>>(scores, stride, pos0, lr, sel, rows);
@@ -1871,13 +1961,31 @@ static void window_top(const float* scores, int stride, const int* pos0, LaneRow
     ck("nano_idx_top");
 }
 
+// Rows a score block's shared staging holds: the smallest bucket at or above T (8 rows at most; more rows run as
+// further blocks of the same page table).
+static int idx_score_bucket(int T) { return T <= 1 ? 1 : T <= 2 ? 2 : T <= 4 ? 4 : 8; }
+
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
                      float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark, float* scratch) {
     need(T >= 1 && T <= MAXT && nano_valid_slot(slot) && smax > nano::IDX_TOP, "nano_idx_select: rows, slot or width out of range");
-    if (lr.pt)
-        k_nano_idx_score<true><<<dim3(IDX_SCORE_BLOCKS, T), 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T);
-    else
-        k_nano_idx_score<false><<<IDX_SCORE_BLOCKS, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T);
+    const int b = idx_score_bucket(T);
+    if (lr.pt) {
+        const dim3 grid(IDX_SCORE_BLOCKS, T);
+        switch (b) {
+            case 1: k_nano_idx_score<true, 1><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            case 2: k_nano_idx_score<true, 2><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            case 4: k_nano_idx_score<true, 4><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            default: k_nano_idx_score<true, 8><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+        }
+    } else {
+        const dim3 grid(IDX_SCORE_BLOCKS, (T + b - 1) / b);
+        switch (b) {
+            case 1: k_nano_idx_score<false, 1><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            case 2: k_nano_idx_score<false, 2><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            case 4: k_nano_idx_score<false, 4><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+            default: k_nano_idx_score<false, 8><<<grid, 256, 0, st>>>(iq, iw, (const __half*) pool, slot, pos0, pt0, lr, scores, smax, T); break;
+        }
+    }
     ck("nano_idx_score");
     if (mark) mark();
     window_top(scores, smax, pos0, lr, sel, T, st, scratch);
@@ -1936,7 +2044,10 @@ void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, 
         default: throw std::runtime_error("nano_experts_down: slice outside the compiled plan");
     }
 #else
-    launch(std::integral_constant<int, 0>{});
+    switch (ffs) {
+        case 2048: launch(std::integral_constant<int, 64>{}); break;
+        default: launch(std::integral_constant<int, 0>{}); break;
+    }
 #endif
     ck("nano_experts_down");
 }

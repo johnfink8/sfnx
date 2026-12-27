@@ -45,12 +45,14 @@ constexpr int NANO_KVW = 2 * HD + nano::IDX_D;
 constexpr size_t NANO_SLOT = (size_t) NANO_PP * NANO_KVW;   // halves
 // Split pages keep whole attention blocks local. A slot past the replicated range
 // tells the device both its offset and the page stride, including in captured graphs.
-constexpr int NANO_LOCAL = 3;
-static_assert(NANO_SLOTS == 3 * NANO_LOCAL);
+// Two cards give one owner five blocks (four MQA and the draft), the other four.
+constexpr int NANO_LOCAL = (NANO_SLOTS + NCARD - 1) / NCARD;
+static_assert(NANO_LOCAL >= 1 && NANO_LOCAL * NCARD >= NANO_SLOTS);
 inline bool nano_split() {
     static const bool split = [] {
         const auto v = env_int("FNX_NANO_KV_SPLIT", 0);
-        if (v && (v != 1 || NCARD != 3)) throw std::runtime_error("FNX_NANO_KV_SPLIT: 0 or 1 (1 requires three cards)");
+        if (v && (v != 1 || (NCARD != 2 && NCARD != 3)))
+            throw std::runtime_error("FNX_NANO_KV_SPLIT: 0 or 1 (1 requires two or three cards)");
         return v == 1;
     }();
     return split;
