@@ -222,7 +222,7 @@ fn what_cannot_be_read_is_said_to_be_left_out() {
     let left = |what: &str| format!("this one\n[{what} omitted: this server reads only text and images]");
     for (part, what) in [
         (r#"{"type": "file", "file": {"filename": "a.pdf", "file_data": "AA"}}"#, "a.pdf"),
-        (r#"{"type": "file", "file": {"file_id": "f"}}"#, "a file"),
+        (r#"{"type": "file", "file": {"file_data": "AA"}}"#, "a file"),
         (r#"{"type": "input_audio", "input_audio": {"data": "AA", "format": "wav"}}"#, "a recording"),
     ] {
         assert_eq!(contents(&openai(&said(&format!(r#"[{{"type": "text", "text": "this one"}}, {part}]"#)))), [left(what)]);
@@ -247,16 +247,39 @@ fn what_cannot_be_read_is_said_to_be_left_out() {
     assert_eq!(contents(&m), ["No."]);
 }
 
+fn sources(all: &[&str]) -> Vec<Picture> {
+    all.iter().map(|s| Picture::Source(s.to_string())).collect()
+}
+
+#[test]
+fn an_uploaded_picture_is_named_with_its_field() {
+    let uploaded = |id: &str, at: &str| Picture::Uploaded { id: id.into(), at: at.into() };
+    let chat = openai(&said(r#"[{"type": "text", "text": "a"}, {"type": "file", "file": {"file_id": "file-1"}}]"#));
+    assert_eq!(images_of(&chat.messages), [uploaded("file-1", "messages[0].content[1].file.file_id")]);
+    let block = r#"{"type": "image", "source": {"type": "file", "file_id": "file-2"}}"#;
+    let chat = anthropic(&said(&format!(r#"[{{"type": "tool_result", "tool_use_id": "t", "content": [{block}]}}, {block}]"#)));
+    assert_eq!(images_of(&chat.messages), [
+        uploaded("file-2", "messages[0].content[0].content[0].source.file_id"),
+        uploaded("file-2", "messages[0].content[1].source.file_id"),
+    ]);
+    assert_eq!(chat_refusal(&said(r#"[{"type": "file", "file": {"file_id": 5}}]"#)).0, "messages[0].content[0].file.file_id");
+    assert_eq!(chat_refusal(&said(r#"[{"type": "file", "file": {"file_id": "f", "file_data": "AA"}}]"#)).0, "messages[0].content[0].file");
+    assert_eq!(chat_refusal(r#"{"messages": [{"role": "system", "content": [{"type": "file", "file": {"file_id": "f"}}]}]}"#).0, "messages[0].content");
+    for (block, at) in [(r#"{"type": "image", "source": {"type": "file"}}"#, "messages[0].content[0].source.file_id"), (r#"{"type": "document", "source": {"type": "file", "file_id": "f"}}"#, "messages[0].content[0].source.file_id")] {
+        assert_eq!(anthropic_refusal(&said(&format!("[{block}]"))).0, at);
+    }
+}
+
 #[test]
 fn pictures_keep_their_place_and_source() {
     let chat = openai(&said(r#"[{"type": "text", "text": "a"}, {"type": "image_url", "image_url": {"url": "x.png"}}, {"type": "text", "text": "b"}]"#));
     assert_eq!(dumps(chat.messages[0].get("content").unwrap()), r#"[{"type": "text", "text": "a"}, {"type": "image", "source": "x.png"}, {"type": "text", "text": "b"}]"#);
-    assert_eq!(images_of(&chat.messages), ["x.png"]);
+    assert_eq!(images_of(&chat.messages), sources(&["x.png"]));
     let block = r#"{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUI="}}"#;
     let chat = anthropic(&said(&format!(
         r#"[{{"type": "tool_result", "tool_use_id": "t", "content": [{block}]}}, {{"type": "text", "text": "see"}}, {{"type": "image", "source": {{"type": "url", "url": "u"}}}}]"#
     )));
-    assert_eq!(images_of(&chat.messages), ["data:image/jpeg;base64,QUI=", "u"]);
+    assert_eq!(images_of(&chat.messages), sources(&["data:image/jpeg;base64,QUI=", "u"]));
     assert_eq!(chat.messages[0].get("role").and_then(J::str), Some("tool"));
     for (image, at) in [("5", "messages[0].content[0].image_url"), (r#""x.png""#, "messages[0].content[0].image_url"), ("{}", "messages[0].content[0].image_url.url")] {
         assert_eq!(chat_refusal(&said(&format!(r#"[{{"type": "image_url", "image_url": {image}}}]"#))).0, at);
@@ -265,7 +288,7 @@ fn pictures_keep_their_place_and_source() {
     assert_eq!(chat_refusal(&format!(r#"{{"messages": [{{"role": "system", "content": {picture}}}]}}"#)).0, "messages[0].content");
     // a later one is a user's to the model
     let late = format!(r#"{{"messages": [{{"role": "user", "content": "u"}}, {{"role": "system", "content": {picture}}}]}}"#);
-    assert_eq!(images_of(&openai(&late).messages), ["x"]);
+    assert_eq!(images_of(&openai(&late).messages), sources(&["x"]));
     assert_eq!(anthropic_refusal(&format!(r#"{{"system": [{block}], "messages": [{{"role": "user", "content": "u"}}]}}"#)).0, "system[0].type");
 }
 

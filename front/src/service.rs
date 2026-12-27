@@ -1,9 +1,10 @@
 //! One request from its messages to its events: the prompt planned, the engine run, the reply read.
 use crate::config::{PENALTY_LAST_N_MAX, SEED_MAX};
 use crate::contract::{Cancel, Encoded, Engine, Event, Figures, Flow, GenRequest, ImageSource, Parser, Step, Vision, still_here};
-use crate::convert::{Calls, Chat, LATE_NOTE, OWN_BUDGETS, images_of};
+use crate::convert::{Calls, Chat, LATE_NOTE, OWN_BUDGETS, Picture, images_of};
 use crate::error::{Error, Result};
 use crate::fields::{self, given, number, refuse, unsupported, whole};
+use crate::files::Files;
 use crate::json;
 use crate::literals::Literals;
 use crate::monitor::Bounded;
@@ -33,6 +34,8 @@ const LITERAL_STOPS_PER_REPLY: usize = 4;
 const QUEUE_BEAT: Duration = Duration::from_secs(10);
 /// A tool argument held back until it is whole leaves the stream quiet: a keep-alive is due at least this often.
 const KEEPALIVE: Duration = Duration::from_secs(10);
+/// The answer to an upload, or to a file's id, of a server whose config has no "files".
+pub const NO_UPLOADS: &str = "this server keeps no uploaded files (\"files\" in its config turns them on): send the picture itself";
 const STARTING: &str = "the engine is starting (a minute or two); try again shortly";
 
 /// A journal line. The journal going away must not end a request.
@@ -211,6 +214,8 @@ pub struct Parts {
     pub vision: Option<Arc<dyn Vision>>,
     /// What the prompts' pictures kept for the next turn may hold; 0: none are kept.
     pub picture_cache_bytes: u64,
+    /// The uploaded pictures; None: this server takes none.
+    pub files: Option<Files>,
     pub tok: Arc<Tokenizer>,
     pub template: Template,
     pub profile: &'static Profile,
@@ -352,6 +357,16 @@ fn join_pictures(dir: &Path, encoded: &[Encoded], keys: Vec<String>) -> io::Resu
     }
     f.flush()?;
     Ok(out)
+}
+
+/// An uploaded file that turned out to be gone, with the field that names it.
+fn at_field(e: Error, pictures: &[Picture]) -> Error {
+    let Error::NoFile { id: gone, at: None } = e else { return e };
+    let at = pictures.iter().find_map(|p| match p {
+        Picture::Uploaded { id, at } if *id == gone => Some(at.clone()),
+        _ => None,
+    });
+    Error::NoFile { id: gone, at }
 }
 
 fn is_url(source: &str) -> bool {
@@ -568,10 +583,10 @@ impl Service {
             ));
         };
         // downloaded before the turn is taken: a slow server must not hold every other request
-        let sources = images.iter().map(|s| Self::fetch(s, &mut fetched, cancel)).collect::<Result<Vec<_>>>()?;
+        let sources = images.iter().map(|p| self.fetch(p, &mut fetched, cancel)).collect::<Result<Vec<_>>>()?;
         // the encoder and the engine must not both run on the GPU
         let turn = Some(self.picture_turn(cancel)?);
-        let encoded = vision.encode_all(&sources, cancel)?;
+        let encoded = vision.encode_all(&sources, cancel).map_err(|e| at_field(e, &images))?;
         ids = self.place_pictures(ids, &encoded)?;
         Ok(Prompt { text, ids, encoded, turn })
     }
@@ -603,8 +618,15 @@ impl Service {
         }
     }
 
-    fn fetch(source: &str, fetched: &mut FxHashMap<String, ImageSource>, cancel: &Cancel) -> Result<ImageSource> {
+    fn fetch(&self, picture: &Picture, fetched: &mut FxHashMap<String, ImageSource>, cancel: &Cancel) -> Result<ImageSource> {
         still_here(cancel)?;
+        let source = match picture {
+            Picture::Source(s) => s.as_str(),
+            Picture::Uploaded { id, at } => {
+                let files = self.parts.files.as_ref().ok_or_else(|| unsupported(at, NO_UPLOADS))?;
+                return files.named(id).map(ImageSource::Stored).map_err(|e| at_field(e, std::slice::from_ref(picture)));
+            }
+        };
         if !is_url(source) {
             return Ok(ImageSource::Named(source.to_owned()));
         }
@@ -617,18 +639,22 @@ impl Service {
     }
 
     /// A picture a tool returned that this server cannot read becomes a note in its place: clients resend the whole
-    /// history, so a refusal would fail every later request of the conversation. A picture the user sends is refused.
+    /// history, so a refusal would fail every later request of the conversation. A picture the user sends is refused, and
+    /// so is an id that names no file: the client can upload that one again.
     fn note_unreadable(&self, messages: &mut [J], fetched: &mut FxHashMap<String, ImageSource>, cancel: &Cancel) -> Result<()> {
         for m in messages.iter_mut().filter(|m| m.get("role").and_then(J::str) == Some("tool")) {
             let J::Map(m) = m else { continue };
             let Some((_, J::List(content))) = m.iter_mut().find(|(k, _)| k == "content") else { continue };
-            for item in content.iter_mut().filter(|i| i.get("type").and_then(J::str) == Some("image")) {
-                let source = item.get("source").and_then(J::str).unwrap_or_default().to_owned();
+            for item in content.iter_mut() {
+                let Some(picture) = Picture::of(item) else { continue };
                 let read = match &self.parts.vision {
-                    None => Err(Error::invalid("this server has no image encoder")),
-                    Some(v) => Self::fetch(&source, fetched, cancel).and_then(|src| {
+                    None => match &picture {
+                        Picture::Uploaded { at, .. } => Err(unsupported(at, NO_UPLOADS)),
+                        Picture::Source(_) => Err(Error::invalid("this server has no image encoder")),
+                    },
+                    Some(v) => self.fetch(&picture, fetched, cancel).and_then(|src| {
                         let _turn = self.picture_turn(cancel)?;
-                        v.encode_all(&[src], cancel).map(|_| ())
+                        v.encode_all(&[src], cancel).map(|_| ()).map_err(|e| at_field(e, std::slice::from_ref(&picture)))
                     }),
                 };
                 match read {

@@ -2,12 +2,14 @@
 use crate::config::{clean_shared, pairs};
 use crate::contract::{Cancel, Flow};
 use crate::convert::{Calls, Chat, Choice, OWN_BUDGETS, anthropic_budget, anthropic_choice, anthropic_to_messages, chat_choice, images_of, openai_to_messages, responses_choice, token_limit};
+use crate::convert::Picture;
 use crate::error::{Error, Result, error_body};
-use crate::fields::{flag, given, object, refuse};
-use crate::http::{self, Conn, Request};
+use crate::fields::{flag, given, missing, object, refuse, unsupported};
+use crate::files::{Files, Stored};
+use crate::http::{self, Conn, Field, Request};
 use crate::json;
 use crate::monitor::say;
-use crate::service::{Done, Out, Plan, Service};
+use crate::service::{Done, NO_UPLOADS, Out, Plan, Service};
 use crate::structured::prepare_format;
 use crate::value::J;
 use crate::{anthropic, openai, responses};
@@ -179,6 +181,15 @@ pub enum Call {
     /// POST /settings: the checked defaults.
     Settings(J),
     Post(&'static str, J),
+    Files(FileCall),
+}
+
+/// What is asked of /v1/files.
+pub enum FileCall {
+    Add(Vec<Field>),
+    List,
+    One(String),
+    Delete(String),
 }
 
 /// The part that has the model.
@@ -225,6 +236,22 @@ const MESSAGES: [(&str, &str); 4] = [
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
 
+/// What follows /v1/files in a path that is there or below it: "" or an id. Doubled as in MESSAGES.
+fn below_files(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/v1/files").or_else(|| path.strip_prefix("/v1/files"))?;
+    if rest.is_empty() { Some("") } else { rest.strip_prefix('/') }
+}
+
+/// OpenAI and Anthropic both have a /v1/files, and only Anthropic's clients say which version of its API they mean.
+fn anthropic_files(r: &Request) -> bool {
+    below_files(r.path()).is_some() && r.header("anthropic-version").is_some()
+}
+
+/// The path that says in which API's words the request's failures are told.
+fn voice(r: &Request) -> &str {
+    if anthropic_files(r) { "/v1/messages" } else { r.path() }
+}
+
 /// Serves connections until the process ends.
 pub fn serve(listener: TcpListener, svc: Arc<Service>, access: Access) -> io::Result<Infallible> {
     let front = Front { svc, noted: Noted::default() };
@@ -243,7 +270,7 @@ fn request(mut conn: Conn, access: &Access, answer: Answer) {
         let r = &conn.request;
         say(&format!("[sfnx] 500 the server failed on {:?} {:?}: {}", r.method, r.target, panic_text(&*panic)));
         if !conn.answered {
-            let _ = conn.json(500, &told(conn.request.path(), "server_error", "the server failed on this request; its journal says why", None, None), &[]);
+            let _ = conn.json(500, &told(voice(&conn.request), "server_error", "the server failed on this request; its journal says why", None, None), &[]);
         }
     }
 }
@@ -273,12 +300,19 @@ fn dispatch(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> 
         let why = format!(
             "Host {host} is not allowed (DNS rebinding protection). Reaching sFNX under this name on purpose? Add it to \"allowed_hosts\" in the config (serve/sfnx.json) or to the STRATA_ALLOWED_HOSTS environment variable, or set an API key (\"api_key\"), which turns this check off"
         );
-        return conn.json(403, &told(conn.request.path(), "forbidden", &why, None, None), &[]);
+        return conn.json(403, &told(voice(&conn.request), "forbidden", &why, None, None), &[]);
     }
     match conn.request.method.as_str() {
         "GET" => get(conn, access, answer),
         "POST" => post(conn, access, answer),
-        _ => conn.json(405, &message("send GET or POST"), &[("Allow", "GET, POST".into())]),
+        "DELETE" if below_files(conn.request.path()).is_some_and(|id| !id.is_empty()) => delete(conn, access, answer),
+        _ => {
+            let (allow, text) = match below_files(conn.request.path()) {
+                Some(id) if !id.is_empty() => ("GET, DELETE", "send GET or DELETE"),
+                _ => ("GET, POST", "send GET or POST"),
+            };
+            conn.json(405, &message(text), &[("Allow", allow.into())])
+        }
     }
 }
 
@@ -292,7 +326,7 @@ fn authorized(conn: &mut Conn, access: &Access) -> io::Result<bool> {
     if key_matches(given, &access.keys) {
         return Ok(true);
     }
-    conn.json(401, &told(conn.request.path(), "authentication_error", "missing or wrong API key", None, None), &[])?;
+    conn.json(401, &told(voice(&conn.request), "authentication_error", "missing or wrong API key", None, None), &[])?;
     Ok(false)
 }
 
@@ -309,6 +343,10 @@ fn get(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
     if let Some(p) = OPEN.iter().find(|p| **p == path) {
         return answer(conn, Call::Get(p));
     }
+    if let Some(id) = below_files(&path) {
+        let call = if id.is_empty() { FileCall::List } else { FileCall::One(id.to_owned()) };
+        return if authorized(conn, access)? { answer(conn, Call::Files(call)) } else { Ok(()) };
+    }
     match KEYED.iter().find(|p| **p == path && (**p != "/api/requests" || access.monitor)) {
         Some(p) if authorized(conn, access)? => answer(conn, Call::Get(p)),
         Some(_) => Ok(()),
@@ -316,8 +354,8 @@ fn get(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
     }
 }
 
-/// Without a key, any site's page could make the model work: a page's Origin must be allowed, and its body be JSON. A
-/// request without an Origin (curl, the SDKs) may send any type.
+/// Without a key, any site's page could make the model work: a page's Origin must be allowed, and its body be JSON (an
+/// upload's is a form). A request without an Origin (curl, the SDKs) may send any type.
 fn foreign_page(conn: &mut Conn, access: &Access) -> io::Result<bool> {
     let Some(origin) = conn.request.header("Origin").filter(|o| access.keys.is_empty() && !o.is_empty()) else { return Ok(false) };
     if !origin_allowed(origin, conn.request.header("Host"), &access.names) {
@@ -325,11 +363,11 @@ fn foreign_page(conn: &mut Conn, access: &Access) -> io::Result<bool> {
         let why = format!(
             "web pages of {origin} may not use this server without an API key; set \"api_key\", or add the page's host to \"allowed_hosts\" in the config"
         );
-        conn.json(403, &told(conn.request.path(), "forbidden", &why, None, None), &[])?;
+        conn.json(403, &told(voice(&conn.request), "forbidden", &why, None, None), &[])?;
         return Ok(true);
     }
-    if !sends_json(&conn.request) {
-        conn.json(415, &told(conn.request.path(), "invalid_request_error", "send application/json", None, None), &[])?;
+    if conn.request.method == "POST" && below_files(conn.request.path()).is_none() && !sends_json(&conn.request) {
+        conn.json(415, &told(voice(&conn.request), "invalid_request_error", "send application/json", None, None), &[])?;
         return Ok(true);
     }
     Ok(false)
@@ -342,6 +380,15 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
     let path = conn.request.path().to_owned();
     if path.starts_with("/v1/") && foreign_page(conn, access)? {
         return Ok(());
+    }
+    if below_files(&path) == Some("") {
+        return match conn.form() {
+            Ok(fields) => answer(conn, Call::Files(FileCall::Add(fields))),
+            Err(e) => {
+                let path = voice(&conn.request).to_owned();
+                refused(conn, &path, e)
+            }
+        };
     }
     let read = conn.body();
     if path == "/settings" {
@@ -364,6 +411,14 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
         Some((_, path)) => answer(conn, Call::Post(path, req)),
         None => not_found(conn),
     }
+}
+
+fn delete(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
+    if !authorized(conn, access)? || foreign_page(conn, access)? {
+        return Ok(());
+    }
+    let id = below_files(conn.request.path()).unwrap_or("").to_owned();
+    answer(conn, Call::Files(FileCall::Delete(id)))
 }
 
 /// The body as a JSON object; an empty one is {}.
@@ -440,6 +495,12 @@ fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
         Error::Param { param, code, .. } => (400, bad(param.as_deref(), code.as_deref()), None),
         Error::Invalid(_) | Error::EngineRefused(_) => (400, bad(None, None), None),
         Error::Body(status, _) => (*status, bad(None, None), None),
+        Error::NoFile { .. } if is_messages(path) => (404, told(path, "not_found_error", &text, None, None), None),
+        Error::NoFile { at, .. } => {
+            // in a request for an answer it is a field that is wrong, not the address
+            let status = if path == CHAT || path == RESPONSES { 400 } else { 404 };
+            (status, bad(at.as_deref(), Some("file_not_found")), None)
+        }
         Error::Structured(_) => {
             const KIND: &str = "structured_output_failed";
             (502, told(path, KIND, &text, None, Some(KIND)), None)
@@ -454,10 +515,10 @@ fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
 }
 
 fn refused(conn: &mut Conn, path: &str, e: Error) -> io::Result<()> {
-    if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::EngineRefused(_)) {
-        say(&format!("[sfnx] 400 invalid request: {}", e.named()));
-    }
     let Some((status, body, after)) = failure(path, &e) else { return Ok(()) };
+    if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::NoFile { .. } | Error::EngineRefused(_)) {
+        say(&format!("[sfnx] {status} invalid request: {}", e.named()));
+    }
     let retry: Vec<(&str, String)> = after.iter().map(|s| ("Retry-After", s.to_string())).collect();
     conn.json(status, &body, &retry)
 }
@@ -643,7 +704,10 @@ fn with_budget(mut req: J) -> Result<J> {
 /// A page of another origin must not have a file on this machine read as a picture: data: and http(s) ones are its own to
 /// send.
 fn no_local_images(r: &Request, messages: &[J], field: &str) -> Result<()> {
-    let own = |src: &String| ["data:", "http://", "https://"].iter().any(|p| src.starts_with(p));
+    let own = |p: &Picture| match p {
+        Picture::Source(src) => ["data:", "http://", "https://"].iter().any(|p| src.starts_with(p)),
+        Picture::Uploaded { .. } => true,
+    };
     if foreign_origin(r) && !images_of(messages).iter().all(own) {
         return Err(refuse(field, "a web page of another origin cannot have a file on this machine read as an image: send it as a data: URL"));
     }
@@ -950,6 +1014,7 @@ impl Front {
                 conn.json(200, &shared_body(shared), &[])
             }
             Call::Post(path, req) => self.post(conn, path, req),
+            Call::Files(call) => answer_files(conn, self.svc.parts.files.as_ref(), call),
         }
     }
 
@@ -1013,6 +1078,180 @@ impl Front {
     }
 }
 
+/// An uploaded file as the API of the request describes it.
+fn described(f: &Stored, anthropic: bool) -> J {
+    if anthropic {
+        return J::obj([
+            ("id", f.id.as_str().into()),
+            ("type", "file".into()),
+            ("filename", f.name.as_str().into()),
+            ("mime_type", f.mime.as_str().into()),
+            ("size_bytes", f.bytes.into()),
+            ("created_at", utc(f.created / 1000).into()),
+            ("downloadable", false.into()),
+            ("expires_at", utc(f.expires()).into()),
+        ]);
+    }
+    J::obj([
+        ("id", f.id.as_str().into()),
+        ("object", "file".into()),
+        ("bytes", f.bytes.into()),
+        ("created_at", (f.created / 1000).into()),
+        ("expires_at", f.expires().into()),
+        ("filename", f.name.as_str().into()),
+        ("purpose", f.purpose.as_str().into()),
+        ("status", "processed".into()),
+    ])
+}
+
+/// Seconds since 1970 as RFC 3339 has them.
+fn utc(t: u64) -> String {
+    // the civil calendar in years that start in March, 400 of them at a time
+    let (days, s) = (t / 86400 + 719_468, t % 86400);
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let m = (5 * of_year + 2) / 153;
+    let (d, month) = (of_year - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
+    let year = year + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
+}
+
+fn answer_files(conn: &mut Conn, files: Option<&Files>, call: FileCall) -> io::Result<()> {
+    let files = files.ok_or_else(|| Error::Body(404, NO_UPLOADS.into()));
+    match files.and_then(|files| about_files(files, &conn.request, call)) {
+        Ok(body) => conn.json(200, &body, &[]),
+        Err(e) => {
+            let path = voice(&conn.request).to_owned();
+            refused(conn, &path, e)
+        }
+    }
+}
+
+fn about_files(files: &Files, r: &Request, call: FileCall) -> Result<J> {
+    let anthropic = anthropic_files(r);
+    let none = |id: String| Error::NoFile { id, at: None };
+    match call {
+        FileCall::Add(fields) => {
+            let up = Upload::read(fields, anthropic)?;
+            Ok(described(&*files.add(&up.name, &up.purpose, &up.data, up.lasts)?, anthropic))
+        }
+        FileCall::List => list_files(files, r, anthropic),
+        FileCall::One(path) => match path.strip_suffix("/content") {
+            Some(id) if files.get(id).is_some() => Err(Error::invalid("uploaded files cannot be downloaded")),
+            id => {
+                let id = id.unwrap_or(&path);
+                files.get(id).map(|f| described(&f, anthropic)).ok_or_else(|| none(id.to_owned()))
+            }
+        },
+        FileCall::Delete(id) => {
+            if !files.delete(&id)? {
+                return Err(none(id));
+            }
+            Ok(if anthropic {
+                J::obj([("id", id.into()), ("type", "file_deleted".into())])
+            } else {
+                J::obj([("id", id.into()), ("object", "file".into()), ("deleted", true.into())])
+            })
+        }
+    }
+}
+
+/// A page of the files, newest first, with the cursors of both APIs: OpenAI's `after`, Anthropic's `page` and the
+/// `after_id` of its SDKs' beta.files.
+fn list_files(files: &Files, r: &Request, anthropic: bool) -> Result<J> {
+    let beta = r.query("after_id").is_some();
+    let (usual, most, cursor) = match anthropic {
+        true => (20, 1000, if beta { "after_id" } else { "page" }),
+        false => (10_000, 10_000, "after"),
+    };
+    for key in ["ids[]", "before_id", "after_id", "page", "scope_id"] {
+        if key != cursor && r.query(key).is_some() {
+            return Err(unsupported(key, format!("{key} is not supported: limit and {cursor} are")));
+        }
+    }
+    let limit = match r.query("limit") {
+        None => usual,
+        Some(n) => n.parse().ok().filter(|n| (1..=most).contains(n)).ok_or_else(|| refuse("limit", format!("limit must be 1 to {most}, not {n:?}")))?,
+    };
+    let mut all = files.list();
+    if !anthropic {
+        match r.query("order").as_deref() {
+            None | Some("desc") => {}
+            Some("asc") => all.reverse(),
+            Some(o) => return Err(refuse("order", format!("order must be asc or desc, not {o:?}"))),
+        }
+        if let Some(p) = r.query("purpose") {
+            all.retain(|f| f.purpose == p);
+        }
+    }
+    if let Some(after) = r.query(cursor) {
+        let id = if cursor == "page" { after.strip_prefix("page_").unwrap_or("") } else { &after };
+        let at = all.iter().position(|f| f.id == id).ok_or_else(|| refuse(cursor, format!("{cursor} {after:?} names no file that is still here: start the list again")))?;
+        all.drain(..=at);
+    }
+    let more = all.len() > limit;
+    all.truncate(limit);
+    let id = |f: Option<&Arc<Stored>>| J::from(f.map(|f| f.id.clone()));
+    let data = J::List(all.iter().map(|f| described(f, anthropic)).collect());
+    let ends = [("first_id", id(all.first())), ("last_id", id(all.last())), ("has_more", more.into())];
+    let mut out = if anthropic {
+        J::obj([("data", data), ("next_page", all.last().filter(|_| more).map(|f| format!("page_{}", f.id)).into())])
+    } else {
+        J::obj([("object", "list".into()), ("data", data)])
+    };
+    ends.into_iter().for_each(|(k, v)| out.set(k, v));
+    Ok(out)
+}
+
+/// The fields of an upload.
+struct Upload {
+    name: String,
+    data: hyper::body::Bytes,
+    purpose: String,
+    /// The seconds it may last at most.
+    lasts: Option<u64>,
+}
+
+impl Upload {
+    fn read(fields: Vec<Field>, anthropic: bool) -> Result<Upload> {
+        let (seconds, most) = if anthropic { ("expires_in_seconds", 7_776_000) } else { ("expires_after[seconds]", 2_592_000) };
+        let (mut file, mut purpose, mut lasts, mut anchor) = (None, None, None, None);
+        let mut seen = HashSet::new();
+        for f in fields {
+            if !seen.insert(f.name.clone()) {
+                return Err(refuse(&f.name, format!("the form has {:?} more than once", f.name)));
+            }
+            let text = || std::str::from_utf8(&f.value).map(str::to_owned).map_err(|_| refuse(&f.name, format!("{} is not UTF-8 text", f.name)));
+            match f.name.as_str() {
+                "file" => file = Some((f.file_name.unwrap_or_default(), f.value)),
+                "purpose" if !anthropic => purpose = Some(text()?),
+                "expires_after[anchor]" if !anthropic => anchor = Some(text()?),
+                name if name == seconds => {
+                    let n = text()?.parse().ok().filter(|n| (3600..=most).contains(n));
+                    lasts = Some(n.ok_or_else(|| refuse(name, format!("{name} must be a whole number from 3600 to {most}")))?);
+                }
+                name if name.starts_with("expires_") => return Err(refuse(name, format!("{name} is not in this API: {seconds} is"))),
+                _ => {}
+            }
+        }
+        let (name, data) = file.ok_or_else(|| missing("file"))?;
+        if anchor.as_deref().is_some_and(|a| a != "created_at") || (anchor.is_none() && lasts.is_some() && !anthropic) {
+            return Err(refuse("expires_after[anchor]", "expires_after[anchor] must be created_at"));
+        }
+        if anchor.is_some() && lasts.is_none() {
+            return Err(missing(seconds));
+        }
+        let purpose = match purpose {
+            None if anthropic => "user_data".to_owned(),
+            None => return Err(missing("purpose")),
+            Some(p) if ["vision", "user_data"].contains(&p.as_str()) => p,
+            Some(p) => return Err(refuse("purpose", format!("purpose must be vision or user_data, not {p:?}: this server keeps files only as pictures for the model"))),
+        };
+        Ok(Upload { name, data, purpose, lasts })
+    }
+}
+
 fn shared_body(shared: J) -> J {
     J::obj([("shared", shared.truthy().into()), ("defaults", shared)])
 }
@@ -1037,6 +1276,7 @@ mod tests {
         let part: Part = Arc::new(|conn, call| match call {
             Call::Get(p) => conn.json(200, &J::obj([("get", p.into())]), &[]),
             Call::Settings(d) => conn.json(200, &shared_body(d), &[]),
+            Call::Files(call) => answer_files(conn, None, call),
             Call::Post(p, req) => match req.get("fail").and_then(J::str) {
                 Some("panic") => panic!("on\npurpose"),
                 Some("late panic") => {
@@ -1075,6 +1315,142 @@ mod tests {
     }
 
     const JSON: (&str, &str) = ("Content-Type", "application/json");
+    const FORM: (&str, &str) = ("Content-Type", "multipart/form-data; boundary=XX");
+    const CLAUDE: (&str, &str) = ("anthropic-version", "2026-10-21");
+
+    /// A server with a folder for uploads, which goes with the guard.
+    fn start_files(access: Access) -> (u16, impl Drop) {
+        struct Folder(std::path::PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let folder = Folder(std::env::temp_dir().join(format!("sfnx-upload-{}", crate::service::hex_id(12))));
+        let files = Files::open(crate::files::Settings { dir: folder.0.clone(), max_bytes: 1 << 20, idle_s: 7200 }).unwrap();
+        let l = listen("127.0.0.1", 0).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let part: Part = Arc::new(move |conn, call| match call {
+            Call::Files(call) => answer_files(conn, Some(&files), call),
+            _ => conn.json(200, &J::Map(vec![]), &[]),
+        });
+        std::thread::spawn(move || serve_with(l, access, part));
+        (port, folder)
+    }
+
+    fn form(fields: &[(&str, &str)]) -> String {
+        let one = |(name, value): &(&str, &str)| {
+            let file = if *name == "file" { "; filename=\"a \u{e9}.gif\"\r\nContent-Type: image/gif" } else { "" };
+            format!("--XX\r\nContent-Disposition: form-data; name=\"{name}\"{file}\r\n\r\n{value}\r\n")
+        };
+        fields.iter().map(one).collect::<String>() + "--XX--\r\n"
+    }
+
+    const PICTURE: (&str, &str) = ("file", "GIF89a\r\n--X\r\n");
+
+    #[test]
+    fn times_are_told_as_rfc_3339() {
+        for (t, want) in [(0, "1970-01-01T00:00:00Z"), (951_782_399, "2000-02-28T23:59:59Z"), (951_782_400, "2000-02-29T00:00:00Z"), (1_709_251_199, "2024-02-29T23:59:59Z"), (1_798_416_000, "2026-12-28T00:00:00Z"), (4_107_542_400, "2100-03-01T00:00:00Z")] {
+            assert_eq!(utc(t), want);
+        }
+    }
+
+    #[test]
+    fn an_upload_in_openais_words() {
+        let (port, _folder) = start_files(access(&[], &[]));
+        let add = |more: &[(&str, &str)]| ask(port, "POST", "/v1/files", &[FORM], &form(&[&[PICTURE], more].concat()));
+        let (code, f) = add(&[("purpose", "vision"), ("expires_after[anchor]", "created_at"), ("expires_after[seconds]", "3600")]);
+        let get = |f: &J, k: &str| f.get(k).cloned().unwrap_or_else(|| panic!("no {k} in {}", json::dumps(f)));
+        let number = |v: J| v.num().unwrap();
+        assert_eq!((code, get(&f, "object"), get(&f, "bytes"), get(&f, "filename"), get(&f, "purpose"), get(&f, "status")), (200, "file".into(), J::Int(13), "a \u{e9}.gif".into(), "vision".into(), "processed".into()));
+        assert_eq!(number(get(&f, "expires_at")) - number(get(&f, "created_at")), 3600.0);
+        let id = get(&f, "id").str().unwrap().to_owned();
+        assert_eq!(ask(port, "GET", &format!("/v1/files/{id}"), &[], ""), (200, f));
+        assert_eq!(ask(port, "GET", &format!("/v1/files/{id}/content"), &[], "").0, 400);
+        std::thread::sleep(Duration::from_millis(5));
+        let last = get(&add(&[("purpose", "user_data"), ("extra", "is ignored")]).1, "id");
+        let list = |query: &str| {
+            let (code, l) = ask(port, "GET", &format!("/v1/files{query}"), &[], "");
+            let ids: Vec<J> = l.get("data").and_then(J::list).unwrap_or(&[]).iter().map(|f| get(f, "id")).collect();
+            (code, ids, l.get("has_more").cloned())
+        };
+        let (a, b) = (J::from(id.as_str()), last.clone());
+        assert_eq!(list(""), (200, vec![b.clone(), a.clone()], Some(false.into())));
+        assert_eq!(list("?limit=1"), (200, vec![b.clone()], Some(true.into())));
+        assert_eq!(list(&format!("?after={}", last.str().unwrap())), (200, vec![a.clone()], Some(false.into())));
+        assert_eq!(list("?order=asc&purpose=vision"), (200, vec![a], Some(false.into())));
+        for bad in ["?limit=0", "?limit=x", "?order=up", "?after=file-1"] {
+            assert_eq!(list(bad).0, 400, "{bad}");
+        }
+        assert_eq!(ask(port, "DELETE", &format!("/v1/files/{id}"), &[], "").1, json::loads(&format!(r#"{{"id": "{id}", "object": "file", "deleted": true}}"#)).unwrap());
+        for (method, path) in [("DELETE", format!("/v1/files/{id}")), ("GET", format!("/v1/files/{id}")), ("GET", "/v1/files/..%2f.lock".into()), ("GET", "/v1/files/.lock".into())] {
+            let (code, e) = ask(port, method, &path, &[], "");
+            assert_eq!((code, get(&get(&e, "error"), "code")), (404, "file_not_found".into()), "{method} {path}");
+        }
+        for (more, param) in [
+            (&[][..], "purpose"),
+            (&[("purpose", "batch")], "purpose"),
+            (&[("purpose", "vision"), ("purpose", "vision")], "purpose"),
+            (&[("purpose", "vision"), ("expires_after[anchor]", "created_at"), ("expires_after[seconds]", "60")], "expires_after[seconds]"),
+            (&[("purpose", "vision"), ("expires_after[anchor]", "created_at")], "expires_after[seconds]"),
+            (&[("purpose", "vision"), ("expires_after[seconds]", "3600")], "expires_after[anchor]"),
+            (&[("purpose", "vision"), ("expires_in_seconds", "3600")], "expires_in_seconds"),
+        ] {
+            let (code, e) = add(more);
+            assert_eq!((code, get(&get(&e, "error"), "param")), (400, param.into()), "{more:?}");
+        }
+        let post = |kind: &str, body: &str| ask(port, "POST", "/v1/files", &[("Content-Type", kind)], body);
+        assert_eq!(post(FORM.1, &form(&[("purpose", "vision")])).0, 400);
+        assert_eq!(post(FORM.1, &form(&[("file", "%PDF-1.7"), ("purpose", "vision")])).0, 400);
+        assert_eq!(post(FORM.1, form(&[PICTURE, ("purpose", "vision")]).trim_end_matches("--XX--\r\n")).0, 400);
+        assert_eq!(post("application/json", "{}").0, 415);
+        assert_eq!(ask(port, "DELETE", "/v1/files", &[], "").0, 405);
+        assert_eq!(ask(port, "POST", &format!("/v1/files/{id}"), &[JSON], "{}").0, 404);
+    }
+
+    #[test]
+    fn an_upload_in_anthropics_words() {
+        let (port, _folder) = start_files(access(&[], &[]));
+        let (code, f) = ask(port, "POST", "/v1/v1/files", &[FORM, CLAUDE], &form(&[PICTURE]));
+        let id = f.get("id").and_then(J::str).unwrap().to_owned();
+        let of = |k: &str| f.get(k).cloned();
+        assert_eq!((code, of("type"), of("mime_type"), of("size_bytes"), of("expires_at")), (200, Some("file".into()), Some("image/gif".into()), Some(J::Int(13)), of("expires_at")));
+        std::thread::sleep(Duration::from_millis(5));
+        let (_, second) = ask(port, "POST", "/v1/files", &[FORM, CLAUDE], &form(&[PICTURE, ("expires_in_seconds", "7776000")]));
+        // the longer life it asks for is not promised: it goes when it is not named
+        for f in [&f, &second] {
+            let at = f.get("expires_at").and_then(J::str).unwrap();
+            let now = crate::monitor::unix_now() as u64;
+            assert!((now + 7100..=now + 7200).any(|t| utc(t) == at), "{at}");
+        }
+        let (_, page) = ask(port, "GET", "/v1/files?limit=1", &[CLAUDE], "");
+        assert_eq!(page.get("data"), Some(&J::List(vec![second])));
+        let next = page.get("next_page").and_then(J::str).unwrap();
+        let (_, page) = ask(port, "GET", &format!("/v1/files?page={next}"), &[CLAUDE], "");
+        assert_eq!((page.get("data"), page.get("next_page")), (Some(&J::List(vec![f.clone()])), Some(&J::Null)));
+        let last = next.trim_start_matches("page_");
+        assert_eq!(ask(port, "GET", &format!("/v1/files?after_id={last}"), &[CLAUDE], "").1.get("data"), Some(&J::List(vec![f.clone()])));
+        for bad in [format!("page={last}"), format!("page={next}&after_id={last}"), format!("before_id={last}"), format!("ids%5B%5D={last}")] {
+            assert_eq!(ask(port, "GET", &format!("/v1/files?{bad}"), &[CLAUDE], "").0, 400, "{bad}");
+        }
+        assert_eq!(ask(port, "DELETE", &format!("/v1/files/{id}"), &[CLAUDE], "").1, json::loads(&format!(r#"{{"id": "{id}", "type": "file_deleted"}}"#)).unwrap());
+        let (code, e) = ask(port, "GET", &format!("/v1/files/{id}"), &[CLAUDE], "");
+        assert_eq!((code, e.get("type"), e.get("error").and_then(|e| e.get("type"))), (404, Some(&"error".into()), Some(&"not_found_error".into())));
+    }
+
+    #[test]
+    fn uploads_are_behind_the_same_door() {
+        let (port, _folder) = start_files(access(&["s3cret"], &[]));
+        for (method, path) in [("POST", "/v1/files"), ("GET", "/v1/files"), ("GET", "/v1/files/x"), ("DELETE", "/v1/files/x")] {
+            assert_eq!(ask(port, method, path, &[FORM], &form(&[PICTURE, ("purpose", "vision")])).0, 401, "{method} {path}");
+        }
+        let (port, _folder) = start_files(access(&[], &[]));
+        let from = |origin, method, path| ask(port, method, path, &[FORM, ("Origin", origin)], &form(&[PICTURE, ("purpose", "vision")])).0;
+        assert_eq!([from("http://evil.example.com", "POST", "/v1/files"), from("http://evil.example.com", "DELETE", "/v1/files/x")], [403, 403]);
+        assert_eq!([from("http://localhost:3000", "POST", "/v1/files"), from("http://localhost:3000", "DELETE", "/v1/files/x")], [200, 404]);
+        let (code, e) = ask(start(access(&[], &[])), "POST", "/v1/files", &[FORM], &form(&[PICTURE, ("purpose", "vision")]));
+        assert!(code == 404 && json::dumps(&e).contains("keeps no uploaded files"));
+    }
 
     #[test]
     fn host_names_are_read() {

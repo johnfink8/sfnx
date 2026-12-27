@@ -1,6 +1,7 @@
 //! What the parts of the server ask of each other: the engine, the reply's parser and the picture encoder.
 //! Results are pushed: a producer calls its sink and stops cleanly when the sink says `Flow::Stop`.
 use crate::error::{Error, Result};
+use crate::files::Stored;
 use crate::value::J;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -167,6 +168,8 @@ pub enum ImageSource {
     Named(String),
     /// A URL's downloaded bytes.
     Bytes(Arc<Vec<u8>>),
+    /// An uploaded file.
+    Stored(Arc<Stored>),
 }
 
 /// `Err(ClientGone)` once the client has left.

@@ -204,6 +204,13 @@ impl AsyncWrite for Socket {
     }
 }
 
+/// A field of a form.
+pub struct Field {
+    pub name: String,
+    pub file_name: Option<String>,
+    pub value: Bytes,
+}
+
 struct Piece {
     bytes: Bytes,
     /// It carries model output.
@@ -324,6 +331,22 @@ impl Conn {
         })?;
         self.body = None;
         Ok(out)
+    }
+
+    /// The body's fields, sent as multipart/form-data.
+    pub fn form(&mut self) -> Result<Vec<Field>> {
+        let boundary = multer::parse_boundary(self.request.header("Content-Type").unwrap_or(""));
+        let boundary = boundary.map_err(|e| Error::Body(415, format!("send the file as multipart/form-data: {e}")))?;
+        let bad = |e: multer::Error| Error::Body(400, format!("the form could not be read: {e}"));
+        let body = http_body_util::Full::new(Bytes::from(self.body()?)).into_data_stream();
+        self.runtime.block_on(async {
+            let (mut form, mut fields) = (multer::Multipart::new(body, boundary), vec![]);
+            while let Some(f) = form.next_field().await.map_err(bad)? {
+                let (name, file_name) = (f.name().unwrap_or("").to_owned(), f.file_name().map(str::to_owned));
+                fields.push(Field { name, file_name, value: f.bytes().await.map_err(bad)? });
+            }
+            Ok(fields)
+        })
     }
 
     fn begin(&mut self, status: u16, headers: &[(&str, &str)], length: Option<u64>) -> io::Result<()> {

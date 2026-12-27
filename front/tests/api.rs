@@ -2,6 +2,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sfnx_front::contract::{Event, ToolCall};
+use sfnx_front::convert::{Picture, images_of};
 use sfnx_front::error::{Error, Result};
 use sfnx_front::responses::{self, Assembler, ENCRYPTED_PREFIX, Request, input_messages};
 use sfnx_front::service::{Done, Out};
@@ -265,7 +266,10 @@ fn unsupported_items_are_named() {
         (r#"[{"role": "user", "content": [{"type": "hologram"}]}]"#, "input[0].content[0].type"),
         (r#"[{"role": "user", "content": [{"type": "input_text"}]}]"#, "input[0].content[0].text"),
         (r#"[{"role": "user", "content": {"type": "input_text", "text": "x"}}]"#, "input[0].content"),
-        (r#"[{"role": "user", "content": [{"type": "input_image", "file_id": "f"}]}]"#, "input[0].content[0].image_url"),
+        (r#"[{"role": "user", "content": [{"type": "input_image"}]}]"#, "input[0].content[0].image_url"),
+        (r#"[{"role": "user", "content": [{"type": "input_image", "image_url": "u", "file_id": "f"}]}]"#, "input[0].content[0]"),
+        (r#"[{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]"#, "input[0].content[0].file_id"),
+        (r#"[{"role": "assistant", "content": [{"type": "input_image", "file_id": "f"}]}]"#, "input[0].content"),
         (r#"[{"role": "system", "content": [{"type": "input_image", "image_url": "u"}]}]"#, "input[0].content"),
         (r#"["x"]"#, "input[0]"),
         (r#"[{"type": "function_call", "name": "f", "arguments": "{}"}]"#, "input[0].call_id"),
@@ -279,6 +283,9 @@ fn unsupported_items_are_named() {
         assert_eq!(param(e).as_deref(), Some(want));
     }
     assert!(input_messages(&j("{}")).is_err());
+    let uploaded = r#"{"input": [{"type": "function_call_output", "call_id": "c", "output": [{"type": "input_image", "file_id": "f"}]}]}"#;
+    let want = Picture::Uploaded { id: "f".into(), at: "input[0].output[0].file_id".into() };
+    assert_eq!(images_of(&input_messages(&j(uploaded)).expect("messages")), [want]);
     let files = r#"{"input": [{"role": "user", "content": [{"type": "input_text", "text": "see"}, {"type": "input_file", "filename": "a.pdf", "file_data": "AA"}]}]}"#;
     assert_eq!(s(&input_messages(&j(files)).expect("messages")[0], "content"), "see\n[a.pdf omitted: this server reads only text and images]");
 }

@@ -1,7 +1,7 @@
 //! OpenAI's Responses API, stateless, over the chat path. Nothing is stored: the client sends the whole conversation in
 //! `input` every time, the reasoning, messages and calls of earlier answers included. Codex CLI is the first client.
 use crate::contract::Event;
-use crate::convert::{Chat, LATE_NOTE, Part, check_tool, content_of, omitted, thinking_kwargs, token_limit, tool_arguments};
+use crate::convert::{Chat, LATE_NOTE, Part, Picture, check_tool, content_of, omitted, thinking_kwargs, token_limit, tool_arguments};
 use crate::error::{Error, Result};
 use crate::fields::{array, given, missing, name, object, objects, refuse, text, under, unsupported, wrong};
 use crate::json;
@@ -82,10 +82,15 @@ fn part(p: &J, at: &str) -> Result<Part> {
     match name(p, "type", at)? {
         "input_text" | "output_text" | "text" | "summary_text" | "reasoning_text" => own("text"),
         "refusal" => own("refusal"),
-        "input_image" => match text(p, "image_url", at)?.filter(|u| !u.is_empty()) {
-            Some(url) => Ok(Part::Image(url.to_owned())),
-            None => Err(unsupported(&under(at, "image_url"), "an image must be given as image_url (a data: or http(s) URL): this server keeps no files")),
+        "input_image" => match (text(p, "image_url", at)?.filter(|u| !u.is_empty()), given(p, "file_id")) {
+            (Some(_), Some(_)) => Err(refuse(at, "an input_image has an image_url or a file_id, not both")),
+            (Some(url), None) => Ok(Part::Image(Picture::Source(url.to_owned()))),
+            (None, Some(_)) => Ok(Part::Image(Picture::uploaded(p, "file_id", at)?)),
+            (None, None) => Err(missing(&under(at, "image_url"))),
         },
+        "input_file" if given(p, "file_id").is_some() => {
+            Err(refuse(&under(at, "file_id"), "an input_file cannot name an uploaded file: this server keeps only pictures, which go in an input_image"))
+        }
         "input_file" => Ok(omitted(text(p, "filename", at)?.unwrap_or("a file"))),
         "input_audio" => Ok(omitted("a recording")),
         kind => Err(refuse(&under(at, "type"), format!("content parts of type {kind:?} are not part of this API: input_text, input_image and input_file are"))),

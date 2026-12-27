@@ -175,12 +175,20 @@ impl Encoder {
 
     /// `keep`: the pictures this request has already, whose files stay. EngineDied: the encoder has ended.
     fn encode(&self, source: &ImageSource, keep: &[Encoded]) -> Result<Encoded> {
-        let sent = match source {
-            ImageSource::Named(s) => Cow::Owned(load(s)?),
-            ImageSource::Bytes(b) => Cow::Borrowed(b.as_slice()),
+        let known = |hash: [u8; 32]| self.find(|k| k.sent == Some(hash) || k.key == key_of(&hash));
+        let (sent, hash) = match source {
+            ImageSource::Named(s) => (Cow::Owned(load(s)?), None),
+            ImageSource::Bytes(b) => (Cow::Borrowed(b.as_slice()), None),
+            ImageSource::Stored(f) => {
+                // read only when it is to be encoded
+                if let Some(e) = known(f.sha256)? {
+                    return Ok(e);
+                }
+                (Cow::Owned(f.read()?), Some(f.sha256))
+            }
         };
-        let hash: [u8; 32] = Sha256::digest(&sent).into();
-        if let Some(e) = self.find(|k| k.sent == Some(hash))? {
+        let hash = hash.unwrap_or_else(|| Sha256::digest(&sent).into());
+        if let Some(e) = known(hash)? {
             return Ok(e);
         }
         if lock(&self.ends).iter().any(|(h, n, last)| *h == hash && *n >= 2 && last.elapsed() < REFUSED) {
@@ -189,7 +197,7 @@ impl Encoder {
         let data = normalize(&sent)?;
         let converted = matches!(data, Cow::Owned(_));
         let digest: [u8; 32] = if converted { Sha256::digest(&data).into() } else { hash };
-        let key: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let key = key_of(&digest);
         if let Some(e) = self.find(|k| k.key == key)? {
             return Ok(e);
         }
@@ -299,6 +307,11 @@ impl Vision for Encoder {
         }
         Ok(out)
     }
+}
+
+/// A picture's name in the cache and to the engine, from the hash of what the encoder is given.
+fn key_of(hash: &[u8; 32]) -> String {
+    hash[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file of the server's own could not be written: no fault of the request.

@@ -54,5 +54,8 @@
   "model": "models/NemoChonk-Nano-95B-A7B/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf",
   "gpu": true,
   "max_tokens": 1024
+ },
+ "files": {
+  "dir": "~/.local/state/sfnx/files"
  }
 }

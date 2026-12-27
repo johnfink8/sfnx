@@ -40,7 +40,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `files`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`. Each has one type, as in the shipped configs: a value of another one (`"true"` for `true`, `100.0`
@@ -50,6 +50,31 @@ for a count, a number in `env`) stops the start too. The `vision` section takes 
 `vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
 engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
 put together again; its pictures aren't encoded again while the encoder has them (its last 64).
+
+`files` turns on uploads (`/v1/files`), so a client sends a picture once and names it by its id in every later turn:
+`{"dir": "~/.local/state/sfnx/files", "max_mib": 10240, "idle_s": 3600}`. `dir` keeps them across restarts (a relative
+one is the `cwd`'s, so keep it outside a release that is replaced); one server uses it at a time. `max_mib` (default
+10240) is what they may hold in all: an upload beyond it is refused, and nothing is deleted to make room. A picture
+that no prompt has named for `idle_s` (default 3600, an hour) is deleted, restarts or not. OpenAI's and Anthropic's
+servers keep files until they are deleted; `expires_at` says when this one would go, and moves each time a prompt
+names it. A client's own `expires_after` or `expires_in_seconds` can only end it sooner. One found damaged at the
+start is named in the journal and left for you to remove; it does not count. `files` needs the `vision` section, as
+only pictures are taken: an upload is judged by its first bytes, and the encoder reads it when a prompt first names
+it. Anyone who may use the server may use, list and delete every file.
+
+```bash
+curl -F purpose=vision -F file=@shot.png http://localhost:8080/v1/files     # {"id": "file-…", …}
+```
+
+| API | a picture by its id |
+|---|---|
+| Responses | `{"type": "input_image", "file_id": "file-…"}` |
+| Messages | `{"type": "image", "source": {"type": "file", "file_id": "file-…"}}` |
+| Chat Completions | `{"type": "file", "file": {"file_id": "file-…"}}` |
+
+`/v1/files` answers in Anthropic's words when the request has an `anthropic-version` header, else in OpenAI's. An id that
+names no picture (any more) is a 404 in Messages, and in the other two a 400 with the code `file_not_found` that names the
+field: upload the picture again.
 
 What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
 deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
@@ -62,6 +87,9 @@ tools (`bash_…`, `text_editor_…`: send them with an `input_schema`). A field
 OpenAI's and Anthropic's servers without a refusal:
 
 - files, PDFs and audio aren't read: the prompt says in their place that they were left out;
+- a chat completions `file` part whose `file_id` names an uploaded picture is that picture: OpenAI's own `image_url` part
+  takes no id;
+- an upload cannot be downloaded again, on OpenAI's `/v1/files` either;
 - `strict` on a chat completions tool is accepted and not enforced; the Responses API checks a strict tool's arguments;
 - `store: true` is accepted and nothing is kept: the answer says `store: false`;
 - `/v1/messages` works without `max_tokens`: the reply may then fill the context;

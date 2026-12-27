@@ -4,7 +4,7 @@ The page the server shows (Chat, Monitor, About): `web/` is compiled into `bin/s
 change to either needs a `make`. `web_sampling.test.mjs` runs the page's own functions in node.
 
 The server is sFNX's HTTP side: OpenAI chat completions and responses, Anthropic messages, tools and strict tools, JSON
-formats, pictures (through `bin/sfnx-vision`) and the conversation cache's keep points. It turns requests into token ids
+formats, pictures (through `bin/sfnx-vision`; uploaded once and named by id with `/v1/files`) and the conversation cache's keep points. It turns requests into token ids
 for `bin/sfnx` over its line protocol and streams the text back.
 
 ```bash
@@ -12,6 +12,7 @@ make bin/sfnx-front                                                # needs Rust 
 bin/sfnx-front --engine sfnx --config serve/sfnx.json              # what serve/run.sh and sfnx.service run
 cargo test --manifest-path front/Cargo.toml -- --include-ignored    # no GPU
 python3 front/fake/stress.py /tmp/stress --pack data/tokenizer-nano -- bin/sfnx-front    # against a scripted engine
+python3 front/fake/uploads.py /tmp/uploads --pack data/tokenizer-nano -- bin/sfnx-front  # uploaded pictures, the same way
 ```
 
 The config's keys and the server's `STRATA_*` environment variables are listed in [docs/config.md](../docs/config.md).
