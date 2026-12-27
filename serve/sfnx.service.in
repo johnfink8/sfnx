@@ -7,11 +7,11 @@ Wants=network-online.target
 Type=simple
 User=@USER@
 Group=@GROUP@
-# sFNX's front end (front/) drives the engine named in the config. A template: `make install` fills in the
+# sFNX's server (bin/sfnx-front) drives the engine named in the config. A template: `make install` fills in the
 # checkout (@ROOT@), the config (@CONFIG@: serve/sfnx.json, or CONFIG=path) and the user who runs it
 WorkingDirectory=@ROOT@
-ExecStart=@ROOT@/.venv/bin/python -m front.server --engine sfnx --config @CONFIG@ --port 8080 --host 0.0.0.0
-Environment=PYTHONUNBUFFERED=1 STRATA_DEBUG=1
+ExecStart=@ROOT@/bin/sfnx-front --engine sfnx --config @CONFIG@ --port 8080 --host 0.0.0.0
+Environment=STRATA_DEBUG=1
 LimitMEMLOCK=infinity
 # ~72 GiB of weights from the page cache (minutes from the SSD when cold)
 TimeoutStartSec=30min

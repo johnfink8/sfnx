@@ -221,8 +221,9 @@ int main() {
         }
         cases += 1;
     }
-    // choose_rows under batched calls: plan_rows' plan is still the best candidate with the shared depth priced
-    {
+    // choose_rows under batched calls: plan_rows' plan is still the best candidate with the shared depth priced; and
+    // with unordered_held, a held layout's counts dealt to the lanes in any order are held
+    for (const bool unordered : {false, true}) {
         fnx::RowCost cb = c;
         cb.batched = true;
         for (int it = 0; it < 600; ++it) {
@@ -251,11 +252,12 @@ int main() {
                 }
                 return rows <= ROWS;
             };
-            auto held_d = [&](const std::vector<int>& d) {
-                for (const auto& h : held) {
-                    bool same = true;
-                    for (int i = 0; i < n; ++i) same = same && h[(size_t) i] == d[(size_t) i] + 1;
-                    if (same) return true;
+            auto held_d = [&](std::vector<int> d) {
+                for (int& k : d) ++k;
+                if (unordered) std::sort(d.begin(), d.end());
+                for (auto h : held) {
+                    if (unordered) std::sort(h.begin(), h.end());
+                    if (h == d) return true;
                 }
                 return false;
             };
@@ -263,8 +265,8 @@ int main() {
                 for (auto& x : o) x.explore = false;
                 return o;
             };
-            const std::vector<int> d = fnx::choose_rows(L, ROWS, base, cb, held, cap);
-            const std::vector<int> d0 = fnx::choose_rows(bare(L), ROWS, base, cb, held, cap);
+            const std::vector<int> d = fnx::choose_rows(L, ROWS, base, cb, held, cap, unordered);
+            const std::vector<int> d0 = fnx::choose_rows(bare(L), ROWS, base, cb, held, cap, unordered);
             if (!fits(d) || !fits(d0)) {
                 std::printf("batch choose case %d: a plan past the offers or the rows\n", it);
                 ++fails;

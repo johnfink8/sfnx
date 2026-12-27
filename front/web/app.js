@@ -464,7 +464,7 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept, lastR
       const open = r.record ? ` class="req-row" data-record="${esc(r.record)}" tabindex="0" title="Show this request's prompt, answer and timings"` : "";
       return `<tr${open}><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt_tokens)}</td>
         <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        <td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+        <td class="num"${r.request_s == null ? ` title="The engine's part only: no full time was recorded"` : ""}>${r.request_s == null ? `${fmt(r.duration_s, 1)} s*` : `${fmt(r.request_s, 2)} s`}</td></tr>`;
     }).join("");
   }
   const all = $("req-all");
@@ -707,7 +707,7 @@ function apiMessages() {
 }
 // #1392: a turn with no answer text (only reasoning, a stop before the first content token, or an error) still goes
 // back as an assistant turn, so the history keeps alternating and a reasoning model sees that it already answered.
-// The server leaves such a turn out of the prompt itself (front/frontend.py, #843); reasoning_content rides along.
+// The server leaves a turn with neither text nor reasoning out of the prompt (front/src/template.rs).
 function assistantMessages(m) {
   const msg = {role: "assistant", content: m.text || ""};
   if (!m.text && m.reasoning) msg.reasoning_content = m.reasoning;
@@ -737,7 +737,7 @@ async function send() {
   busy = {controller, msg: m};
   setBusy(true);
 
-  const body = {model: health.model, messages: apiMessages(), stream: true,
+  const body = {model: health.model, messages: apiMessages(), stream: true, stream_options: {include_usage: true},
                 reasoning_effort: settings.thinking};
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
@@ -971,6 +971,7 @@ function renderRequest(d) {
     ["Mode", d.stream ? "streamed" : "one JSON response"],
     ["Waited", d.queue_s || d.load_s ? `${secs(d.queue_s)} in the queue${d.load_s ? `, ${secs(d.load_s)} restarting the engine` : ""}` : null],
     ["First token", secs(d.first_token_s)],
+    ["Arrival to last token", secs(d.request_s)],
     ["Wall time", secs(d.wallclock_s)],
   ]);
   const rows = [];

@@ -46,8 +46,8 @@ struct Dist {
 };
 Dist make_dist(const std::vector<std::pair<float, int>>& cand, const Sampling& s);
 int draw(const Dist& d, double u);
-// n-gram lookup drafts: the tokens after the latest earlier place of ctx's last 3 tokens, if the first of them is d1
-// (d1 < 0: whatever it is), as many as the match is long (the 3 tokens and how far before them the two places still
+// n-gram lookup drafts: the tokens after the latest earlier place of ctx's last 3 tokens that d1 follows (d1 < 0: the
+// latest one, whatever follows), as many as the match is long (the 3 tokens and how far before them the two places still
 // agree), 3 to lk; none when lk is 0. Never an image cell
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1);
 

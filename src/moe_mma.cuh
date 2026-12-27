@@ -15,7 +15,7 @@ namespace {
 
 // a k-step of MM_KC columns; a K-quant row takes MM_TPR threads (16 quant bytes, 32 weights each), so one pass of the
 // block's threads fills a row count of Threads / MM_TPR; tile rows are padded to MM_LD halves (8: the fewest bank conflicts)
-constexpr int MM_BM = 64, MM_KC = 64, MM_TPR = MM_KC / 32, MM_THREADS = 128, MM_PASS = MM_THREADS / MM_TPR, MM_LD = MM_KC + 8;
+constexpr int MM_BM = 64, MM_KC = 64, MM_TPR = MM_KC / 32, MM_THREADS = 128, MM_LD = MM_KC + 8;
 // a K-quant tile's thread: its row and which half of the step's 64 columns (MM_TPR = 2). Eight threads in a row take 8
 // rows at the same columns, so a quarter-warp's 16-byte stores hit 8 different bank groups (a 144-byte row stride); both
 // halves of a row are still fetched by one warp (threads t and t + 8)
@@ -52,7 +52,7 @@ __device__ __forceinline__ void mm_store8(__half* dst, const __half2* h) {
     reinterpret_cast<uint4*>(dst)[1] = *reinterpret_cast<const uint4*>(h + 4);
 }
 
-// One k-step of the weight tile, MM_PASS rows x kc columns from column k0: fetch() reads this thread's raw bytes,
+// One k-step of the weight tile, a pass's rows x kc columns from column k0: fetch() reads this thread's raw bytes,
 // put() writes their f16 values into shared memory, row stride MM_LD. The quants become f16 exactly (the 0x6400
 // trick) and one half fma applies the scale: for Q5_1 and Q8_0 that is llama.cpp's dequantize_block_* value (its f32
 // d * q + m is exact, rounded once to f16); for the K-quants the sub-block scale d * sc and min dmin * m are f16 here,

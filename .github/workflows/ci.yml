@@ -1,8 +1,10 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the front end's tests pass with none skipped. Not built: the
-# picture encoder link and reference tools, which need llama.cpp's CUDA libraries. Nano's encoder objects compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
-# on the V100s before merging.
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine, picture encoder and contract on
+# sm_70 with two and three cards, its portable kernels on two sm_70 and three sm_86), the CPU checks pass, and the
+# server's tests pass. Not built: the link of the encoder on llama.cpp's mtmd and the reference tools, which need
+# llama.cpp's CUDA libraries. Its objects for Nano compile separately. The GPU checks (AGENTS.md, docs/verification.md)
+# are run on cards by the author and again on the V100s before merging.
 name: CI
 
 on:
@@ -20,7 +22,7 @@ concurrency:
 
 jobs:
   engine:
-    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards
+    name: engine ${{ matrix.model || 'fnx' }} sm_${{ matrix.arch }}, ${{ matrix.ncard }} cards${{ matrix.portable && ', portable' || '' }}
     runs-on: ubuntu-24.04
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     strategy:
@@ -43,20 +45,25 @@ jobs:
             arch: 70
             ncard: 4
             targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
-          # Nano: its engine and contract programs, not its picture encoder (llama.cpp-nano's libraries)
+          # Nano: its engine, its own picture encoder and contract programs, not the CPU fallback (llama.cpp-nano's libraries)
           - model: nano
             arch: 70
             ncard: 2
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           - model: nano
             arch: 70
             ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
-          # Three cards on another architecture keep the portable Nano kernels.
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
+          # the portable Nano kernels: on two V100s when asked for, and on any other architecture
+          - model: nano
+            arch: 70
+            ncard: 2
+            portable: 1
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           - model: nano
             arch: 86
             ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -97,9 +104,16 @@ jobs:
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
+      - name: llama.cpp at 3ea58b12 (Nano's picture decoder)
+        if: matrix.model == 'nano'
+        run: |
+          git init -q llama.cpp-nano
+          git -C llama.cpp-nano fetch -q --depth 1 https://github.com/ggml-org/llama.cpp 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
+          git -C llama.cpp-nano checkout -q FETCH_HEAD
       - name: Build
-        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
+        run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} FNX_NANO_PORTABLE=${{ matrix.portable || 0 }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
       - run: bin/sfnx_input_test
+      - run: bin/picture_rows_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano'
       - run: bin/pf_ring_plan_test
@@ -130,13 +144,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - name: Install
-        run: python -m venv .venv && .venv/bin/pip install -q '.[test]'
-      - name: node (front/test_web_sampling.py runs the web page's functions in it)
-        run: node --version
-      - run: .venv/bin/python -m pytest -q front/
-        env:
-          FNX_NO_SKIPS: "1"
+      - run: make bin/sfnx-front
+      - run: cargo test --locked --manifest-path front/Cargo.toml --target-dir build/front -- --include-ignored
+      - name: the server against a scripted engine (clients that leave, crashes, hangs)
+        run: python3 front/fake/stress.py build/stress --pack data/tokenizer-nano -- bin/sfnx-front
+      - run: node --test front/web_sampling.test.mjs

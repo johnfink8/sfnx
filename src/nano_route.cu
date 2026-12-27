@@ -1,8 +1,5 @@
 #define EXPERTS 512
 #define PICKS 10
-// the chunk cap the object is built for: 2,560 on two cards (NANO_PFR), 2,048 on three; the kernel's
-// tiles and job ranges are dynamic in rows
-#define MAX_ROWS 2560
 #define ENTRY route_512_10_2048_512_1
 #define TILE 512
 #define WARPS 1
@@ -114,7 +111,7 @@ __global__ void scatter(const int* ids, int n, const unsigned* ranges, BigJob* u
 
 extern "C" cudaError_t ENTRY(const int* ids, int rows, int* off, int* list, fnx::BigJob* up, fnx::BigJob* down,
                              int* jobs, cudaStream_t stream) {
-    if (rows < 1 || rows > MAX_ROWS || !ids || !off || !list || !jobs || !up || !down) return cudaErrorInvalidValue;
+    if (rows < 1 || rows > fnx::ROUTE_ROWS || !ids || !off || !list || !jobs || !up || !down) return cudaErrorInvalidValue;
     int n = rows * K;
     // Below E picks, borrow off for the sole histogram. Prefix consumes
     // each count before overwriting it. No tile needs an offset then.

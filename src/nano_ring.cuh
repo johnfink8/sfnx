@@ -78,7 +78,7 @@ static __global__ void __launch_bounds__(256) k_nano_ring(R3 r, float* x, int wi
 #elif FNX_NCARD == 2
 // Two cards: a sum is one exchange, not the ring's two hops (reduce, then spread). Each card
 // sends its whole partial to the other card's `in` buffer and reads the other's from its own;
-// the stored value is the ring's: fp16(fp16(other's partial) + local), identical on both cards.
+// both add the two partials as fp16, so they store the same bits: each picks the experts it computes from its own copy.
 static_assert(N % 3 == 0 && NANO_RW % 3 == 0);
 constexpr size_t NR_SET = (size_t) MAXT * NR_NT;
 static constexpr size_t nr_in_words() { return 2 * NR_SET; }
@@ -93,7 +93,8 @@ static __global__ void __launch_bounds__(256) k_nano_ring(R3 r, float* x, int wi
     for (int e = tid; e < T * nt; e += n) {
         const int t = e / nt, i = e % nt, j = 3 * i;
         float* row = x + (size_t) t * stride;
-        const float a = row[j], b = row[j + 1], c = row[j + 2];
+        const float a = __half2float(__float2half_rn(row[j])), b = __half2float(__float2half_rn(row[j + 1])),
+                    c = __half2float(__float2half_rn(row[j + 2]));
         r3_put(out + (size_t) t * NR_NT + i, a, b, c, tag, r.err);
         const float3 v = r3_take(in + (size_t) t * NR_NT + i, tag, r.err);
         const float ua = v.x + a, ub = v.y + b, uc = v.z + c;

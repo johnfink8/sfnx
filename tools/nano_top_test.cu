@@ -115,7 +115,7 @@ void check_tiles() {
     std::fill_n(pool, nano_page(), 0);
     std::fill_n(q, heads * HD, 0.f);
     for (int i = 0; i < NANO_PP; ++i)
-        std::fill_n(pool + i * NANO_KVW + HD, HD, __half_as_ushort(__float2half(float(i / 64))));
+        std::fill_n(pool + i * 2 * HD + HD, HD, __half_as_ushort(__float2half(float(i / 64))));
     for (int n : {64, 65, 128, 129, 192, 255, 256}) {
         *pos = n - 1;
         float sum = 0;
@@ -149,7 +149,7 @@ void check_lanes() {
     for (int i = 0; i < 4 * pages; ++i)
         for (int j = 0; j < NANO_PP; ++j)
             for (int k = 0; k < D; ++k)
-                pool[i * nano_page() + j * NANO_KVW + 2 * HD + k] =
+                pool[i * nano_page() + NANO_KEYS + j * D + k] =
                     __half_as_ushort(__float2half(((int) (rng() % 257) - 128) / 128.f));
     for (int i = 0; i < T * H * D; ++i) q[i] = ((int) (rng() % 257) - 128) / 128.f;
     for (int i = 0; i < T * H; ++i) w[i] = (rng() % 257) / 256.f;

@@ -23,7 +23,8 @@ namespace fnx {
 // The 27B's rows (make FNX_MODEL=27b; s27_run S27_BENCH=1, 2026-10-29): verify 16.1 ms at 1 row, 24.8 at 8 (~1.24 a row),
 // 42.8 at 16 (~2.25 a row past 8); its draft-layer calls and groups are Flash-Next's numbers, not measured on it
 // The Nano's two-card rows (make FNX_MODEL=nano FNX_NCARD=2, 2026-12-27): verify 11.28 ms at 1 row, ~1.4 a row to 8, a
-// draft-layer call 0.88 ms (~2.14 ms over 2.42 calls a round); rows past 8 and groups are the other builds' numbers
+// draft-layer call 0.88 ms (~2.14 ms over 2.42 calls a round); rows past 8 are an estimate and groups Flash-Next's number, not
+// measured on it
 struct RowCost {
 #if FNX_27B
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;

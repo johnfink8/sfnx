@@ -347,21 +347,24 @@ expert in VRAM.
 | Prompt | | Top-1 agrees | KL mean |
 | --- | --- | --- | --- |
 | Code edit | the bar: llama.cpp CPU against CUDA | | 3.31e-3 |
-| | sFNX, three cards, against CPU | 98.44% | 1.98e-3 |
-| | sFNX, three cards, against CUDA | 96.88% | 2.52e-3 |
-| | sFNX, two cards, against CPU | 98.44% | 2.20e-3 (windows), 2.08e-3 (prompt path) |
+| | sFNX, three cards, against CPU | 96.88% | 2.21e-3 |
+| | sFNX, three cards, against CUDA | 95.31% | 1.25e-3 |
+| | sFNX, two cards, against CPU | 98.44% | 1.47e-3 |
+| | sFNX, two cards, against CUDA | 96.88% | 1.82e-3 |
 | 6k prompt | the bar: llama.cpp CPU against CUDA | | 3.76e-3 |
-| | sFNX, three cards, against CPU | 95.31% | 3.14e-3 |
-| | sFNX, three cards, against CUDA | 96.88% | 3.19e-3 |
-| | sFNX, two cards, against CPU | 98.44% / 100% | 3.53e-3 (windows), 3.59e-3 (prompt path) |
+| | sFNX, three cards, against CPU | 98.44% | 2.85e-3 |
+| | sFNX, three cards, against CUDA | 100% | 1.40e-3 |
+| | sFNX, two cards, against CPU | 96.88% | 2.90e-3 |
+| | sFNX, two cards, against CUDA | 98.44% | 3.44e-3 |
+| | sFNX, two cards, 8 GiB of experts in RAM, against CPU | 98.44% | 3.04e-3 |
+| | sFNX, two cards, 8 GiB of experts in RAM, against CUDA | 100% | 1.49e-3 |
 
-The prompt path (two 2,048-row chunks a pass, the indexer's scores and attention on the tensor cores) against sFNX's own
-windows over the same prompt: KL 2.04e-3 on the edit (64 of 64 top-1) and 3.17e-3 on the 6k prompt (62 of 64). On the
-three-card V100 schedule (`src/nano_v100/`), `bin/nano_pair` matched main's five full-vocabulary follow-up logit
-snapshots and six seeded prose sequences byte for byte ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+Measured 2026-12-27 on the V100 kernels (`src/nano_v100/`), the prompt read by the prompt path (`FNX_PREFILL=1`) and the
+64 steps in windows of 5.
 
-- **Experts in RAM** (`FNX_EXPERT_RAM_GIB=16` on two cards): logits byte for byte those of every expert in VRAM, on both
-  prompts, by windows and by the prompt path.
+- **Experts in RAM** on two cards: a prompt's last pass of at most 2,048 rows is read as one chunk instead of two, so the
+  logits are not byte for byte those of every expert in VRAM; the stages (`FNX_NANO_STAGE_MIB=0` or not) do not change
+  them.
 - **Lanes** (`fnx_run lanes_greedy`, 6 lanes of `nano_long6k` rotated, 24 tokens each): every lane's tokens as alone.
 - **The indexer's top 2,048** (`bin/nano_top_test`): the selection kernel against a CPU stable sort on 36 cases with
   ties, negatives and signed zeros, plus attention tile reads across 64-key boundaries and at the native context limit.
@@ -383,6 +386,7 @@ tools/s27.sh bin/fnx_run "$MODEL" check_mtp ref/nano_long6k.bin "$MTP" 1 15 16 1
 tools/s27.sh bin/fnx_run "$MODEL" check_hybrid ref/nano_long6k.bin "$MTP"
 FNX_BATCH_FIXED=2 tools/s27.sh bin/fnx_run "$MODEL" check_mix ref/nano_long6k.bin "$MTP"
 tools/s27.sh bin/fnx_run "$MODEL" check_drafts ref/nano_long6k.bin "$MTP"
+tools/s27.sh bin/fnx_run "$MODEL" check_lanes ref/nano_long6k.bin "$MTP"
 FNX_LANES=12 tools/s27.sh bin/fnx_run "$MODEL" lanes_greedy ref/nano_long6k.bin 6 24
 ```
 
@@ -398,21 +402,31 @@ tools/s27.sh "$PWD/bin/nano_pair" "$MODEL" "$MTP" /tmp/nano-current
   with a cold read; checks that the donor scan rejects an incompatible prompt end, exact reuse counts and logits on
   earlier boundaries, parked rollbacks/extensions, final draft cells, distinct parked endings and edits inside long
   system/tools prefixes.
-- `check_mtp`: compares cache-only draft prefill against full draft windows byte for byte on each cell's owner across
-  all 17 lengths (uneven chunks, page boundaries, second pass).
+- `check_mtp`: compares cache-only draft prefill (K, V and indexer keys) against full draft windows byte for byte on
+  each cell's owner across all 17 lengths (uneven chunks, page boundaries, second pass).
 - `check_hybrid`: compares logits through restores, lane-layout changes and eviction with split K/V and segments.
 - `check_mix` and `check_drafts`: fixed proposal depth so timing cannot change sampling; compares proposals and tokens.
+- `check_lanes`: a lane's windows give the same logits when other lanes step between them (their graphs share the
+  pointer tables), and a prompt with a picture reads as it does alone after other lanes decoded, with their windows
+  between its passes and (`FNX_NANO_MIX`) beside them. After those windows and prompts the head's read of each card's
+  residual streams must be the same bytes on all, since each card picks its experts from its own. Run it again with
+  `FNX_EXPERT_RAM_GIB=16` (without the `FNX_NANO_MIX` settings): decoding then moves experts in and out of VRAM between
+  the reads.
 - `tools/nano_pressure.py`: caps the pool at 837 pages and verifies a 196,580-token read completes while another lane
-  decodes (270 tokens alongside the read on 2026-12-22).
+  decodes (267 tokens alongside the read on 2026-12-27).
 - `bin/sample_test`: six-lane adaptive drafts against plain sampling over 600 seeds per mode (32 position checks passed;
   omit `SAMPLE_TEST_LANES=6` for the full panel including mixed greedy and sampled lanes).
 - `bin/nano_pair`: writes `.logits` and `.tokens` files for `cmp` against another build.
 
 ### Nano image requests
 
-On three idle V100s run [vision/split/check.sh](../vision/split/README.md) before starting the server. Both the split
-(9 / 9 / 12) and single-GPU builds matched the upstream mtmd encoder byte for byte on two passes over `ref/img/sphinx.png`
-and `ref/img/cat.png`. With `serve/run.sh serve/sfnx-nano.json` running on port 8080:
+On idle V100s, before starting the server, run `bin/nano_vision_check` and `vision/nano/compare.py`
+([vision/nano/](../vision/nano/README.md#build-and-check)). `bin/sfnx-vision-nano` sizes 5,910,048 pictures (eight token limits,
+1 to 3,025) and resizes 15 (1 x 1 to 13,000 x 13,000) exactly as mtmd does, gives the same bytes on every round, and is closer to llama.cpp's CPU
+encoder than llama.cpp's CUDA encoder is on six pictures of six (2026-12-26). llama.cpp's encoder has
+[vision/split/check.sh](../vision/split/README.md): both its split (9 / 9 / 12) and single-GPU builds matched the
+upstream mtmd encoder byte for byte on two passes over `ref/img/sphinx.png` and `ref/img/cat.png`. With
+`serve/run.sh serve/sfnx-nano.json` running on port 8080:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -421,8 +435,9 @@ curl -fsS http://127.0.0.1:8080/health
 ```
 
 On 2026-12-22, `serve/sfnx-nano.json` passed all 10 API checks and all 6 image checks (`images: true`, Sphinx, headdress
-follow-up, cat in the same slot, and a picture alongside two text requests), as did GPU 2 alone and CPU fallback. Picture
-logits have no reference yet ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+follow-up, cat in the same slot, and a picture alongside two text requests), as did GPU 2 alone and CPU fallback, and on
+2026-12-26 `bin/sfnx-vision-nano`. Nano read eight 1080p pages of random words and numbers (28 to 11 px) as well through it as through
+llama.cpp's CUDA encoder: 396 and 391 words of 480 right. Picture logits have no reference yet ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 **What the checks found on the way:** six requests at once failed with a vector's size error. The batcher counted a
 lane's page room in Flash-Next's 192-position pages, and Nano's hold 256. A Nano build's `KVP_POS` is its page now,
@@ -450,7 +465,7 @@ To validate count n (n cards, `iommu=pt` or the IOMMU off, and peer access betwe
 [docs/config.md](config.md#boot-requirement)), with nothing else on the cards:
 
 1. Build: `FNX_NCARD=n make -j lab bin/sfnx test-bin ref`. The CPU checks: `bin/pf_ring_plan_test`,
-   `bin/batch_plan_test`, `bin/sfnx_input_test`, `bin/card_check_test`, `tools/build_guards_check.sh`.
+   `bin/batch_plan_test`, `bin/sfnx_input_test`, `bin/picture_rows_test`, `bin/card_check_test`, `tools/build_guards_check.sh`.
 2. llama.cpp's references, before the lab takes the cards: `ref/fnx_logref MODEL ref/P.bin STEPS ref/lgr/llama_cuda_P.lgr`
    with MODEL the UD-Q4_K_XL GGUF's first shard, for code1 and edit1 (300 steps) and long64 (200). `exact` prints the
    command for any it misses; the picture's reference is in git.
@@ -577,8 +592,12 @@ card of another arch than the build's (`src/card_check.hpp`).
 | The n-gram table read from the disk against the mapping, byte for byte, with its reads' rate (CPU; needs the model) | `bin/ple_test MODEL.gguf ref/long64.bin ref/edit1.bin` |
 | The top-k ties | `bin/topk_test` |
 | The engine's stdin handling | `bin/sfnx_input_test` |
+| The file a prompt's pictures come in: its rows, and the broken files it refuses (CPU) | `bin/picture_rows_test` |
 | The conversation cache where prompts share much: two conversations alternating on a lane, a system prompt changed near its end | `tools/lab.sh cmd cache2` |
-| The front end's own tests | `.venv/bin/python -m pytest -q front/` (591 passed, 3 skipped without the anthropic SDK, ~4 min; against fake engines, no `bin/sfnx`) |
+| The server's own tests (CPU) | `cargo test --manifest-path front/Cargo.toml -- --include-ignored`; `node --test front/web_sampling.test.mjs` |
+| The server's queue, slots, cancels, crashes and hangs, on a scripted engine (CPU, ~1 min) | `python3 front/fake/stress.py OUT --pack data/tokenizer-nano -- bin/sfnx-front` |
+| Two servers' answers to the same 1,300 requests, and the ids each sends the engine (CPU, scripted engine) | `python3 front/fake/compare.py run A --pack data/tokenizer-nano -- OLD/bin/sfnx-front`, the same with `B` and the new one, then `compare.py diff A B` |
+| A recorded set of requests on the real engine, and the time to first token of long conversations | `python3 front/replay.py record URL A.json --long` with the old build, the same into `B.json` with the new one, then `replay.py diff A.json B.json`; the times alone, at any size: `replay.py follow URL SIZE...` |
 
 Bases for the exactness runs live in `/tmp/fnx-lab-$UID`, which a reboot empties: regenerate them with the previous
 build before judging a new one (`tools/lab.sh exact base` writes one only when every prompt passes).

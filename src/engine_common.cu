@@ -42,8 +42,8 @@ float h2f(uint16_t h) {
 
 namespace {
 #if FNX_NANO
-// verify_rows()'s static natural-layout graphs kept per layout key (a bounded bank: one graph per row total
-// re-captured whenever the plan's counts or the active lanes changed)
+// verify_rows()'s static natural-layout graphs held at once, one per layout (its sorted row counts); past them the
+// least recently used is captured over
 constexpr int LAYOUT_BANK = 32;
 #endif
 // a state's pieces between a card and pageable host memory (laid end to end there), through the card's two
@@ -279,8 +279,8 @@ void Engine::warm_graphs() {
 #endif
     for (int n = 1; n <= std::min((int) lanes.size(), MAXT); ++n)
         step(std::vector<int>(lanes.begin(), lanes.begin() + n), std::vector<int>((size_t) n, tok));
-    // batched windows with drafts: static natural layouts bank apart from step()'s slots, so T = 1 (a lane's window
-    // before any drafts) is warmed too; the rest 2 .. MAXT rows over as many lanes as there are, dealt out evenly
+    // batched windows with drafts: 2 .. MAXT rows over as many lanes as there are, dealt out evenly (one row is step()'s
+    // graph). Nano without FNX_NANO_SEGMENTS holds these graphs apart from step()'s, so its one row is warmed too
     int first_rows = 2;
 #if FNX_NANO
     if (!env_flag("FNX_NANO_SEGMENTS")) first_rows = 1;
@@ -349,9 +349,11 @@ Engine::~Engine() {
     for (CardBuf* b : cb_) delete b;
 }
 
-void Engine::embed_token(int tok, int cell, float* out) const {
+void Engine::embed_token(int tok, int cell, float* out) const { embed_token(tok, cell, out, cur_); }
+
+void Engine::embed_token(int tok, int cell, float* out, int lane) const {
     if (tok >= IMAGE_TOK) {
-        for (const Image& im : lanes_[(size_t) cur_].images)
+        for (const Image& im : lanes_[(size_t) lane].images)
             if (cell >= im.cell && cell < im.cell + im.n) {
                 if (!im.rows) break;
                 std::memcpy(out, im.rows + (size_t) (cell - im.cell) * N, N * sizeof(float));
@@ -786,9 +788,10 @@ std::vector<int> Engine::verify(const std::vector<int>& tokens) {
         enqueue(T, true);
         each(download);
     } else {
-        const std::vector<int> key = graph_key({cur_});
+        std::vector<int> key = graph_key({cur_});
         size_t wslot = (size_t) T;
 #if FNX_NANO
+        key.push_back(nano_idx_stage(pos_));
         // a window graph binds its lane's state and page table pointers: under FNX_NANO_LANE_GRAPHS each lane holds its
         // own (lane 0's stays at T), so switching lanes does not re-capture the window graph
         if (cur_ && env_flag("FNX_NANO_LANE_GRAPHS")) {
@@ -972,12 +975,17 @@ std::vector<int> Engine::step(const std::vector<int>& lanes, const std::vector<i
         for (CardBuf* b : cb_)
             if (sslot >= b->batch_graphs.size()) b->batch_graphs.resize(sslot + 1);
     }
-    // the pointer tables at T may hold verify_rows()'s or another lane's pointers: re-upload them and invalidate the
-    // verify_rows() bank's table key even when step()'s graph is held
-    each(upload_tables);
-    cb_[0]->layout_loaded[(size_t) T].clear();
 #endif
     const std::vector<int> bkey = graph_key(lanes);
+#if FNX_NANO
+    // the pointer tables at T are shared with verify_rows() and, under FNX_NANO_LANE_GRAPHS, with the other lanes'
+    // graphs: a held graph runs on its own lanes' pointers only if they are the ones loaded
+    if (cb_[0]->layout_loaded[(size_t) T] != bkey) {
+        cb_[0]->layout_loaded[(size_t) T].clear();
+        each(upload_tables);
+        cb_[0]->layout_loaded[(size_t) T] = bkey;
+    }
+#endif
     if (cb_[0]->batch_graphs[sslot].key != bkey || !cb_[0]->batch_graphs[sslot].exec) {
         each([&](int c, CardBuf& b, const CardW&) {
 #if !FNX_NANO
@@ -1256,6 +1264,7 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
     if (banked) {
         const auto tc = std::chrono::steady_clock::now();
         if (!bhit || cb_[0]->layout_loaded[(size_t) T] != key) {
+            cb_[0]->layout_loaded[(size_t) T].clear();
             each(upload_tables);
             cb_[0]->layout_loaded[(size_t) T] = key;
         }
@@ -1273,13 +1282,19 @@ std::vector<int> Engine::verify_rows(const std::vector<int>& lanes, const std::v
         }
         cb_[0]->layout_graphs[bslot].lanes_used = lanes;
         cb_[0]->layout_graphs[bslot].counts_used = counts;
-    } else
+    }
+    // step() and the other strategy's graph load their own tables at T: a held graph's key alone does not say whose are there
+    if (cb_[0]->layout_loaded[(size_t) T] != key) refresh = true;
+    if (!banked)
 #endif
     if (refresh || cb_[0]->batch_graphs[graph].key != key || !cb_[0]->batch_graphs[graph].exec) {
         // Nano's dynamic GDP grid depends only on T. Refresh the pointer tables on a layout change.
         const auto& slot = cb_[0]->batch_graphs[graph];
-        const bool reuse = dynamic && slot.exec && std::find(slot.key.begin(), slot.key.end(), -2) != slot.key.end();
+        const bool reuse = slot.exec && (slot.key == key || (dynamic && std::find(slot.key.begin(), slot.key.end(), -2) != slot.key.end()));
         const auto tc = std::chrono::steady_clock::now();
+#if FNX_NANO
+        cb_[0]->layout_loaded[(size_t) T].clear();
+#endif
         each(upload_tables);
 #if FNX_NANO
         cb_[0]->layout_loaded[(size_t) T] = key;
@@ -1524,7 +1539,7 @@ int Engine::draft_rows(const std::vector<const float*>& src, int T, const std::v
     std::vector<int> key = graph_key({cur_});
 #if FNX_NANO
     // the draft block's own indexer stage: its rows end at pos0 + T <= pos0 + MAXT
-    key.push_back((pos0 + MAXT > nano::IDX_TOP ? 1 : 0) | (pos0 + MAXT >= NANO_IDX_STRIPE_MIN ? 2 : 0));
+    key.push_back(nano_idx_stage(pos0));
 #endif
     if (cb_[0]->mtp_graphs[slot].key != key || !cb_[0]->mtp_graphs[slot].exec) {   // capturing queues no work
         for (CardBuf* b : cb_) {

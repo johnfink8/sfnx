@@ -27,7 +27,7 @@ split tensors assume NVLink, and split attention by heads, which needs 2, 4 or 8
 
 ## Speed
 
-Q8_0 at prod's config (`serve/sfnx.json`), one request through `front/` (`serve/solo_decode.sh` on prod) unless the
+Q8_0 at prod's config (`serve/sfnx.json`), one request through the server (`serve/solo_decode.sh` on prod) unless the
 row says otherwise. Every run behind these numbers, with its method:
 [docs/benchmarks.md](docs/benchmarks.md#qwen4-35b-a3b).
 
@@ -44,6 +44,10 @@ within the widest gap between llama.cpp's own ways of running it on every prompt
 ([docs/verification.md](docs/verification.md#the-35b)). Its other quants: [below](#the-35bs-quants). The headline's 497 is the top of
 three greedy code-edit runs; a range is the spread across runs, not a confidence interval.
 
+**Follow-up turns.** The server is Rust (`front/`), which matters most to agents that send many small turns over a long
+cached conversation. On Mistral 5 Nano, the first token of such a turn comes after 106 ms at 30k tokens and 126 ms at 74k;
+the Python server before it took 219 and 378 ms ([docs/benchmarks.md](docs/benchmarks.md#cached-follow-ups-and-the-servers-own-time)).
+
 **Coming from Flash-Next:** `make` builds the 35B and `serve/sfnx.json` serves it. Flash-Next is
 `make FNX_MODEL=fnx` with `serve/sfnx-fnx.json` (`make install CONFIG=serve/sfnx-fnx.json` for the unit); the
 `q8`, `2card`, `4card`, `gap` and `pool` configs are its too. A build loads only its own model's GGUFs, and says so.
@@ -51,7 +55,7 @@ three greedy code-edit runs; a range is the spread across runs, not a confidence
 ## Flash-Next
 
 Qwen3.8-Flash-Next UD-Q4_K_XL at its config (`serve/sfnx-fnx.json`, prod until 2026-12-04), one request through
-`front/` unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
+the server unless the row says otherwise ([docs/benchmarks.md](docs/benchmarks.md)). The sections after it, up to the
 27B's, measure Flash-Next.
 
 | Workload | |
@@ -190,48 +194,49 @@ port 8080, 1,048,576 context): its dense matrices Q8_0, its 14,336 experts MXFP4
 It runs on the shared engine (six lanes, drafts from its draft block, lookup drafts, the conversation cache, pictures
 through its Pixtral mmproj), with Nano's layers of its own: three residual streams, a gated delta rule of three updates
 a token, single-K/V-head attention with an indexer that keeps 2,048 positions past 2,048, and experts in a 768-wide
-latent ([docs/config.md](docs/config.md#mistral-5-nano)). On three `sm_70` cards the build selects the V100 schedule in
-`src/nano_v100/` automatically; other architectures and card counts use the portable Nano kernels.
+latent ([docs/config.md](docs/config.md#mistral-5-nano)). On two or three `sm_70` cards the build selects the V100 kernels
+and prompt schedule in `src/nano_v100/` automatically; other architectures and card counts use the portable Nano kernels.
 
-| Workload, through the server (`serve/sfnx-nano.json`) unless the row says otherwise | three cards | two cards |
+| Workload, through the server unless the row says otherwise | three cards (`serve/sfnx-nano.json`) | two cards (262,144 context, 8 GiB of experts in RAM) |
 | --- | --- | --- |
-| Code edit, greedy | 548–563 tok/s | 490–503 tok/s |
-| New code, greedy | 251–260 tok/s | |
-| Prose, the model's sampling | 181–198 tok/s (209.5 on `nano_pair`, seeds 1–5) | ~150 tok/s |
-| Six conversations decoding at once (`serve/peak_rate.py 6`) | 563 tok/s combined (745 best 3 s) | |
-| One token a window, no drafts (`fnx_run rows`) | 6.37 ms (157 tok/s) | 7.85 ms (127 tok/s) |
-| Prompt reading with drafts, 8k / 32k / 64k / 114k / 131k (`fnx_run prompt_mtp`) | 6,584 / 6,202 / 5,929 / 5,531 / 5,413 tok/s | |
+| Code edit, greedy | 597–618 tok/s | 459–508 tok/s |
+| New code, greedy | 252–290 tok/s | 216–237 tok/s |
+| Prose, the model's sampling | 194–214 tok/s (225.4 on `nano_pair`, seeds 1–5) | 158–176 tok/s |
+| Six conversations decoding at once (`serve/peak_rate.py 6`) | 752 tok/s combined (825 best 3 s) | 544 tok/s combined (681 best 3 s) |
+| One token a window, no drafts (`fnx_run rows`) | 6.24 ms (160 tok/s) | 6.88 ms (145 tok/s); 7.74 ms with 8 GiB of experts in RAM |
+| Prompt reading with drafts, 8k / 32k / 64k / 114k / 131k (`fnx_run prompt_mtp`) | 6,690 / 6,282 / 6,030 / 5,596 / 5,473 tok/s | 5,227 / 5,117 / 4,950 / 4,624 / 4,564 tok/s; 4,606 / 4,713 / 4,673 / 4,420 / 4,356 with 8 GiB of experts in RAM |
 | Prompt reading with drafts, replicated K/V (`FNX_NANO_KV_SPLIT=0`), 8k / 32k / 64k / 114k / 131k | 7,131 / 6,980 / 6,823 / 6,613 / 6,549 tok/s | |
 | Prompt reading with drafts through the API, ~8.6k / ~37.4k | 5,983–6,069 / 6,083–6,176 tok/s | |
-| Prompt reading without drafts, 8k / 32k (`fnx_run prompt`) | | 3,234 / 3,230 tok/s |
 
-`serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (`SFNX_VISION_SPLIT=1`, layers 9 / 9 / 12
-across GPUs 0 / 1 / 2), leaving **1,096,448 K/V positions** free at startup across all six lanes at a 1,048,576-token
+`serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (every layer across the three cards,
+[vision/nano/](vision/nano/README.md): a 1080p page is encoded in 180 ms, 1,366 ms with llama.cpp's encoder), leaving
+**1,107,200 K/V positions** free at startup across all six lanes at a 1,048,576-token
 per-request limit (a cold 1,047,942-token HTTP request read in 619.2 s and generated 94 tokens in 0.87 s). With
 `FNX_NANO_MIX=1`, active lanes keep decoding during a long prompt pass (up to 12 decode windows per 4,096-token pass)
 instead of waiting for the pass to finish. Nano fills the draft cache during prefill and starts predicting drafts at
 decode; [docs/benchmarks.md](docs/benchmarks.md#mistral-5-nano) has every run, the paired comparison against main
-(4,096-token prefill 3,854 → 6,774 tok/s, sampled prose 194.6 → 209.5 tok/s) and the image timings.
+(4,096-token prefill 6,788 → 6,856 tok/s, sampled prose 208.4 → 225.4 tok/s) and the image timings.
 
-Nano always thinks, and the server's thinking budget splits a request in
-two engine calls: the new-code and prose rows are the engine's rate over both. Its logits sit within the gap between
-llama.cpp's CPU and CUDA backends on Nano (the bar) on a code edit and a 6k prompt, on three cards and on two, by
-windows and by the prompt path ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM,
-`FNX_EXPERT_RAM_GIB` keeps the coldest experts in RAM by `data/expert-routes-nano.bin`: on two cards, 8 / 16 GiB out
-costs a window 5% / 26% and the prompt path reads them in place (1,154 tok/s at 32k with 16 GiB out), logits byte for
-byte the same.
+Nano always thinks, and the server's thinking budget splits a request in two engine calls: the new-code and prose rows
+are the engine's rate over both. Its logits sit within the gap between llama.cpp's CPU and CUDA backends on Nano (the
+bar) on a code edit and a 6k prompt, on three cards and on two, the prompt read by the prompt path and the reply in
+windows ([docs/verification.md](docs/verification.md#mistral-5-nano)). With less VRAM, `FNX_EXPERT_RAM_GIB` keeps the
+coldest experts in RAM by `data/expert-routes-nano.bin`: on two cards, 8 GiB out costs a one-token window 12% and a long
+prompt 5–12%, as passes copy the experts to the cards ahead of the layers that use them, and the 6k prompt's logits stay
+within the same bar.
 
 ## Running it
 
 Needs CUDA 12.9 (`make CUDA=path` for a toolkit other than `/usr/local/cuda`), g++-14, llama.cpp at a37cc46 checked
 out (or linked) as `llama.cpp/` (`make LLAMA=path` for elsewhere) and, for the 35B's picture encoder and references,
-llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), the front end's venv (`.venv`, from
-`pyproject.toml`; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
+llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), Rust 1.88 or later
+(the server; see [front/README.md](front/README.md)), and a `models` link to the model's folder: the 35B's
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
 For Nano, point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` and link llama.cpp `3ea58b12` as
-`llama.cpp-nano/` (Nano's encoder stages a patched copy of its `tools/mtmd` into `build/` via
-[vision/split/mtmd.patch](vision/split/README.md), leaving `llama.cpp-nano/` untouched). Build with
+`llama.cpp-nano/` (Nano's encoder takes the picture decoder from its `vendor/`, and the CPU fallback stages a patched
+copy of its `tools/mtmd` into `build/` via [vision/split/mtmd.patch](vision/split/README.md); `llama.cpp-nano/` itself is
+left untouched). Build with
 `make FNX_MODEL=nano -j32`, then `serve/run.sh serve/sfnx-nano.json` or `make FNX_MODEL=nano install`
 ([docs/config.md](docs/config.md#mistral-5-nano)).
 
@@ -241,8 +246,7 @@ links at start and refuses to run otherwise ([docs/config.md](docs/config.md#boo
 
 ```bash
 ln -s /path/to/Qwen4-35B-A3B models
-python3.14 -m venv .venv && .venv/bin/pip install .   # the front end's packages (pyproject.toml)
-make -j32                    # bin/sfnx and the picture encoder; ~2 min from scratch on this box
+make -j32                    # bin/sfnx, the picture encoder and the server; ~5 min from scratch on this box, the server ~4 of them
 make install                 # the systemd unit for this checkout and user: port 8080, enabled at boot
 sudo systemctl start sfnx    # ~80 s to load; the API is on port 8080
 ```
@@ -260,9 +264,9 @@ and the files they read: [docs/config.md](docs/config.md).
 | --- | --- |
 | `src/` | the engine: kernels (`.cuh`), `engine_common.cu` (what every model shares), each model's layers and prompt path (`engine.cu` and `prefill.cu` for Flash-Next and the 35B, `s27_engine.cu` and `s27_prefill.cu` for the 27B, `nano_engine.cu` and `nano_prefill.cu` for Nano), `model.cpp`, `session.cpp`, `batch.cpp`; the start-up checks (`card_check.hpp`, `peer_probe.cu`) |
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
-| `front/` | the Python serving layer and web UI (from Strata's `serve/`, MIT) |
+| `front/` | the server (`bin/sfnx-front`) and its web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
-| `vision/` | the picture encoder, on llama.cpp's mtmd (and Nano's [three-card split patch](vision/split/README.md)) |
+| `vision/` | the picture encoders: on llama.cpp's mtmd, and [Nano's own](vision/nano/README.md), every layer split across the cards |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
 ## Limits

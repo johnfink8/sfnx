@@ -22,6 +22,9 @@
 #include "vecdotq.cuh"
 
 #ifdef FNX_MX_BAND
+#if !defined(FNX_COMPILED_EXPERTS) || !defined(FNX_NANO_MX_WORDS)
+#error "FNX_MX_BAND packs the experts in bands for the kernels of FNX_COMPILED_EXPERTS and FNX_NANO_MX_WORDS: build with all three or none"
+#endif
 #include "mx_layout.cuh"
 #endif
 
@@ -405,7 +408,7 @@ __global__ void __launch_bounds__(GDP_THREADS) k_gdp(const float* __restrict__ g
 // at once. The history left: the chunk's last three conv inputs (and before it, the history read), written by prep from
 // the gin rows it already reads: a block of the chunk's last three rows owns them, and shorter chunks their last blocks
 constexpr int GDP_PF_CG = 4, GDP_PF_P = 8, GDP_PF_R = GK_ / GDP_PF_P;   // a warp: 4 value columns x 8 parts of 16 key rows
-constexpr int GDP_PF_ROWS = 4, GDP_PF_TAPS = 4;   // prep rows a block; the conv's taps (GCONV)
+constexpr int GDP_PF_ROWS = 4, GDP_PF_TAPS = nano::GCONV;   // prep rows a block; the conv's taps
 static_assert(GDP_PF_CG * GDP_PF_P == 32 && GV % GDP_PF_CG == 0, "a warp's columns and parts");
 // where key row i of q or a k sits in its prep vector: part-interleaved (row r of part p at r * 8 + p), so a warp's
 // eight parts read eight banks
@@ -605,7 +608,7 @@ __device__ __forceinline__ size_t nano_kv_at(const int* pt, int slot, int p) {
 __device__ __forceinline__ size_t nano_kv_key_at(const int* pt, int slot, int p) {
     const size_t page = pt[p / NANO_PP];
     const size_t cell = slot < NANO_SLOTS ? page * NANO_SLOTS + slot : page * NANO_LOCAL + (slot - NANO_SLOTS);
-    return cell * NANO_SLOT + (size_t) NANO_PP * (2 * HD) + (size_t) (p % NANO_PP) * nano::IDX_D;
+    return cell * NANO_SLOT + NANO_KEYS + (size_t) (p % NANO_PP) * nano::IDX_D;
 }
 
 // grid (T, 3): K, V, the indexer key (LayerNorm as llama.cpp's CUDA norm: mean and the mean square in one pass)
@@ -1588,8 +1591,7 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
     for (int i = threadIdx.x; i < YV; i += blockDim.x)
         reinterpret_cast<uint4*>(ys)[i] = reinterpret_cast<const uint4*>(y)[i];
     __syncthreads();
-#ifdef FNX_NANO_MX_WORDS
-    static_assert(NB % 2 == 0, "the band's exponents pair an even block count");
+    static_assert(NB % 2 == 0 && mx::group == 32, "the band's exponents pair an even block count, over 32 rows");
     constexpr int n = 32 * NB;   // blocks in a band
     const uint8_t* band = w + (size_t) blockIdx.y * 17 * n;
     const auto* pay = reinterpret_cast<const uint4*>(band);
@@ -1600,14 +1602,6 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
         const unsigned ex = exp[32 * (blk & ~1) + 2 * (wi * UP_ROWS + rb) + (blk & 1)];
         part[wi][j] = mx_words_dot(pay[wi * NW + j], ex, ys + blk);
     }
-#else
-    const int r0 = blockIdx.y * 32 + wi * UP_ROWS;
-#pragma unroll
-    for (int m = 0; m < NW / 32; ++m) {
-        const int j = lane + 32 * m;
-        part[wi][j] = mx_dot(w, r0 + j / NB, j % NB, NB, ys + j % NB);
-    }
-#endif
 #else
     const int r0 = (blockIdx.y * MX_WARPS + wi) * UP_ROWS;
 #pragma unroll
@@ -2124,30 +2118,6 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
     ck("nano_route");
 }
 
-// the pick bitmap a selective prompt layer stages from: a block collects its picks in shared memory and ORs them
-// into the 16-word mask, so host reads 64 bytes instead of the chunk's picks
-static __global__ void k_nano_pick_mask(const int* __restrict__ topi, int n, unsigned* __restrict__ mask) {
-    constexpr int W = (NEXP + 31) / 32;
-    __shared__ unsigned bin[W];
-    for (int i = threadIdx.x; i < W; i += blockDim.x) bin[i] = 0;
-    __syncthreads();
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
-        const int e = topi[i];
-        atomicOr(&bin[e >> 5], 1u << (e & 31));
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < W; i += blockDim.x) atomicOr(mask + i, bin[i]);
-}
-
-void nano_pick_mask(const int* topi, int n, unsigned* mask, cudaStream_t st) {
-    constexpr int W = (NEXP + 31) / 32;
-    need(n >= 1 && n <= NANO_PFR * TOPK && topi && mask, "nano_pick_mask: picks out of range, or no picks or mask");
-    const cudaError_t ce = cudaMemsetAsync(mask, 0, (size_t) W * sizeof(unsigned), st);
-    if (ce != cudaSuccess) throw std::runtime_error(std::string("nano_pick_mask: zero: ") + cudaGetErrorString(ce));
-    k_nano_pick_mask<<<(unsigned) ((n + 511) / 512), 512, 0, st>>>(topi, n, mask);
-    ck("nano_pick_mask");
-}
-
 void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st) {
     need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT, "nano_experts_up: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows");
     k_nano_up<<<dim3(T * TOPK, (ffs + MX_WARPS * UP_ROWS - 1) / (MX_WARPS * UP_ROWS)), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ep, ffs, topi,
@@ -2241,7 +2211,7 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
     if (ep_up) u.ep = ep_up;
     if (ep_dn) d.ep = ep_dn;
 #ifdef FNX_COMPILED_ROUTE
-    static_assert(compiled::experts == NEXP && compiled::picks == TOPK && compiled::rows == NANO_PFR);
+    static_assert(compiled::experts == NEXP && compiled::picks == TOPK);
     need(g.part != nullptr, "compiled route: missing output scratch");
     const auto err = compiled::route(topi, T, g.off, g.list, g.jup, g.jdn, g.njobs, st);
     if (err != cudaSuccess) throw std::runtime_error(std::string("compiled route: ") + cudaGetErrorString(err));

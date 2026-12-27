@@ -555,8 +555,9 @@ struct IndexStarts {
         return true;
     }
 };
-// the drafts of the latest occurrence of ctx's tail 3-gram that follows them (d1: its first token; -1: whatever it
-// is), over the occurrence starts `starts` yields
+// lookup_drafts over the places `starts` yields, latest first. A window's cost grows with its rows (Q4: 8 rows ~20 ms,
+// 16 ~34): in a run being copied (a code edit) the match is long and the drafts are kept, a short match (new code) is
+// mostly a coincidence
 template <class Starts>
 std::vector<int> lookup_over(const std::vector<int>& ctx, int lk, int d1, Starts starts) {
     std::vector<int> r;
@@ -588,8 +589,6 @@ std::vector<int> lookup_over(const std::vector<int>& ctx, int lk, int d1, Starts
 }
 }  // namespace
 
-// A window's cost grows with its rows (Q4: 8 rows ~20 ms, 16 ~34): in a run being copied (a code edit) the match is long
-// and the drafts are kept, a short match (new code) is mostly a coincidence
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int lk, int d1) {
     if (lk == 0 || (int) ctx.size() <= LOOKUP_N) return {};
     return lookup_over(ctx, lk, d1, ScanStarts(ctx.size() - LOOKUP_N));
@@ -612,22 +611,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
     // The MTP chain's length follows acceptance: per chain position, how often a draft that got there stood (decayed,
     // so it follows the text), and each round the length 1..K with the most tokens expected per ms. A round costs about
     // ROUND_MS, a verify row DRAFT_ROW_MS more and a draft call after d1 DRAFT_CALL_MS (Q4, lab, 2026-10-25, prose with
-    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K. The three costs
-    // and the exploration cadence are tuned over FNX_DRAFT_ROUND_MS / _ROW_MS / _CALL_MS / _EXPLORE (defaults as measured)
+    // K fixed at 1 / 2 / 3 / 4: 12.47 / 14.76 / 16.60 / 18.34 ms a round). FNX_DRAFT_ADAPT=0: always K
     const bool adapt = env_int("FNX_DRAFT_ADAPT", 1) != 0;
-    auto cost_ms = [](const char* name, double def) {
-        const double v = env_num(name, def);
-        if (!(v > 0.0 && v <= 1000.0))
-            throw std::runtime_error(std::string(name) + ": " + std::to_string(v) + ", not over 0 and at most 1000 ms");
-        return v;
-    };
-    const double ROUND_MS = cost_ms("FNX_DRAFT_ROUND_MS", 11.2);
-    const double DRAFT_ROW_MS = cost_ms("FNX_DRAFT_ROW_MS", 1.3);
-    const double DRAFT_CALL_MS = cost_ms("FNX_DRAFT_CALL_MS", 0.65);
-    constexpr double DECAY = 0.97;
-    const long long explore = env_int("FNX_DRAFT_EXPLORE", 4);
-    if (explore < 1 || explore > 1000)
-        throw std::runtime_error("FNX_DRAFT_EXPLORE: " + std::to_string(explore) + ", not 1 to 1000");
+    constexpr double ROUND_MS = 11.2, DRAFT_ROW_MS = 1.3, DRAFT_CALL_MS = 0.65, DECAY = 0.97;
     std::vector<double> tried(MAXT, 1.0), stood(MAXT, 0.7);   // a prior of 70% at every position
     auto chain_len = [&]() {
         int best = K_;
@@ -807,9 +793,9 @@ Finish Session::generate(int max_new, const Sampling& s, const std::function<voi
             continue;
         }
         // the MTP chain: each draft from the draft layer's own row for the one before
-        // every explore-th chain one draft longer, so the position past the chosen length stays measured (the full K
-        // every 4th chain cost prose ~0.9 ms a round)
-        const int k = !adapt ? K_ : std::min(K_, chain_len() + (++mtp_chains % explore ? 0 : 1));   // every 16th: code stuck at ~3
+        // every 4th chain one draft longer, so the position past the chosen length stays measured (the full K every 4th
+        // chain cost prose ~0.9 ms a round)
+        const int k = !adapt ? K_ : std::min(K_, chain_len() + (++mtp_chains % 4 ? 0 : 1));   // every 16th: code stuck at ~3
         mtp_round = true;
         drafts = {d1}, qs = {std::move(q1)};
         prefetch();

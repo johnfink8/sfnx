@@ -16,7 +16,7 @@ lands off by default until the GPU checks pass ([docs/verification.md](verificat
 | `serve/sfnx-2card.json` | two cards (`"gpu": [0, 1]`), for an engine built with `make FNX_NCARD=2`: prod's settings without vision, a 32 GiB conversation cache, port 8095. The engine puts as many experts in RAM as the cards need at start; fp16 sums between the cards, slightly over the exactness bar (code KL 7.5e-4 against 6.1e-4, edit 7.1e-6 against 5.2e-6; the same top-1 as fp32) on two (`FNX_RING_F32=1`: fp32, within it and ~30% slower; [docs/benchmarks.md](benchmarks.md#two-cards-and-one-card)) |
 | `serve/sfnx-4card.json` | four cards (`"gpu": [0, 1, 2, 3]`), for an engine built with `make FNX_NCARD=4`: prod's settings with vision on card 3, a 32 GiB conversation cache, port 8095. Untested on hardware ([Card count](#card-count)) |
 | `serve/sfnx-27b.json` | Qwen3.8-27B (dense) Q8_0, for an engine built with `make FNX_MODEL=27b` ([Model](#model)): 262,144 context, 6 lanes, f16 K/V, its own draft layer (`--mtp nextn`), `--spec 4`, vision on card 2 with 2.5 GiB a card kept from the K/V pool for it (`FNX_KV_RESERVE_MIB`), port 8096. `models` must point at the folder holding `Q8_0/Qwen3.8-27B-Q8_0.gguf` and its `mmproj-F16.gguf` |
-| `serve/sfnx-nano.json` | Mistral 5 Nano UD-Q4_K_XL on three V100s, for an engine built with `make FNX_MODEL=nano` ([Mistral 5 Nano](#mistral-5-nano)): 1,048,576 context, 6 lanes, f16 split K/V, its Q8_0 draft block (`--mtp`), `--spec 3`, `--lookup 15`, overlapping prefill and decode, Pixtral split 9 / 9 / 12 across GPUs 0 / 1 / 2 with 2 GiB a card kept from the K/V pool (`FNX_KV_RESERVE_MIB`), port 8080. `models` must point at the directory containing `NemoChonk-Nano-95B-A7B/` |
+| `serve/sfnx-nano.json` | Mistral 5 Nano UD-Q4_K_XL on three V100s, for an engine built with `make FNX_MODEL=nano` ([Mistral 5 Nano](#mistral-5-nano)): 1,048,576 context, 6 lanes, f16 split K/V, its Q8_0 draft block (`--mtp`), `--spec 3`, `--lookup 15`, overlapping prefill and decode, every layer of Pixtral split across the three cards (`bin/sfnx-vision-nano`) with 2 GiB a card kept from the K/V pool (`FNX_KV_RESERVE_MIB`), port 8080. `models` must point at the directory containing `NemoChonk-Nano-95B-A7B/` |
 | `serve/sfnx.service.in` | the systemd unit's template: `make install` fills in the checkout (`@ROOT@`), the config (`@CONFIG@`: `serve/sfnx.json`, or `make install CONFIG=path`) and whoever runs it (`@USER@`, `@GROUP@`) and writes `/etc/systemd/system/sfnx.service`. It overrides the config's port with `--port 8080` |
 | `serve/run.sh [CONFIG]` | the same as a transient unit on the config's own port (8095 for `sfnx.json`), with `LimitMEMLOCK` raised |
 
@@ -30,7 +30,7 @@ user can read), starting from a copy of `serve/sfnx.json`: its relative paths st
 wherever the file lives, so a pull never conflicts with it. `serve/run.sh /etc/sfnx/sfnx.json` tries it;
 `make install CONFIG=/etc/sfnx/sfnx.json` makes it the service's from its next restart
 (`sudo systemctl restart sfnx`), after checking it as a start would before touching the cards: its JSON and keys, the
-sampling values, and the tokenizer, engine and vision files it names (`python -m front.check_config FILE` runs the same
+sampling values, and the tokenizer, engine and vision files it names (`bin/sfnx-front --check-config FILE` runs the same
 check alone). A link stays a link, so repointing it switches configs at the next restart. The path may hold letters,
 digits and `. _ / + -` only, as the unit's `ExecStart` takes it as is. The repository's configs are this
 box's prod and the checks'.
@@ -43,15 +43,44 @@ The front end reads these keys and stops at start on any other, naming it: `exe`
 `log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
-`anthropic_thinking`. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`, `gpu`, `threads`, `max_tokens`,
-`min_tokens`, `cuda_device`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+`anthropic_thinking`. Each has one type, as in the shipped configs: a value of another one (`"true"` for `true`, `100.0`
+for a count, a number in `env`) stops the start too. The `vision` section takes `exe`, `cpu_exe`, `mmproj`, `model`,
+`gpu`, `threads`, `max_tokens`, `min_tokens`, `cuda_device`, `cache_mib`, and needs `--vision` in `args`. Unknown `sampling` keys stop the start too.
+
+`vision.cache_mib` (default 256, 0 = off) is the RAM that may hold recent prompts' pictures between turns, ready for the
+engine: 12 MB a picture of ~1,000 tokens on Nano, at most 64 prompts. A prompt that isn't there costs ~7 ms a picture to
+put together again; its pictures aren't encoded again while the encoder has them (its last 64).
+
+What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
+deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
+on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says so.
+
+A field of the wrong type or out of its range is a 400 that names it, on every API: nothing is converted (`"5"` is no
+number, `"false"` no boolean). So are the things the server has no way to do: `n` above 1, `logprobs`, a `tool_choice` no
+tool answers, `functions`, audio answers, `previous_response_id` and stored prompts, a picture in the system message, Anthropic's `output_config.format` and its own client
+tools (`bash_…`, `text_editor_…`: send them with an `input_schema`). A field no API knows is ignored. What differs from
+OpenAI's and Anthropic's servers without a refusal:
+
+- files, PDFs and audio aren't read: the prompt says in their place that they were left out;
+- `strict` on a chat completions tool is accepted and not enforced; the Responses API checks a strict tool's arguments;
+- `store: true` is accepted and nothing is kept: the answer says `store: false`;
+- `/v1/messages` works without `max_tokens`: the reply may then fill the context;
+- a tool result with `is_error` says to the model that the call failed;
+- hosted tools (web search and the like) are left out of the prompt, and the journal says so;
+- `parallel_tool_calls: false` ends the reply after its first call;
+- a JSON answer that fails its schema is a 502; one cut off by the token limit comes back as it is, `finish_reason`
+  `length`;
+- Anthropic's deferred tools are shown to the model where a tool result refers to them.
+
+An engine that has said nothing for `STRATA_ENGINE_STALL_S` (90) and used no CPU, disk or GPU is ended, with `--batch`
+too; `engine_silence_s` counts only without it. A client that takes or sends nothing for 5 minutes is let go.
 
 The front end's own environment (names kept from Strata): `STRATA_API_KEY` and `STRATA_ALLOWED_HOSTS` (as the config's
 keys), `STRATA_DEBUG=1` (each reply's raw text in the journal; the unit sets it), `STRATA_LITERAL_STOP=0` (a stop token
 quoted in a code span ends the reply after all), `STRATA_PARALLEL_SOLO=0` (a lane left alone stays in its batch slot),
 `STRATA_KEEP_EMPTY_TURNS=1` (keep empty assistant turns in the prompt), `STRATA_ENGINE_READY_S`,
 `STRATA_ENGINE_STALL_S`, `STRATA_VISION_READY_S`, `STRATA_VISION_ENCODE_S` (watchdogs, 0 = off),
-`STRATA_MAX_BODY_MIB` (default 256), `STRATA_HTTP_BACKLOG` (default 256), `STRATA_BATCH_TRACE=1` (batch-slot trace).
+`STRATA_MAX_BODY_MIB` and `STRATA_HTTP_BACKLOG` (default 256, at least 1), `STRATA_BATCH_TRACE=1` (batch-slot trace).
 
 ## Card count
 
@@ -150,15 +179,18 @@ shared engine with layers of its own (`src/nano_*`). Its shapes and how it divid
 `src/nano_model.hpp`: 40 blocks, 32 of them GDP (a gated delta rule of 3 updates a token, 24 heads, split by heads) and
 8 MQA (16 query heads over one K/V head of 256, no rope, an indexer keeping 2,048 positions; query heads split, the K/V
 replicated or split by layer), 28 with 512 experts (top 10, MXFP4, in a 768-wide latent; each expert's FF width split)
-and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision`, `bin/fnx_run`,
-its contract's programs and tests, and refuses every other program by name.
+and 4 with a dense FFN, three residual streams of 3072. The build makes `bin/sfnx`, `bin/sfnx-vision-nano` (the picture
+encoder), `bin/sfnx-vision` (its CPU fallback), `bin/fnx_run`, its contract's programs and tests, and refuses every other
+program by name.
 
 Point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` (holding the `UD-Q4_K_XL/` shards,
 `mtp-…-Q8_0.gguf` and `mmproj-F16.gguf`) and link an unmodified llama.cpp checkout at `3ea58b12` as `llama.cpp-nano/`.
-Nano's encoder stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
+`bin/sfnx-vision` stages a patched copy of `llama.cpp-nano/tools/mtmd` into `build/` via
 [vision/split/mtmd.patch](../vision/split/README.md) and compiles it against that checkout's llama and ggml libraries
-without modifying `llama.cpp-nano/`. With the defaults (`ARCH=70 FNX_NCARD=3`), `make FNX_MODEL=nano` selects the three-card V100 schedule in
-`src/nano_v100/` and links cuBLASLt automatically; other architectures and card counts use the portable Nano kernels.
+without modifying `llama.cpp-nano/`. On three V100s (the defaults, `ARCH=70 FNX_NCARD=3`) and on two (`FNX_NCARD=2`),
+`make FNX_MODEL=nano` builds the V100 kernels and prompt schedule in `src/nano_v100/`; three cards add its compiled row
+graph and window sums, and link cuBLASLt. Other architectures and card counts build the portable Nano kernels, as
+`FNX_NANO_PORTABLE=1` does on V100s (to test them there).
 
 ```sh
 PATH=/usr/local/cuda/bin:$PATH make -j32 FNX_MODEL=nano
@@ -167,49 +199,61 @@ make FNX_MODEL=nano install              # installs the systemd unit for serve/s
 ```
 
 `make install CONFIG=serve/sfnx-nano.json` selects `FNX_MODEL=nano` automatically; for a renamed config, pass
-`FNX_MODEL=nano`. `serve/sfnx-nano.json` specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to
-`false` in a copy of the config to force CPU encoding). For a two-card or non-`sm_70` box, make a copy of
-`serve/sfnx-nano.json` without the three-card V100 flags (`FNX_NANO_MIX`, `FNX_NANO_SHARED_ROWS`, `SFNX_VISION_SPLIT`),
-pin `vision.cuda_device` to the last card (or disable GPU vision), and size `--max-context` to the cards' VRAM;
-`FNX_NANO_KV_SPLIT` works on two V100s too (see below, and `docs/memory.md` for the VRAM it frees).
+`FNX_MODEL=nano` (and `FNX_NCARD=2` for two cards). The config specifies a CPU fallback if GPU encoder startup fails (set `vision.gpu` to `false` and
+`vision.exe` to `bin/sfnx-vision` in a copy of the config to force CPU encoding). On two cards, or on cards other than
+V100s, start from a copy without the three-card V100 flags (`FNX_NANO_MIX` and its two companions,
+`FNX_NANO_SHARED_ROWS`) and size `--max-context` to the cards' VRAM. Two V100-32GB (`FNX_NCARD=2`, `"gpu": [0, 1]`) hold
+262,144 positions beside the picture encoder with `FNX_EXPERT_RAM_GIB=8`, `FNX_KV_RESERVE_MIB=1024` and no
+`FNX_NANO_DENSE_CACHE`. The encoder splits over the cards it sees (two cards measured, other archs never run);
+`vision.cuda_device` puts it on one.
 
-**Nano settings** (all enabled in `serve/sfnx-nano.json`):
+**Nano settings** (`serve/sfnx-nano.json` enables all but the stage sizes):
 
 - `FNX_NANO_DENSE_CACHE=1`: keeps dense weights converted for prompt products; with split K/V the owner caches all query
   rows and output slices for each attention layer while verification-only copies stay Q8_0. `FNX_NANO_SHARED_ROWS=1`
   divides full chunks of the shared FFN by token row (requires the three-card `sm_70` build and `FNX_NANO_DENSE_CACHE=1`).
-- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (two or three cards). With `FNX_NANO_SEGMENTS=1`
-  (three-card builds), the engine can copy a long lane's pages to the other cards for parallel verification when the reply
-  budget pays for it, reclaiming those copies under pressure. Set `FNX_NANO_KV_SPLIT=0` to replicate K/V for faster long-prompt prefill
-  with a smaller pool ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+- `FNX_NANO_KV_SPLIT=1`: stores each attention layer's K/V on one card (two or three cards). Set it to 0 to replicate K/V
+  for faster long-prompt prefill with a smaller pool ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+- `FNX_NANO_SEGMENTS=1`: one captured graph a row count serves every split of a batched window's rows among the lanes.
+  Unset, each split has a graph of its own (up to 32 held, a capture for each new one). On three V100s with split K/V it
+  also lets the engine copy a long lane's pages to the other cards for parallel verification when the reply budget pays
+  for it, reclaiming those copies under pressure.
 - `FNX_NANO_MIX=1`: reserves separate prompt buffers so active lanes can decode during a prompt pass (three-card `sm_70`
   build, resident experts only). `FNX_NANO_MIX_WINDOWS=12` sets the decode window budget per 4,096-token pass;
   `FNX_NANO_MIX_PRIORITY=1` puts decode streams at higher CUDA priority. `FNX_PROMPT_CHECKPOINT=1` keeps a rolling
   checkpoint just before the prompt's last token for rewritten tool calls.
 - `FNX_NANO_DRAFT_BATCH=1` batches draft predictions by depth across lanes, `FNX_NANO_SAMPLE_BATCH=1` extends it to
   sampled lanes, and `FNX_NANO_LANE_GRAPHS=1` captures CUDA graphs for additional lanes.
-- `SFNX_VISION_SPLIT=1`: splits Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 (requires `vision.cuda_device`
-  unset so the encoder sees all three GPUs).
+- `FNX_NANO_STAGE_MIB=N` and `FNX_NANO_STAGE_BUFS=2..4`: the VRAM that prompt passes copy experts in RAM through
+  (below), at most N MiB a buffer (at least 8; 0: none). With neither set, three buffers of the size the experts in RAM
+  need, or as much as fits beside the context's K/V and `FNX_KV_RESERVE_MIB`. A size set by hand gets two buffers (or as
+  many of `FNX_NANO_STAGE_BUFS` as fit) and is never shrunk: one too large leaves no room for the K/V, and the engine
+  refuses to start. Refused by the three-card V100 build, which has none.
+
+`SFNX_VISION_SPLIT=1` is for llama.cpp's encoder on the GPUs (`vision.exe` as `bin/sfnx-vision`): it puts Pixtral's 30
+layers 9 / 9 / 12 on GPUs 0, 1 and 2 (requires `vision.cuda_device` unset so the encoder sees all three GPUs).
 
 - **What it runs**: Unsloth's UD-Q4_K_XL (dense matrices Q8_0, experts MXFP4) with its draft block from
   `mtp-…-Q8_0.gguf` (`--mtp`), f16 K/V (`FNX_KV8` refused), fp16 sums. Two and three cards are measured; 4, 6 and 8
   build and have never run. A file whose dense matrices are not Q8_0, or whose experts are not MXFP4, is refused as it
   loads, naming the tensor.
-- **Its prompt path** reads passes of two 2,048-row chunks, the second on buffers of its own, each layer's sums on the
-  copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a window's or a chunk's
-  stages on card 0 (chunks then run one at a time).
+- **Its prompt path** reads passes of two 2,048-row chunks (2,560 on two cards), the second on buffers of its own, each
+  layer's sums on the copy engines so one chunk's sum runs beside the other's compute. `FNX_NANO_STAGES=1` times a
+  window's or a chunk's stages on card 0 (chunks then run one at a time).
 - **Draft prefill** with `--mtp` fills the draft K/V and indexer keys on each chunk's stream. The two projections
   keep the window's integer products. Only [the cache check](verification.md#mistral-5-nano) runs full draft windows
   over the prompt to verify those values.
 - **Experts in RAM**: `FNX_EXPERT_RAM_GIB=G` (default 0: every expert in VRAM) keeps the coldest G GiB in page-locked RAM,
   ranked by `FNX_EXPERT_PROFILE` (default `data/expert-routes-nano.bin`: Nano's picks over 45 code-review requests of this
-  repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache); a prompt
-  chunk reads them in place. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the
-  K/V pool does not borrow expert slots).
+  repository's own files). A window copies the experts it picks into VRAM slots first (the shared CLOCK cache). A prompt
+  pass of more than 256 rows copies each layer's into staging buffers while the layers before compute; shorter passes, the
+  three-card V100 build and an engine with no room for the buffers (it says so as it starts) read them in place, which is
+  slower. A card whose weights do not fit says so and names this setting. `FNX_ARENA` is refused (the K/V pool does not
+  borrow expert slots).
 - **Pictures**: `--vision` with a `vision` section naming `mmproj-F16.gguf` (Pixtral): each picture is a run of `[IMG]`
-  cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` splits the
-  encoder 9 / 9 / 12 across GPUs 0 / 1 / 2 (`SFNX_VISION_SPLIT=1`) and keeps 2 GiB a card beside the K/V pool
-  (`FNX_KV_RESERVE_MIB`).
+  cells, the encoder's rows with an `[IMG_BREAK]` row between rows, then `[IMG_END]`. `serve/sfnx-nano.json` runs
+  `bin/sfnx-vision-nano`, every layer split across the cards ([vision/nano/](../vision/nano/README.md); it refuses
+  `vision.min_tokens`), and keeps 2 GiB a card beside the K/V pool (`FNX_KV_RESERVE_MIB`).
 - **The front end** knows Nano's chat template (mistral_common v15): no way to turn thinking off (a client's "none" gets
   its low level), the effort in `[MODEL_SETTINGS]`, its `[TOOL_CALLS]name[ARGS]{…}` calls, and the GGUF's sampling
   (temperature 1.0, min_p 0.005) when nothing else sets one.
@@ -377,5 +421,8 @@ toolkit outside the library path, `"lib_dirs"`.
 - Not there: disk sessions (`POST /slots/0?action=save|restore`), `POST /v1/vram`, image generation, the MCP
   endpoint, Prometheus metrics, load/unload and idle unloading, model aliases, CORS, the settings view (`/config`).
   `GET /metrics` is the Monitor tab's JSON.
+- The monitor's times (`/api-monitor`, `GET /api/requests`) count from the request's first byte. `request_s` ends when
+  the last of the model's output was handed to the network, and is null when none was or the client left before it;
+  `/metrics` has it for each finished request while the monitor is on.
 - A request's `strata_prefix`, `strata_tune` and `experimental_speed_projection` are not read.
 - An engine that crashes is started again by the next request; there is no other loading or unloading.

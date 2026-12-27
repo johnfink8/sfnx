@@ -100,11 +100,10 @@ resumes decoding after the copy, and short shared prefixes stay on the normal re
 
 ## Pictures
 
-`bin/sfnx-vision` encodes pictures using mtmd and the model's mmproj. For Nano, the build stages a patched copy of
-`llama.cpp-nano/tools/mtmd` into `build/` ([vision/split/README.md](../vision/split/README.md)); with
-`SFNX_VISION_SPLIT=1` (`serve/sfnx-nano.json`), it places Pixtral's 30 layers 9 / 9 / 12 across GPUs 0, 1 and 2 so
-only activations cross the two layer boundaries. Other configs run the encoder on GPU 2, and the front end falls back
-to CPU encoding if GPU startup fails.
+`bin/sfnx-vision` encodes pictures using mtmd and the model's mmproj, on GPU 2. Nano has an encoder of its own,
+`bin/sfnx-vision-nano`, which splits every Pixtral layer across the cards by rows, heads and FFN units
+([vision/nano/README.md](../vision/nano/README.md)). The front end falls back to `bin/sfnx-vision` on the CPU if GPU
+startup fails.
 
 The Qwen engines use interleaved M-RoPE positions. Nano uses Pixtral rows with `[IMG_BREAK]` and `[IMG_END]` tokens.
 The cache matches a picture by its hash.
@@ -156,7 +155,7 @@ decode is ~3x slower a row than Flash-Next's and the drafts carry it the same wa
 
 ## Mistral 5 Nano
 
-On three V100s the build selects the schedule in `src/nano_v100/`. The loader
+On two or three V100s the build selects the schedule in `src/nano_v100/`. The loader
 repacks MXFP4 experts once from the original GGUF. During prefill, expert
 computation can run alongside the reduction of the mixer outputs across PCIe.
 The draft block stores the cells needed for the first reply without predicting

@@ -73,6 +73,7 @@
             {%- set mi = idx + loop.index0 -%}
             {%- if m.role != message.role -%}
                 {%- set run.open = false -%}
+                {%- break -%}
             {%- endif -%}
             {%- if run.open -%}
                 {%- if m.reasoning_content or m.reasoning -%}

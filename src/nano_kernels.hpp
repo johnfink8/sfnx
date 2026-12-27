@@ -43,6 +43,7 @@ static_assert(NANO_PP == KVP_POS, "the shared page arithmetic (batch.cpp, sfnx, 
 constexpr int NANO_MQA = 8;
 constexpr int NANO_SLOTS = NANO_MQA + 1;
 constexpr int NANO_KVW = 2 * HD + nano::IDX_D;
+constexpr size_t NANO_KEYS = (size_t) NANO_PP * (2 * HD);   // where a slot's indexer keys start, in halves
 constexpr size_t NANO_SLOT = (size_t) NANO_PP * NANO_KVW;   // halves
 // Split pages keep whole attention blocks local. A slot past the replicated range
 // tells the device both its offset and the page stride, including in captured graphs.
@@ -146,10 +147,16 @@ void nano_ln_q8(const float* x, const float* w, const float* b, void* q, int n, 
 // the indexer, for the rows that see more than IDX_TOP positions (others are left alone): scores of every position a row
 // sees, Σ_h relu(iq_h · key) iw_h / sqrt(512) (iq [T][IDX_H][IDX_D], iw [T][IDX_H] as the projection gives them; the
 // keys the pool holds at slot), into scores [T][smax], then the IDX_TOP highest into sel [T][IDX_TOP] in position order
-// (ties: the lowest positions). For windows with split KV, scratch can borrow
+// (ties: the lowest positions). For windows, scratch can borrow
 // nano_attn_part_floats() floats until attention runs. Null selects directly. The stripe top-k compacts the scores
 // once a row sees this many positions.
 constexpr int NANO_IDX_STRIPE_MIN = 24576;
+// what a one-lane window's graph captures of the indexer, for rows from pos on: nothing while they all end at or before
+// IDX_TOP (attention reads every key), the stripe top-k only from NANO_IDX_STRIPE_MIN. Part of that graph's key, so a
+// lane crossing either captures again
+constexpr int nano_idx_stage(int pos) {
+    return (pos + MAXT > nano::IDX_TOP ? 1 : 0) | (pos + MAXT >= NANO_IDX_STRIPE_MIN ? 2 : 0);
+}
 void nano_idx_select(const float* iq, const float* iw, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr,
                      float* scores, int smax, int* sel, int T, cudaStream_t st, const std::function<void()>& mark = {}, float* scratch = nullptr);
 // the same for rows of a prompt chunk (at *pos0 + t, page table pt; scores [T][smax]): the scores on the tensor cores
@@ -162,8 +169,6 @@ void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, 
 // the router: lg rows (stride ls) hold the 512 logits; sigmoid scores, the bias for the selection, the top 10, their
 // scores normalized and scaled: topi, topw [T][TOPK]
 void nano_route(const float* lg, int ls, const float* bias, float scale, int* topi, float* topw, int T, cudaStream_t st);
-// the bitmap of the experts a chunk's picks name: bit e in mask[e / 32], (NEXP + 31) / 32 words (zeroed first)
-void nano_pick_mask(const int* topi, int n, unsigned* mask, cudaStream_t st);
 // the routed experts of this card's FF slice (ffs wide), MXFP4 blocks as the file has them: up [NEXP][ffs][LAT / 32]
 // blocks (expert e at e * up_stride bytes, or at ep[e] when ep: a card's ExpertCache table), down [NEXP][LAT][ffs / 32]. h = act(up_e · latent) for each row's experts
 // ([T][TOPK][ffs]; latq: q8_1 rows of LAT), then out[t][o] = Σ_k topw · down_e(h) for the latent's 768 (hq: q8_1 rows of

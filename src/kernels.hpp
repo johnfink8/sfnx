@@ -402,7 +402,8 @@ void penalize_row(float* row, int n, const int* pen, const float* par, void* st)
 // applied in place (pen_tok / pen_cnt: pen_n[t] tokens and their counts at row t * pen_stride; pen_n null: none),
 // then its TOPK_N highest into out_v / out_i (logit descending, id ascending on ties, however many tie); err bit 16: a
 // logit was NaN or inf before the penalties. part_v / part_i: per row, scratch of TOPK_BLOCKS * TOPK_N candidates
-constexpr int TOPK_N = 64, TOPK_BLOCKS = 16;
+constexpr int TOPK_N = 64;
+constexpr int TOPK_BLOCKS = 16;
 void top_tokens(float* logits, int n, int T, int v0, const int* pen_tok, const int* pen_cnt, const int* pen_n, int pen_stride,
                 const float* pen_par, float* out_v, int* out_i, unsigned* err, float* part_v, int* part_i, void* st);   // pen_par: per row repeat, freq, present
 

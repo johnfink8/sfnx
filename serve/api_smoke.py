@@ -55,7 +55,7 @@ def chat_plain():
 
 
 def chat_stream():
-    ev, s = post("/v1/chat/completions", {"model": "x", "max_tokens": 300, "stream": True,
+    ev, s = post("/v1/chat/completions", {"model": "x", "max_tokens": 2000, "stream": True,
                                           "messages": [{"role": "user", "content": "Count from 1 to 5, digits only."}]}, True)
     text = "".join((e["choices"][0]["delta"].get("content") or "") for e in ev if e.get("choices"))
     check("chat stream", "3" in text and len(ev) > 3, f"{len(ev)} events, {s:.1f} s: {text[:40]!r}")
