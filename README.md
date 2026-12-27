@@ -209,8 +209,9 @@ latent ([docs/config.md](docs/config.md#mistral-5-nano)). On three `sm_70` cards
 | Prompt reading with drafts through the API, ~8.6k / ~37.4k | 5,983–6,069 / 6,083–6,176 tok/s | |
 | Prompt reading without drafts, 8k / 32k (`fnx_run prompt`) | | 3,234 / 3,230 tok/s |
 
-`serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (`SFNX_VISION_SPLIT=1`, layers 9 / 9 / 12
-across GPUs 0 / 1 / 2), leaving **1,096,448 K/V positions** free at startup across all six lanes at a 1,048,576-token
+`serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (every layer across the three cards,
+[vision/nano/](vision/nano/README.md): a 1080p page is encoded in 180 ms, 1,366 ms with llama.cpp's encoder), leaving
+**1,097,472 K/V positions** free at startup across all six lanes at a 1,048,576-token
 per-request limit (a cold 1,047,942-token HTTP request read in 619.2 s and generated 94 tokens in 0.87 s). With
 `FNX_NANO_MIX=1`, active lanes keep decoding during a long prompt pass (up to 12 decode windows per 4,096-token pass)
 instead of waiting for the pass to finish. Nano fills the draft cache during prefill and starts predicting drafts at
@@ -234,8 +235,9 @@ llama.cpp a274a3948 or later as `llama.cpp-qwen4/` (`make LLAMA_REF=path`), Rust
 `Q8_0/` (Unsloth's `Qwen4-35B-A3B-GGUF`) and its `mmproj-F16.gguf`. Flash-Next also needs its draft layer's files in
 `data/mtp-rt/`, and its own folder as `models`.
 For Nano, point `models` at the directory containing `NemoChonk-Nano-95B-A7B/` and link llama.cpp `3ea58b12` as
-`llama.cpp-nano/` (Nano's encoder stages a patched copy of its `tools/mtmd` into `build/` via
-[vision/split/mtmd.patch](vision/split/README.md), leaving `llama.cpp-nano/` untouched). Build with
+`llama.cpp-nano/` (Nano's encoder takes the picture decoder from its `vendor/`, and the CPU fallback stages a patched
+copy of its `tools/mtmd` into `build/` via [vision/split/mtmd.patch](vision/split/README.md); `llama.cpp-nano/` itself is
+left untouched). Build with
 `make FNX_MODEL=nano -j32`, then `serve/run.sh serve/sfnx-nano.json` or `make FNX_MODEL=nano install`
 ([docs/config.md](docs/config.md#mistral-5-nano)).
 
@@ -265,7 +267,7 @@ and the files they read: [docs/config.md](docs/config.md).
 | `tools/` | the engine process, the lab harness, the checks, probes and benchmarks |
 | `front/` | the server (`bin/sfnx-front`) and its web UI (from Strata's `serve/`, MIT) |
 | `serve/` | configs, the systemd unit's template, run scripts, served tests |
-| `vision/` | the picture encoder, on llama.cpp's mtmd (and Nano's [three-card split patch](vision/split/README.md)) |
+| `vision/` | the picture encoders: on llama.cpp's mtmd, and [Nano's own](vision/nano/README.md), every layer split across the cards |
 | `ref/`, `data/` | reference prompts and llama.cpp's tools; tokenizer, draft vocabulary, routing profile |
 
 ## Limits

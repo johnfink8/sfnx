@@ -92,8 +92,8 @@ It estimates whether the remaining reply can pay for the copies. It can start
 copying completed pages during prefill and reclaim the copies under pressure.
 
 The context limit applies to one request; the pool size printed at startup is shared across all lanes. On three V100s,
-`serve/sfnx-nano.json` leaves 1,096,448 positions free with split vision (1,113,088 total), so one 1,048,576-token
-history leaves at most 47,872 positions for the other lanes. The encoder, other GPU allocations and the per-card
+`serve/sfnx-nano.json` leaves 1,097,472 positions free with split vision (1,114,112 total), so one 1,048,576-token
+history leaves at most 48,896 positions for the other lanes. The encoder, other GPU allocations and the per-card
 reserve all affect the pool size ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 ## The n-gram table on disk

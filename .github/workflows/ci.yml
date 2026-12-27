@@ -1,7 +1,7 @@
 # What a hosted runner can check without a GPU: the engine, the lab and the test programs compile and link (sm_70 on
 # every card count, sm_86 on three and four, every other arch the Makefile takes on three; the 35B on sm_70 and every
-# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the server's tests pass. Not built: the
-# picture encoder link and reference tools, which need llama.cpp's CUDA libraries. Nano's encoder objects compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
+# card count; the 27B's programs on sm_70 and two, three and four cards; Nano's engine, picture encoder and contract on sm_70 with two and three cards and sm_86 with three), the CPU checks pass, and the server's tests pass. Not built: the
+# link of the encoder on llama.cpp's mtmd and the reference tools, which need llama.cpp's CUDA libraries. Its objects for Nano compile separately. The GPU checks (AGENTS.md, docs/verification.md) are run on cards by the author and again
 # on the V100s before merging.
 name: CI
 
@@ -43,20 +43,20 @@ jobs:
             arch: 70
             ncard: 4
             targets: bin/sfnx bin/fnx_run bin/s27_run bin/s27_ring_test bin/s27_probe bin/s27_bw_probe test-bin
-          # Nano: its engine and contract programs, not its picture encoder (llama.cpp-nano's libraries)
+          # Nano: its engine, its own picture encoder and contract programs, not the CPU fallback (llama.cpp-nano's libraries)
           - model: nano
             arch: 70
             ncard: 2
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
           - model: nano
             arch: 70
             ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
           # Three cards on another architecture keep the portable Nano kernels.
           - model: nano
             arch: 86
             ncard: 3
-            targets: bin/sfnx bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -97,6 +97,12 @@ jobs:
           git init -q llama.cpp
           git -C llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp a37cc46104eb50900d5ab4a9ba02a0abdac039db
           git -C llama.cpp checkout -q FETCH_HEAD
+      - name: llama.cpp at 3ea58b12 (Nano's picture decoder)
+        if: matrix.model == 'nano'
+        run: |
+          git init -q llama.cpp-nano
+          git -C llama.cpp-nano fetch -q --depth 1 https://github.com/ggml-org/llama.cpp 3ea58b123c87a5a9f414fd9cd7476092655e6b8f
+          git -C llama.cpp-nano checkout -q FETCH_HEAD
       - name: Build
         run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
       - run: bin/sfnx_input_test

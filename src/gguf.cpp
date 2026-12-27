@@ -176,6 +176,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
                     std::vector<int64_t> v(n);
                     for (uint64_t k = 0; k < n; ++k) v[k] = read_int(c, et);
                     int_arrays_[key] = std::move(v);
+                } else if (meta && et == 6) {
+                    std::vector<float> v(n);
+                    for (uint64_t k = 0; k < n; ++k) v[k] = c.get<float>();
+                    float_arrays_[key] = std::move(v);
                 } else {
                     c.p += n * (uint64_t) sz;
                 }
@@ -245,7 +249,7 @@ const Tensor& Gguf::t(const std::string& name) const {
     if (const Tensor* p = find(name)) return *p;
     throw std::runtime_error("gguf: no tensor " + name);
 }
-bool Gguf::has(const std::string& key) const { return ints_.count(key) || floats_.count(key) || int_arrays_.count(key); }
+bool Gguf::has(const std::string& key) const { return ints_.count(key) || floats_.count(key) || int_arrays_.count(key) || float_arrays_.count(key); }
 int64_t Gguf::i(const std::string& key) const {
     auto it = ints_.find(key);
     if (it == ints_.end()) throw std::runtime_error("gguf: no integer key " + key);
@@ -272,6 +276,11 @@ const std::vector<std::string>& Gguf::tokens() const {
 std::vector<int64_t> Gguf::ia(const std::string& key) const {
     auto it = int_arrays_.find(key);
     if (it == int_arrays_.end()) throw std::runtime_error("gguf: no integer array " + key);
+    return it->second;
+}
+std::vector<float> Gguf::fa(const std::string& key) const {
+    auto it = float_arrays_.find(key);
+    if (it == float_arrays_.end()) throw std::runtime_error("gguf: no float32 array " + key);
     return it->second;
 }
 

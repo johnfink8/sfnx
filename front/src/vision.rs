@@ -268,6 +268,8 @@ impl Vision for Encoder {
     fn restart(&self) -> Result<()> {
         if let Some(p) = lock(&self.process).take() {
             p.kill();
+            // its memory on the cards is free only once it has ended
+            p.wait(Duration::from_secs(10));
         }
         self.start()
     }

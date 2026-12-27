@@ -410,9 +410,13 @@ tools/s27.sh "$PWD/bin/nano_pair" "$MODEL" "$MTP" /tmp/nano-current
 
 ### Nano image requests
 
-On three idle V100s run [vision/split/check.sh](../vision/split/README.md) before starting the server. Both the split
-(9 / 9 / 12) and single-GPU builds matched the upstream mtmd encoder byte for byte on two passes over `ref/img/sphinx.png`
-and `ref/img/cat.png`. With `serve/run.sh serve/sfnx-nano.json` running on port 8080:
+On idle V100s, before starting the server, run `bin/nano_vision_check` and `vision/nano/compare.py`
+([vision/nano/](../vision/nano/README.md#build-and-check)). `bin/sfnx-vision-nano` sizes 5,910,048 pictures (eight token limits,
+1 to 3,025) and resizes 15 (1 x 1 to 13,000 x 13,000) exactly as mtmd does, gives the same bytes on every round, and is closer to llama.cpp's CPU
+encoder than llama.cpp's CUDA encoder is on six pictures of six (2026-12-26). llama.cpp's encoder has
+[vision/split/check.sh](../vision/split/README.md): both its split (9 / 9 / 12) and single-GPU builds matched the
+upstream mtmd encoder byte for byte on two passes over `ref/img/sphinx.png` and `ref/img/cat.png`. With
+`serve/run.sh serve/sfnx-nano.json` running on port 8080:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -421,8 +425,9 @@ curl -fsS http://127.0.0.1:8080/health
 ```
 
 On 2026-12-22, `serve/sfnx-nano.json` passed all 10 API checks and all 6 image checks (`images: true`, Sphinx, headdress
-follow-up, cat in the same slot, and a picture alongside two text requests), as did GPU 2 alone and CPU fallback. Picture
-logits have no reference yet ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
+follow-up, cat in the same slot, and a picture alongside two text requests), as did GPU 2 alone and CPU fallback, and on
+2026-12-26 `bin/sfnx-vision-nano`. Nano read eight 1080p pages of random words and numbers (28 to 11 px) as well through it as through
+llama.cpp's CUDA encoder: 396 and 391 words of 480 right. Picture logits have no reference yet ([docs/benchmarks.md](benchmarks.md#mistral-5-nano)).
 
 **What the checks found on the way:** six requests at once failed with a vector's size error. The batcher counted a
 lane's page room in Flash-Next's 192-position pages, and Nano's hold 256. A Nano build's `KVP_POS` is its page now,

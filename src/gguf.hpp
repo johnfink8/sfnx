@@ -57,7 +57,7 @@ public:
     ~Gguf();
     const Tensor& t(const std::string& name) const;          // throws when missing
     const Tensor* find(const std::string& name) const;
-    // metadata of the first shard: integers, floats, strings, and integer arrays
+    // metadata of the first shard: integers, floats, strings, and integer and float32 arrays
     bool has(const std::string& key) const;
     // any key of the first shard, whatever its type (has() answers only for the types read above)
     bool has_key(const std::string& key) const { return keys_.count(key) != 0; }
@@ -67,6 +67,7 @@ public:
     // a number key, integer or float, as GGUF writers differ on which
     double num(const std::string& key) const { return ints_.count(key) ? (double) i(key) : f(key); }
     std::vector<int64_t> ia(const std::string& key) const;
+    std::vector<float> fa(const std::string& key) const;
     // every key of the first shard by its type, for a contract that reads them all (src/nano_model.cpp)
     const std::map<std::string, int64_t>& int_keys() const { return ints_; }
     const std::map<std::string, double>& float_keys() const { return floats_; }
@@ -89,6 +90,7 @@ private:
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;
     std::map<std::string, std::vector<int64_t>> int_arrays_;
+    std::map<std::string, std::vector<float>> float_arrays_;
     std::map<std::string, std::string> strs_;
 #if FNX_27B || FNX_NANO
     std::map<std::string, std::vector<std::string>> str_arrays_;
