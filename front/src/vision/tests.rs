@@ -35,6 +35,30 @@ fn bytes(b: &[u8]) -> ImageSource {
     ImageSource::Bytes(Arc::new(b.to_vec()))
 }
 
+#[test]
+fn an_uploaded_picture_is_the_one_that_was_sent() {
+    let dir = std::env::temp_dir().join(format!("sfnx-test-{}", random_name()));
+    let store = crate::files::Files::open(crate::files::Settings { dir: dir.clone(), max_bytes: 1 << 20, idle_s: 3600 }).unwrap();
+    let mut webp = vec![];
+    WebPEncoder::new_lossless(&mut webp).write_image(&halves(8, 4), 8, 4, ExtendedColorType::Rgb8).unwrap();
+    let copies = GOOD.replace("printf x > \"$out\"", "cp \"$img\" \"$out\"");
+    for data in [b"BM\nas it came\n".to_vec(), webp] {
+        let e = started(&copies);
+        let f = store.add("a", "vision", &data, None).unwrap();
+        let got = all(&e, &[ImageSource::Stored(f.clone())]).unwrap();
+        assert_eq!(fs::read(&got[0].0).unwrap(), normalize(&data).unwrap().into_owned());
+        assert_eq!(all(&e, &[bytes(&data)]).unwrap(), got);
+        assert!(store.delete(&f.id).unwrap());
+        assert_eq!(all(&e, &[ImageSource::Stored(f.clone())]).unwrap(), got, "it is not read again");
+        assert_eq!(encoded_lines(&e), 1);
+        e.shutdown();
+        let e = started(GOOD);
+        assert!(matches!(all(&e, &[ImageSource::Stored(f)]), Err(Error::NoFile { .. })));
+        e.shutdown();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A picture the encoder reads itself.
 fn bmp(n: usize) -> ImageSource {
     bytes(format!("BM picture {n}").as_bytes())

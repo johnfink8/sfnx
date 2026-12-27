@@ -51,8 +51,39 @@ pub(crate) enum Part {
     Text(String),
     /// Text of the server's own, on lines of its own.
     Note(String),
+    Image(Picture),
+}
+
+/// Where a message's picture is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picture {
     /// A data: URL, an http(s) URL or a local file's path.
-    Image(String),
+    Source(String),
+    /// An uploaded file, and the request's field that names it.
+    Uploaded { id: String, at: String },
+}
+
+impl Picture {
+    /// The file that the field `key` of what is at `at` names.
+    pub(crate) fn uploaded(v: &J, key: &str, at: &str) -> Result<Picture> {
+        Ok(Picture::Uploaded { id: name(v, key, at)?.to_owned(), at: under(at, key) })
+    }
+
+    fn item(self) -> J {
+        match self {
+            Picture::Source(source) => J::obj([("type", "image".into()), ("source", source.into())]),
+            Picture::Uploaded { id, at } => J::obj([("type", "image".into()), ("file_id", id.into()), ("at", at.into())]),
+        }
+    }
+
+    /// None: the content's item is no picture.
+    pub fn of(item: &J) -> Option<Picture> {
+        let text = |k: &str| item.get(k).and_then(J::str).map(str::to_owned);
+        if item.get("type").and_then(J::str) != Some("image") {
+            return None;
+        }
+        text("source").map(Picture::Source).or_else(|| Some(Picture::Uploaded { id: text("file_id")?, at: text("at")? }))
+    }
 }
 
 /// What stands in the prompt for a part that cannot be read. Not a refusal: clients send the whole history again, so one
@@ -82,11 +113,11 @@ pub(crate) fn content_of(parts: Vec<Part>) -> J {
                 text.push_str(&t);
                 note = true;
             }
-            Part::Image(source) => {
+            Part::Image(picture) => {
                 if !text.is_empty() {
                     items.push(item(std::mem::take(&mut text)));
                 }
-                items.push(J::obj([("type", "image".into()), ("source", source.into())]));
+                items.push(picture.item());
                 note = false;
             }
         }
@@ -100,10 +131,10 @@ pub(crate) fn content_of(parts: Vec<Part>) -> J {
     J::List(items)
 }
 
-/// The image sources in prompt order.
-pub fn images_of(messages: &[J]) -> Vec<String> {
+/// The pictures in prompt order.
+pub fn images_of(messages: &[J]) -> Vec<Picture> {
     let items = messages.iter().filter_map(|m| m.get("content")?.list()).flatten();
-    items.filter(|p| p.get("type").and_then(J::str) == Some("image")).filter_map(|p| Some(p.get("source")?.str()?.to_owned())).collect()
+    items.filter_map(Picture::of).collect()
 }
 
 /// The template takes a system message only at the start. A later one (Claude Code's hook context) becomes a user
@@ -192,12 +223,21 @@ fn chat_part(part: &J, at: &str) -> Result<Part> {
         "refusal" => Part::Text(text(part, "refusal", at)?.unwrap_or("").to_owned()),
         "image_url" => {
             let image = object(part, "image_url", at)?.ok_or_else(|| missing(&under(at, "image_url")))?;
-            Part::Image(name(image, "url", &under(at, "image_url"))?.to_owned())
+            Part::Image(Picture::Source(name(image, "url", &under(at, "image_url"))?.to_owned()))
         }
         "file" => {
-            let file = object(part, "file", at)?;
-            let named = file.map(|f| text(f, "filename", &under(at, "file"))).transpose()?.flatten();
-            omitted(named.unwrap_or("a file"))
+            let here = under(at, "file");
+            match object(part, "file", at)? {
+                // the only part of this API that takes an id, and only pictures have one here
+                Some(f) if given(f, "file_id").is_some() => {
+                    if given(f, "file_data").is_some() {
+                        return Err(refuse(&here, "a file has a file_id or file_data, not both"));
+                    }
+                    Part::Image(Picture::uploaded(f, "file_id", &here)?)
+                }
+                Some(f) => omitted(text(f, "filename", &here)?.unwrap_or("a file")),
+                None => omitted("a file"),
+            }
         }
         "input_audio" => omitted("a recording"),
         kind => return Err(refuse(&under(at, "type"), format!("content parts of type {kind:?} are not part of this API: text, image_url, file and input_audio are"))),
@@ -474,14 +514,15 @@ fn system_message(text: String) -> J {
     J::obj([("role", "system".into()), ("content", pin_billing_stamp(text).into())])
 }
 
-/// An image block's source: a data: URL or the image's own.
+/// An image block's picture.
 fn anthropic_image(block: &J, at: &str) -> Result<Part> {
     let here = under(at, "source");
     let source = object(block, "source", at)?.ok_or_else(|| missing(&here))?;
     Ok(Part::Image(match name(source, "type", &here)? {
-        "base64" => format!("data:{};base64,{}", name(source, "media_type", &here)?, name(source, "data", &here)?),
-        "url" => name(source, "url", &here)?.to_owned(),
-        kind => return Err(unsupported(&under(&here, "type"), format!("image sources of type {kind:?} are not supported: this server keeps no files, send base64 or a url"))),
+        "base64" => Picture::Source(format!("data:{};base64,{}", name(source, "media_type", &here)?, name(source, "data", &here)?)),
+        "url" => Picture::Source(name(source, "url", &here)?.to_owned()),
+        "file" => Picture::uploaded(source, "file_id", &here)?,
+        kind => return Err(unsupported(&under(&here, "type"), format!("image sources of type {kind:?} are not supported: base64, url and file are"))),
     }))
 }
 
@@ -491,6 +532,9 @@ fn document(block: &J, at: &str, out: &mut Vec<Part>) -> Result<()> {
     let source = object(block, "source", at)?.ok_or_else(|| missing(&here))?;
     let title = text(block, "title", at)?.filter(|t| !t.is_empty());
     let kind = name(source, "type", &here)?;
+    if kind == "file" {
+        return Err(refuse(&under(&here, "file_id"), "a document block cannot name an uploaded file: this server keeps only pictures, which go in an image block"));
+    }
     if !matches!(kind, "text" | "content") {
         out.push(omitted(title.unwrap_or("a document")));
         return Ok(());

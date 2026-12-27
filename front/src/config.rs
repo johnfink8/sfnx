@@ -1,5 +1,6 @@
 //! The command line and the run config: read, checked and refused before anything loads.
 use crate::fields::kind_of;
+use crate::files;
 use crate::http::listen;
 use crate::json::{self, dumps};
 use crate::mock::Script;
@@ -51,6 +52,9 @@ const KEYS: [&str; 24] = [
 ];
 const VISION_KEYS: [&str; 10] = ["exe", "cpu_exe", "mmproj", "model", "gpu", "threads", "max_tokens", "min_tokens", "cuda_device", "cache_mib"];
 const PICTURE_CACHE_MIB: i128 = 256;
+const FILES_KEYS: [&str; 3] = ["dir", "max_mib", "idle_s"];
+const FILES_MIB: i128 = 10240;
+const FILES_IDLE_S: i128 = 3600;
 const VISION_FILES: [&str; 4] = ["exe", "cpu_exe", "mmproj", "model"];
 
 /// Everything `main` needs, checked.
@@ -69,6 +73,7 @@ pub struct Config {
     pub silence_s: f64,
     pub vision: Option<vision::Spawn>,
     pub picture_cache_bytes: u64,
+    pub files: Option<files::Settings>,
     pub gpus: Vec<u32>,
     pub requested_slots: usize,
     pub keys: Vec<String>,
@@ -198,22 +203,24 @@ fn read(path: &Path) -> Result<J, String> {
 
 fn check_keys(cfg: &J, path: &Path) -> Result<(), String> {
     let path = path.display();
-    let known = |k: &str| k == "vision" || KEYS.contains(&k);
+    let known = |k: &str| k == "vision" || k == "files" || KEYS.contains(&k);
     let mut unknown: Vec<String> = cfg.map().unwrap_or_default().iter().filter(|(k, _)| !known(k)).map(|(k, _)| k.clone()).collect();
     unknown.sort();
-    match cfg.get("vision") {
-        None | Some(J::Null) => {}
-        Some(J::Map(v)) => {
-            let mut bad: Vec<String> = v.iter().filter(|(k, _)| !VISION_KEYS.contains(&k.as_str())).map(|(k, _)| format!("vision.{k}")).collect();
-            bad.sort();
-            unknown.extend(bad);
+    for (section, keys, what) in [("vision", &VISION_KEYS[..], "the picture encoder's settings"), ("files", &FILES_KEYS, "where uploaded files are kept")] {
+        match cfg.get(section) {
+            None | Some(J::Null) => {}
+            Some(J::Map(v)) => {
+                let mut bad: Vec<String> = v.iter().filter(|(k, _)| !keys.contains(&k.as_str())).map(|(k, _)| format!("{section}.{k}")).collect();
+                bad.sort();
+                unknown.extend(bad);
+            }
+            Some(_) => return Err(format!("{path}: \"{section}\" must be an object ({what})")),
         }
-        Some(_) => return Err(format!("{path}: \"vision\" must be an object (the picture encoder's settings)")),
     }
     if unknown.is_empty() {
         return Ok(());
     }
-    Err(format!("{path}: unknown config key(s) {}; sFNX reads {}, vision (docs/config.md)", unknown.join(", "), KEYS.join(", ")))
+    Err(format!("{path}: unknown config key(s) {}; sFNX reads {}, vision, files (docs/config.md)", unknown.join(", "), KEYS.join(", ")))
 }
 
 /// A key's text; None when it is not there, null or empty.
@@ -398,6 +405,27 @@ fn picture_cache_bytes(cfg: &J) -> Result<u64, String> {
     let n = cfg.get("vision").and_then(|v| v.get("cache_mib")).cloned().unwrap_or(J::Int(PICTURE_CACHE_MIB));
     let bytes = if let J::Int(n) = &n { u64::try_from(*n).ok().and_then(|n| n.checked_mul(1 << 20)) } else { None };
     bytes.ok_or_else(|| format!("\"cache_mib\" of \"vision\" must be a whole number of MiB >= 0 (0 = off), not {}", dumps(&n)))
+}
+
+/// Where uploaded files are kept; None: this server takes none. `home`: what "~" stands for.
+fn files_settings(cfg: &J, cwd: &Path, home: Option<String>) -> Result<Option<files::Settings>, String> {
+    let Some(f) = cfg.get("files").filter(|f| !f.is_null()) else { return Ok(None) };
+    if cfg.get("vision").is_none_or(J::is_null) {
+        return Err("\"files\" keeps uploaded pictures, and this config has no \"vision\" section to read them with".into());
+    }
+    let dir = string(f, "dir")?.ok_or("\"files\" needs \"dir\", the folder that keeps the uploads")?;
+    let dir = match dir.strip_prefix("~/") {
+        Some(rest) => Path::new(&home.filter(|h| !h.is_empty()).ok_or("\"dir\" of \"files\" starts with ~, and HOME is not set")?).join(rest),
+        None if dir.starts_with('~') => return Err(format!("\"dir\" of \"files\": only ~/ at its start stands for a home, not {dir:?}")),
+        None => PathBuf::from(dir),
+    };
+    let n = f.get("max_mib").cloned().unwrap_or(J::Int(FILES_MIB));
+    let bytes = whole(&n).filter(|n| *n > 0).and_then(|n| u64::try_from(n).ok()?.checked_mul(1 << 20));
+    let max_bytes = bytes.ok_or_else(|| format!("\"max_mib\" of \"files\" must be a whole number of MiB above 0, not {}", dumps(&n)))?;
+    let n = f.get("idle_s").cloned().unwrap_or(J::Int(FILES_IDLE_S));
+    let idle_s = whole(&n).filter(|n| *n > 0).and_then(|n| u64::try_from(n).ok());
+    let idle_s = idle_s.ok_or_else(|| format!("\"idle_s\" of \"files\" must be a whole number of seconds above 0, not {}", dumps(&n)))?;
+    Ok(Some(files::Settings { dir: absolute(&cwd.join(dir)), max_bytes, idle_s }))
 }
 
 fn vision_spawn(cfg: &J, cwd: &Path, env: &Env, log: Option<PathBuf>) -> Result<Option<vision::Spawn>, String> {
@@ -821,13 +849,14 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
     let gpus = gpu_list(&cfg).map_err(stop)?;
     let cwd = PathBuf::from(string(&cfg, "cwd").map_err(stop)?.unwrap_or("."));
     let log = string(&cfg, "log").map_err(stop)?.map(PathBuf::from);
-    let (mut exe, mut engine, mut engine_env, mut spawn, mut sampling, mut requested_slots) = (String::new(), vec![], vec![], None, J::Map(vec![]), 1);
+    let (mut exe, mut engine, mut engine_env, mut spawn, mut files, mut sampling, mut requested_slots) = (String::new(), vec![], vec![], None, None, J::Map(vec![]), 1);
     if a.sfnx {
         let program = string(&cfg, "exe").map_err(stop)?.ok_or_else(|| stop("config: no \"exe\" (the engine to run)"))?;
         exe = text(&absolute(&cwd.join(program)));
         engine_env = child_env(&cfg, own_env(), &gpus).map_err(stop)?;
         sampling = sampling_defaults(&cfg).map_err(stop)?;
         spawn = vision_spawn(&cfg, &cwd, &engine_env, log.clone()).map_err(stop)?;
+        files = files_settings(&cfg, &cwd, env("HOME")).map_err(config)?;
         engine = engine_args(&cfg).map_err(stop)?;
         requested_slots = slots(&cfg).map_err(stop)?;
     }
@@ -855,6 +884,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         silence_s: own.silence_s,
         vision: spawn,
         picture_cache_bytes: own.picture_cache_bytes,
+        files,
         gpus,
         requested_slots,
         keys,
@@ -932,6 +962,7 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
 
     let cwd = PathBuf::from(string(&cfg, "cwd")?.unwrap_or("."));
     vision_spawn(&cfg, &cwd, &vec![], None).map_err(at)?;
+    files_settings(&cfg, &cwd, std::env::var("HOME").ok()).map_err(at)?;
     let tok = PathBuf::from(string(&cfg, "tokenizer").map_err(at)?.unwrap_or(""));
     let mut files: Vec<(String, PathBuf)> = ["vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"]
         .map(|n| (format!("tokenizer's {n}"), join(&tok, n)))
@@ -1024,6 +1055,7 @@ mod tests {
         for (cfg, named) in [
             (r#"{"exe": "x", "vram_elastic": true, "mtp": false}"#, "mtp, vram_elastic"),
             (r#"{"vision": {"exe": "v", "elastic": true}}"#, "vision.elastic"),
+            (r#"{"files": {"dir": "d", "folder": "e"}}"#, "files.folder"),
             (r#"{"modle_name": "typo"}"#, "modle_name"),
             (r#"{"vision": "yes"}"#, "must be an object"),
         ] {
@@ -1092,6 +1124,23 @@ mod tests {
         for bad in ["-1", "1.5", "\"64\"", "true", "null", "99999999999999999999"] {
             assert!(of(&format!(r#"{{"vision": {{"cache_mib": {bad}}}}}"#)).unwrap_err().contains("cache_mib"), "{bad}");
         }
+    }
+
+    #[test]
+    fn where_uploads_are_kept() {
+        let of = |files: &str| files_settings(&j(&format!(r#"{{"vision": {{"exe": "v"}}, "files": {files}}}"#)), Path::new("/srv"), Some("/home/me".into()));
+        for (dir, want) in [("~/up", "/home/me/up"), ("up", "/srv/up"), ("/var/up/../x", "/var/x")] {
+            assert_eq!(of(&format!(r#"{{"dir": "{dir}"}}"#)), Ok(Some(files::Settings { dir: want.into(), max_bytes: 10 << 30, idle_s: 3600 })));
+        }
+        let own = of(r#"{"dir": "/u", "max_mib": 5, "idle_s": 60}"#).unwrap().unwrap();
+        assert_eq!((own.max_bytes, own.idle_s), (5 << 20, 60));
+        assert_eq!(of("null"), Ok(None));
+        for (bad, why) in [("{}", "needs \"dir\""), (r#"{"dir": "~"}"#, "only ~/"), (r#"{"dir": "~me/up"}"#, "only ~/"), (r#"{"dir": 5}"#, "must be a string"), (r#"{"dir": "/u", "max_mib": 0}"#, "max_mib"), (r#"{"dir": "/u", "max_mib": 1.5}"#, "max_mib"), (r#"{"dir": "/u", "idle_s": 0}"#, "idle_s")] {
+            assert!(of(bad).unwrap_err().contains(why), "{bad}");
+        }
+        let files = r#"{"files": {"dir": "~/up"}}"#;
+        assert!(files_settings(&j(files), Path::new("/"), None).unwrap_err().contains("no \"vision\""));
+        assert!(files_settings(&j(r#"{"vision": {}, "files": {"dir": "~/up"}}"#), Path::new("/"), None).unwrap_err().contains("HOME is not set"));
     }
 
     #[test]

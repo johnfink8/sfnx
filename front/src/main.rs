@@ -1,6 +1,7 @@
 //! `sfnx-front --engine sfnx --config serve/sfnx.json`
 use sfnx_front::config::{self, Config, pairs, usage_error};
 use sfnx_front::contract::{Engine, Vision};
+use sfnx_front::files::Files;
 use sfnx_front::monitor::say;
 use sfnx_front::profile::{Output, Profile};
 use sfnx_front::server::{self, Access, host_names, lan_addresses};
@@ -14,6 +15,7 @@ use sfnx_front::{engine, http, mock, process, vision};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 /// What has been started, for the way out.
 #[derive(Default)]
@@ -117,6 +119,13 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
     config::check_pack_ids(&tok, profile).map_err(|e| usage_error(&format!("the tokenizer's {}: {e}", dir.display())))?;
     let tok = Arc::new(tok);
 
+    let idle_s = cfg.files.as_ref().map(|f| f.idle_s);
+    let files = cfg.files.map(Files::open).transpose().map_err(stop)?;
+    if let Some(f) = &files {
+        let (n, bytes) = f.size();
+        say(&format!("[sfnx] uploaded files on (/v1/files): {n} kept from before, {} MiB; one that no prompt names for {} s is deleted", bytes >> 20, idle_s.unwrap_or(0)));
+    }
+
     let service = started.service.clone();
     let rates = service.clone();
     let telemetry = Telemetry::start(
@@ -204,6 +213,7 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
         engine: engine.clone(),
         vision,
         picture_cache_bytes: cfg.picture_cache_bytes,
+        files,
         tok,
         template,
         profile,
@@ -218,6 +228,14 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
     })
     .map_err(stop)?;
     let _ = service.set(Arc::downgrade(&svc));
+    if let Some(every) = idle_s.map(|s| Duration::from_secs(s.min(60))) {
+        let svc = svc.clone();
+        let tidy = move || loop {
+            std::thread::sleep(every);
+            svc.parts.files.iter().for_each(Files::tidy);
+        };
+        std::thread::Builder::new().name("files".into()).spawn(tidy).map_err(|e| stop(format!("no thread to delete expired files: {e}")))?;
+    }
 
     let listener = config::listener(&cfg.host, cfg.port)?;
     let port = listener.local_addr().map_err(|e| stop(e.to_string()))?.port();
