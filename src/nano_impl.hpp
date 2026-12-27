@@ -79,6 +79,7 @@ struct CardBuf {
     float* lat = nullptr;     // [MAXT][LAT]
     void* latq = nullptr;     // q8_1 rows of LAT
     float* eh = nullptr;      // [MAXT][TOPK][ffs]: the experts' up, activated
+    size_t eh_n = 0;          // eh's floats; the two-card prompt products read it as f16 halves (b.eh_n * 2)
     void* ehq = nullptr;      // its q8_1 rows
     float* h = nullptr;       // [MAXT][max(ffs, fds)]: the shared expert's or the dense FFN's up, activated
     void* hq = nullptr;       // its q8_1 rows, with a twin

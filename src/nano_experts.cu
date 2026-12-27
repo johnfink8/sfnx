@@ -6,7 +6,9 @@ void compiled_experts(const ExpertRegion& a) {
     switch (a.up.n_out) {
         case 1344: return execute_region<512, 10, rows, 768, 1344, 1, 1, 128, 1, 1>(a);
         case 1376: return execute_region<512, 10, rows, 768, 1376, 1, 1, 128, 1, 1>(a);
-        case 2048: return execute_region<512, 10, rows, 768, 2048, 1, 1, 128, 1, 1>(a);
+        case 2048:
+            if constexpr (NCARD == 2) return execute_region<512, 10, rows, 768, 2048, 1, 1, 128, 1, 1, 128, 256>(a);
+            else return execute_region<512, 10, rows, 768, 2048, 1, 1, 128, 1, 1>(a);
         default: throw std::runtime_error("uncompiled expert width");
     }
 }

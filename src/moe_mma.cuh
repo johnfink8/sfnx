@@ -14,9 +14,8 @@
 namespace {
 
 // a k-step of MM_KC columns; a K-quant row takes MM_TPR threads (16 quant bytes, 32 weights each), so one pass of the
-// block's threads fills MM_PASS rows; tile rows are padded to MM_LD halves (8: the fewest bank conflicts)
+// block's threads fills a row count of Threads / MM_TPR; tile rows are padded to MM_LD halves (8: the fewest bank conflicts)
 constexpr int MM_BM = 64, MM_KC = 64, MM_TPR = MM_KC / 32, MM_THREADS = 128, MM_PASS = MM_THREADS / MM_TPR, MM_LD = MM_KC + 8;
-constexpr int MM_XV = PF_JOB * MM_KC / 8 / MM_THREADS;   // activation uint4s per thread and step, at most
 // a K-quant tile's thread: its row and which half of the step's 64 columns (MM_TPR = 2). Eight threads in a row take 8
 // rows at the same columns, so a quarter-warp's 16-byte stores hit 8 different bank groups (a 144-byte row stride); both
 // halves of a row are still fetched by one warp (threads t and t + 8)
@@ -381,22 +380,25 @@ template <> struct MmTile<T_MXFP4> {
 };
 
 // the job's activation rows for one k-step: rows past n (up to the token tiles' 16 * nt) are zeros. A thread's rows and
-// columns are the same at every step (element e = threadIdx.x + i * MM_THREADS is row e / MM_V8, 8 columns e % MM_V8)
+// columns are the same at every step (element e = threadIdx.x + i * Threads is row e / MM_V8, 8 columns e % MM_V8)
 constexpr int MM_V8 = MM_KC / 8;
+template <int Threads>
 struct MmX {
-    uint4 v[MM_XV];
-    int y[MM_XV];   // the row's token, -1 past the job's rows, -2 past its token tiles
+    static_assert(Threads % MM_V8 == 0, "activation thread layout");
+    static constexpr int XV = PF_JOB * MM_KC / 8 / Threads;   // activation uint4s per thread and step, at most
+    uint4 v[XV];
+    int y[XV];   // the row's token, -1 past the job's rows, -2 past its token tiles
     __device__ __forceinline__ void rows(const BigJob& jb, int nt) {
 #pragma unroll
-        for (int i = 0; i < MM_XV; ++i) {
-            const int j = (threadIdx.x + i * MM_THREADS) / MM_V8;
+        for (int i = 0; i < XV; ++i) {
+            const int j = (threadIdx.x + i * Threads) / MM_V8;
             y[i] = j < jb.n ? jb.y[j] : j < nt * 16 ? -1 : -2;
         }
     }
     __device__ __forceinline__ void fetch(const __half* x, int ldx, int k0, int kc) {
-        const int c = threadIdx.x % MM_V8 * 8;   // MM_THREADS is a multiple of MM_V8
+        const int c = threadIdx.x % MM_V8 * 8;   // Threads is a multiple of MM_V8
 #pragma unroll
-        for (int i = 0; i < MM_XV; ++i) {
+        for (int i = 0; i < XV; ++i) {
             v[i] = make_uint4(0, 0, 0, 0);
             if (y[i] >= 0 && c < kc) v[i] = *reinterpret_cast<const uint4*>(x + (size_t) y[i] * ldx + k0 + c);
         }
@@ -404,8 +406,8 @@ struct MmX {
     __device__ __forceinline__ void put(int kc, __half* sx) const {
         const int c = threadIdx.x % MM_V8 * 8;
 #pragma unroll
-        for (int i = 0; i < MM_XV; ++i)
-            if (y[i] >= -1 && c < kc) *reinterpret_cast<uint4*>(sx + (threadIdx.x + i * MM_THREADS) / MM_V8 * MM_LD + c) = v[i];
+        for (int i = 0; i < XV; ++i)
+            if (y[i] >= -1 && c < kc) *reinterpret_cast<uint4*>(sx + (threadIdx.x + i * Threads) / MM_V8 * MM_LD + c) = v[i];
     }
 };
 
@@ -437,8 +439,8 @@ constexpr size_t mm_smem() {
 // most TT token tiles runs on every warp anyway: the WT warps of a row group then take every WT-th 16 columns of each
 // k-step, summed at the end.
 template <int TYPE, int BM, class Tile = MmTile<TYPE>, class Output = float*, int Rows = 0, int Cols = 0, bool Pairs = false,
-          JobSize Size = JobSize::All>
-__global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
+          JobSize Size = JobSize::All, int Threads = MM_THREADS>
+__global__ void __launch_bounds__(Threads) k_moe_mma(MoeW w, const BigJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                         const __half* __restrict__ x, int ldx, Output out) {
     if constexpr (Rows && Cols) {
         w.nrows = Rows;
@@ -448,9 +450,10 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     // The short specialization keeps both K groups and drops the empty
     // second token tile. Its two partial sums have the original order.
     constexpr bool small = Size == JobSize::UpTo16;
-    static_assert(Size == JobSize::All || (BM == 64 && PF_JOB == 64));
-    constexpr int WR = BM / 32, WT = MM_THREADS / 32 / WR, TT = small ? 1 : 4 / WT, NP = BM / MM_PASS, LO = 16 * TT;
-    static_assert(WR * WT == MM_THREADS / 32 && TT * WT == (small ? 2 : 4) && NP * MM_PASS == BM, "warp layout");
+    static_assert(Size == JobSize::All || PF_JOB == 64);
+    constexpr int PASS = Threads / MM_TPR;
+    constexpr int WR = BM / 32, WT = Threads / 32 / WR, TT = small ? 1 : 4 / WT, NP = BM / PASS, LO = 16 * TT;
+    static_assert(Threads % MM_TPR == 0 && WR * WT == Threads / 32 && TT * WT == (small ? 2 : 4) && NP * PASS == BM, "warp layout");
     const int ji = blockIdx.y;
     if (ji >= *njobs) return;
     if constexpr (Size != JobSize::All)
@@ -464,8 +467,8 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     const int rg = warp % WR, tg = warp / WR;
     const bool split = small || (WT > 1 && nt <= TT);
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
-    // A warp's tokens come in 16-token slices (tb is its first; a split's warps both start at 0): an odd nt's last
-    // warp takes only the slice it needs rather than TT.
+    // An odd nt's last warp takes only the 16-token slices it needs: otherwise a job of 33..48 rows (nt = 3) runs both
+    // TT slices, wasting the last one's HMMA and loads.
     const int tt = min(TT, max(0, nt - tb));
     // the warp's 32 rows x 16 TT tokens on HMMA.884 (mma_884): quad-pair q (lanes 4q..4q+3, 4q+16..4q+19) takes rows
     // 16 (q >> 1) and tokens 8 TT (q & 1) of them, as 2 x TT tiles of 8 x 8; this lane loads row / token `rl` of a tile
@@ -484,21 +487,21 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
             for (int j = 0; j < 8; ++j) acc[a][b][j] = 0.f;
     const char* we = moe_expert(w, jb.w);
     Tile wt[NP];
-    MmX xt;
+    MmX<Threads> xt;
     xt.rows(jb, nt);
 #pragma unroll
-    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, 0, min(MM_KC, w.ncols));
+    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * PASS, 0, min(MM_KC, w.ncols));
     xt.fetch(x, ldx, 0, min(MM_KC, w.ncols));
     for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
         const int kc = min(MM_KC, w.ncols - k0);
 #pragma unroll
-        for (int p = 0; p < NP; ++p) wt[p].put(k0, kc, sw + p * MM_PASS * MM_LD);
+        for (int p = 0; p < NP; ++p) wt[p].put(k0, kc, sw + p * PASS * MM_LD);
         xt.put(kc, sx);
         __syncthreads();
         if (k0 + MM_KC < w.ncols) {
             const int kn = min(MM_KC, w.ncols - k0 - MM_KC);
 #pragma unroll
-            for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * MM_PASS, k0 + MM_KC, kn);
+            for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * PASS, k0 + MM_KC, kn);
             xt.fetch(x, ldx, k0 + MM_KC, kn);
         }
         if (tt > 0) {
@@ -559,7 +562,7 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     // Adjacent rows of one token share the same job lookup and split order.
     constexpr int V = Pairs ? 2 : 1;
     static_assert(!Pairs || (Rows > 0 && Rows % 2 == 0 && SLD % 2 == 0 && BM % 2 == 0));
-    for (int e = threadIdx.x * V; e < n * BM; e += MM_THREADS * V) {
+    for (int e = threadIdx.x * V; e < n * BM; e += Threads * V) {
         const int j = e / BM, r = e % BM, row = row0 + r;
         if (row >= w.nrows) continue;
         const size_t index = (size_t) jb.out[j] * w.nrows + row;

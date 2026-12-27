@@ -143,16 +143,32 @@ void check_region(const char* stage) {
     if (err != cudaSuccess) throw std::runtime_error(std::string(stage) + ": " + cudaGetErrorString(err));
 }
 
-template<int R, int C, class Tile, bool ShortJobs, class Store>
+// Larger row tiles need their block's shared memory carved out of the unified L1/shared pool so two blocks stay resident.
+void smem_carveout(const void* fn) {
+    constexpr int MAX_DEV = 64;
+    static const void* done[MAX_DEV][8] = {};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= MAX_DEV) return;
+    for (const void* d : done[dev]) if (d == fn) return;
+    const cudaError_t e = cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                               (int) cudaSharedmemCarveoutMaxShared);
+    if (e != cudaSuccess) throw std::runtime_error(std::string("expert projection carveout: ") + cudaGetErrorString(e));
+    for (const void*& d : done[dev])
+        if (!d) { d = fn; return; }
+}
+
+template<int R, int C, class Tile, bool ShortJobs, class Store, int BM = MM_BM, int MMAThreads = MM_THREADS>
 void project(const DW& a, size_t stride, const BigJob* jobs, const int* count, int cap,
              const __half* x, Store store, cudaStream_t stream) {
     const MoeW w{static_cast<const char*>(a.p), stride, a.row_bytes, R, C, a.ep};
-    const dim3 grid((R + MM_BM - 1) / MM_BM, cap);
+    const dim3 grid((R + BM - 1) / BM, cap);
     constexpr bool pairs = std::is_same_v<Tile, WordMX> && R % 2 == 0;
     auto launch = [&](auto group) {
         constexpr auto size = decltype(group)::value;
-        k_moe_mma<T_MXFP4, MM_BM, Tile, Store, R, C, pairs, size>
-            <<<grid, MM_THREADS, mm_smem<MM_BM, size>(), stream>>>(w, jobs, count, x, C, store);
+        static_assert(mm_smem<BM, size>() <= 48 * 1024, "expert projection: shared memory past the default limit");
+        if constexpr (BM > MM_BM) smem_carveout((const void*) k_moe_mma<T_MXFP4, BM, Tile, Store, R, C, pairs, size, MMAThreads>);
+        k_moe_mma<T_MXFP4, BM, Tile, Store, R, C, pairs, size, MMAThreads>
+            <<<grid, MMAThreads, mm_smem<BM, size>(), stream>>>(w, jobs, count, x, C, store);
         check_region("expert projection");
     };
     if constexpr (ShortJobs) {
@@ -163,7 +179,8 @@ void project(const DW& a, size_t stride, const BigJob* jobs, const int* count, i
     }
 }
 
-template<int E, int K, int MaxRows, int L, int F, bool Packed, bool Fuse, int Threads, bool Words = false, bool ShortJobs = false>
+template<int E, int K, int MaxRows, int L, int F, bool Packed, bool Fuse, int Threads, bool Words = false, bool ShortJobs = false,
+         int BM = MM_BM, int MMAThreads = MM_THREADS>
 void execute_region(const ExpertRegion& a) {
 #ifdef FNX_MX_BAND
     static_assert(Words, "aligned MXFP4 storage requires the word reader");
@@ -181,14 +198,14 @@ void execute_region(const ExpertRegion& a) {
     convert<<<std::min(1024, (a.rows * L + 255) / 256), 256, 0, s>>>(a.input, a.rows * L, x);
     check_region("expert input");
     if constexpr (Fuse) {
-        project<F, L, Tile, ShortJobs>(a.up, a.up_stride, a.up_jobs, a.counts, cap, x, act, s);
+        project<F, L, Tile, ShortJobs, ClampedReluSquared, BM, MMAThreads>(a.up, a.up_stride, a.up_jobs, a.counts, cap, x, act, s);
     } else {
-        project<F, L, Tile, ShortJobs>(a.up, a.up_stride, a.up_jobs, a.counts, cap, x, a.hidden, s);
+        project<F, L, Tile, ShortJobs, float*, BM, MMAThreads>(a.up, a.up_stride, a.up_jobs, a.counts, cap, x, a.hidden, s);
         const int n = a.rows * K * F;
         activate<<<std::min(4096, (n + 255) / 256), 256, 0, s>>>(a.hidden, n, act);
         check_region("expert activation");
     }
-    project<L, F, Tile, ShortJobs>(a.down, a.down_stride, a.down_jobs, a.counts + 1, cap, act.dest, a.partial, s);
+    project<L, F, Tile, ShortJobs, float*, BM, MMAThreads>(a.down, a.down_stride, a.down_jobs, a.counts + 1, cap, act.dest, a.partial, s);
     combine<L, K, Threads><<<dim3((L + Threads - 1) / Threads, a.rows), Threads, 0, s>>>(a.partial, a.weights, a.output, a.stride);
     check_region("expert sum");
 }

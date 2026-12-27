@@ -32,6 +32,7 @@ enum class BatchDrafts { off, lookup, mtp };
 BatchDrafts batch_drafts();
 #if FNX_NANO
 void nano_stage_report();   // FNX_NANO_STAGES=1: the last window's time by stage (nano_engine.cu)
+void stage_mark(int c, CardBuf& b, const char* name);   // one stage's event on card 0 (c: 0 marks, others mark nothing)
 #endif
 // FNX_RING_F32: decode's sums between cards as fp32 (true) or fp16 pairs; fp16 pairs by default.
 // Read at each call (an Engine reads it when it is made; the lab's identity records reads it too); not 0 or 1 throws
@@ -410,10 +411,14 @@ private:
     void nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dumps, bool head);
     // nano_prefill.cu: a prompt pass at pos_, committed: one chunk of up to NANO_PFR rows, or two (b non-empty) whose
     // sums cross the cards while the other computes; its rows embedded already in the pinned sets pset, pset + 1, and
-    // `between` (the next pass's rows) on a worker of its own while the cards run it
-    void nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
-                          const std::function<void()>& between);
-    void nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int ca, int cb, int draft_after, int pset);
+    // `between` (the next pass's rows) on a worker of its own while the cards run it. The first chunk's rows are
+    // uploaded already when r0_uploaded (the previous pass's end, or this pass's first chunk pipelined with the second's
+    // embedding); at this pass's end the next pass's first chunk nca rows (with its extra row when nda >= 0) are copied
+    // from pf_emb_[npset] on the first chunk's streams, beside the second chunk's tail; returns whether that copy went out
+    bool nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
+                          bool r0_uploaded, int nca, int nda, int npset, const std::function<void()>& between);
+    void nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int c, int next_token, int pset);
+    void pf_upload_chunk0(int pset, int C, bool draft);
     friend void check_hybrid(Engine&, const Mtp&, const std::vector<int>&);
     // Only fnx_run's cache check replays full draft windows over the same prompt chunks.
     friend void check_draft_cache(Engine&, const std::vector<int>&, int);

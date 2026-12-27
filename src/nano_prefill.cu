@@ -8,6 +8,7 @@
 #include "engine.hpp"
 #include "engine_parts.hpp"
 #include "env.hpp"
+#include "nano_staging.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -97,8 +98,8 @@ void Engine::prefill_alloc() {
     }
 }
 
-void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
-                              const std::function<void()>& between) {
+bool Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>& b, int draft_after, int prompt, int budget, int pset,
+                              bool r0_uploaded, int nca, int nda, int npset, const std::function<void()>& between) {
     const int nk = b.empty() ? 1 : 2, CA = (int) a.size(), CB = (int) b.size();
     if (CA < 1 || CA > NANO_PFR || CB > NANO_PFR) throw std::runtime_error("prefill: chunks of 1.." + std::to_string(NANO_PFR) + " rows");
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
@@ -127,7 +128,7 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
     const unsigned tag = take_tags(nk);
     // the pass's rows are embedded already (nano_embed_pass: the first pass before this call, a later one by the worker
     // the pass before launched): upload each chunk's rows (and with the draft block the next token's row after them) and
-    // its (position, tag) groups
+    // its (position, tag) groups; the first chunk's rows are already up when the pass before (or pass 0's pipeline) sent them
     for (int k = 0; k < nk; ++k) {
         const int p0 = pos_ + (k ? CA : 0), C = k ? CB : CA;
         int* hc = pf_ctl_[pset + k];
@@ -140,7 +141,8 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& bb = k ? *cbh_[c] : *primary[c];
             ck(cudaSetDevice(bb.dev), "set");
-            ck(cudaMemcpyAsync(bb.R, pf_emb_[pset + k], (size_t) (C + (draft_after >= 0)) * N * 4, cudaMemcpyHostToDevice, bb.st), "prompt rows");
+            if (!(k == 0 && r0_uploaded))
+                ck(cudaMemcpyAsync(bb.R, pf_emb_[pset + k], (size_t) (C + (draft_after >= 0)) * N * 4, cudaMemcpyHostToDevice, bb.st), "prompt rows");
             ck(cudaMemcpyAsync(bb.ctl, pf_ctl_[pset + k], 2 * sizeof(int), cudaMemcpyHostToDevice, bb.st), "prompt ctl");
             ck(cudaMemcpyAsync(bb.pf_ctl, pf_ctl_[pset + k], (size_t) 2 * ((C + MAXT - 1) / MAXT) * sizeof(int), cudaMemcpyHostToDevice, bb.st),
                "prompt groups");
@@ -166,7 +168,7 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
             }
 #endif
             gdp_core_pf(bb.gin, bb.chist[(size_t) l], L.conv, L.dt_bias, L.ssm_a, L.ssm_norm, bb.S[(size_t) l], bb.xq, bb.xtq, bb.xtd, bb.ctl,
-                        bb.gdp_prep, bb.gdp_o, w.ngh, bb.rows, m_.eps, bb.st, pass);
+                        bb.gdp_prep, bb.gdp_o, w.ngh, bb.rows, m_.eps, bb.st, pass, NCARD == 2 && stage_enabled(HC_HALF, bb.rows));
         },
         false, false);
     for (int k = 0; k < nk; ++k) {
@@ -181,14 +183,20 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
                     const int begin = draft_start(rows, c);
                     draft_cache_rows(bb, mtp_->cards[c], bb.R + (size_t) (begin + 1) * N, begin, draft_start(rows, c + 1) - begin, m_.eps);
                     ck(cudaEventRecord(bb.pass_ev[0], bb.st), "draft ready");
+                    if (c == 0 && k == 0) stage_mark(0, bb, "draft kv");
                     continue;
                 }
 #endif
                 draft_cache_rows(bb, mtp_->cards[c], bb.R + N, 0, rows, m_.eps);
+                if (c == 0 && k == 0) stage_mark(0, bb, "draft kv");
             }
 #ifdef FNX_SEED_SPLIT
             if (rows >= NCARD * MAXT) draft_exchange(buf);
 #endif
+            if (k == 0) {
+                ck(cudaSetDevice(buf[0]->dev), "set");
+                stage_mark(0, *buf[0], "draft exchange");
+            }
         }
         for (int c = 0; c < NCARD; ++c) {
             CardBuf& bb = k ? *cbh_[c] : *primary[c];
@@ -196,6 +204,7 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
             if (draft_after >= 0 && nano_owns(NANO_SLOTS - 1, c)) draft_store(bb, mtp_->cards[c].L, m_.eps_ln);
             ck(cudaMemcpyAsync(reinterpret_cast<unsigned*>(pf_ctl_[k] + 2 * PF_GROUPS) + c, err_word(bb), 4, cudaMemcpyDeviceToHost, bb.st),
                "prompt err");
+            if (c == 0 && k == 0) stage_mark(0, bb, "draft store");
         }
     }
     // All mixed windows have returned. The decode streams are free
@@ -208,6 +217,19 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
         } catch (...) {
             between_err = std::current_exception();
         }
+    }
+    // the next pass's first chunk rows are embedded now (the worker finished): copy them to the first chunk's buffers on
+    // this pass's first-chunk streams, after what this pass enqueued there, beside the second chunk's tail, instead of
+    // ahead of the next pass's first layer
+    bool pre = false;
+    if (nca > 0 && cbp_.empty() && !between_err) {
+        for (int c = 0; c < NCARD; ++c) {
+            CardBuf& bb = *primary[c];
+            ck(cudaSetDevice(bb.dev), "set");
+            ck(cudaMemcpyAsync(bb.R, pf_emb_[npset], (size_t) (nca + (nda >= 0)) * N * 4, cudaMemcpyHostToDevice, bb.st),
+               "next prompt rows");
+        }
+        pre = true;
     }
     const auto t2 = std::chrono::steady_clock::now();
     unsigned err = 0;
@@ -236,22 +258,29 @@ void Engine::nano_prompt_pass(const std::vector<int>& a, const std::vector<int>&
     commit(CA + CB);
     // the next pass's rows failed to embed: this pass is committed, as it was when the next pass embedded on the caller
     if (between_err) std::rethrow_exception(between_err);
+    return pre;
 }
 
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     nano_prefill(tokens, after, false);
 }
 
-// a pass's rows embedded on the host into the pass's pinned sets: chunk k in pf_emb_[pset + k], and with the draft block
-// the next token's row past each chunk (the pass uploads it with the chunk's rows; draft_cache_rows seeds from R)
-void Engine::nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int ca, int cb, int draft_after, int pset) {
-    const int C[2] = {ca, cb};
-    for (int k = 0; k < (cb ? 2 : 1); ++k) {
-        const size_t at = at0 + (k ? (size_t) ca : 0);
-        const int p0 = base + (int) at;
-        embed_rows(p0, C[k], [&](int p) { return tokens[at + (size_t) (p - p0)]; }, pf_emb_[pset + k], nullptr);
-        if (draft_after >= 0)
-            embed_token(k == 0 && cb ? tokens[at0 + (size_t) ca] : draft_after, p0 + C[k], pf_emb_[pset + k] + (size_t) C[k] * N);
+// one chunk's rows embedded on the host into the pass's pinned set pf_emb_[pset], and when next_token >= 0 the row past
+// them (the token after the chunk; the pass uploads it with the chunk's rows; draft_cache_rows seeds from R)
+void Engine::nano_embed_pass(const std::vector<int>& tokens, int base, size_t at0, int c, int next_token, int pset) {
+    const int p0 = base + (int) at0;
+    embed_rows(p0, c, [&](int p) { return tokens[at0 + (size_t) (p - p0)]; }, pf_emb_[pset], nullptr);
+    if (next_token >= 0) embed_token(next_token, p0 + c, pf_emb_[pset] + (size_t) c * N);
+}
+
+// a pass's first chunk rows (from pf_emb_[pset], and with the draft block the next token's row after them) to every
+// card's first chunk buffer on its stream (only when the first chunk's buffers are cb_, the mixed sets stay with the
+// upload inside nano_prompt_pass)
+void Engine::pf_upload_chunk0(int pset, int C, bool draft) {
+    for (int c = 0; c < NCARD; ++c) {
+        CardBuf& bb = *cb_[c];
+        ck(cudaSetDevice(bb.dev), "set");
+        ck(cudaMemcpyAsync(bb.R, pf_emb_[pset], (size_t) (C + (draft ? 1 : 0)) * N * 4, cudaMemcpyHostToDevice, bb.st), "prompt rows");
     }
 }
 
@@ -281,24 +310,38 @@ void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool refere
     // pass uploads the next row after each chunk)
     auto after_of = [&](size_t e) -> int { return !mtp_ || reference ? -1 : (int) (e < nt ? tokens[e] : after); };
     // each later pass's rows are embedded on a worker while the cards run the pass before, in the other half's pinned
-    // sets (passes alternate between sets 0, 1 and 2, 3): the host's ~5 ms of embedding leaves the pass boundary
+    // sets (passes alternate between sets 0, 1 and 2, 3): the host's ~5 ms of embedding leaves the pass boundary, and
+    // each pass's end starts the next pass's first chunk upload beside the second chunk's tail; pass 0's first chunk
+    // uploads while the host embeds its second
+    bool r0_uploaded = false;   // this pass's first chunk rows are already on their way (the pass before, or pass 0's pipeline)
     for (size_t i = 0, p = 0; i < nt; ++p) {
         size_t ca = 0, cb = 0, e = 0;
         split(i, ca, cb, e);
         const int pset = (int) ((p & 1u) * 2u), dafter = after_of(e);
         size_t ca2 = 0, cb2 = 0, e2 = 0;
+        int pset2 = 0, dafter2 = -1;
         std::function<void()> between;
         if (e < nt) {
             split(e, ca2, cb2, e2);
-            const int pset2 = (int) (((p + 1) & 1u) * 2u), dafter2 = after_of(e2);
+            pset2 = (int) (((p + 1) & 1u) * 2u);
+            dafter2 = after_of(e2);
             between = [this, &tokens, base, e, ca2, cb2, dafter2, pset2] {
-                nano_embed_pass(tokens, base, e, (int) ca2, (int) cb2, dafter2, pset2);
+                // the first chunk's extra row is the second chunk's first token when there is one, else the token after
+                nano_embed_pass(tokens, base, e, (int) ca2, dafter2 >= 0 ? (cb2 ? tokens[e + ca2] : dafter2) : -1, pset2);
+                if (cb2) nano_embed_pass(tokens, base, e + ca2, (int) cb2, dafter2, pset2 + 1);
             };
         }
-        if (p == 0) nano_embed_pass(tokens, base, 0, (int) ca, (int) cb, dafter, pset);
+        if (p == 0) {
+            nano_embed_pass(tokens, base, 0, (int) ca, dafter >= 0 ? (cb ? tokens[ca] : dafter) : -1, pset);
+            if (cbp_.empty()) {
+                pf_upload_chunk0(pset, (int) ca, dafter >= 0);
+                r0_uploaded = true;
+            }
+            if (cb) nano_embed_pass(tokens, base, ca, (int) cb, dafter, pset + 1);
+        }
         const auto at = tokens.begin() + (long) i;
-        nano_prompt_pass(std::vector<int>(at, at + (long) ca), std::vector<int>(at + (long) ca, at + (long) (ca + cb)), dafter, prompt,
-                         budget, pset, between);
+        r0_uploaded = nano_prompt_pass(std::vector<int>(at, at + (long) ca), std::vector<int>(at + (long) ca, at + (long) (ca + cb)), dafter,
+                                       prompt, budget, pset, r0_uploaded, e < nt ? (int) ca2 : 0, dafter2, pset2, between);
         if (mtp_ && reference)   // pair each hfin with the next token, one decode window at a time
             for (int k = 0; k < (cb ? 2 : 1); ++k) {
                 const size_t c0 = i + (k ? ca : 0), c1 = k ? e : i + ca;

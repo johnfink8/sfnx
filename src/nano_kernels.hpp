@@ -35,8 +35,9 @@ constexpr int gdp_beta_off(int g) { return gdp_alpha_off(g) + g; }
 constexpr int gdp_gin(int g) { return gdp_beta_off(g) + g * GR; }
 constexpr int gdp_ch(int g) { return gdp_gate_off(g); }   // the conv's channels: q | k | v
 
-// MQA's K/V: a page holds NANO_PP positions of every MQA block and the draft block (a slot each), a position's K (256),
-// V (256) and indexer key (128) f16 side by side
+// MQA's K/V: a page holds NANO_PP positions of every MQA block and the draft block (a slot each), a slot's K | V (1 KiB
+// a position) and then the same positions' indexer keys (128 halves each) contiguously: the indexer's scan reads them
+// as one stream
 constexpr int NANO_PP = 256;
 static_assert(NANO_PP == KVP_POS, "the shared page arithmetic (batch.cpp, sfnx, engine_common) counts KVP_POS positions a page");
 constexpr int NANO_MQA = 8;
@@ -98,8 +99,10 @@ struct GdpPass {
     cudaEvent_t history = nullptr, state = nullptr;
     bool second = false;
 };
+// with half_output (a prompt GEMM's half input) the output is written as the q8_1 rows reconstructed to half
 void gdp_core_pf(const float* gin, float* hist, const float* convw, const float* dt, const float* a, const float* nw, float* S, void* yq,
-                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st, GdpPass pass = {});
+                 int8_t* tq, float* td, const int* ctl, float* prep, float* o, int g, int T, float eps, cudaStream_t st, GdpPass pass = {},
+                 bool half_output = false);
 // the GDP core of a card's g heads over T rows of gin (gdp_gin(g) wide): conv (history [2][3][ch], ch = gdp_ch(g): the
 // parity ctl[1] & 1 read, the other written), SiLU, L2 norms, three delta steps a row on S [g][128][64], the output gated
 // by silu(gate), normed per head (nw: the card's g * 64), quantized into yq (q8_1 rows of g * 64, its split twin tq/td
@@ -116,8 +119,9 @@ void gdp_core_lanes(const float* gin, const float* convw, const float* dt, const
 void gdp_core_segs(const float* gin, const float* convw, const float* dt, const float* a, const float* nw, void* yq, int8_t* tq, float* td,
                    const GdnLanes& gl, int nseg, int n, int g, float eps, cudaStream_t st);
 
-// MQA: each row's K, V and indexer key (LayerNorm with kn_w, kn_b) into the pool at its position. kv rows (stride kvs):
-// K 256 | V 256 | the indexer's raw key 128. A row's position and page table: LaneRows' when given, else *pos0 + t on pt0
+// MQA: each row's K, V and indexer key (LayerNorm with kn_w, kn_b) into the pool at its position (the slot's K | V region
+// and its key region). kv rows (stride kvs): K 256 | V 256 | the indexer's raw key 128. A row's position and page table:
+// LaneRows' when given, else *pos0 + t on pt0
 constexpr int NANO_KV_ROWS = 2 * HD + nano::IDX_D;
 void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const float* kn_w,
                    const float* kn_b, float eps_ln, int T, cudaStream_t st);

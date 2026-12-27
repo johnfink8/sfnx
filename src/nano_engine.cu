@@ -104,6 +104,28 @@ void mv(CardBuf& b, const DW& w, const void* y, float* out, int out_stride, int 
     const int slice = (int) std::min<size_t>(rows, b.wh_n / cols / 128 * 128);
     const float one = 1.0f, zero = 0.0f;
     const auto cached = b.dense.find(&w);
+#if FNX_NCARD == 2 && defined(FNX_NANO_PACK)   // the compiled experts fuse up/activation/down, leaving b.eh dead; PACK decode uses ehq
+    // Two cards: the compiled experts fuse up, activation and down, so the experts' hidden scratch (b.eh) is never
+    // touched; the packed decode path uses ehq instead. Stage the whole matrix there: one q8s->f16 kernel and one
+    // cuBLAS GEMM per product, not 128-row tiles through the 16 MiB wh (g_in: four products to one, d_up and d_dn:
+    // three to one). The activations are read once instead of once per tile and M is the whole matrix, so no partial
+    // tile waves. A cached matrix already holds the whole f16 matrix and takes the same single shape.
+    if (b.eh && (size_t) rows * cols <= b.eh_n * 2) {
+        const size_t offset = (size_t) first * cols;
+        const __half* weights;
+        if (cached != b.dense.end()) {
+            weights = cached->second + offset;
+        } else {
+            auto* stage = reinterpret_cast<__half*>(b.eh);
+            k_q8s_f16<<<grid_for((size_t) rows * cols), 256, 0, b.st>>>(w.s.q + offset, w.s.d + offset / 32, (size_t) rows * cols, stage);
+            weights = stage;
+        }
+        ckb(cublasGemmEx(b.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, T, cols, &one, weights, CUDA_R_16F, cols, input, CUDA_R_16F, cols, &zero,
+                         out, CUDA_R_32F, out_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+            "gemm");
+        return;
+    }
+#endif
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int nr = std::min(slice, rows - r0);
         const size_t offset = (size_t) (first + r0) * cols;
@@ -200,7 +222,6 @@ static __global__ void k_mqa_sum(const float* parts, float* bo, int T, int width
 // the MQA mixer's partial into b.bo from its read (b.x, b.xq): q, the K | V | indexer key of
 // each row stored at its position (slot: the block's in each page), past IDX_TOP positions the indexer's picks, the
 // attention, the output projection's columns
-void stage_mark(int c, CardBuf& b, const char* name);
 #ifdef FNX_INDEX_PEER
 #include "nano_index_peer.cuh"
 #endif
@@ -300,7 +321,6 @@ void mqa_partial(CardBuf& b, const CardW& w, const LayerW& L, int slot, const in
 
 // the routed experts' partial of the latent into b.bo + N from the routed read (b.sx, b.sq): the router, the latent's
 // down projection, this card's FF slice of each row's ten experts
-void stage_mark(int c, CardBuf& b, const char* name);
 // (c: the card, for stage_mark; -1 marks nothing)
 // (l: the trunk block, whose experts a card's ExpertCache may hold; -1: the draft block's, all in VRAM. prompt: a
 // prompt pass's chunk, which reads experts out of a slot in place: its two chunks run side by side, and only a window,
@@ -371,6 +391,8 @@ void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool pro
     experts_part(b, w, L, l, prompt, T, c, ep_gu, ep_dn);
 }
 
+}  // namespace
+
 // FNX_NANO_STAGES=1: card 0 records an event after each stage of a window (in its graph too), and nano_stage_report()
 // sums the time between them by stage over the last window run (the ring's time includes waiting for the other cards)
 struct StageMarks {
@@ -407,6 +429,8 @@ void stage_mark(int c, CardBuf& b, const char* name) {
     // in a graph an external record (a node of it); a prompt chunk runs uncaptured
     ck(cudaEventRecordWithFlags(s.ev[s.k++], b.st, cs == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault), "stage mark");
 }
+
+namespace {
 
 // work on the card's second stream beside its main one: side_begin(b) forks it (b.st is then the second stream),
 // side_end(b) returns to the main stream, side_join(b) makes the main stream wait for it. With FNX_NANO_STAGES=1 all of
@@ -507,7 +531,8 @@ void alloc_rows(CardBuf* b, const CardW& w, int max_ctx, int c, bool decode = fa
         b->topw = dalloc<float>((size_t) capacity * TOPK);
         b->lat = dalloc<float>((size_t) capacity * LAT);
         b->latq = dalloc<uint8_t>((size_t) capacity * q8_1_bytes(LAT));
-        b->eh = dalloc<float>((size_t) capacity * TOPK * ffs);
+        b->eh_n = (size_t) capacity * TOPK * ffs;
+        b->eh = dalloc<float>(b->eh_n);
         b->ehq = dalloc<uint8_t>((size_t) capacity * TOPK * q8_1_bytes(ffs));
         b->h = dalloc<float>((size_t) capacity * hw);
         b->lato = dalloc<float>((size_t) capacity * N);
@@ -1459,7 +1484,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
                     return;
                 }
 #endif
-                mv(b, L.g_out, b.xq, b.bo, NANO_BO, Tk);
+                mv(b, L.g_out, b.xq, b.bo, NANO_BO, Tk, NCARD == 2 && stage_enabled(HC_HALF, Tk));
                 stage_mark(mkc, b, "gdp out");
             }
         };
@@ -1567,7 +1592,10 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
 #endif
             auto experts = [&] {
                 NanoStage* sp = staging && T > MAXT && stage_[c].active() ? &stage_[c] : nullptr;
-                if (sp) ck(cudaStreamWaitEvent(b.st, sp->ev_ready[l % sp->nbuf], 0), "stage ready wait");
+                if (sp) {
+                    ck(cudaStreamWaitEvent(b.st, sp->ev_ready[l % sp->nbuf], 0), "stage ready wait");
+                    stage_mark(mk(c), b, "stage wait");
+                }
                 side_begin(b, T);
                 routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c),
                                sp ? (const char* const*) (sp->ep_gu + (size_t) l * NEXP) : nullptr,
@@ -1636,19 +1664,36 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             const NanoRead r0{L.hc + HCW_FFN_READ, L.ffn_norm, stage_enabled(OMIT_UNUSED, T) ? nullptr : b.x, b.xq, b.xtq, b.xtd};
             nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st, stage_enabled(HC_HALF, T), take(c));
             stage_mark(mk(c), b, "streams");
-            if (moe) {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
-                side_begin(b, T);
-                latent_up(b, L, T, eps);
-                side_end(b, T);
-                ffn_slice(b, L.sh_up, L.sh_dn, T);
-                stage_mark(mk(c), b, "shared expert");
-                side_join(b, T);
-                stage_mark(mk(c), b, "latent up (wait)");
+#if FNX_NCARD == 2
+            // A prompt chunk's MoE FFN sum is N rows wide in b.bo's first N columns, while latent_up reads the
+            // already-summed routed latent beside it (b.bo + N) and writes lato. The ring only packs, sums and
+            // (without keep_half) writes those N columns, so on the chunk's separate ring stream it can cross the
+            // cards beside latent_up: the FFN read's pending write is not needed until the next layer.
+            const bool ring_beside_latent = moe && !head && !lanes && T > MAXT;
+#else
+            constexpr bool ring_beside_latent = false;
+#endif
+            if (moe) {
+                if (ring_beside_latent) {
+                    ffn_slice(b, L.sh_up, L.sh_dn, T);
+                    stage_mark(mk(c), b, "shared expert");
+                    ring(c, b, N, 0, true);
+                    latent_up(b, L, T, eps);
+                    finish_ring(b);
+                } else {   // latent_up on st2 beside the shared expert: it reads the summed latent, writes lato
+                    side_begin(b, T);
+                    latent_up(b, L, T, eps);
+                    side_end(b, T);
+                    ffn_slice(b, L.sh_up, L.sh_dn, T);
+                    stage_mark(mk(c), b, "shared expert");
+                    side_join(b, T);
+                    stage_mark(mk(c), b, "latent up (wait)");
+                }
             } else {
                 ffn_slice(b, L.d_up, L.d_dn, T);
                 stage_mark(mk(c), b, "dense ffn");
             }
-            ring(c, b, N);
+            if (!ring_beside_latent) ring(c, b, N);
             stage_mark(mk(c), b, "ring");
         });
         ++call;
@@ -1659,7 +1704,10 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         const Write p = pending(b, w);
         const NanoRead r0{w.hc_head, w.out_norm, b.hfin, !head && stage_enabled(OMIT_UNUSED, T) ? nullptr : b.xq, b.xtq, b.xtd};
         nano_hc(b.Rs, p.mix, p.wr, b.bo, NANO_BO, p.u2, r0, NanoRead{}, 1, T, eps, b.st, false, take(c));
-        if (!head) return;
+        if (!head) {
+            stage_mark(mk(c), b, "head read");
+            return;
+        }
         mv(b, w.out, b.xq, b.head_logits, w.v1 - w.v0, T);
         argmax(b.head_logits, w.v1 - w.v0, T, w.v0, b.best_v, b.best_i, b.am_keys, b.err, b.st);
         stage_mark(mk(c), b, "head");
@@ -1881,18 +1929,24 @@ void nano_stage_report() {
     if (s.k < 2) throw std::runtime_error("nano_stage_report: no window has run");
     ck(cudaSetDevice(s.dev), "set");
     ck(cudaDeviceSynchronize(), "stage sync");
-    std::vector<std::pair<std::string, double>> by;
+    struct Row {
+        std::string name;
+        double ms = 0;
+        int count = 0;
+    };
+    std::vector<Row> by;
     double total = 0;
     for (size_t i = 1; i < s.k; ++i) {
         float ms = 0;
         ck(cudaEventElapsedTime(&ms, s.ev[i - 1], s.ev[i]), "stage time");
         total += ms;
-        auto it = std::find_if(by.begin(), by.end(), [&](const auto& p) { return p.first == s.name[i]; });
-        if (it == by.end()) by.emplace_back(s.name[i], ms);
-        else it->second += ms;
+        auto it = std::find_if(by.begin(), by.end(), [&](const Row& p) { return p.name == s.name[i]; });
+        if (it == by.end()) by.push_back({s.name[i], ms, 1});
+        else it->ms += ms, ++it->count;
     }
+    std::sort(by.begin(), by.end(), [](const Row& a, const Row& b) { return a.ms > b.ms; });
     std::fprintf(stderr, "stages of the last window (card 0, %.3f ms):", total);
-    for (const auto& [n, ms] : by) std::fprintf(stderr, " %s %.3f;", n.c_str(), ms);
+    for (const Row& r : by) std::fprintf(stderr, " %s %.3f (%.1f%%, x%d);", r.name.c_str(), r.ms, total > 0 ? 100.0 * r.ms / total : 0.0, r.count);
     std::fprintf(stderr, "\n");
 }
 

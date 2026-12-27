@@ -184,7 +184,7 @@ ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
 NANO_LIB := -lcublasLt
 build/model.o: private NVFLAGS += -DFNX_ATTENTION_COSTS
 build/nano_engine.o: private NVFLAGS += -DFNX_GRAPH -DFNX_RING_PRIORITY=2 -DFNX_WINDOW_RING -DFNX_INDEX_PEER -DFNX_NANO_INDEX=1
-build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
 build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
 build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
 build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE
@@ -202,7 +202,7 @@ endif
 ifeq ($(FNX_MODEL)-$(ARCH)-$(FNX_NCARD),nano-70-2)
 ENG_EXTRA += build/nano_route.o build/nano_experts.o build/mx_layout.o
 build/nano_engine.o build/nano_kernels.o build/kernels_p6.o build/nano_experts.o build/moe_mma.o: private NVFLAGS += -Isrc/nano_v100 -Isrc
-build/nano_engine.o build/nano_kernels.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
+build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_NANO_PACK -DFNX_STAGING=15
 build/nano_engine.o build/nano_kernels.o build/nano_prefill.o: private NVFLAGS += -DFNX_GDP_GRAPH
 build/nano_engine.o: private NVFLAGS += -DFNX_NANO_INDEX=1 -DFNX_RING_PRIORITY=2
 build/nano_kernels.o: private NVFLAGS += -DFNX_GDP_UNROLL=2 -DFNX_INDEX_CUT -DFNX_COMPACT_ATTN=1 -DFNX_NANO_MX_WORDS -DFNX_NANO_JOINT -DFNX_COMPILED_ROUTE -DFNX_COMPILED_EXPERTS
