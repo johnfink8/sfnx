@@ -8,6 +8,7 @@ import json
 import shutil
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -170,6 +171,23 @@ def main():
         refused(s, named)
         time.sleep(2.5)
         assert not (out / "files" / named).exists()
+        assert " uploaded file(s) deleted: " in journal(s).split("ready: ")[1], journal(s)
+    finally:
+        assert s.stop() == 0
+
+    # one request at a time: the others wait longer behind a slow reply than a picture lasts
+    s = Running(command, out, pack, 0, {"vision": vision, "files": {"dir": "files", "idle_s": 2}})
+    try:
+        i = upload(s, picture("waits"))[1]["id"]
+        with ThreadPoolExecutor(6) as pool:
+            slow = pool.submit(call, s.url, "POST", CHAT, {"messages": [{"role": "user", "content": "@@slow@@"}]})
+            time.sleep(0.5)
+            began = time.monotonic()
+            waits = {name: pool.submit(call, s.url, "POST", path, body) for name, (path, body) in by_id(i).items()}
+            got = {name: w.result()[0] for name, w in waits.items()}
+            waited = time.monotonic() - began
+            assert slow.result()[0] == 200 and waited > 4, waited
+        assert set(got.values()) == {200}, got
     finally:
         assert s.stop() == 0
 

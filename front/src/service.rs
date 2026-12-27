@@ -624,7 +624,13 @@ impl Service {
             Picture::Source(s) => s.as_str(),
             Picture::Uploaded { id, at } => {
                 let files = self.parts.files.as_ref().ok_or_else(|| unsupported(at, NO_UPLOADS))?;
-                return files.named(id).map(ImageSource::Stored).map_err(|e| at_field(e, std::slice::from_ref(picture)));
+                // held from here on: a tool's picture is asked for twice, and must not expire in between
+                if let Some(had) = fetched.get(id) {
+                    return Ok(had.clone());
+                }
+                let got = files.named(id).map(ImageSource::Stored).map_err(|e| at_field(e, std::slice::from_ref(picture)))?;
+                fetched.insert(id.clone(), got.clone());
+                return Ok(got);
             }
         };
         if !is_url(source) {
