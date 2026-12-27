@@ -426,6 +426,9 @@ private:
     // D VRAM stages a card for the non-resident experts of a prompt pass's layers, copied on a stream of their own
     // D-1 layers ahead while the layer before computes (ec.n_slots only; decode's ExpertCache untouched). Layer l uses
     // buffer l % D, so each buffer is sized to its residue's widest layer (the auto size is their sum, not D x widest).
+    // FNX_NANO_STAGE_SELECTIVE=1 (default 0, two cards): run each layer's chunks' routers before its mixer, then stage
+    // only the non-resident experts the chunks' picks name (on card 0's pick masks) while the mixers compute; falls
+    // back to the bulk staging whenever a pass does not qualify (a short chunk, dumps, split ring, or an inactive stage).
     struct NanoStageCopy {
         const char* src;
         char* dst;
@@ -438,6 +441,8 @@ private:
         cudaStream_t cs = nullptr;
         cudaEvent_t ev_ready[4] = {}, ev_done[4] = {};
         cudaEvent_t ev_use[NL][2] = {};
+        cudaEvent_t ev_route[2] = {};      // selective: each chunk's router (and pick mask) done on card 0
+        unsigned* pick_mask[2] = {};       // selective: each chunk's picked experts' bitmap on card 0
         const char **ep_gu = nullptr, **ep_dn = nullptr;
         const char **ep_hgu = nullptr, **ep_hdn = nullptr;
         int* slot_h = nullptr;
@@ -446,9 +451,12 @@ private:
     };
     std::vector<NanoStage> stage_;
     bool stage_dirty_ = true;   // a window planned slots since the stages' last prepare
+    bool stage_sel_ = false;    // FNX_NANO_STAGE_SELECTIVE: a prompt layer stages only the experts its picks name
+    bool stage_prep_sel_ = false;   // whether the last nano_stage_prepare built the selective or bulk lists
     void nano_stages_alloc();
-    void nano_stage_prepare();
+    void nano_stage_prepare(bool sel);
     void nano_stage_in(int l);
+    void nano_stage_filter(int l, int TA, int TB);
 #endif
 };
 

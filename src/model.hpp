@@ -363,6 +363,9 @@ struct Model {
 #if FNX_NANO
     float eps_ln = 0, expert_scale = 0;   // the indexer's LayerNorms; the routed experts' weights after normalizing
     nano::Plan plan;
+    // [NL][NEXP]: each routed layer's experts in host-copy order (coldest first by the profile); staging copies the
+    // non-resident prefix as one DMA per matrix
+    std::vector<std::vector<int>> host_order;
 #endif
     int ctx_train = 0;   // the GGUF's context_length: the longest context the engine takes unscaled, and YaRN's n_ctx_orig
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none

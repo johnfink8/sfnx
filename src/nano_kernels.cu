@@ -758,6 +758,32 @@ __global__ void k_mqa_out(Q8S a, Q8S b, Q8S c, const block_q8_1* x, float* bo, i
     }
 }
 
+// Two cards exchange every partial in one hop, so each column's sum starts
+// with the other card's output slice and ends with the owner's.
+template <int T>
+__global__ void k_mqa_out2(Q8S a, Q8S b, const block_q8_1* x, float* bo, int card, unsigned* err) {
+    const int j = blockIdx.x * 8 + (threadIdx.x >> 5);
+    constexpr int A = nano::run_lo(nano::NQH, 2, 1) * HD;
+    static_assert(nano::run_lo(nano::NQH, 2, 1) == nano::NQH / 2 && nano::run_lo(nano::NQH, 2, 2) == nano::NQH);
+    float v[2][T] = {};
+    mqa_dot<A>(a, x, j, v[0]);
+    mqa_dot<A>(b, x + A / 32 * T, j, v[1]);
+    if ((threadIdx.x & 31) == 0) {
+        const int first = 1 - card;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float sum = 0;
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                sum += v[(first + k) % 2][t];
+                if (!(fabsf(sum) <= RING_MAX)) atomicOr(err, 2u);
+                sum = __half2float(__float2half_rn(sum));
+            }
+            bo[t * NANO_BO + j] = sum;
+        }
+    }
+}
+
 // Pack each output projection's rows together. The GEMMs keep their
 // original column ranges even when the attention tiles cut across them.
 __device__ __forceinline__ int att_head(int t, int h, int T, int nq) {
@@ -1557,11 +1583,22 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
     static_assert(NW % 32 == 0, "a warp's blocks split evenly over its lanes");
     static_assert(MX_WARPS * UP_ROWS == 32, "a block covers one 32-row band");
     __shared__ float part[MX_WARPS][NW];
+#ifdef FNX_MX_BAND
+    __shared__ __align__(16) block_q8_1 ys[NB];
+#endif
     const int tk = blockIdx.x, wi = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int t = tk / TOPK, e = topi[tk];
     const uint8_t* w = ep ? (const uint8_t*) ep[e] : up + (size_t) e * stride;
     const block_q8_1* y = latq + (size_t) t * NB;
 #ifdef FNX_MX_BAND
+    // The band's payload loads are coalesced across lanes, but the row's q8_1 blocks are 36
+    // bytes apart: a lane's per-block reads would each touch 24 to 32 cache sectors. Stage the
+    // small activation row once per block and read it from shared memory instead.
+    static_assert((NB * (int) sizeof(block_q8_1)) % 16 == 0, "the activation row is whole 16-byte words");
+    constexpr int YV = NB * (int) sizeof(block_q8_1) / 16;
+    for (int i = threadIdx.x; i < YV; i += blockDim.x)
+        reinterpret_cast<uint4*>(ys)[i] = reinterpret_cast<const uint4*>(y)[i];
+    __syncthreads();
 #ifdef FNX_NANO_MX_WORDS
     static_assert(NB % 2 == 0, "the band's exponents pair an even block count");
     constexpr int n = 32 * NB;   // blocks in a band
@@ -1572,14 +1609,14 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
     for (int m = 0; m < NW / 32; ++m) {
         const int j = lane + 32 * m, rb = j / NB, blk = j % NB;
         const unsigned ex = exp[32 * (blk & ~1) + 2 * (wi * UP_ROWS + rb) + (blk & 1)];
-        part[wi][j] = mx_words_dot(pay[wi * NW + j], ex, y + blk);
+        part[wi][j] = mx_words_dot(pay[wi * NW + j], ex, ys + blk);
     }
 #else
     const int r0 = blockIdx.y * 32 + wi * UP_ROWS;
 #pragma unroll
     for (int m = 0; m < NW / 32; ++m) {
         const int j = lane + 32 * m;
-        part[wi][j] = mx_dot(w, r0 + j / NB, j % NB, NB, y + j % NB);
+        part[wi][j] = mx_dot(w, r0 + j / NB, j % NB, NB, ys + j % NB);
     }
 #endif
 #else
@@ -1619,21 +1656,50 @@ template<int Blocks>
 __global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size_t stride, const char* const* ep, int ffs, const int* topi, const float* topw,
                                                          const block_q8_1* hq, float* out, int os) {
     __shared__ float part[TOPK][DN_ROWS];
+#if defined(FNX_MX_BAND) && defined(FNX_NANO_MX_WORDS)
+    constexpr int HQ_CHUNK = 32 * (int) sizeof(block_q8_1);
+    static_assert(HQ_CHUNK % 16 == 0, "a chunk of q8_1 blocks is whole 16-byte vectors");
+    __shared__ __align__(16) uint8_t hq_stage[TOPK][Blocks && Blocks % 32 == 0 ? HQ_CHUNK : 1];
+#endif
     const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.y, nb = Blocks ? Blocks : ffs / 32, o0 = blockIdx.x * DN_ROWS;
     const int tk = t * TOPK + k;
     const uint8_t* w = ep ? (const uint8_t*) ep[topi[tk]] : dn + (size_t) topi[tk] * stride;
     const block_q8_1* y = hq + (size_t) tk * nb;
     float a[DN_ROWS] = {};
     if constexpr (Blocks && Blocks % 32 == 0) {
-        // Whole blocks: a fixed number of lane passes, unrolled, so the loop has no
-        // trip count and every block is a constant offset in the band.
+        // Whole blocks: a fixed number of lane passes, so the loop has no trip count and every block
+        // is a constant offset in the band. Stage each 32-block chunk of the activation row once per
+        // warp: the q8_1 blocks are 36 bytes apart, so direct per-lane loads touch a separate cache
+        // sector for every lane, while the cooperative copy is coalesced and the shared reads are
+        // bank-conflict free.
         static_assert(Blocks >= 32, "whole blocks");
+#if defined(FNX_MX_BAND) && defined(FNX_NANO_MX_WORDS)
+        uint8_t* wy = hq_stage[k];
+#pragma unroll 1
+        for (int m = 0; m < Blocks / 32; ++m) {
+            const uint4* src = reinterpret_cast<const uint4*>(y + 32 * m);
+            uint4* dst = reinterpret_cast<uint4*>(wy);
+#pragma unroll
+            for (int i = lane; i < HQ_CHUNK / 16; i += 32) dst[i] = src[i];
+            __syncwarp();
+            const block_q8_1* yb = reinterpret_cast<const block_q8_1*>(wy) + lane;
+            const int b = lane + 32 * m;
+#pragma unroll
+            for (int r = 0; r < DN_ROWS; ++r) {
+                unsigned e;
+                const uint4 v = mx::fetch(w, o0 + r, b, nb, e);
+                a[r] += mx_words_dot(v, e, yb);
+            }
+            __syncwarp();
+        }
+#else
 #pragma unroll
         for (int m = 0; m < Blocks / 32; ++m) {
             const int b = lane + 32 * m;
 #pragma unroll
             for (int r = 0; r < DN_ROWS; ++r) a[r] += mx_dot(w, o0 + r, b, nb, y + b);
         }
+#endif
     } else if constexpr (Blocks) {
         // Pair two short tails in a warp. Return each product to its original lane
         // before wsum so that neither the additions nor the expert order changes.
@@ -1908,19 +1974,31 @@ void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int
     ck("nano_kv_store");
 }
 
-void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, unsigned* err, cudaStream_t st) {
+void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, int card, unsigned* err, cudaStream_t st) {
     static_assert(N % 8 == 0 && nano::NQH == 16);
     need(nano_split() && T >= 1 && T <= 6 && (width == N || width == NANO_BO), "nano_mqa_out: need split cache, mixer width and 1..6 rows");
-    if constexpr (NCARD != 3) throw std::runtime_error("nano_mqa_out requires three cards");
     const auto* x = static_cast<const block_q8_1*>(q);
-    const Q8S a = L.a_out[0].s, b = L.a_out[1].s, c = L.a_out[2].s;
-    switch (T) {
-        case 1: k_mqa_out<1><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
-        case 2: k_mqa_out<2><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
-        case 3: k_mqa_out<3><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
-        case 4: k_mqa_out<4><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
-        case 5: k_mqa_out<5><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
-        case 6: k_mqa_out<6><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+    if constexpr (NCARD == 3) {
+        const Q8S a = L.a_out[0].s, b = L.a_out[1].s, c = L.a_out[2].s;
+        switch (T) {
+            case 1: k_mqa_out<1><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+            case 2: k_mqa_out<2><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+            case 3: k_mqa_out<3><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+            case 4: k_mqa_out<4><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+            case 5: k_mqa_out<5><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+            case 6: k_mqa_out<6><<<N / 8, 256, 0, st>>>(a, b, c, x, bo, width, err); break;
+        }
+    } else if constexpr (NCARD == 2) {
+        need(T <= 4 && card >= 0 && card < NCARD, "nano_mqa_out: two cards take 1..4 rows and the owner card");
+        const Q8S a = L.a_out[0].s, b = L.a_out[1].s;
+        switch (T) {
+            case 1: k_mqa_out2<1><<<N / 8, 256, 0, st>>>(a, b, x, bo, card, err); break;
+            case 2: k_mqa_out2<2><<<N / 8, 256, 0, st>>>(a, b, x, bo, card, err); break;
+            case 3: k_mqa_out2<3><<<N / 8, 256, 0, st>>>(a, b, x, bo, card, err); break;
+            case 4: k_mqa_out2<4><<<N / 8, 256, 0, st>>>(a, b, x, bo, card, err); break;
+        }
+    } else {
+        throw std::runtime_error("nano_mqa_out requires two or three cards");
     }
     ck("nano_mqa_out");
 }
@@ -2049,6 +2127,30 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
     need(T >= 1 && T <= NANO_PFR && ls >= NEXP, "nano_route: rows out of range, or logit rows under 512");
     k_nano_route<<<T, NEXP, 0, st>>>(lg, ls, bias, scale, topi, topw);
     ck("nano_route");
+}
+
+// the pick bitmap a selective prompt layer stages from: a block collects its picks in shared memory and ORs them
+// into the 16-word mask, so host reads 64 bytes instead of the chunk's picks
+static __global__ void k_nano_pick_mask(const int* __restrict__ topi, int n, unsigned* __restrict__ mask) {
+    constexpr int W = (NEXP + 31) / 32;
+    __shared__ unsigned bin[W];
+    for (int i = threadIdx.x; i < W; i += blockDim.x) bin[i] = 0;
+    __syncthreads();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const int e = topi[i];
+        atomicOr(&bin[e >> 5], 1u << (e & 31));
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < W; i += blockDim.x) atomicOr(mask + i, bin[i]);
+}
+
+void nano_pick_mask(const int* topi, int n, unsigned* mask, cudaStream_t st) {
+    constexpr int W = (NEXP + 31) / 32;
+    need(n >= 1 && n <= NANO_PFR * TOPK && topi && mask, "nano_pick_mask: picks out of range, or no picks or mask");
+    const cudaError_t ce = cudaMemsetAsync(mask, 0, (size_t) W * sizeof(unsigned), st);
+    if (ce != cudaSuccess) throw std::runtime_error(std::string("nano_pick_mask: zero: ") + cudaGetErrorString(ce));
+    k_nano_pick_mask<<<(unsigned) ((n + 511) / 512), 512, 0, st>>>(topi, n, mask);
+    ck("nano_pick_mask");
 }
 
 void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st) {

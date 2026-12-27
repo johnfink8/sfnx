@@ -29,7 +29,16 @@ void row_mqa(CardBuf& b, const LayerW& L, int slot, int card, int T, float eps) 
     nano_attn(b.aq, cols, nano::NQH, (const uint16_t*) b.pool, slot, b.row_pos + first, nullptr, queries,
               b.isel, b.apart, b.att, count, b.st, b.attq);
     k_mqa_sum<<<grid_for(T * N), 256, 0, b.st>>>(nullptr, b.bo, T, NANO_BO, false, 0, b.err);
-    nano_mqa_out(L, b.attq, b.bo + first * NANO_BO, count, NANO_BO, b.err, b.st);
+    if (NCARD == 2 && count > 4) {
+        // Two cards' fused output covers up to four rows; a wider row share projects in slices.
+        const uint8_t* q = static_cast<const uint8_t*>(b.attq);
+        for (int i = 0; i < NCARD; ++i) {
+            mv(b, L.a_out[i], q, b.parts + (size_t) i * count * N, N, count);
+            q += (size_t) count * q8_1_bytes(L.a_out[i].n_in);
+        }
+        k_mqa_sum<<<grid_for(count * N), 256, 0, b.st>>>(b.parts, b.bo + first * NANO_BO, count, NANO_BO, false, card, b.err);
+    } else
+        nano_mqa_out(L, b.attq, b.bo + first * NANO_BO, count, NANO_BO, card, b.err, b.st);
 }
 } // namespace
 

@@ -22,9 +22,13 @@ namespace fnx {
 // the engine's last_capture_ms)
 // The 27B's rows (make FNX_MODEL=27b; s27_run S27_BENCH=1, 2026-10-29): verify 16.1 ms at 1 row, 24.8 at 8 (~1.24 a row),
 // 42.8 at 16 (~2.25 a row past 8); its draft-layer calls and groups are Flash-Next's numbers, not measured on it
+// The Nano's two-card rows (make FNX_MODEL=nano FNX_NCARD=2, 2026-12-27): verify 11.28 ms at 1 row, ~1.4 a row to 8, a
+// draft-layer call 0.88 ms (~2.14 ms over 2.42 calls a round); rows past 8 and groups are the other builds' numbers
 struct RowCost {
 #if FNX_27B
     double round_ms = 16.5, row_lo = 1.24, row_hi = 2.25, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
+#elif FNX_NANO && defined(FNX_NCARD) && FNX_NCARD == 2
+    double round_ms = 11.28, row_lo = 1.4, row_hi = 1.7, call_ms = 0.88, chain_ms = 0.88, group_ms = 0.8;
 #else
     double round_ms = 10.8, row_lo = 1.5, row_hi = 1.8, call_ms = 0.7, chain_ms = 0.6, group_ms = 0.8;
 #endif
@@ -35,6 +39,10 @@ struct RowCost {
         for (int t = 2; t <= T; ++t) ms += row(t);
         return ms;
     }
+    // set by the caller for Nano's FNX_NANO_DRAFT_BATCH windows: the lanes' chains run a depth at a time in one
+    // draft-layer call, so a call is shared by the lanes at that depth (base_ms carries the one first call, and each
+    // further depth costs chain_ms once); else every lane's first draft is a call and its chain drafts are its own
+    bool batched = false;
 };
 
 // a lane's drafts on offer: up to avail; reach[j] the chance that drafts 0 .. j all stand (non-increasing in j); chain:
@@ -46,18 +54,35 @@ struct RowOffer {
     bool chain = false, explore = false;
 };
 
+// a plan's draft-layer calls past base_ms's first call(s): batched, one call at each chain depth among the lanes'
+// chain drafts (the first call gives every lane its first draft); else each chain lane's drafts past its first
+inline double extra_calls_ms(const std::vector<RowOffer>& lanes, const std::vector<int>& d, const RowCost& c) {
+    if (c.batched) {
+        int depth = 0;
+        for (size_t i = 0; i < lanes.size(); ++i)
+            if (lanes[i].chain && d[i] > 0) depth = std::max(depth, d[i] - 1);
+        return c.chain_ms * depth;
+    }
+    double ms = 0.0;
+    for (size_t i = 0; i < lanes.size(); ++i)
+        if (lanes[i].chain) ms += std::max(0, d[i] - 1) * c.chain_ms;
+    return ms;
+}
+
 // the drafts each lane puts in a window of at most max_rows rows (every lane has its own first row) with the most
-// expected tokens per ms (base_ms: the round's cost with one row a lane; rows cost by the window's row count, chain
-// drafts their calls). Exact: for a rate lam, a DP over the lanes and the drafts so far takes each lane's best count for
-// tokens - lam * ms; lam then becomes that plan's own rate, until no plan beats it (Dinkelbach; a few rounds). Explorers
-// are explore_rows'
+// expected tokens per ms (base_ms: the round's cost with one row a lane; rows cost by the window's row count, calls by
+// extra_calls_ms). Exact: for a rate lam, a DP over the lanes and the drafts so far takes each lane's best count for
+// tokens - lam * ms; lam then becomes that plan's own rate, until no plan beats it (Dinkelbach; a few rounds). Batched,
+// the deepest chain depth is enumerated with each chain lane capped there, as the calls past the first are shared by
+// depth. Explorers are explore_rows'
 inline std::vector<int> plan_rows(const std::vector<RowOffer>& lanes, int max_rows, double base_ms, const RowCost& c = {}) {
     const int n = (int) lanes.size();
     if (n > max_rows) throw std::runtime_error("plan_rows: more lanes than rows");
     for (const RowOffer& o : lanes)
         if (o.avail < 0 || (int) o.reach.size() < o.avail) throw std::runtime_error("plan_rows: a lane offers drafts without their reach");
     const int room = max_rows - n;   // drafts in all, at most
-    // per lane and count k: the expected tokens of its first k drafts and their chain calls' ms (rows are priced by total)
+    // per lane and count k: the expected tokens of its first k drafts, its chain calls' ms when per lane (rows are
+    // priced by total)
     std::vector<std::vector<double>> gain((size_t) n), calls((size_t) n);
     for (int i = 0; i < n; ++i) {
         const RowOffer& o = lanes[(size_t) i];
@@ -66,46 +91,59 @@ inline std::vector<int> plan_rows(const std::vector<RowOffer>& lanes, int max_ro
         calls[(size_t) i].assign((size_t) most + 1, 0.0);
         for (int k = 1; k <= most; ++k) {
             gain[(size_t) i][(size_t) k] = gain[(size_t) i][(size_t) k - 1] + o.reach[(size_t) k - 1];
-            calls[(size_t) i][(size_t) k] = o.chain ? (k - 1) * c.chain_ms : 0.0;
+            calls[(size_t) i][(size_t) k] = o.chain && !c.batched ? (k - 1) * c.chain_ms : 0.0;
         }
     }
     auto rate_of = [&](const std::vector<int>& d) {
-        double tokens = n, ms = base_ms;
+        double tokens = n;
         int t = 0;
         for (int i = 0; i < n; ++i) {
             tokens += gain[(size_t) i][(size_t) d[(size_t) i]];
-            ms += calls[(size_t) i][(size_t) d[(size_t) i]];
             t += d[(size_t) i];
         }
-        return tokens / (ms + c.rows_ms(n + t) - c.rows_ms(n));
+        return tokens / (base_ms + extra_calls_ms(lanes, d, c) + c.rows_ms(n + t) - c.rows_ms(n));
     };
     std::vector<int> best((size_t) n, 0);
     double lam = rate_of(best);
     constexpr double NEG = -1e300;
+    int most_chain = 0;   // batched: the deepest chain a lane can offer
+    for (const RowOffer& o : lanes)
+        if (o.chain) most_chain = std::max(most_chain, std::min(o.avail, room));
     for (int round = 0; round < 32; ++round) {
-        // f[i][t]: the best sum over lanes 0 .. i-1 holding t drafts of gain - lam * calls; pick[i][t]: lane i-1's count
-        std::vector<std::vector<double>> f((size_t) n + 1, std::vector<double>((size_t) room + 1, NEG));
-        std::vector<std::vector<int>> pick((size_t) n + 1, std::vector<int>((size_t) room + 1, 0));
-        f[0][0] = 0.0;
-        for (int i = 0; i < n; ++i)
+        std::vector<int> d((size_t) n, 0);
+        double bv = NEG;
+        // batched: the deepest chain depth D, each chain lane capped at D drafts past its first and D * chain_ms charged
+        // once; else a single pass with each lane's own calls
+        for (int D = 0; D < (c.batched ? std::max(1, most_chain) : 1); ++D) {
+            // f[i][t]: the best sum over lanes 0 .. i-1 holding t drafts of gain - lam * calls; pick[i][t]: lane i-1's count
+            std::vector<std::vector<double>> f((size_t) n + 1, std::vector<double>((size_t) room + 1, NEG));
+            std::vector<std::vector<int>> pick((size_t) n + 1, std::vector<int>((size_t) room + 1, 0));
+            f[0][0] = 0.0;
+            for (int i = 0; i < n; ++i)
+                for (int t = 0; t <= room; ++t) {
+                    if (f[(size_t) i][(size_t) t] == NEG) continue;
+                    int cap = (int) gain[(size_t) i].size() - 1;
+                    if (c.batched && lanes[(size_t) i].chain) cap = std::min(cap, D + 1);
+                    for (int k = 0; k <= cap && t + k <= room; ++k) {
+                        const double v = f[(size_t) i][(size_t) t] + gain[(size_t) i][(size_t) k] - lam * calls[(size_t) i][(size_t) k];
+                        if (v > f[(size_t) i + 1][(size_t) (t + k)]) f[(size_t) i + 1][(size_t) (t + k)] = v, pick[(size_t) i + 1][(size_t) (t + k)] = k;
+                    }
+                }
+            const double charge = c.batched ? D * c.chain_ms : 0.0;
+            int bt = -1;
+            double dbest = NEG;
             for (int t = 0; t <= room; ++t) {
-                if (f[(size_t) i][(size_t) t] == NEG) continue;
-                for (int k = 0; k < (int) gain[(size_t) i].size() && t + k <= room; ++k) {
-                    const double v = f[(size_t) i][(size_t) t] + gain[(size_t) i][(size_t) k] - lam * calls[(size_t) i][(size_t) k];
-                    if (v > f[(size_t) i + 1][(size_t) (t + k)]) f[(size_t) i + 1][(size_t) (t + k)] = v, pick[(size_t) i + 1][(size_t) (t + k)] = k;
+                if (f[(size_t) n][(size_t) t] == NEG) continue;
+                const double v = n + f[(size_t) n][(size_t) t] - lam * (base_ms + charge + c.rows_ms(n + t) - c.rows_ms(n));
+                if (v > dbest) dbest = v, bt = t;
+            }
+            if (bt >= 0 && dbest > bv) {
+                bv = dbest;
+                for (int i = n, t = bt; i > 0; --i) {
+                    d[(size_t) i - 1] = pick[(size_t) i][(size_t) t];
+                    t -= d[(size_t) i - 1];
                 }
             }
-        int bt = -1;
-        double bv = NEG;
-        for (int t = 0; t <= room; ++t) {
-            if (f[(size_t) n][(size_t) t] == NEG) continue;
-            const double v = n + f[(size_t) n][(size_t) t] - lam * (base_ms + c.rows_ms(n + t) - c.rows_ms(n));
-            if (v > bv) bv = v, bt = t;
-        }
-        std::vector<int> d((size_t) n);
-        for (int i = n, t = bt; i > 0; --i) {
-            d[(size_t) i - 1] = pick[(size_t) i][(size_t) t];
-            t -= d[(size_t) i - 1];
         }
         const double r = rate_of(d);
         if (r <= lam * (1.0 + 1e-12)) break;
@@ -131,8 +169,9 @@ inline double plan_rate(const std::vector<RowOffer>& lanes, const std::vector<in
     for (size_t i = 0; i < lanes.size(); ++i)
         for (int j = 0; j < d[i]; ++j) {
             tokens += lanes[i].reach[(size_t) j];
-            ms += c.row(++rows) + (lanes[i].chain && j >= 1 ? c.chain_ms : 0.0);
+            ms += c.row(++rows);
         }
+    ms += extra_calls_ms(lanes, d, c);
     std::vector<int> counts(d);
     std::sort(counts.begin(), counts.end());
     ms += c.group_ms * (double) std::max<long>(0, std::unique(counts.begin(), counts.end()) - counts.begin() - 1);

@@ -126,7 +126,7 @@ void nano_kv_store(const float* kv, int kvs, uint16_t* pool, int slot, const int
 // attq is given (att then unused). Past IDX_TOP positions a row attends
 // only to the indexer's picks, sel [T][IDX_TOP] (nano_idx_select; null when no row can see that many)
 inline size_t nano_attn_part_floats() { return (size_t) MAXT * (nano_split() ? nano::NQH : NANO_NQ_MAX) * NANO_ASPLIT * (HD + 2); }
-void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, unsigned* err, cudaStream_t st);
+void nano_mqa_out(const LayerW& L, const void* q, float* bo, int T, int width, int card, unsigned* err, cudaStream_t st);
 void nano_attn(const float* q, int qs, int nq, const uint16_t* pool, int slot, const int* pos0, const int* pt0, LaneRows lr, const int* sel,
                float* part, float* att, int T, cudaStream_t st, void* attq = nullptr);
 // the same for a prompt chunk of one sequence (rows at *pos0 + t, on page table pt; 8 or 16 heads) on the tensor cores:
@@ -156,6 +156,8 @@ void nano_idx_select_pf(const float* iq, const float* iw, const uint16_t* pool, 
 // the router: lg rows (stride ls) hold the 512 logits; sigmoid scores, the bias for the selection, the top 10, their
 // scores normalized and scaled: topi, topw [T][TOPK]
 void nano_route(const float* lg, int ls, const float* bias, float scale, int* topi, float* topw, int T, cudaStream_t st);
+// the bitmap of the experts a chunk's picks name: bit e in mask[e / 32], (NEXP + 31) / 32 words (zeroed first)
+void nano_pick_mask(const int* topi, int n, unsigned* mask, cudaStream_t st);
 // the routed experts of this card's FF slice (ffs wide), MXFP4 blocks as the file has them: up [NEXP][ffs][LAT / 32]
 // blocks (expert e at e * up_stride bytes, or at ep[e] when ep: a card's ExpertCache table), down [NEXP][LAT][ffs / 32]. h = act(up_e · latent) for each row's experts
 // ([T][TOPK][ffs]; latq: q8_1 rows of LAT), then out[t][o] = Σ_k topw · down_e(h) for the latent's 768 (hq: q8_1 rows of

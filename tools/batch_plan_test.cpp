@@ -17,12 +17,18 @@ constexpr int ROWS = 16;   // MAXT
 
 double rate(const std::vector<fnx::RowOffer>& L, const std::vector<int>& d, double base, const fnx::RowCost& c) {
     double tok = (double) L.size(), ms = base;
-    int rows = (int) L.size();
-    for (size_t i = 0; i < L.size(); ++i)
+    int rows = (int) L.size(), depth = 0;
+    for (size_t i = 0; i < L.size(); ++i) {
         for (int j = 0; j < d[i]; ++j) {
             tok += L[i].reach[(size_t) j];
-            ms += c.row(++rows) + (L[i].chain && j >= 1 ? c.chain_ms : 0.0);
+            ms += c.row(++rows);
         }
+        if (L[i].chain) {
+            if (c.batched) depth = std::max(depth, d[i] > 0 ? d[i] - 1 : 0);
+            else ms += std::max(0, d[i] - 1) * c.chain_ms;
+        }
+    }
+    if (c.batched) ms += c.chain_ms * depth;
     return tok / ms;
 }
 
@@ -80,6 +86,46 @@ int main() {
             ++fails;
         }
         ++cases;
+    }
+    // batched calls: one call at each chain depth, shared by the lanes in it
+    {
+        fnx::RowCost cb = c;
+        cb.batched = true;
+        for (int it = 0; it < 1500; ++it) {
+            const int n = 1 + (int) (rng() % 6);
+            std::vector<fnx::RowOffer> L((size_t) n);
+            for (auto& o : L) {
+                o.chain = rng() % 2;
+                o.avail = (int) (rng() % (o.chain ? 7 : 10));
+                const double p = u(rng);
+                double r = 1.0;
+                for (int j = 0; j < o.avail; ++j) o.reach.push_back(r *= p * (0.8 + 0.2 * u(rng)));
+            }
+            const double base = cb.round_ms + cb.rows_ms(n) + cb.call_ms;
+            const std::vector<int> d = fnx::plan_rows(L, ROWS, base, cb);
+            int rows = n;
+            bool bad = false;
+            for (int i = 0; i < n; ++i) {
+                rows += d[(size_t) i];
+                if (d[(size_t) i] < 0 || d[(size_t) i] > L[(size_t) i].avail) {
+                    std::printf("batch case %d: lane %d gets %d drafts of %d offered\n", it, i, d[(size_t) i], L[(size_t) i].avail);
+                    ++fails;
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) continue;
+            if (rows > ROWS) {
+                std::printf("batch case %d: %d rows\n", it, rows);
+                ++fails;
+            }
+            const double got = rate(L, d, base, cb), best = best_rate(L, base, cb);
+            if (got < best * (1.0 - 1e-9)) {
+                std::printf("batch case %d (%d lanes): %.6f tokens/ms, the best split %.6f\n", it, n, got, best);
+                ++fails;
+            }
+            ++cases;
+        }
     }
     // one lane, a chain: chain_len's choice (k drafts, at least 1) where the first draft pays at all
     for (int it = 0; it < 2000; ++it) {
@@ -174,6 +220,80 @@ int main() {
             ++fails;
         }
         cases += 1;
+    }
+    // choose_rows under batched calls: plan_rows' plan is still the best candidate with the shared depth priced
+    {
+        fnx::RowCost cb = c;
+        cb.batched = true;
+        for (int it = 0; it < 600; ++it) {
+            const int n = 1 + (int) (rng() % 5);
+            std::vector<fnx::RowOffer> L((size_t) n);
+            for (auto& o : L) {
+                o.chain = rng() % 2;
+                o.avail = (int) (rng() % (o.chain ? 7 : 10));
+                o.explore = rng() % 4 == 0;
+                const double p = u(rng);
+                double r = 1.0;
+                for (int j = 0; j < o.avail; ++j) o.reach.push_back(r *= p * (0.8 + 0.2 * u(rng)));
+            }
+            const double base = cb.round_ms + cb.rows_ms(n) + cb.call_ms, cap = 10.0 * u(rng);
+            std::vector<std::vector<int>> held;
+            for (int h = (int) (rng() % 4); h > 0; --h) {
+                std::vector<int> counts((size_t) n);
+                for (int& k : counts) k = 1 + (int) (rng() % 5);
+                held.push_back(counts);
+            }
+            auto fits = [&](const std::vector<int>& d) {
+                int rows = n;
+                for (int i = 0; i < n; ++i) {
+                    if (d[(size_t) i] < 0 || d[(size_t) i] > L[(size_t) i].avail) return false;
+                    rows += d[(size_t) i];
+                }
+                return rows <= ROWS;
+            };
+            auto held_d = [&](const std::vector<int>& d) {
+                for (const auto& h : held) {
+                    bool same = true;
+                    for (int i = 0; i < n; ++i) same = same && h[(size_t) i] == d[(size_t) i] + 1;
+                    if (same) return true;
+                }
+                return false;
+            };
+            auto bare = [&](std::vector<fnx::RowOffer> o) {
+                for (auto& x : o) x.explore = false;
+                return o;
+            };
+            const std::vector<int> d = fnx::choose_rows(L, ROWS, base, cb, held, cap);
+            const std::vector<int> d0 = fnx::choose_rows(bare(L), ROWS, base, cb, held, cap);
+            if (!fits(d) || !fits(d0)) {
+                std::printf("batch choose case %d: a plan past the offers or the rows\n", it);
+                ++fails;
+                continue;
+            }
+            const auto Lb = bare(L);
+            const std::vector<int> p = fnx::plan_rows(Lb, ROWS, base, cb);
+            double best = fnx::plan_rate(Lb, p, base, cb, held_d(p) ? 0.0 : cap);
+            for (int k = 0; k <= 15; ++k) {
+                std::vector<int> u;
+                for (const auto& o : Lb) u.push_back(std::min(k, o.avail));
+                if (fits(u)) best = std::max(best, fnx::plan_rate(Lb, u, base, cb, held_d(u) ? 0.0 : cap));
+            }
+            for (const auto& h : held) {
+                std::vector<int> hd;
+                for (int k : h) hd.push_back(k - 1);
+                if (fits(hd)) best = std::max(best, fnx::plan_rate(Lb, hd, base, cb, 0.0));
+            }
+            const double got = fnx::plan_rate(Lb, d0, base, cb, held_d(d0) ? 0.0 : cap);
+            if (got < best * (1.0 - 1e-9)) {
+                std::printf("batch choose case %d: %.6f tokens/ms, the best candidate %.6f\n", it, got, best);
+                ++fails;
+            }
+            if (held_d(d0) && !held_d(d)) {
+                std::printf("batch choose case %d: an explorer's draft made a held layout capture\n", it);
+                ++fails;
+            }
+            ++cases;
+        }
     }
     bool threw = false;
     try {
