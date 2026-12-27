@@ -293,6 +293,11 @@ void moe_gate_up_big(const DW& A, size_t sa, const BigJob* jobs, const int* njob
 void moe_down_big(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const float* gu, float* part, void* st);
 // the routed experts on the tensor cores (moe_mma.cuh): gate|up from f16 activation rows [token][N]; down from h16, the
 // f16 swiglu rows [pair][ff] that swiglu_h16 writes from gate|up's output
+#if FNX_35B
+// Q8_0 prompt experts. The gate and up product writes the activated f16 rows straight into h16.
+void moe_q8_mma(const DW& gu, size_t sg, const DW& down, size_t sd, const BigJob* gj, const BigJob* dj, const int* njobs,
+                int cap, const uint16_t* xh, uint16_t* h16, float* part, void* st);
+#endif
 void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st);
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st);
 void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st);

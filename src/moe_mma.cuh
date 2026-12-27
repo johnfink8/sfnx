@@ -541,7 +541,20 @@ __global__ void __launch_bounds__(MM_THREADS) k_moe_mma(MoeW w, const BigJob* __
     // Adjacent rows of one token share the same job lookup and split order.
     constexpr int V = Pairs ? 2 : 1;
     static_assert(!Pairs || (Rows > 0 && Rows % 2 == 0 && SLD % 2 == 0 && BM % 2 == 0));
-    for (int e = threadIdx.x * V; e < n * BM; e += MM_THREADS * V) {
+    if constexpr (std::is_same_v<Output, __half*>) {
+        // One 32-row gate tile and its matching up tile. Keep the split sum in float until after SwiGLU.
+        static_assert(BM == 64 && WT == 2);
+        for (int e = threadIdx.x; e < n * 32; e += MM_THREADS) {
+            const int j = e / 32, r = e % 32;
+            const float* v = so + j * SLD + r;
+            float g = v[0], u = v[32];
+            if (split) {
+                g += v[LO * SLD];
+                u += v[LO * SLD + 32];
+            }
+            out[(size_t) jb.out[j] * (w.nrows / 2) + row0 / 2 + r] = __float2half(silu_(g) * u);
+        }
+    } else for (int e = threadIdx.x * V; e < n * BM; e += MM_THREADS * V) {
         const int j = e / BM, r = e % BM, row = row0 + r;
         if (row >= w.nrows) continue;
         const size_t index = (size_t) jb.out[j] * w.nrows + row;
