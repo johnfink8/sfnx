@@ -7,7 +7,7 @@
 #   make install    the systemd unit (serve/sfnx.service.in for this checkout and user, port 8080), enabled at boot;
 #                   CONFIG=path runs that config instead of serve/sfnx.json (it may live outside the checkout)
 #   make test-bin   the test programs (bin/fnx_run, bin/batch_test, bin/cache_test, bin/sample_test, bin/gguf_test,
-#                   bin/topk_test, bin/sfnx_input_test, bin/batch_plan_test, bin/stage_test,
+#                   bin/topk_test, bin/sfnx_input_test, bin/picture_rows_test, bin/batch_plan_test, bin/stage_test,
 #                   bin/pf_ring_plan_test, bin/rope_test, bin/card_check_test)
 #   make ref        llama.cpp's reference tools (ref/fnx_ref, ref/fnx_logref, ref/img_logref, ref/mmid_bench)
 #   make trace      the CUPTI kernel tracer for `tools/lab.sh trace` and the *_trace.sh scripts
@@ -52,7 +52,7 @@ bin/sfnx-front: $(shell find front/src -name '*.rs') front/Cargo.toml front/Carg
 	@command -v $(CARGO) > /dev/null || { echo "bin/sfnx-front: no $(CARGO): install Rust 1.88 or later (https://rustup.rs, or the distribution's cargo)" >&2; exit 1; }
 	$(CARGO) build --release --locked --manifest-path front/Cargo.toml --target-dir build/front
 	mkdir -p bin && install -m 755 build/front/release/sfnx-front $@
-test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/batch_plan_test \
+test-bin: bin/fnx_run bin/batch_test bin/cache_test bin/sample_test bin/gguf_test bin/topk_test bin/sfnx_input_test bin/picture_rows_test bin/batch_plan_test \
           bin/stage_test bin/pf_ring_plan_test bin/rope_test bin/card_check_test bin/ple_test
 CONFIG ?= $(if $(filter nano,$(FNX_MODEL)),serve/sfnx-nano.json,serve/sfnx.json)
 # The config is checked as the server checks it before loading anything (--check-config), so a config it would
@@ -126,7 +126,7 @@ $(if $(and $(filter 1,$(FNX_27B)),$(filter $(FNX_BIN),$(MAKECMDGOALS))),$(error 
 # name, and the bare make makes the contract's programs, the engine and the encoders
 NANO_BIN := bin/nano_probe bin/nano_contract_test bin/nano_top_test
 NANO_ONLY := $(NANO_BIN) bin/nano_pair bin/sfnx-vision-nano bin/nano_vision_check
-NANO_GOALS := nano install bin/sample_test $(NANO_ONLY) bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/rope_test ref/fnx_logref ref/fnx_ref
+NANO_GOALS := nano install bin/sample_test $(NANO_ONLY) bin/sfnx bin/sfnx-vision bin/sfnx-front bin/fnx_run bin/gguf_test bin/sfnx_input_test bin/picture_rows_test bin/rope_test ref/fnx_logref ref/fnx_ref
 $(if $(and $(filter 0,$(FNX_NANO)),$(filter $(NANO_ONLY),$(MAKECMDGOALS))),$(error $(filter $(NANO_ONLY),$(MAKECMDGOALS)): make FNX_MODEL=nano))
 $(if $(and $(filter 1,$(FNX_NANO)),$(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))),$(error FNX_MODEL=nano builds $(NANO_GOALS), not $(filter-out $(NANO_GOALS) build/%,$(MAKECMDGOALS))))
 ifeq ($(FNX_NANO),1)
@@ -164,6 +164,8 @@ bin/nano_contract_test: tools/nano_contract_test.cpp src/nano_index.hpp src/nano
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -DFNX_DIR='"$(CURDIR)"' -o $@ tools/nano_contract_test.cpp src/nano_model.cpp src/gguf.cpp
 bin/sfnx_input_test: tools/sfnx_input_test.cpp tools/sfnx_input.hpp
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -pthread -o $@ tools/sfnx_input_test.cpp
+bin/picture_rows_test: tools/picture_rows_test.cpp tools/picture_rows.hpp
+	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall -o $@ tools/picture_rows_test.cpp
 # the batched drafts' row plan, on the CPU alone
 bin/batch_plan_test: tools/batch_plan_test.cpp src/batch_plan.hpp build/model
 	mkdir -p bin && g++-14 -O2 -std=c++17 -Wall $(MODEL_DEFS) -o $@ tools/batch_plan_test.cpp

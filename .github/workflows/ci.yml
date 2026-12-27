@@ -47,16 +47,16 @@ jobs:
           - model: nano
             arch: 70
             ncard: 2
-            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           - model: nano
             arch: 70
             ncard: 3
-            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           # Three cards on another architecture keep the portable Nano kernels.
           - model: nano
             arch: 86
             ncard: 3
-            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/rope_test
+            targets: bin/sfnx bin/sfnx-vision-nano bin/fnx_run bin/nano_probe bin/nano_contract_test bin/nano_top_test bin/sample_test bin/nano_pair bin/sfnx_input_test bin/picture_rows_test bin/rope_test
           - model: 35b
             arch: 70
             ncard: 2
@@ -106,6 +106,7 @@ jobs:
       - name: Build
         run: make -j"$(nproc)" FNX_MODEL=${{ matrix.model || 'fnx' }} ARCH=${{ matrix.arch }} FNX_NCARD=${{ matrix.ncard }} ${{ matrix.targets || 'lab bin/sfnx test-bin' }}
       - run: bin/sfnx_input_test
+      - run: bin/picture_rows_test
       - run: bin/batch_plan_test
         if: matrix.model != 'nano'
       - run: bin/pf_ring_plan_test
