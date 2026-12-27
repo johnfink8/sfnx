@@ -8,7 +8,6 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
-#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -83,10 +82,12 @@ int main(int argc, char** argv) try {
             if (line.rfind("ENC ", 0) != 0 || cut <= 4 || cut + 1 >= line.size()) throw std::runtime_error("expected: ENC <image> <output>");
             const std::string img = line.substr(4, cut - 4), out = line.substr(cut + 1);
             const auto t0 = Clock::now();
-            std::ifstream file(img, std::ios::binary);
-            if (!file) throw std::runtime_error("cannot open " + img);
-            const std::vector<unsigned char> data((std::istreambuf_iterator<char>(file)), {});
-            if (file.bad()) throw std::runtime_error("cannot read all of " + img);
+            std::ifstream file(img, std::ios::binary | std::ios::ate);
+            const std::streamoff size = file.tellg();
+            if (!file || size < 0) throw std::runtime_error("cannot open " + img);
+            std::vector<unsigned char> data((size_t) size);
+            file.seekg(0);
+            if (!file.read(reinterpret_cast<char*>(data.data()), size)) throw std::runtime_error("cannot read all of " + img);
             pixtral::Size from{};
             const std::unique_ptr<unsigned char, void (*)(void*)> rgb(wuffs_image_load_rgb_from_memory(data.data(), data.size(), &from.w, &from.h),
                                                                       wuffs_image_free);

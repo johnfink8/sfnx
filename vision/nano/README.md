@@ -41,7 +41,7 @@ never run). `--min-tokens` is refused, and so is an mmproj with a `clip.*` key o
 make FNX_MODEL=nano bin/sfnx-vision-nano bin/sfnx-vision bin/nano_vision_check
 m=models/NemoChonk-Nano-95B-A7B
 bin/nano_vision_check $m/mmproj-F16.gguf      # sizes and every resized pixel against mtmd's
-.venv/bin/python vision/nano/compare.py $m/mmproj-F16.gguf \
+.venv/bin/python vision/nano/compare.py 1024 $m/mmproj-F16.gguf \
     $m/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf ref/img/sphinx.png ref/img/cat.png \
     -- bin/sfnx-vision-nano --gpu -- bin/sfnx-vision      # the embeddings against the CPU encoder's, ~30 s a picture
 ```

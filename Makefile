@@ -323,7 +323,7 @@ build: bin/sfnx-vision-nano
 WUFFS := $(LU)/vendor/wuffs
 NENC := build/nano-encoder
 # whose sources the objects below hold: another llama.cpp's may be older than they are
-$(call stamp,build/llama-nano,$(LU))
+$(call stamp,build/llama-nano,$(realpath $(LU)))
 NENC_FLAGS := -O3 -std=c++17 -Isrc $(MODEL_DEFS)
 NENC_LINK := -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcublas -lcudart -pthread
 $(NENC)/encoder.o: vision/nano/encoder.cu $(STAMPS)

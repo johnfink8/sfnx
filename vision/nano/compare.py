@@ -1,9 +1,9 @@
 """Two picture encoders' embeddings of the same pictures: the relative L2 distance, and the least cosine of any row.
 
-    vision/nano/compare.py MMPROJ MODEL PICTURE... -- COMMAND... -- REFERENCE...
+    vision/nano/compare.py MAX_TOKENS MMPROJ MODEL PICTURE... -- COMMAND... -- REFERENCE...
 
 COMMAND and REFERENCE are encoders with their own flags (bin/sfnx-vision-nano --gpu, bin/sfnx-vision); each gets
---mmproj, --model and --max-tokens 1024. Exits 1 when an encoder refuses a picture, gives another number of rows, or is
+--mmproj, --model and --max-tokens. Exits 1 when an encoder refuses a picture, gives another number of rows, or is
 further than FAR from the reference (llama.cpp's CUDA encoder is 0.024 to 0.64 from its CPU one)."""
 import subprocess
 import sys
@@ -15,9 +15,9 @@ import numpy as np
 FAR = 0.05
 
 
-def encode(command, mmproj, model, pictures, out):
+def encode(command, max_tokens, mmproj, model, pictures, out):
     lines = [f"ENC {Path(p).resolve()} {out / str(i)}\n" for i, p in enumerate(pictures)]
-    args = [*command, "--mmproj", mmproj, "--model", model, "--max-tokens", "1024"]
+    args = [*command, "--mmproj", mmproj, "--model", model, "--max-tokens", max_tokens]
     got = subprocess.run(args, input="".join(lines) + "QUIT\n", stdout=subprocess.PIPE, text=True, check=True).stdout.splitlines()
     if not got or not got[0].startswith("READY") or len(got) != len(pictures) + 1:
         sys.exit(f"{command[0]}: {got}")
@@ -38,15 +38,15 @@ if sys.argv.count("--") != 2:
     sys.exit(__doc__)
 one = sys.argv.index("--")
 two = sys.argv.index("--", one + 1)
-mmproj, model, *pictures = sys.argv[1:one]
-if not pictures:
+if one < 5:
     sys.exit(__doc__)
+max_tokens, mmproj, model, *pictures = sys.argv[1:one]
 far = 0
 with tempfile.TemporaryDirectory() as d:
     dirs = [Path(d) / "a", Path(d) / "b"]
     for p in dirs:
         p.mkdir()
-    ms = [encode(c, mmproj, model, pictures, p) for c, p in zip((sys.argv[one + 1 : two], sys.argv[two + 1 :]), dirs)]
+    ms = [encode(c, max_tokens, mmproj, model, pictures, p) for c, p in zip((sys.argv[one + 1 : two], sys.argv[two + 1 :]), dirs)]
     for i, p in enumerate(pictures):
         a, b = (rows(x / str(i)) for x in dirs)
         if a.shape != b.shape:
