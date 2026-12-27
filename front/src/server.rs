@@ -1414,7 +1414,7 @@ mod tests {
         let (code, f) = ask(port, "POST", "/v1/v1/files", &[FORM, CLAUDE], &form(&[PICTURE]));
         let id = f.get("id").and_then(J::str).unwrap().to_owned();
         let of = |k: &str| f.get(k).cloned();
-        assert_eq!((code, of("type"), of("mime_type"), of("size_bytes"), of("expires_at")), (200, Some("file".into()), Some("image/gif".into()), Some(J::Int(13)), of("expires_at")));
+        assert_eq!((code, of("type"), of("mime_type"), of("size_bytes")), (200, Some("file".into()), Some("image/gif".into()), Some(J::Int(13))));
         std::thread::sleep(Duration::from_millis(5));
         let (_, second) = ask(port, "POST", "/v1/files", &[FORM, CLAUDE], &form(&[PICTURE, ("expires_in_seconds", "7776000")]));
         // the longer life it asks for is not promised: it goes when it is not named

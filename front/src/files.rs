@@ -252,8 +252,12 @@ impl Files {
     }
 
     fn sweep(&self, held: &mut HashMap<String, Arc<Stored>>) {
+        let (now, before) = (unix_now() as u64, held.len());
         held.retain(|_, f| {
-            if !f.expired() {
+            // the clock was ahead when it was last named, and has been set since
+            f.used.fetch_min(now, Ordering::Relaxed);
+            // a request that named it in time may still be waiting to read it
+            if f.here() || Arc::strong_count(f) > 1 {
                 return true;
             }
             match fs::remove_file(&f.path) {
@@ -264,6 +268,9 @@ impl Files {
                 _ => false,
             }
         });
+        if held.len() < before {
+            say(&format!("[sfnx] {} uploaded file(s) deleted: expired, not named for {} s, or damaged", before - held.len(), self.settings.idle_s));
+        }
     }
 
     /// How many there are, and the bytes they hold.
@@ -319,7 +326,7 @@ impl Files {
             return Err(Error::Param {
                 message: format!(
                     "the uploaded files hold {} of {} MiB, and this one needs {}: delete some (DELETE /v1/files/ID), or raise \"max_mib\" of \"files\" in the server's config",
-                    used >> 20,
+                    used.div_ceil(1 << 20),
                     self.settings.max_bytes >> 20,
                     file.bytes.div_ceil(1 << 20)
                 ),
@@ -434,9 +441,13 @@ mod tests {
         let d = Folder::new();
         let files = d.open(GIF.len() as u64).unwrap();
         let old = files.add("a.gif", "vision", GIF, Some(0)).unwrap();
-        assert!(files.get(&old.id).is_none() && !files.delete(&old.id).unwrap());
+        let id = old.id.clone();
+        assert!(files.get(&id).is_none() && !files.delete(&id).unwrap());
+        files.tidy();
+        assert_eq!(old.read().unwrap(), GIF, "a request that named it in time still reads it");
+        drop(old);
         files.add("b.gif", "vision", GIF, None).unwrap();
-        assert!(!d.names().contains(&old.id) && files.list().len() == 1);
+        assert!(!d.names().contains(&id) && files.list().len() == 1);
     }
 
     #[test]
@@ -500,8 +511,23 @@ mod tests {
         let f = files.get(&ids[0]).unwrap();
         assert!(matches!(f.read(), Err(Error::NoFile { id, .. }) if id == ids[0]));
         assert!(files.get(&ids[0]).is_none() && files.list().is_empty());
-        // it still takes its room until it is deleted
-        assert!(files.size().0 == 1 && files.delete(&ids[0]).unwrap() && files.size().0 == 0);
+        drop(f);
+        files.tidy();
+        assert!(files.size().0 == 0 && !dir.join(&ids[0]).exists(), "it takes no room that nobody can see");
+    }
+
+    #[test]
+    fn a_time_in_the_future_is_now() {
+        let d = Folder::new();
+        let files = d.open(1 << 20).unwrap();
+        let f = files.add("a.gif", "vision", GIF, None).unwrap();
+        let soon = || unix_now() as u64 + 3600;
+        f.used.store(soon() + 86400, Ordering::Relaxed);
+        files.tidy();
+        assert!(f.expires() <= soon());
+        fs::File::open(&f.path).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(86400)).unwrap();
+        drop(files);
+        assert!(d.open(1 << 20).unwrap().get(&f.id).unwrap().expires() <= soon());
     }
 
     #[test]

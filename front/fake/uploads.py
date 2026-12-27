@@ -86,8 +86,8 @@ def journal(s):
     return (s.out / "server.log").read_text()
 
 
-def refused(s, i):
-    for name, (path, body) in by_id(i).items():
+def refused(s, i, first="chat"):
+    for name, (path, body) in sorted(by_id(i).items(), key=lambda r: r[0] != first):
         status, answer, lines = sent(s, path, body)
         e = answer["error"]
         assert not lines and i in e["message"], (name, answer)
@@ -151,7 +151,7 @@ def main():
         assert journal(s).count("[sfnx] the uploaded files: ") == 5, journal(s)
         stored.rmdir()
         stored.write_bytes(data[:-1] + b"?")
-        refused(s, ids["dog"])
+        refused(s, ids["dog"], first="chat tool")
         assert journal(s).count("was changed on disk") == 1, journal(s)
         assert ask(s, "GET", f"/v1/files/{ids['dog']}")[0] == 404
     finally:
@@ -179,6 +179,14 @@ def main():
         for name, (path, body) in by_id(ids["dog"]).items():
             status, answer, lines = sent(s, path, body)
             assert status == 400 and not lines and "keeps no uploaded files" in answer["error"]["message"], (name, answer)
+    finally:
+        assert s.stop() == 0
+
+    s = Running(command, out, pack, 2)
+    try:
+        for name, (path, body) in by_id(ids["dog"]).items():
+            status, answer, lines = sent(s, path, body)
+            assert status == 400 and not lines, ("no encoder", name, status, answer)
     finally:
         assert s.stop() == 0
     print("ok: uploaded pictures")
