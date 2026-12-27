@@ -211,7 +211,7 @@ latent ([docs/config.md](docs/config.md#mistral-5-nano)). On three `sm_70` cards
 
 `serve/sfnx-nano.json` splits both K/V (`FNX_NANO_KV_SPLIT=1`) and Pixtral (every layer across the three cards,
 [vision/nano/](vision/nano/README.md): a 1080p page is encoded in 180 ms, 1,366 ms with llama.cpp's encoder), leaving
-**1,097,472 K/V positions** free at startup across all six lanes at a 1,048,576-token
+**1,096,448 K/V positions** free at startup across all six lanes at a 1,048,576-token
 per-request limit (a cold 1,047,942-token HTTP request read in 619.2 s and generated 94 tokens in 0.87 s). With
 `FNX_NANO_MIX=1`, active lanes keep decoding during a long prompt pass (up to 12 decode windows per 4,096-token pass)
 instead of waiting for the pass to finish. Nano fills the draft cache during prefill and starts predicting drafts at

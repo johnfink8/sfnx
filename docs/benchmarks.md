@@ -78,7 +78,7 @@ engine sizes the K/V pool after loading the encoder, and the free count excludes
 
 | Pixtral encoder | Context limit | Total positions | Free at startup | First image (838 tok) | Follow-up | Different image |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `bin/sfnx-vision-nano`, every layer on GPUs 0 / 1 / 2 (`serve/sfnx-nano.json`, 2026-12-26) | 1,048,576 | 1,114,112 | 1,097,472 | 0.9 s | 0.7 s | 0.8 s |
+| `bin/sfnx-vision-nano`, every layer on GPUs 0 / 1 / 2 (`serve/sfnx-nano.json`, 2026-12-26) | 1,048,576 | 1,113,088 | 1,096,448 | 0.9 s | 0.7 s | 0.8 s |
 | llama.cpp's, GPUs 0 / 1 / 2, 9 / 9 / 12 layers | 1,048,576 | 1,113,088 | 1,096,448 | 2.0 s | 0.9 s | 1.7 s |
 | llama.cpp's, GPU 2 alone | 524,288 | 624,128 | 607,488 | 2.2 s | 0.9 s | 1.6 s |
 | llama.cpp's, CPU, 16 threads (Xeon Gold 6134) | 524,288 | 1,601,792 | 1,585,152 | 30.8 s | 0.9 s | 27.4 s |
@@ -89,6 +89,14 @@ encoder does not. The follow-up reuses the cached Sphinx image. [Checks](verific
 A 1080p page not seen before, sent alone, gets its first token in 439 ms (428–469, n=9), and in 1,614 ms (1,598–1,675)
 with llama.cpp's encoder on the same engine and server (2026-12-26). The encoder's own times:
 [vision/nano/](../vision/nano/README.md#measured).
+
+Pictures also hold up a reply that is being written less. A greedy 1,500-token reply while eight new 1080p pictures
+arrive one after another (two runs each, 2026-12-26):
+
+| Encoder | The reply, alone | The reply, beside the pictures | A picture's first token |
+| --- | ---: | ---: | ---: |
+| `bin/sfnx-vision-nano` | 8.2–8.4 s | 12.4–12.5 s | 0.63 s |
+| llama.cpp's, 9 / 9 / 12 layers | 8.1–8.4 s | 21.4 s | 2.5 s |
 
 ### Cached follow-ups and the server's own time
 
