@@ -413,6 +413,29 @@ private:
     int mix_windows_ = 0;
     std::vector<CardBuf*> cbp_;   // optional first prompt stream, disjoint from decode scratch
     std::vector<CardBuf*> cbh_;   // each card's twin buffers for a pass's second chunk
+    // FNX_NANO_STAGE_MIB (default 256): two VRAM stages a card for the non-resident experts of a prompt pass's layers,
+    // copied on a stream of their own while the layer before computes (ec.n_slots only; decode's ExpertCache untouched)
+    struct NanoStageCopy {
+        const char* src;
+        char* dst;
+        size_t n;
+    };
+    struct NanoStage {
+        char* buf[2] = {};
+        size_t bytes = 0;
+        cudaStream_t cs = nullptr;
+        cudaEvent_t ev_ready[2] = {}, ev_done[2] = {};
+        cudaEvent_t ev_use[NL][2] = {};
+        const char **ep_gu = nullptr, **ep_dn = nullptr;
+        const char **ep_hgu = nullptr, **ep_hdn = nullptr;
+        int* slot_h = nullptr;
+        std::vector<std::vector<NanoStageCopy>> copies;   // [NL]
+        bool active() const { return buf[0] != nullptr; }
+    };
+    std::vector<NanoStage> stage_;
+    void nano_stages_alloc();
+    void nano_stage_prepare();
+    void nano_stage_in(int l);
 #endif
 };
 

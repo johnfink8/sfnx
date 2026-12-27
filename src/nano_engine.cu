@@ -312,12 +312,14 @@ void prepare_experts(CardBuf& b, const CardW& w, const LayerW& L, int l, bool pr
     mv(b, L.lat_dn, b.sq, b.lat, LAT, T, stage_enabled(HC_HALF, T));
 }
 
-void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool prompt, float expert_scale, int T, int c = -1) {
+void routed_partial(CardBuf& b, const CardW& w, const LayerW& L, int l, bool prompt, float expert_scale, int T, int c = -1,
+                    const char* const* ep_gu = nullptr, const char* const* ep_dn = nullptr) {
     const int ffs = w.ff1 - w.ff0;
     prepare_experts(b, w, L, l, prompt, expert_scale, T, c);
     if (T > MAXT) {   // a prompt chunk: the experts on the tensor cores
         stage_mark(c, b, "latent down");
-        nano_moe_mma(L.e_up, L.e_up_stride, L.e_dn, L.e_dn_stride, ffs, b.topi, b.topw, b.lat, b.eh, b.grp, b.bo + N, NANO_BO, T, b.st);
+        nano_moe_mma(L.e_up, L.e_up_stride, L.e_dn, L.e_dn_stride, ffs, b.topi, b.topw, b.lat, b.eh, b.grp, b.bo + N, NANO_BO, T, b.st,
+                     ep_gu, ep_dn);
         stage_mark(c, b, "experts");
         return;
     }
@@ -662,6 +664,7 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             b.pfr.plan = pf_ring_plan(NCARD, c);
         }
     prefill_alloc();
+    nano_stages_alloc();
     // the K/V pool: as many pages as every card's free VRAM holds beside FNX_KV_RESERVE_MIB (default 1024), at least the
     // whole context and the extra lanes' blocks. A page: NANO_PP positions of the eight MQA blocks and the draft block,
     // K, V and the indexer's key, f16 (11520 bytes per position per card, or 3840 with split pages)
@@ -902,6 +905,122 @@ std::vector<std::pair<char*, size_t>> state_pieces(CardBuf& b, const CardW& w, b
 // latent_up, the shared expert's or the dense FFN's partial, a second sum
 void Engine::enqueue_layers(int T, bool lanes, const GdnFn& gdn, bool dumps) { nano_layers(T, 0, lanes, gdn, dumps, true); }
 
+// FNX_NANO_STAGE_MIB (default 256): two VRAM stages a card for each prompt pass's non-resident experts, copied on a stream
+// of their own while the layer before computes. The pointer tables map resident experts to their ExpertCache slot and
+// the rest to the stage (or their mapped host copy past the cap); decode's ExpertCache stays untouched.
+void Engine::nano_stages_alloc() {
+    stage_.resize(NCARD);
+#if defined(FNX_GRAPH) || defined(FNX_COMPILED_EXPERTS)
+    // the compiled row graph and compiled experts keep their own expert path; stages stay off there
+    return;
+#else
+    if (!m_.cards[0].ec.n_slots || m_.resident.empty()) return;
+    const long long stage_mib = env_int("FNX_NANO_STAGE_MIB", 256);
+    if (stage_mib < 0) throw std::runtime_error("FNX_NANO_STAGE_MIB: want MiB >= 0, got " + std::to_string(stage_mib));
+    const size_t cap = (size_t) stage_mib << 20;
+    for (int c = 0; c < NCARD; ++c) {
+        const CardW& w = m_.cards[(size_t) c];
+        size_t most = 0;
+        for (int l = 0; l < NL; ++l) {
+            if (!nano_moe(l) || !w.L[(size_t) l].e_up_stride) continue;
+            size_t n = 0;
+            for (int e = 0; e < NEXP; ++e) n += m_.resident[(size_t) l][(size_t) e] ? 0 : 1;
+            most = std::max(most, n * (w.L[(size_t) l].e_up_stride + w.L[(size_t) l].e_dn_stride));
+        }
+        const size_t bytes = std::min(most, cap);
+        if (!bytes) continue;
+        ck(cudaSetDevice(w.dev), "set");
+        NanoStage& st = stage_[c];
+        st.bytes = bytes;
+        for (char*& buf : st.buf) buf = dalloc<char>(bytes);
+        ck(cudaStreamCreateWithFlags(&st.cs, cudaStreamNonBlocking), "stage stream");
+        own_stream(st.cs);
+        for (int k = 0; k < 2; ++k)
+            for (cudaEvent_t* e : {&st.ev_ready[k], &st.ev_done[k]}) {
+                ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "stage event");
+                own_event(*e);
+            }
+        for (int l = 0; l < NL; ++l)
+            for (int k = 0; k < 2; ++k) {
+                ck(cudaEventCreateWithFlags(&st.ev_use[l][k], cudaEventDisableTiming), "stage event");
+                own_event(st.ev_use[l][k]);
+            }
+        st.ep_gu = dalloc<const char*>((size_t) NL * NEXP);
+        st.ep_dn = dalloc<const char*>((size_t) NL * NEXP);
+        st.ep_hgu = halloc<const char*>((size_t) NL * NEXP);
+        st.ep_hdn = halloc<const char*>((size_t) NL * NEXP);
+        st.slot_h = halloc<int>((size_t) NL * NEXP);
+        st.copies.resize(NL);
+        std::fprintf(stderr, "nano: card %d: expert stages %zu MiB x2 (widest layer %zu MiB of non-resident experts)\n", w.dev, bytes >> 20,
+                     most >> 20);
+    }
+#endif
+}
+
+void Engine::nano_stage_prepare() {
+    for (int c = 0; c < NCARD; ++c) {
+        NanoStage& st = stage_[c];
+        if (!st.active()) continue;
+        const CardW& w = m_.cards[(size_t) c];
+        const ExpertCache& ec = w.ec;
+        ck(cudaSetDevice(w.dev), "set");
+        ck(cudaMemcpyAsync(st.slot_h, ec.slot_of, (size_t) NL * NEXP * sizeof(int), cudaMemcpyDeviceToHost, cb_[c]->st), "stage slots");
+        ck(cudaStreamSynchronize(cb_[c]->st), "stage slots");
+        for (int l = 0; l < NL; ++l) {
+            std::vector<NanoStageCopy>& cp = st.copies[l];
+            cp.clear();
+            if (!nano_moe(l)) continue;
+            const LayerW& L = w.L[(size_t) l];
+            const size_t gs = L.e_up_stride, ds = L.e_dn_stride;
+            int n_ram = 0;
+            for (int e = 0; e < NEXP; ++e) n_ram += st.slot_h[(size_t) l * NEXP + e] < 0 ? 1 : 0;
+            const int fit = std::min(n_ram, (int) (st.bytes / (gs + ds)));
+            char* gu_at = st.buf[l & 1];
+            char* dn_at = gu_at + (size_t) fit * gs;
+            auto add = [&](const char* src, char* dst, size_t n) {
+                if (!cp.empty() && cp.back().src + cp.back().n == src && cp.back().dst + cp.back().n == dst) cp.back().n += n;
+                else cp.push_back({src, dst, n});
+            };
+            int k = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t i = (size_t) l * NEXP + (size_t) e;
+                const int s = st.slot_h[i];
+                if (s >= 0) {
+                    const int q = ec.pool_of[l];
+                    const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
+                    st.ep_hgu[i] = at;
+                    st.ep_hdn[i] = at + ec.dn_off[q];
+                } else if (k < fit) {
+                    st.ep_hgu[i] = gu_at + (size_t) k * gs;
+                    st.ep_hdn[i] = dn_at + (size_t) k * ds;
+                    add(w.ec_host_gu[i], gu_at + (size_t) k * gs, gs);
+                    add(w.ec_host_dn[i], dn_at + (size_t) k * ds, ds);
+                    ++k;
+                } else {
+                    st.ep_hgu[i] = w.ec_host_gu[i];
+                    st.ep_hdn[i] = w.ec_host_dn[i];
+                }
+            }
+        }
+        ck(cudaMemcpyAsync(st.ep_gu, st.ep_hgu, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, st.cs), "stage tables");
+        ck(cudaMemcpyAsync(st.ep_dn, st.ep_hdn, (size_t) NL * NEXP * sizeof(char*), cudaMemcpyHostToDevice, st.cs), "stage tables");
+    }
+}
+
+void Engine::nano_stage_in(int l) {
+    if (l < 0 || l >= NL) return;
+    for (int c = 0; c < NCARD; ++c) {
+        NanoStage& st = stage_[c];
+        if (!st.active()) continue;
+        ck(cudaSetDevice(m_.cards[(size_t) c].dev), "set");
+        ck(cudaStreamWaitEvent(st.cs, st.ev_done[l & 1], 0), "stage wait");
+        if (nano_moe(l))
+            for (const NanoStageCopy& cp : st.copies[l])
+                ck(cudaMemcpyAsync(cp.dst, cp.src, cp.n, cudaMemcpyDefault, st.cs), "stage copy");
+        ck(cudaEventRecord(st.ev_ready[l & 1], st.cs), "stage ready");
+    }
+}
+
 // the layers over T rows (up to NANO_PFR: a prompt chunk, one lane), and with head the head's argmax; without, only its
 // read (b.hfin, the draft block's source)
 // Without the head: a prompt chunk, its sums on the copy engines. TB > 0: a prompt pass of two chunks, TA rows on cb_
@@ -995,6 +1114,15 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         p.u2 = pffn && nano_moe(pl) ? b.lato : nullptr;
         return p;
     };
+#ifndef FNX_GRAPH
+    const bool staging = !head && !lanes && m_.cards[0].ec.n_slots && stage_[0].active() && (TA > MAXT || TB > MAXT);
+#else
+    const bool staging = false;
+#endif
+    if (staging) {
+        nano_stage_prepare();
+        nano_stage_in(0);
+    }
     stage_marks().k = 0;
     each([&](int c, CardBuf& b, const CardW&) {
         stage_mark(mk(c), b, "start");
@@ -1011,6 +1139,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
     bool expert_ready = false;
 #endif
     for (int l = 0; l < NL; ++l) {
+        if (staging && l + 1 < NL) nano_stage_in(l + 1);
         if (cuts && (cuts & (1ULL << l))) {
             const int reader = cur_, base = pos_;
             if (on_prompt_flight()) {
@@ -1112,9 +1241,14 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             }
 #endif
             if (moe) {
+                NanoStage* sp = staging && T > MAXT && stage_[c].active() ? &stage_[c] : nullptr;
+                if (sp) ck(cudaStreamWaitEvent(b.st, sp->ev_ready[l & 1], 0), "stage ready wait");
                 side_begin(b, T);
-                routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c));
+                routed_partial(b, w, L, l, !head, m_.expert_scale, T, mk(c),
+                               sp ? (const char* const*) (sp->ep_gu + (size_t) l * NEXP) : nullptr,
+                               sp ? (const char* const*) (sp->ep_dn + (size_t) l * NEXP) : nullptr);
                 side_end(b, T);
+                if (sp) ck(cudaEventRecord(sp->ev_use[l][half == 1 ? 1 : 0], b.st), "stage use");
             }
             mix();
             if (moe) {
@@ -1124,6 +1258,17 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
             if (!gathered[half == 1][c]) ring(c, b, moe ? NANO_BO : N);
             stage_mark(mk(c), b, "ring");
         });
+        if (staging) {
+            for (int c = 0; c < NCARD; ++c) {
+                NanoStage& st = stage_[c];
+                if (!st.active()) continue;
+                ck(cudaSetDevice(m_.cards[(size_t) c].dev), "set");
+                const bool u0 = moe && TA > MAXT, u1 = moe && nk == 2 && TB > MAXT;
+                if (u0) ck(cudaStreamWaitEvent(st.cs, st.ev_use[l][0], 0), "stage done wait");
+                if (u1) ck(cudaStreamWaitEvent(st.cs, st.ev_use[l][1], 0), "stage done wait");
+                if (u0 || u1) ck(cudaEventRecord(st.ev_done[l & 1], st.cs), "stage done");
+            }
+        }
         ++call;
 #ifdef FNX_GRAPH
         if (schedule) {

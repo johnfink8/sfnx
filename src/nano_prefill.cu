@@ -60,7 +60,7 @@ void draft_store(CardBuf& b, const LayerW& L, float eps_ln) {
 int draft_start(int rows, int c) { return c == NCARD ? rows : rows / MAXT * c / NCARD * MAXT; }
 
 void draft_exchange(const std::vector<CardBuf*>& buf) {
-    static_assert(NCARD == 3 && NL >= NCARD);
+    static_assert(NCARD >= 2 && NL >= NCARD);
     const int rows = buf[0]->rows;
     for (int hop = 1; hop < NCARD; ++hop)
         for (int c = 0; c < NCARD; ++c) {
@@ -234,13 +234,17 @@ void Engine::nano_prefill(const std::vector<int>& tokens, int after, bool refere
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft block needs the token after the last row");
     const int base = pos_;
     // passes of two NANO_PFR-row chunks; the last pass's rows split evenly (a lone chunk under two windows' rows). With
-    // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them
+    // FNX_NANO_STAGES=1, lone chunks: the stage marks time one chunk's stages without the other's beside them. On two
+    // cards with experts in RAM (an ExpertCache), a chunk reads every cold expert it routes from host memory, so a
+    // lone remainder of at most NANO_PFR rows stays one chunk rather than splitting into two and reading them twice
     const bool lone = env_int("FNX_NANO_STAGES", 0) == 1;
+    const bool ram_experts = NCARD == 2 && m_.cards[0].ec.n_slots > 0;
     for (size_t i = 0, e = 0; i < nt; i = e) {
         const size_t left = nt - i;
         size_t ca, cb;
         if (lone) ca = std::min(left, (size_t) NANO_PFR), cb = 0;
         else if (left >= (size_t) 2 * NANO_PFR) ca = cb = NANO_PFR;
+        else if (ram_experts && left <= (size_t) NANO_PFR) ca = left, cb = 0;
         else if (left < (size_t) 2 * MAXT) ca = left, cb = 0;
         else ca = (left + 1) / 2, cb = left - ca;
         e = i + ca + cb;

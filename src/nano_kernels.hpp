@@ -173,7 +173,8 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st);
 // h = act(up_e · latent) into h [T][TOPK][ffs] (lat: f32 rows of LAT), down's rows into g.part, out[t][o] = Σ_k topw ·
 // part in k order (rows at stride os)
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
-                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st);
+                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
+                  const char* const* ep_up = nullptr, const char* const* ep_dn = nullptr);
 // q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 

@@ -335,6 +335,15 @@ template <> struct MmTile<T_MXFP4> {
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
         item = u * 32 < kc;
         live = item && row < nrows;
+#ifdef FNX_MX_BAND
+        if (live) {
+            const uint4 v = mx::fetch(we, row, k0 / 32 + u, row_a / 17, e);
+            q[0] = v.x;
+            q[1] = v.y;
+            q[2] = v.z;
+            q[3] = v.w;
+        }
+#else
         if (live) {
             const uint8_t* b = (const uint8_t*) we + (size_t) row * row_a + (size_t) (k0 / 32 + u) * 17;
             e = b[0];
@@ -342,6 +351,7 @@ template <> struct MmTile<T_MXFP4> {
             for (int w = 0; w < 4; ++w)
                 q[w] = (uint32_t) b[1 + 4 * w] | ((uint32_t) b[2 + 4 * w] << 8) | ((uint32_t) b[3 + 4 * w] << 16) | ((uint32_t) b[4 + 4 * w] << 24);
         }
+#endif
     }
     // an e2m1 code: magnitudes 0, 1, 2, 3, 4, 6, 8, 12, the sign in bit 3
     static __device__ __forceinline__ float e2m1(uint32_t c) {

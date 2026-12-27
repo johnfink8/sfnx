@@ -1926,11 +1926,17 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st) {
 }
 
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
-                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st) {
+                  float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
+                  const char* const* ep_up, const char* const* ep_dn) {
     need(T >= 1 && T <= NANO_PFR && os >= LAT && g.jup && g.jdn && g.njobs && g.x16 && g.h16, "nano_moe_mma: rows out of range, or no scratch");
     need(up.type == T_MXFP4 && dn.type == T_MXFP4 && up.n_in == LAT && up.n_out == ffs && dn.n_in == ffs && dn.n_out == LAT &&
              up.row_bytes == (size_t) LAT / 32 * 17 && dn.row_bytes == (size_t) ffs / 32 * 17,
          "nano_moe_mma: the experts as MXFP4 rows of the card's slice");
+    // prompt chunks with an ExpertCache pass staged per-expert tables (resident slots + non-resident VRAM stages);
+    // decode keeps its ExpertCache tables in the DW
+    DW u = up, d = dn;
+    if (ep_up) u.ep = ep_up;
+    if (ep_dn) d.ep = ep_dn;
 #ifdef FNX_COMPILED_ROUTE
     static_assert(compiled::experts == NEXP && compiled::picks == TOPK && compiled::rows == NANO_PFR);
     need(g.part != nullptr, "compiled route: missing output scratch");
@@ -1943,7 +1949,7 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
 #endif
 #ifdef FNX_COMPILED_EXPERTS
     static_assert(region_rows == NANO_PFR);
-    const ExpertRegion region{up, dn, up_stride, dn_stride, g.jup, g.jdn, g.njobs, lat, topw,
+    const ExpertRegion region{u, d, up_stride, dn_stride, g.jup, g.jdn, g.njobs, lat, topw,
                               reinterpret_cast<uint16_t*>(g.x16), reinterpret_cast<uint16_t*>(g.h16), h, g.part, out, T, os, st};
     return compiled_experts(region);
 #endif
@@ -1951,10 +1957,10 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
     const size_t nl = (size_t) T * LAT, nh = (size_t) T * TOPK * ffs;
     k_nano_f32_f16<<<(unsigned) std::min<size_t>((nl + 255) / 256, 1024), 256, 0, st>>>(lat, nl, g.x16);
     ck("nano_f32_f16");
-    moe_gate_up_mma(up, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16), h, st);
+    moe_gate_up_mma(u, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16), h, st);
     k_nano_act_h16<<<(unsigned) std::min<size_t>((nh + 255) / 256, 4096), 256, 0, st>>>(h, nh, g.h16);
     ck("nano_act_h16");
-    moe_down_mma(dn, dn_stride, g.jdn, g.njobs + 1, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.h16), g.part, st);
+    moe_down_mma(d, dn_stride, g.jdn, g.njobs + 1, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.h16), g.part, st);
     k_nano_down_sum<<<dim3(LAT / 256, T), 256, 0, st>>>(g.part, topw, out, os);
     ck("nano_moe_mma");
 #endif
