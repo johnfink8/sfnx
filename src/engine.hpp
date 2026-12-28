@@ -458,6 +458,9 @@ private:
     };
     std::vector<NanoStage> stage_;
     bool stage_dirty_ = true;   // a window ran, and so may have planned slots, since the stages' last prepare
+#if FNX_NCARD == 2
+    bool ring_pull_ = false;    // the two cards exchange sums by peer reads (set from the peer probe, nano_engine.cu)
+#endif
     void nano_stages_alloc();
     void nano_stage_prepare();
     void nano_stage_in(int l);
