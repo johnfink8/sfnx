@@ -104,6 +104,32 @@ static __global__ void __launch_bounds__(256) k_nano_ring(R3 r, float* x, int wi
         row[j + 2] = __half2float(__float2half_rn(uc));
     }
 }
+
+// The same exchange by peer reads: each card stores its own partial into its `in` buffer and reads the other
+// card's from `next_in`. On some Intel root complexes SM stores into a peer's BAR1 run far below the link's
+// bandwidth while peer reads stay at it (docs/config.md), so a wide window's exchange (lookup drafts: 16 rows,
+// 160 KiB) is several times cheaper pulled than pushed. The value and its tag share one word, so the receiver
+// seeing the tag sees the value: no separate flag or fence is needed, as in the push kernel.
+static __global__ void __launch_bounds__(256) k_nano_ring_pull(R3 r, float* x, int width, int stride, int T, const unsigned* tagp, int call) {
+    const unsigned tag = *tagp * 256u + (unsigned) call + 1u;
+    const int n = gridDim.x * blockDim.x, tid = blockIdx.x * blockDim.x + threadIdx.x, nt = (width + 2) / 3;
+    const size_t set = (size_t) (tag & 1u) * NR_SET;
+    unsigned long long* own = r.in + set;              // this card's partial
+    const unsigned long long* peer = r.next_in + set;  // the other card's partial
+    for (int e = tid; e < T * nt; e += n) {
+        const int t = e / nt, i = e % nt, j = 3 * i;
+        float* row = x + (size_t) t * stride;
+        const float a = __half2float(__float2half_rn(row[j])), b = __half2float(__float2half_rn(row[j + 1])),
+                    c = __half2float(__float2half_rn(row[j + 2]));
+        r3_put(own + (size_t) t * NR_NT + i, a, b, c, tag, r.err);
+        const float3 v = r3_take(peer + (size_t) t * NR_NT + i, tag, r.err);
+        const float ua = v.x + a, ub = v.y + b, uc = v.z + c;
+        if (!(fabsf(ua) <= RING_MAX && fabsf(ub) <= RING_MAX && fabsf(uc) <= RING_MAX)) atomicOr(r.err, 2u);
+        row[j] = __half2float(__float2half_rn(ua));
+        row[j + 1] = __half2float(__float2half_rn(ub));
+        row[j + 2] = __half2float(__float2half_rn(uc));
+    }
+}
 #else
 // rows of a call: a prompt chunk's at most
 static inline size_t nr_in_words() { return (size_t) 2 * R3_STEPS * NANO_PFR * NR_CH; }

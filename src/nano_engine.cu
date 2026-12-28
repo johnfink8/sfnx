@@ -163,11 +163,20 @@ void sum_cards(CardBuf& b, int width, int T, const int* ctl, int call) {
 #endif
     ring_call_check(call, "sum_cards");
 #if FNX_NCARD == 2
-    const int blocks = (T * ((width + 2) / 3) + 255) / 256;   // one exchange: a thread a triple
+    const int nt = (width + 2) / 3;
+    const int blocks = (T * nt + 255) / 256;   // one exchange: a thread a triple
+    // Which way the two cards' partials cross: SM stores into the peer's BAR1 (the reference box: 5-7.7 GB/s), or
+    // each card reading the other's buffer (Engine::ring_pull_, set from the peer probe when stores run under
+    // 2 GB/s; measured here 0.6-0.9 GB/s stores against 10 GB/s reads: a 16-row window 30.1 -> 20.5 ms, 4-row
+    // 10.2 -> 9.3 ms, tokens the same)
+    if (b.ring_pull)
+        k_nano_ring_pull<<<blocks, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
+    else
+        k_nano_ring<<<blocks, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
 #else
     constexpr int blocks = NR_BLOCKS;
-#endif
     k_nano_ring<<<blocks, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
+#endif
     ck(cudaGetLastError(), "nano ring");
 }
 
@@ -689,7 +698,17 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
     {   // every link carries a probe's stores before the ring's (src/peer_probe.hpp)
         std::vector<int> devs;
         for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[(size_t) c].dev);
-        for (const std::string& line : peer_report(probe_peer_stores(devs), NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
+        const std::vector<PeerRate> rates = probe_peer_stores(devs);
+        for (const std::string& line : peer_report(rates, NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
+#if FNX_NCARD == 2
+        // A pair whose kernel stores run far below the link (Intel root complexes measured at 1.2 GB/s against 10
+        // GB/s for peer reads) exchanges sums by peer reads instead: FNX_NANO_RING_PULL overrides, else pull when
+        // the slower direction's stores are under 2 GB/s (docs/config.md, Boot requirement)
+        const int force = (int) env_int("FNX_NANO_RING_PULL", -1);
+        double slow = 1e9;
+        for (const PeerRate& p : rates) slow = std::min(slow, peer_gbs(p.us));
+        ring_pull_ = force >= 0 ? force != 0 : slow < 2.0;
+#endif
     }
 #ifdef FNX_SHARED_ROWS
     if (env_flag("FNX_NANO_SHARED_ROWS")) {
@@ -727,6 +746,9 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
             const CardBuf& n = *(*set)[(c + 1) % NCARD];
             b.r3.next_in = n.r3.in;
             b.r3.next_ag = n.r3.ag;
+#if FNX_NCARD == 2
+            b.ring_pull = ring_pull_;
+#endif
             for (int k = 0; k < 2; ++k) {
                 for (int h = 0; h < NCARD - 1; ++h) b.pfr.nin[h][k] = n.pfr.in[h][k];
                 b.pfr.nag[k] = n.pfr.ag[k];
