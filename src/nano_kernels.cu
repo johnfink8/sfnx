@@ -1569,8 +1569,8 @@ constexpr int UP_ROWS = 4;   // rows a warp of k_nano_up: their UP_ROWS * 24 blo
 // full rows (ffs is a whole number of blocks), so a block is one band of the packed expert whose
 // payload words and exponents are affine in the lane: no bounds checks or branches.
 template<class Output>
-__global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, size_t stride, const char* const* ep, int ffs, const int* topi, const block_q8_1* latq,
-                                                           Output* h) {
+__global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, size_t stride, const char* const* ep, int ffs, const int* e_blocks,
+                                                           const int* topi, const block_q8_1* latq, Output* h) {
     constexpr int NB = LAT / 32, NW = UP_ROWS * NB;
     static_assert(NW % 32 == 0, "a warp's blocks split evenly over its lanes");
     static_assert(MX_WARPS * UP_ROWS == 32, "a block covers one 32-row band");
@@ -1580,6 +1580,8 @@ __global__ void __launch_bounds__(MX_WARPS * 32) k_nano_up(const uint8_t* up, si
 #endif
     const int tk = blockIdx.x, wi = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int t = tk / TOPK, e = topi[tk];
+    const int eb = e_blocks ? e_blocks[e] : ffs / 32;
+    if (blockIdx.y >= eb) return;
     const uint8_t* w = ep ? (const uint8_t*) ep[e] : up + (size_t) e * stride;
     const block_q8_1* y = latq + (size_t) t * NB;
 #ifdef FNX_MX_BAND
@@ -1639,20 +1641,50 @@ constexpr int DN_ROWS = 4;   // output rows a block of k_nano_down
 // read from L2 by the later block instead of DRAM (the up kernel's grid (T * TOPK, ffs / 32) already orders the same
 // expert's band next to itself).
 template<int Blocks>
-__global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size_t stride, const char* const* ep, int ffs, const int* topi, const float* topw,
-                                                         const block_q8_1* hq, float* out, int os) {
+__global__ void __launch_bounds__(TOPK * 32) k_nano_down(const uint8_t* dn, size_t stride, const char* const* ep, int ffs, const int* e_blocks, const int* topi,
+                                                         const float* topw, const block_q8_1* hq, float* out, int os) {
     __shared__ float part[TOPK][DN_ROWS];
 #if defined(FNX_MX_BAND) && defined(FNX_NANO_MX_WORDS)
     constexpr int HQ_CHUNK = 32 * (int) sizeof(block_q8_1);
     static_assert(HQ_CHUNK % 16 == 0, "a chunk of q8_1 blocks is whole 16-byte vectors");
     __shared__ __align__(16) uint8_t hq_stage[TOPK][Blocks && Blocks % 32 == 0 ? HQ_CHUNK : 1];
 #endif
-    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.x, nb = Blocks ? Blocks : ffs / 32, o0 = blockIdx.y * DN_ROWS;
+    const int k = threadIdx.x >> 5, lane = threadIdx.x & 31, t = blockIdx.x, o0 = blockIdx.y * DN_ROWS;
     const int tk = t * TOPK + k;
-    const uint8_t* w = ep ? (const uint8_t*) ep[topi[tk]] : dn + (size_t) topi[tk] * stride;
-    const block_q8_1* y = hq + (size_t) tk * nb;
+    const int e = topi[tk];
+    const int nb = e_blocks ? e_blocks[e] : ffs / 32;
+    const uint8_t* w = ep ? (const uint8_t*) ep[e] : dn + (size_t) e * stride;
+    const block_q8_1* y = hq + (size_t) tk * (ffs / 32);
     float a[DN_ROWS] = {};
-    if constexpr (Blocks && Blocks % 32 == 0) {
+    if constexpr (Blocks == -1) {
+        // Ragged experts use the row-major payload+scale down layout: coalesced payloads and
+        // scales across lanes, with each expert's own block count.
+        const uint4* pay = reinterpret_cast<const uint4*>(w);
+        const uint8_t* sc = w + (size_t) 16 * LAT * nb;
+        for (int b = lane; b < nb; b += 32) {
+            const block_q8_1* yb = y + b;
+#pragma unroll
+            for (int r = 0; r < DN_ROWS; ++r) {
+                const size_t idx = (size_t) (o0 + r) * nb + b;
+#ifdef FNX_NANO_MX_WORDS
+                a[r] += mx_words_dot(pay[idx], sc[idx], yb);
+#else
+                // Portable build: scalar decode of the payload uint4 (low nibbles 0..15,
+                // high nibbles 16..31) against the q8_1 block.
+                const uint8_t* by = reinterpret_cast<const uint8_t*>(&pay[idx]);
+                const int8_t* qs = reinterpret_cast<const int8_t*>(yb->qs);
+                constexpr int KV[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+                int sumi = 0;
+#pragma unroll
+                for (int i = 0; i < 32; ++i) {
+                    const int nib = i < 16 ? (by[i] & 15) : (by[i - 16] >> 4);
+                    sumi += KV[nib] * (int) qs[i];
+                }
+                a[r] += ggml_cuda_e8m0_to_fp32(sc[idx]) * 0.5f * __low2float(yb->ds) * (float) sumi;
+#endif
+            }
+        }
+    } else if constexpr (Blocks && Blocks % 32 == 0) {
         // Whole blocks: a fixed number of lane passes, so the loop has no trip count and every block
         // is a constant offset in the band. Stage each 32-block chunk of the activation row once per
         // warp: the q8_1 blocks are 36 bytes apart, so direct per-lane loads touch a separate cache
@@ -2118,28 +2150,31 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
     ck("nano_route");
 }
 
-void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT, "nano_experts_up: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows");
-    k_nano_up<<<dim3(T * TOPK, (ffs + MX_WARPS * UP_ROWS - 1) / (MX_WARPS * UP_ROWS)), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ep, ffs, topi,
-                                                                                         (const block_q8_1*) latq, h);
+void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st,
+                     const int* e_blocks) {
+    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= NANO_PFR, "nano_experts_up: a slice of whole blocks, 1.." + std::to_string(NANO_PFR) + " rows");
+    k_nano_up<<<dim3(T * TOPK, ffs / 32), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, up_stride, ep, ffs, e_blocks, topi,
+                                                                  (const block_q8_1*) latq, h);
     ck("nano_experts_up");
 }
 
 void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os, int T,
-                       cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT && os >= LAT, "nano_experts_down: a slice of whole blocks, 1.." + std::to_string(MAXT) + " rows, output rows of the latent");
+                       cudaStream_t st, const int* e_blocks) {
+    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= NANO_PFR && os >= LAT, "nano_experts_down: a slice of whole blocks, 1.." + std::to_string(NANO_PFR) + " rows, output rows of the latent");
     static_assert(LAT % DN_ROWS == 0, "the latent's rows split over the blocks");
     auto launch = [&](auto blocks) {
         k_nano_down<decltype(blocks)::value><<<dim3(T, LAT / DN_ROWS), TOPK * 32, 0, st>>>(
-            (const uint8_t*) dn, dn_stride, ep, ffs, topi, topw, (const block_q8_1*) hq, out, os);
+            (const uint8_t*) dn, dn_stride, ep, ffs, e_blocks, topi, topw, (const block_q8_1*) hq, out, os);
     };
 #ifdef FNX_PACKED_DOWN
-    switch (ffs) {
+    if (e_blocks) launch(std::integral_constant<int, -1>{});
+    else switch (ffs) {
 #include "generated_down.inc"
         default: throw std::runtime_error("nano_experts_down: slice outside the compiled plan");
     }
 #else
-    switch (ffs) {
+    if (e_blocks) launch(std::integral_constant<int, -1>{});
+    else switch (ffs) {
         case 2048: launch(std::integral_constant<int, 64>{}); break;
         default: launch(std::integral_constant<int, 0>{}); break;
     }
@@ -2148,9 +2183,10 @@ void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, 
 }
 
 #ifdef FNX_NANO_PACK
-void nano_experts_up_q8(const void* up, size_t stride, const char* const* ep, int ffs, const int* topi, const void* latq, void* hq, int T, cudaStream_t st) {
-    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= MAXT && latq && hq, "nano_experts_up_q8: invalid window or expert width");
-    k_nano_up<<<dim3(T * TOPK, ffs / 32), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, stride, ep, ffs, topi,
+void nano_experts_up_q8(const void* up, size_t stride, const char* const* ep, int ffs, const int* topi, const void* latq, void* hq, int T, cudaStream_t st,
+                        const int* e_blocks) {
+    need(ffs > 0 && ffs % 32 == 0 && T >= 1 && T <= NANO_PFR && latq && hq, "nano_experts_up_q8: invalid window or expert width");
+    k_nano_up<<<dim3(T * TOPK, ffs / 32), MX_WARPS * 32, 0, st>>>((const uint8_t*) up, stride, ep, ffs, e_blocks, topi,
                                                                   (const block_q8_1*) latq, (block_q8_1*) hq);
     ck("nano_experts_up_q8");
 }
@@ -2200,7 +2236,7 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st) {
 
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
                   float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
-                  const char* const* ep_up, const char* const* ep_dn, cudaEvent_t wait_up, cudaEvent_t wait_dn) {
+                  const char* const* ep_up, const char* const* ep_dn, cudaEvent_t wait_up, cudaEvent_t wait_dn, const int* e_blocks) {
     need(T >= 1 && T <= NANO_PFR && os >= LAT && g.jup && g.jdn && g.njobs && g.x16 && g.h16, "nano_moe_mma: rows out of range, or no scratch");
     need(up.type == T_MXFP4 && dn.type == T_MXFP4 && up.n_in == LAT && up.n_out == ffs && dn.n_in == ffs && dn.n_out == LAT &&
              up.row_bytes == (size_t) LAT / 32 * 17 && dn.row_bytes == (size_t) ffs / 32 * 17,
@@ -2220,6 +2256,26 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
     k_nano_jobs<<<1, NEXP, 0, st>>>(g.off, g.list, g.jup, g.jdn, g.njobs);
     ck("nano_jobs");
 #endif
+    const size_t nl = (size_t) T * LAT, nh = (size_t) T * TOPK * ffs;
+    auto wait_stage = [&](cudaEvent_t e, const char* what) {
+        if (!e) return;
+        const cudaError_t ce = cudaStreamWaitEvent(st, e, 0);
+        if (ce != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(ce));
+    };
+    if (e_blocks) {
+        // Ragged MXFP4 experts: the tensor-core kernel takes each expert's width and pointers,
+        // and fuses the activation into the half store.
+        k_nano_f32_f16<<<(unsigned) std::min<size_t>((nl + 255) / 256, 1024), 256, 0, st>>>(lat, nl, g.x16);
+        ck("nano_f32_f16");
+        wait_stage(wait_up, "expert up stage");
+        moe_up_act_h16_mxfp4(u, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16),
+                             reinterpret_cast<uint16_t*>(g.h16), st, e_blocks, ffs);
+        wait_stage(wait_dn, "expert down stage");
+        moe_down_mma(d, dn_stride, g.jdn, g.njobs + 1, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.h16), g.part, st, e_blocks, ffs);
+        k_nano_down_sum<<<dim3(LAT / 256, T), 256, 0, st>>>(g.part, topw, out, os);
+        ck("nano_moe_mma");
+        return;
+    }
 #ifdef FNX_COMPILED_EXPERTS
     static_assert(region_rows == NANO_PFR);
     const ExpertRegion region{u, d, up_stride, dn_stride, g.jup, g.jdn, g.njobs, lat, topw,
@@ -2228,14 +2284,8 @@ void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride
     return compiled_experts(region);
 #endif
 #ifndef FNX_COMPILED_EXPERTS
-    const size_t nl = (size_t) T * LAT, nh = (size_t) T * TOPK * ffs;
     k_nano_f32_f16<<<(unsigned) std::min<size_t>((nl + 255) / 256, 1024), 256, 0, st>>>(lat, nl, g.x16);
     ck("nano_f32_f16");
-    auto wait_stage = [&](cudaEvent_t e, const char* what) {
-        if (!e) return;
-        const cudaError_t ce = cudaStreamWaitEvent(st, e, 0);
-        if (ce != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(ce));
-    };
     wait_stage(wait_up, "expert up stage");
     moe_gate_up_mma(u, up_stride, g.jup, g.njobs, NANO_JOBS, reinterpret_cast<const uint16_t*>(g.x16), h, st);
     k_nano_act_h16<<<(unsigned) std::min<size_t>((nh + 255) / 256, 4096), 256, 0, st>>>(h, nh, g.h16);

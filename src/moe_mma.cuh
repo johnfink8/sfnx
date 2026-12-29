@@ -352,6 +352,24 @@ template <> struct MmTile<T_MXFP4> {
         }
 #endif
     }
+    // ragged down experts: payload uint4s row-major, then all row scales
+    __device__ __forceinline__ void fetch_ragged_down(const char* we, size_t row_a, int nrows, int row0, int k0, int kc) {
+        const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR, row = row0 + r;
+        item = u * 32 < kc;
+        live = item && row < nrows;
+        if (live) {
+            const int nb = (int) (row_a / 17);
+            const uint4* pay = reinterpret_cast<const uint4*>(we);
+            const uint8_t* sc = reinterpret_cast<const uint8_t*>(we) + (size_t) 16 * nrows * nb;
+            const size_t idx = (size_t) row * nb + (k0 / 32 + u);
+            const uint4 v = pay[idx];
+            e = sc[idx];
+            q[0] = v.x;
+            q[1] = v.y;
+            q[2] = v.z;
+            q[3] = v.w;
+        }
+    }
     // an e2m1 code: magnitudes 0, 1, 2, 3, 4, 6, 8, 12, the sign in bit 3
     static __device__ __forceinline__ float e2m1(uint32_t c) {
         const uint32_t m = c & 7u;
@@ -463,7 +481,32 @@ __global__ void __launch_bounds__(Threads) k_moe_mma(MoeW w, const BigJob* __res
     __half* sw = smem;
     __half* sx = smem + BM * MM_LD;
     load_bigjob(jb, jobs + ji);
+    const int expert = jb.w;
+    int erows, ecols;
+    size_t erow_a;
+    int o_stride, x_ldx;
+    if constexpr (Rows && Cols) {
+        erows = Rows;
+        ecols = Cols;
+        erow_a = w.row_a;
+        o_stride = Rows;
+        x_ldx = ldx;
+    } else {
+        erows = w.nrows;
+        ecols = w.ncols;
+        erow_a = w.row_a;
+        if (w.e_blocks) {
+            if (w.ragged_kind == 1) erows = w.e_blocks[expert] * 32;
+            else if (w.ragged_kind == 2) {
+                ecols = w.e_blocks[expert] * 32;
+                erow_a = (size_t) w.e_blocks[expert] * 17;
+            }
+        }
+        o_stride = w.out_stride ? w.out_stride : w.nrows;
+        x_ldx = w.x_stride ? w.x_stride : ldx;
+    }
     const int n = jb.n, nt = (n + 15) / 16, warp = threadIdx.x >> 5, row0 = blockIdx.x * BM;
+    if (row0 >= erows) return;
     const int rg = warp % WR, tg = warp / WR;
     const bool split = small || (WT > 1 && nt <= TT);
     const int tb = split ? 0 : tg * TT;   // the warp's first token tile
@@ -489,20 +532,29 @@ __global__ void __launch_bounds__(Threads) k_moe_mma(MoeW w, const BigJob* __res
     Tile wt[NP];
     MmX<Threads> xt;
     xt.rows(jb, nt);
+    auto fetch_tile = [&](Tile& t, int row0_, int k0_, int kc_) {
+        if constexpr (std::is_same_v<Tile, MmTile<T_MXFP4>>) {
+            if (w.ragged_kind == 2) {
+                t.fetch_ragged_down(we, erow_a, erows, row0_, k0_, kc_);
+                return;
+            }
+        }
+        t.fetch(we, erow_a, erows, row0_, k0_, kc_);
+    };
 #pragma unroll
-    for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * PASS, 0, min(MM_KC, w.ncols));
-    xt.fetch(x, ldx, 0, min(MM_KC, w.ncols));
-    for (int k0 = 0; k0 < w.ncols; k0 += MM_KC) {
-        const int kc = min(MM_KC, w.ncols - k0);
+    for (int p = 0; p < NP; ++p) fetch_tile(wt[p], row0 + p * PASS, 0, min(MM_KC, ecols));
+    xt.fetch(x, x_ldx, 0, min(MM_KC, ecols));
+    for (int k0 = 0; k0 < ecols; k0 += MM_KC) {
+        const int kc = min(MM_KC, ecols - k0);
 #pragma unroll
         for (int p = 0; p < NP; ++p) wt[p].put(k0, kc, sw + p * PASS * MM_LD);
         xt.put(kc, sx);
         __syncthreads();
-        if (k0 + MM_KC < w.ncols) {
-            const int kn = min(MM_KC, w.ncols - k0 - MM_KC);
+        if (k0 + MM_KC < ecols) {
+            const int kn = min(MM_KC, ecols - k0 - MM_KC);
 #pragma unroll
-            for (int p = 0; p < NP; ++p) wt[p].fetch(we, w.row_a, w.nrows, row0 + p * PASS, k0 + MM_KC, kn);
-            xt.fetch(x, ldx, k0 + MM_KC, kn);
+            for (int p = 0; p < NP; ++p) fetch_tile(wt[p], row0 + p * PASS, k0 + MM_KC, kn);
+            xt.fetch(x, x_ldx, k0 + MM_KC, kn);
         }
         if (tt > 0) {
             const int kt0 = split ? tg : 0, kts = split ? WT : 1;
@@ -574,8 +626,8 @@ __global__ void __launch_bounds__(Threads) k_moe_mma(MoeW w, const BigJob* __res
     static_assert(!Pairs || (Rows > 0 && Rows % 2 == 0 && SLD % 2 == 0 && BM % 2 == 0));
     for (int e = threadIdx.x * V; e < n * BM; e += Threads * V) {
         const int j = e / BM, r = e % BM, row = row0 + r;
-        if (row >= w.nrows) continue;
-        const size_t index = (size_t) jb.out[j] * w.nrows + row;
+        if (row >= erows) continue;
+        const size_t index = (size_t) jb.out[j] * o_stride + row;
         if constexpr (Pairs) {
             const float2* src = reinterpret_cast<const float2*>(so + j * SLD + r);
             float2 v = src[0];
