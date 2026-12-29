@@ -375,10 +375,26 @@ void expert_latent(CardBuf& b, const CardW& w, const LayerW& L, int l, bool prom
 void expert_compute(CardBuf& b, const CardW& w, const LayerW& L, int T, int c, const char* const* ep_gu = nullptr,
                     const char* const* ep_dn = nullptr, cudaEvent_t wait_up = nullptr, cudaEvent_t wait_dn = nullptr) {
     const int ffs = w.ff1 - w.ff0;
+    // Short prompts use the same q8 expert path as windows; long prompts use the tensor-core path.
+    // On the pruned model this keeps the MTP draft acceptance at its window-path level.
+    if (L.ragged && (T <= MAXT || T <= 256)) {
+        stage_mark(c, b, "latent down");
+        quantize_q8_1(b.lat, b.latq, LAT, T, b.st);
+        stage_mark(c, b, "latent q8");
+#ifdef FNX_NANO_PACK
+        nano_experts_up_q8(L.e_up.p, L.e_up_stride, L.e_up.ep, ffs, b.topi, b.latq, b.ehq, T, b.st, L.e_blocks);
+        stage_mark(c, b, "experts up");
+        nano_experts_down(L.e_dn.p, L.e_dn_stride, L.e_dn.ep, ffs, b.topi, b.topw, b.ehq, b.bo + N, NANO_BO, T, b.st, L.e_blocks);
+        stage_mark(c, b, "experts");
+        return;
+#else
+        throw std::runtime_error("nano: a ragged pruned model needs the packed window build (FNX_NANO_PACK)");
+#endif
+    }
     if (T > MAXT) {   // a prompt chunk: the experts on the tensor cores
         stage_mark(c, b, "latent down");
         nano_moe_mma(L.e_up, L.e_up_stride, L.e_dn, L.e_dn_stride, ffs, b.topi, b.topw, b.lat, b.eh, b.grp, b.bo + N, NANO_BO, T, b.st,
-                     ep_gu, ep_dn, wait_up, wait_dn);
+                     ep_gu, ep_dn, wait_up, wait_dn, L.e_blocks);
         stage_mark(c, b, "experts");
         return;
     }
@@ -1447,7 +1463,7 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
         // The first MoE must launch on every card before any mixer-only peer wait.
         // CUDA may synchronize a card to load the route module on first use.
         const bool schedule = moe && expert_ready && !head && !dumps && !lanes && !stage_marks().on &&
-                              overlap_moe(TA, TB, MAXT);
+                              !m_.cards[0].L[(size_t) l].ragged && overlap_moe(TA, TB, MAXT);
         expert_ready |= moe;
 #endif
         each([&](int c, CardBuf& b, const CardW& w) {
@@ -1463,7 +1479,8 @@ void Engine::nano_layers(int TA, int TB, bool lanes, const GdnFn& gdn, bool dump
                 auto prepare = [&] { prepare_experts(b, w, L, l, true, m_.expert_scale, T, mk(c)); };
                 auto experts = [&] {
                     nano_moe_mma(L.e_up, L.e_up_stride, L.e_dn, L.e_dn_stride, w.ff1 - w.ff0, b.topi, b.topw, b.lat,
-                                 b.eh, b.grp, b.bo + N, NANO_BO, T, b.st);
+                                 b.eh, b.grp, b.bo + N, NANO_BO, T, b.st,
+                                 nullptr, nullptr, nullptr, nullptr, L.e_blocks);
                 };
                 auto read = [&] {
                     const NanoRead r{L.hc + HCW_FFN_READ, L.ffn_norm, stage_enabled(OMIT_UNUSED, T) ? nullptr : b.x, b.xq, b.xtq, b.xtd};

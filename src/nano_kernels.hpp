@@ -173,9 +173,10 @@ void nano_route(const float* lg, int ls, const float* bias, float scale, int* to
 // blocks (expert e at e * up_stride bytes, or at ep[e] when ep: a card's ExpertCache table), down [NEXP][LAT][ffs / 32]. h = act(up_e · latent) for each row's experts
 // ([T][TOPK][ffs]; latq: q8_1 rows of LAT), then out[t][o] = Σ_k topw · down_e(h) for the latent's 768 (hq: q8_1 rows of
 // ffs, out rows at stride os)
-void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st);
+void nano_experts_up(const void* up, size_t up_stride, const char* const* ep, int ffs, const int* topi, const void* latq, float* h, int T, cudaStream_t st,
+                     const int* e_blocks = nullptr);
 void nano_experts_down(const void* dn, size_t dn_stride, const char* const* ep, int ffs, const int* topi, const float* topw, const void* hq, float* out, int os,
-                       int T, cudaStream_t st);
+                       int T, cudaStream_t st, const int* e_blocks = nullptr);
 
 // a prompt chunk's experts grouped by expert (rows past MAXT): nano_group lists each expert's picks (off [NEXP + 1],
 // list [NANO_PFR * TOPK]), down's rows go through part [NANO_PFR * TOPK][LAT]
@@ -196,7 +197,7 @@ void nano_group(const int* topi, int T, NanoGroup g, cudaStream_t st);
 void nano_moe_mma(const DW& up, size_t up_stride, const DW& dn, size_t dn_stride, int ffs, const int* topi, const float* topw, const float* lat,
                   float* h, NanoGroup g, float* out, int os, int T, cudaStream_t st,
                   const char* const* ep_up = nullptr, const char* const* ep_dn = nullptr,
-                  cudaEvent_t wait_up = nullptr, cudaEvent_t wait_dn = nullptr);
+                  cudaEvent_t wait_up = nullptr, cudaEvent_t wait_dn = nullptr, const int* e_blocks = nullptr);
 // q8_1 rows of n (n / 32 blocks a row) to f16, d * q: a prompt chunk's rows for its GEMMs
 void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 
@@ -204,7 +205,8 @@ void nano_q81_f16(const void* q, int n, int T, __half* y, cudaStream_t st);
 // Window consumers take Q8 directly. Only the shared and dense FFN activations have a split twin.
 void nano_act_q8(const float* x, void* q, int8_t* tq, float* td, int n, int T, cudaStream_t st);
 void nano_latent_q8(const float* x, int xs, const float* w, void* q, int T, float eps, cudaStream_t st);
-void nano_experts_up_q8(const void* up, size_t stride, const char* const* ep, int ffs, const int* topi, const void* latq, void* hq, int T, cudaStream_t st);
+void nano_experts_up_q8(const void* up, size_t stride, const char* const* ep, int ffs, const int* topi, const void* latq, void* hq, int T, cudaStream_t st,
+                        const int* e_blocks = nullptr);
 #endif
 // x = relu(16 tanh(x / 16))^2 in place, rows of n (stride n)
 void nano_act(float* x, int n, int rows, cudaStream_t st);

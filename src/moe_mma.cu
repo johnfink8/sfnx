@@ -32,13 +32,21 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 
 template <int TYPE>
 void mma_launch(const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, cudaStream_t s) {
-    constexpr size_t sm = mm_smem<MM_BM>();
+    constexpr int BM = 128, TH = 256;
+    constexpr size_t sm = mm_smem<BM>();
     static_assert(sm <= 48 * 1024, "moe_mma: shared memory past the default limit");
-    k_moe_mma<TYPE, MM_BM><<<dim3((w.nrows + MM_BM - 1) / MM_BM, njobs_cap), MM_THREADS, sm, s>>>(w, jobs, njobs, x, w.ncols, out);
+    const int ldx = w.x_stride ? w.x_stride : w.ncols;
+    k_moe_mma<TYPE, BM, MmTile<TYPE>, float*, 0, 0, false, JobSize::All, TH>
+        <<<dim3((w.nrows + BM - 1) / BM, njobs_cap), TH, sm, s>>>(w, jobs, njobs, x, ldx, out);
 }
 
-void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st) {
-    const MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const __half* x, float* out, void* st,
+             const int* e_blocks = nullptr, int ragged_kind = 0, int out_stride = 0, int x_stride = 0) {
+    MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    w.e_blocks = e_blocks;
+    w.ragged_kind = ragged_kind;
+    w.out_stride = out_stride;
+    w.x_stride = x_stride;
     if (w.ncols % 32) throw std::runtime_error("moe_mma: columns not in units of 32");
     cudaStream_t s = (cudaStream_t) st;
     switch (A.type) {
@@ -55,15 +63,44 @@ void moe_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int n
     ck_launch("moe_mma");
 }
 }  // namespace
-void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st) {
-    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st);
+void moe_gate_up_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, float* gu, void* st,
+                     const int* e_blocks, int out_stride) {
+    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(xh), gu, st,
+            e_blocks, e_blocks ? 1 : 0, out_stride, 0);
 }
 void swiglu_h16(const float* gu, int ffs, int P, uint16_t* h16, void* st) {
     k_swiglu_h16<<<(unsigned) std::min<size_t>(4096, ((size_t) P * ffs + 255) / 256), 256, 0, (cudaStream_t) st>>>(gu, ffs, P, reinterpret_cast<__half*>(h16));
     ck_launch("swiglu_h16");
 }
-void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st) {
-    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st);
+void moe_down_mma(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* h16, float* part, void* st,
+                  const int* e_blocks, int x_stride) {
+    moe_mma(A, sa, jobs, njobs, njobs_cap, reinterpret_cast<const __half*>(h16), part, st,
+            e_blocks, e_blocks ? 2 : 0, 0, x_stride);
+}
+
+struct NanoActH16 {
+    __half* dest;
+    __device__ __forceinline__ void operator()(size_t i, float v) const {
+        const float r = fmaxf(tanhf(v * (1.f / 16.f)) * 16.f, 0.f);
+        dest[i] = __float2half(r * r);
+    }
+};
+
+void moe_up_act_h16_mxfp4(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* xh, uint16_t* h16,
+                          void* st, const int* e_blocks, int out_stride) {
+    MoeW w{(const char*) A.p, sa, A.row_bytes, A.n_out, A.n_in, A.ep};
+    w.e_blocks = e_blocks;
+    w.ragged_kind = e_blocks ? 1 : 0;
+    w.out_stride = out_stride;
+    if (w.ncols % 32) throw std::runtime_error("moe_up_act_h16_mxfp4: columns not in units of 32");
+    constexpr int BM = 128, TH = 256;
+    constexpr size_t sm = mm_smem<BM>();
+    static_assert(sm <= 48 * 1024, "moe_up_act_h16_mxfp4: shared memory past the default limit");
+    NanoActH16 store{reinterpret_cast<__half*>(h16)};
+    k_moe_mma<T_MXFP4, BM, MmTile<T_MXFP4>, NanoActH16, 0, 0, false, JobSize::All, TH>
+        <<<dim3((w.nrows + BM - 1) / BM, njobs_cap), TH, sm, (cudaStream_t) st>>>(
+            w, jobs, njobs, reinterpret_cast<const __half*>(xh), w.x_stride ? w.x_stride : w.ncols, store);
+    ck_launch("moe_up_act_h16_mxfp4");
 }
 
 }  // namespace fnx

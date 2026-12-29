@@ -5,6 +5,12 @@ struct MoeW {
     size_t row_a;        // row bytes
     int nrows, ncols;
     const char* const* ep;   // or each expert's matrix (VRAM or mapped host memory): DW::ep
+    // ragged MXFP4 experts: per-expert local width in 32-value blocks. kind 1 is an up matrix
+    // (rows = blocks*32); kind 2 is a down matrix (cols = blocks*32, row bytes = blocks*17).
+    const int* e_blocks = nullptr;
+    int ragged_kind = 0;
+    int out_stride = 0;  // output row stride; 0 -> nrows
+    int x_stride = 0;    // input row stride in halfs; 0 -> ncols
 };
 __device__ __forceinline__ const char* moe_expert(const MoeW& w, int e) { return w.ep ? w.ep[e] : w.wa + (size_t) e * w.sa; }
 
