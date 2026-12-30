@@ -342,12 +342,17 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
 
 void Session::checkpoint(Conv& c, GenStats& st, bool rolling) {
     const auto begin = std::chrono::steady_clock::now();
-    State next = e_.save_state(false);
     if (rolling) {
-        auto old = std::find(c.ckpts.begin(), c.ckpts.end(), c.rolling.lock());
-        if (old != c.ckpts.end()) c.ckpts.erase(old);
-        c.rolling = next;
+        // Release the checkpoint this one replaces before saving: its host pages go to the engine's pool and the
+        // new state writes into faulted pages instead of a fresh mapping.
+        if (const State old = c.rolling.lock()) {
+            const auto it = std::find(c.ckpts.begin(), c.ckpts.end(), old);
+            if (it != c.ckpts.end()) c.ckpts.erase(it);
+        }
+        c.rolling.reset();
     }
+    State next = e_.save_state(false);
+    if (rolling) c.rolling = next;
     c.ckpts.push_back(std::move(next));
     const auto extra = c.rolling.lock();
     if (c.ckpts.size() > MAX_CKPTS && (!extra || std::find(c.ckpts.begin(), c.ckpts.end(), extra) == c.ckpts.end()))
