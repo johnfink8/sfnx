@@ -18,20 +18,12 @@ __device__ __forceinline__ float silu_(float x) { return x / (1.0f + __expf(-x))
 #include "moe_w.cuh"
 #include "moe_mma.cuh"
 
-// Two e2m1 magnitudes index the high bytes of half(0,1,2,3,4,6,8,12).
-// The low bytes are zero. Preserve both sign bits, including negative zero.
-// A table result already holds both halves in place; reinterpreting it as __half2 saves the pack.
-__device__ __forceinline__ __half2 h2_bits(unsigned u) {
-    union { unsigned u; __half2 h; } v;
-    v.u = u;
-    return v.h;
-}
 struct PackedMX : MmTile<T_MXFP4> {
     static __device__ __forceinline__ __half2 pair(unsigned x, __half2 scale) {
         const unsigned sel = (x & 7) | ((x >> 4) & 0x70);
         const unsigned mag = __byte_perm(0x42403c00, 0x4a484644, sel);
         const unsigned bits = __byte_perm(mag, 0, 0x1404) | ((x & 8u) << 12) | ((x & 0x800u) << 20);
-        return __hmul2(h2_bits(bits), scale);
+        return __hmul2(mm_h2_bits(bits), scale);
     }
 
     __device__ __forceinline__ void put(int k0, int kc, __half* sw) const {
@@ -91,8 +83,8 @@ struct WordMX : PackedMX {
         // Interleave shifted and original bytes to put bits 3, 7, 11, 15 in the sign positions.
         const unsigned y = mag | (__byte_perm(x << 4, x, 0x5140) & 0x80808080u);
         const unsigned l = __byte_perm(y, 0, 0x2404), h = __byte_perm(y, 0, 0x3414);
-        lo = __hmul2(h2_bits(l), scale);
-        hi = __hmul2(h2_bits(h), scale);
+        lo = __hmul2(mm_h2_bits(l), scale);
+        hi = __hmul2(mm_h2_bits(h), scale);
     }
 
     __device__ __forceinline__ void put(int k0, int kc, __half* sw) const {

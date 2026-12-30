@@ -42,6 +42,12 @@ __device__ __forceinline__ void mm_bytes_h2(uint32_t w, __half2 bias, __half2& a
     b = __hsub2(*reinterpret_cast<__half2*>(&y), bias);
 }
 __device__ __forceinline__ __half2 mm_k1024() { return __half2half2(__ushort_as_half(0x6400)); }
+// Table results hold both half2 lanes in place; reinterpreting the pack as __half2 saves the pack.
+__device__ __forceinline__ __half2 mm_h2_bits(unsigned u) {
+    union { unsigned u; __half2 h; } v;
+    v.u = u;
+    return v.h;
+}
 // bit k of the low 4 bits of t to bit 4 of byte k
 __device__ __forceinline__ uint32_t mm_spread4(uint32_t t) {
     return ((t & 1u) << 4) | ((t & 2u) << 11) | ((t & 4u) << 18) | ((t & 8u) << 25);
@@ -376,11 +382,26 @@ template <> struct MmTile<T_MXFP4> {
         const float v = m < 4u ? (float) m : (float) ((4u + 2u * (m & 1u)) << ((m >> 1) - 2u));
         return (c & 8u) ? -v : v;
     }
+    // Four e2m1 codes to two scaled half2s. Divide the lookup magnitudes by 2^14 and
+    // multiply the scale by 2^14; both operands are normal halves for nonzero codes
+    // and e in [100,129]. At e <= 99 even 12 * 2^(e-128) rounds to signed zero.
+    static __device__ __forceinline__ void four(unsigned x, __half2 scale, __half2& lo, __half2& hi) {
+        const unsigned mag = __byte_perm(0x0a080400, 0x12100e0c, x & 0x7777);
+        // Interleave shifted and original bytes to put bits 3, 7, 11, 15 in the sign positions.
+        const unsigned y = mag | (__byte_perm(x << 4, x, 0x5140) & 0x80808080u);
+        const unsigned l = __byte_perm(y, 0, 0x2404), h = __byte_perm(y, 0, 0x3414);
+        lo = __hmul2(mm_h2_bits(l), scale);
+        hi = __hmul2(mm_h2_bits(h), scale);
+    }
     __device__ __forceinline__ void put(int, int kc, __half* sw) const {
         if (!item) return;
         const int r = threadIdx.x / MM_TPR, u = threadIdx.x % MM_TPR;
         __half2 lo[8], hi[8];
-        if (live) {
+        if (live && e <= 129) {
+            const __half2 scale = __half2half2(__ushort_as_half((e < 100 ? 0u : e - 99) << 10));
+#pragma unroll
+            for (int p = 0; p < 8; ++p) four(q[p / 2] >> (16 * (p % 2)), scale, lo[p], hi[p]);
+        } else if (live) {
             const float d = (e == 0 ? __uint_as_float(0x00400000u) : __uint_as_float(e << 23)) * 0.5f;
 #pragma unroll
             for (int p = 0; p < 8; ++p) {
