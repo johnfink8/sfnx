@@ -43,6 +43,7 @@ void BatchLane::start(int lane_, const Sampling& s_, const std::mt19937_64& rng_
     s = s_;
     rng = rng_;
     ctx = std::move(ctx_);
+    lookup.clear();
     drafts.clear();
     qs.clear();
     chain = false;
@@ -271,7 +272,7 @@ void BatchDecoder::draft_next(const std::vector<BatchLane*>& lanes, const std::v
     std::vector<RowOffer> offers(going.size());
     for (size_t g = 0; g < going.size(); ++g) {
         BatchLane& L = *lanes[(size_t) going[g]];
-        look[g] = lookup_drafts(L.ctx, LK_, -1);
+        look[g] = L.lookup.find(L.ctx, LK_, -1);
         // a chain's draft j writes the draft layer's cell at the lane's position - 1 + j: within the pages the lane holds
         // (taking a page here could find the pool empty; the next window's own pages come before it runs). Either way
         // the window's rows take positions pos .. pos + drafts, inside the context (as Session::generate clamps them)
