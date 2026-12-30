@@ -166,9 +166,9 @@ void sum_cards(CardBuf& b, int width, int T, const int* ctl, int call) {
     const int nt = (width + 2) / 3;
     const int blocks = (T * nt + 255) / 256;   // one exchange: a thread a triple
     // Which way the two cards' partials cross: SM stores into the peer's BAR1 (the reference box: 5-7.7 GB/s), or
-    // each card reading the other's buffer (Engine::ring_pull_, on by default for a two-card PCIe pair;
-    // FNX_NANO_RING_PULL overrides it; measured here 0.6-0.9 GB/s stores against 10 GB/s reads: a 16-row window
-    // 30.1 -> 20.5 ms, 4-row 10.2 -> 9.3 ms, tokens the same)
+    // each card reading the other's buffer (Engine::ring_pull_, set from the peer probe when stores run under
+    // 2 GB/s; FNX_NANO_RING_PULL overrides it; measured here 0.6-0.9 GB/s stores against 10 GB/s reads:
+    // a 16-row window 30.1 -> 20.5 ms, 4-row 10.2 -> 9.3 ms, tokens the same)
     if (b.ring_pull)
         k_nano_ring_pull<<<blocks, 256, 0, b.st>>>(b.r3, b.bo, width, NANO_BO, T, (const unsigned*) (ctl + 1), call);
     else
@@ -717,10 +717,14 @@ Engine::Engine(Model& m, int max_ctx, int lanes) : m_(m), max_ctx_(max_ctx) {
         const std::vector<PeerRate> rates = probe_peer_stores(devs);
         for (const std::string& line : peer_report(rates, NCARD)) std::fprintf(stderr, "%s\n", line.c_str());
 #if FNX_NCARD == 2
-        // On a PCIe pair peer reads can be faster than SM stores into the peer's BAR1; default to them, with
-        // FNX_NANO_RING_PULL as the override.
+        // A pair whose kernel stores run far below the link (Intel root complexes measured at 1.2 GB/s against 10
+        // GB/s for peer reads) exchanges sums by peer reads instead: FNX_NANO_RING_PULL overrides, else pull when
+        // the slower direction's stores are under 2 GB/s (docs/config.md, Boot requirement). On the V100 PCIe pair
+        // the probe is <2 GB/s, so peer-read pull is selected automatically.
         const int force = (int) env_int("FNX_NANO_RING_PULL", -1);
-        ring_pull_ = force >= 0 ? force != 0 : true;
+        double slow = 1e9;
+        for (const PeerRate& p : rates) slow = std::min(slow, peer_gbs(p.us));
+        ring_pull_ = force >= 0 ? force != 0 : slow < 2.0;
 #endif
     }
 #ifdef FNX_SHARED_ROWS
