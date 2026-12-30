@@ -853,6 +853,7 @@ impl Service {
             force,
             single: plan.calls.single.then_some(Single::Free),
             literal_left: self.literal_stops,
+            called: false,
             seg: vec![],
             pause: None,
             stopped: false,
@@ -1241,6 +1242,8 @@ struct Reply<'a> {
     /// How far the only call a reply may make has come.
     single: Option<Single>,
     literal_left: usize,
+    /// A tool call came out: backticks in its arguments open no code span of the answer.
+    called: bool,
     /// This pass's tokens, and why it was ended.
     seg: Vec<u32>,
     pause: Option<Pause>,
@@ -1311,6 +1314,7 @@ impl Reply<'_> {
         let events = self.cut(events);
         self.note(&events);
         let call = events.iter().any(|e| matches!(e, Event::ToolStart { .. } | Event::ToolCall(_)));
+        self.called |= call;
         let any = !events.is_empty();
         self.emit(events);
         (any, call)
@@ -1400,7 +1404,7 @@ impl Reply<'_> {
         self.finish = "stop";
         self.stopped = true;
         self.raw.push(t);
-        if self.literal_left == 0 || !self.clean() || p.has_pending() {
+        if self.literal_left == 0 || self.called || !self.clean() || p.has_pending() {
             return;
         }
         let answer = self.written.rsplit_once(p.think_end()).map_or(self.written.as_str(), |(_, a)| a);

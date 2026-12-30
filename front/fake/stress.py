@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from compare import CHAT, Running, option  # noqa: E402
+from compare import CHAT, OPENAI_TOOL, Running, option  # noqa: E402
 
 DEADLINE_S = 80
 LONG = "long " * 9000
@@ -147,6 +147,17 @@ def a_slot_refused(s):
     bg, late = together(s, body("slow"), body("refused-slot"), gap=0.3)
     answers(bg, SLOW)
     answers(late, "I got a slot.")
+    quiet(s)
+
+
+def a_stop_after_a_call(s):
+    """A backtick in a call's arguments opens no code span of the answer; one in the answer still does."""
+    for name, want, passes in (("stop-after-call", "Saving it.", 1), ("stop-after-call-fence", "Saving it.", 1), ("literal-stop", None, 2)):
+        had = len(s.asked())
+        c = Client(s, body(name, tools=[OPENAI_TOOL]))
+        assert c.error is None and c.status == 200, (c.status, c.error)
+        assert want is None or c.text.strip() == want, c.text[:200]
+        assert len(s.asked()) - had == passes, (name, len(s.asked()) - had)
     quiet(s)
 
 
@@ -299,7 +310,7 @@ def gone(pid, within=5.0):
 
 
 TESTS = [(yields_to_short, 2), (yields_beside_a_slot, 3), (long_long_short, 2), (many_share_the_slots, 4), (many_share_the_slots, 0),
-         (a_slot_refused, 4), (leaves, 4), (leaves, 0), (leaves_the_queue, 0), (crash, 4), (crash, 0), (crash_for_good, 4),
+         (a_slot_refused, 4), (a_stop_after_a_call, 4), (a_stop_after_a_call, 0), (leaves, 4), (leaves, 0), (leaves_the_queue, 0), (crash, 4), (crash, 0), (crash_for_good, 4),
          (crash_for_good, 0), (hangs, 4), (hangs, 0), (chaos, 4), (chaos, 2), (chaos, 0), (stops_while_busy, 4), (stops_while_busy, 0),
          (killed, 4), (killed, 0), (second_stop, 4), (stops_while_loading, 4)]
 
