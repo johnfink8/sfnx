@@ -56,6 +56,9 @@ def replies(mistral: bool) -> dict:
         "unclosed": {"segments": [opened + "I think and then stop." + STOP, "Now the answer." + STOP]},
         "literal-stop": {"segments": [think("Quote it.", "The end token is `" + STOP), "` as you see." + STOP]},
         "literal-stop-thinking": {"segments": [opened + "The end token is `" + STOP, think("`, quoted.", "Yes.").removeprefix("[THINK]") + STOP]},
+        # an odd backtick in a call's arguments opens no code span: the stop after the call ends the reply
+        "stop-after-call": {"segments": [think("Save it.", "Saving it." + call("run_command", command="a ` b")) + STOP, '"}' + STOP]},
+        "stop-after-call-fence": {"segments": [think("Save it.", "Saving it." + call("run_command", command="```json")) + STOP, '"}' + STOP]},
         "forced": {"segments": [think("They force me."), '{"command": "ls"}' + STOP if mistral else
                                 "<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>" + STOP]},
         "repeat": {"segments": [think("Loop.", "Go: ") + "la" * 3000]},
