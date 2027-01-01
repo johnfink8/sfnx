@@ -9,6 +9,7 @@ use sfnx_front::service::{Parts, Service};
 use sfnx_front::telemetry::Telemetry;
 use sfnx_front::template::Template;
 use sfnx_front::tokenizer::Tokenizer;
+use sfnx_front::upstreams::Models;
 use sfnx_front::json::dumps;
 use sfnx_front::value::J;
 use sfnx_front::{engine, http, mock, process, vision};
@@ -208,6 +209,14 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
         say(&format!("[sfnx] other apps use the Chat settings: {}", pairs(&cfg.shared)));
     }
 
+    for u in &cfg.upstreams {
+        say(&format!("[sfnx] {:?} is served by http://{}", u.model, u.address()));
+    }
+    if !cfg.upstreams.is_empty() {
+        say(&format!("[sfnx] every request must name its model: this one is {:?}", cfg.model_name));
+    }
+    let models = Models { own: cfg.model_name.clone(), others: cfg.upstreams };
+
     let images = vision.is_some();
     let svc = Service::new(Parts {
         engine: engine.clone(),
@@ -239,7 +248,7 @@ fn start(cfg: Config, started: &Started) -> Result<(), (i32, String)> {
 
     let listener = config::listener(&cfg.host, cfg.port)?;
     let port = listener.local_addr().map_err(|e| stop(e.to_string()))?.port();
-    let access = Access { keys: cfg.keys, names: host_names(&cfg.host, &cfg.allowed_hosts), allowed_hosts: cfg.allowed_hosts, monitor: cfg.api_monitor };
+    let access = Access { keys: cfg.keys, names: host_names(&cfg.host, &cfg.allowed_hosts), allowed_hosts: cfg.allowed_hosts, monitor: cfg.api_monitor, models: Arc::new(models) };
     banner(&cfg.host, port, engine.max_context(), images, keyed);
     server::serve(listener, svc, access).map(|never| match never {}).map_err(|e| stop(format!("the server cannot run: {e}")))
 }

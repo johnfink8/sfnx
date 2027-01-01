@@ -7,11 +7,14 @@ import sys
 import time
 import urllib.request
 
+import served
+
 base, path = sys.argv[1], sys.argv[2]
+MODEL = served.model(base)
 max_tokens = int(sys.argv[3]) if len(sys.argv) > 3 else 512
 text = open(path).read()
 user = text.split("<|im_start|>user\n", 1)[1].rsplit("<|im_end|>\n<|im_start|>assistant", 1)[0]
-body = {"model": "x", "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": 0,
+body = {"model": MODEL, "messages": [{"role": "user", "content": user}], "max_tokens": max_tokens, "temperature": 0,
         "stream": True, "stream_options": {"include_usage": True}, "chat_template_kwargs": {"enable_thinking": False}}
 req = urllib.request.Request(base + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
 t0 = time.monotonic()

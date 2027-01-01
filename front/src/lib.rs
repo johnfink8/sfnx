@@ -25,5 +25,6 @@ pub mod structured;
 pub mod telemetry;
 pub mod template;
 pub mod tokenizer;
+pub mod upstreams;
 pub mod value;
 pub mod vision;

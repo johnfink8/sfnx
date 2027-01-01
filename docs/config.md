@@ -40,7 +40,7 @@ Engine arguments in the JSON: `--native` (the model's first shard), `--mtp` (the
 (lanes), `--conversation-cache-mib`, `--vision`.
 
 The front end reads these keys and stops at start on any other, naming it: `exe`, `args`, `cwd`, `env`, `lib_dirs`,
-`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `files`, `tokenizer`,
+`log`, `gpu` (the cards, as `CUDA_VISIBLE_DEVICES`), `parallel`, `engine_silence_s`, `vision`, `files`, `upstreams`, `tokenizer`,
 `model_name`, `host`, `port`, `api_key`, `allowed_hosts`, `api_monitor`, `sampling`, `reasoning_effort`,
 `reasoning_budget_tokens`, `reasoning_close_retry`, `answer_room`, `fit_max_tokens`, `repeat_stop_tokens`,
 `anthropic_thinking`. Each has one type, as in the shipped configs: a value of another one (`"true"` for `true`, `100.0`
@@ -75,6 +75,29 @@ curl -F purpose=vision -F file=@shot.png http://localhost:8080/v1/files     # {"
 `/v1/files` answers in Anthropic's words when the request has an `anthropic-version` header, else in OpenAI's. An id that
 names no picture (any more) is a 404 in Messages, and in the other two a 400 with the code `file_not_found` that names the
 field: upload the picture again.
+
+`upstreams` puts other model servers behind this one's address, such as an embedding model on llama-server:
+
+```json
+"upstreams": {"embeddinggemma": {"url": "http://127.0.0.1:8097"}}
+```
+
+- Each key is the name requests use. `url` is the server's address without a path, `http://` only; `api_key` is optional
+  and sent to it as a bearer token.
+- A POST under `/v1/` that names such a model, in its JSON or in a form's `model` field, goes to that server with its
+  path and body as they came, and the answer comes back as it is made. sFNX knows nothing of the endpoint, so
+  embeddings, reranking, transcription or another chat model need only an entry here. A client that leaves ends the
+  request there too.
+- **With one or more upstreams, every POST that runs a model must name one that is here**, as OpenAI's API has it: no
+  name is a 400, an unknown one a 404 (`model_not_found`). This server's own is `model_name`. Without upstreams any name,
+  or none, is answered by the engine.
+- `GET /v1/models` lists them after the engine's model. It does not ask whether they are up: a request to one that is
+  not gets a 503 that names it, and the journal a line. One that refuses the `api_key` here (401) is a 502.
+- This server's own API key and host checks come first, and its key is not passed on.
+- sFNX does not start or stop these servers, and their requests are not in the Monitor tab.
+
+`SFNX_UPSTREAMS` names a file with the same object (`{"embeddinggemma": {...}}`) for a box whose config is a shipped
+one; its entries are added to the config's.
 
 What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
 deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`

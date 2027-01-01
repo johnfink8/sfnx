@@ -11,8 +11,10 @@ use crate::json;
 use crate::monitor::say;
 use crate::service::{Done, NO_UPLOADS, Out, Plan, Service};
 use crate::structured::prepare_format;
+use crate::upstreams::{Models, Upstream};
 use crate::value::J;
 use crate::{anthropic, openai, responses};
+use hyper::body::Bytes;
 use std::any::Any;
 use std::collections::{BTreeSet, HashSet};
 use std::convert::Infallible;
@@ -37,6 +39,7 @@ pub struct Access {
     pub names: Vec<String>,
     /// /api-monitor and /api/requests.
     pub monitor: bool,
+    pub models: Arc<Models>,
 }
 
 // ---------------------------------------------------------------------------------------------- who may call
@@ -173,6 +176,10 @@ fn sends_json(r: &Request) -> bool {
     r.header("Content-Type").is_some_and(|t| t.starts_with("application/json"))
 }
 
+fn sends_form(r: &Request) -> bool {
+    r.header("Content-Type").is_some_and(|t| t.get(..19).is_some_and(|t| t.eq_ignore_ascii_case("multipart/form-data")))
+}
+
 // ---------------------------------------------------------------------------------------------- the front door
 
 /// A request that passed every check here.
@@ -254,7 +261,7 @@ fn voice(r: &Request) -> &str {
 
 /// Serves connections until the process ends.
 pub fn serve(listener: TcpListener, svc: Arc<Service>, access: Access) -> io::Result<Infallible> {
-    let front = Front { svc, noted: Noted::default() };
+    let front = Front { svc, noted: Noted::default(), models: access.models.clone() };
     serve_with(listener, access, Arc::new(move |conn, call| front.answer(conn, call)))
 }
 
@@ -366,7 +373,8 @@ fn foreign_page(conn: &mut Conn, access: &Access) -> io::Result<bool> {
         conn.json(403, &told(voice(&conn.request), "forbidden", &why, None, None), &[])?;
         return Ok(true);
     }
-    if conn.request.method == "POST" && below_files(conn.request.path()).is_none() && !sends_json(&conn.request) {
+    let form = below_files(conn.request.path()).is_some() || (!access.models.others.is_empty() && sends_form(&conn.request));
+    if conn.request.method == "POST" && !form && !sends_json(&conn.request) {
         conn.json(415, &told(voice(&conn.request), "invalid_request_error", "send application/json", None, None), &[])?;
         return Ok(true);
     }
@@ -397,19 +405,57 @@ fn post(conn: &mut Conn, access: &Access, answer: Answer) -> io::Result<()> {
             Err(e) => refused(conn, "", e),
         };
     }
-    let req = match read.and_then(|b| body_of(&b)) {
+    let body = match read {
+        Ok(body) => Bytes::from(body),
+        Err(e) => return refused(conn, &path, e),
+    };
+    // another model's request may be a form (a recording to transcribe), which names its model in a field
+    if path.starts_with("/v1/") && !access.models.others.is_empty() && sends_form(&conn.request) {
+        let to = conn.fields(body.clone()).and_then(|fields| {
+            let named = fields.iter().find(|f| f.name == "model").map(|f| String::from_utf8_lossy(&f.value).into_owned().into());
+            access.models.of(named.as_ref())
+        });
+        return match to {
+            Ok(Some(to)) => pass_on(conn, &path, to, body),
+            Ok(None) => refused(conn, &path, Error::Body(415, format!("{:?} takes no forms: send application/json", access.models.own))),
+            Err(e) => refused(conn, &path, e),
+        };
+    }
+    let req = match body_of(&body) {
         Ok(req) => req,
         Err(e) => return refused(conn, &path, e),
     };
+    let to = if path.starts_with("/v1/") { access.models.of(req.get("model")) } else { Ok(None) };
+    if let Ok(Some(to)) = to {
+        return pass_on(conn, &path, to, body);
+    }
     if path.starts_with("/v1/responses/") {
         // retrieve, delete, cancel, compact: nothing is stored
         let why = "this server keeps no responses (stateless); send the whole conversation to POST /v1/responses";
         return conn.json(404, &responses_error(why, None, Some("not_found")), &[]);
     }
+    if let Err(e) = to {
+        return refused(conn, &path, e);
+    }
     let known = MESSAGES.iter().chain(&[(CHAT, CHAT), (RESPONSES, RESPONSES)]).find(|(p, _)| *p == path);
     match known {
         Some((_, path)) => answer(conn, Call::Post(path, req)),
         None => not_found(conn),
+    }
+}
+
+/// The request goes to the server of the model it names, and that server's answer back.
+fn pass_on(conn: &mut Conn, path: &str, to: &Upstream, body: Bytes) -> io::Result<()> {
+    let target = conn.request.target.clone();
+    // a doubled /v1 is this server's own leniency
+    let target = if is_messages(path) { target.strip_prefix("/v1").filter(|t| t.starts_with("/v1/")).unwrap_or(&target) } else { &target };
+    match conn.relay(to, target, body) {
+        Err(e @ Error::Upstream(..)) => {
+            say(&format!("[sfnx] {e}"));
+            if conn.answered { Err(io::Error::other(e)) } else { refused(conn, path, e) }
+        }
+        Err(e) => refused(conn, path, e),
+        Ok(()) => Ok(()),
     }
 }
 
@@ -494,6 +540,9 @@ fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
     Some(match e {
         Error::Param { param, code, .. } => (400, bad(param.as_deref(), code.as_deref()), None),
         Error::Invalid(_) | Error::EngineRefused(_) => (400, bad(None, None), None),
+        Error::NoModel(_) if is_messages(path) => (404, told(path, "not_found_error", &text, None, None), None),
+        Error::NoModel(_) => (404, bad(Some("model"), Some("model_not_found")), None),
+        Error::Upstream(status, _) => (*status, server(&text), None),
         Error::Body(status, _) => (*status, bad(None, None), None),
         Error::NoFile { .. } if is_messages(path) => (404, told(path, "not_found_error", &text, None, None), None),
         Error::NoFile { at, .. } => {
@@ -516,7 +565,7 @@ fn failure(path: &str, e: &Error) -> Option<(u16, J, Option<u32>)> {
 
 fn refused(conn: &mut Conn, path: &str, e: Error) -> io::Result<()> {
     let Some((status, body, after)) = failure(path, &e) else { return Ok(()) };
-    if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::NoFile { .. } | Error::EngineRefused(_)) {
+    if matches!(e, Error::Invalid(_) | Error::Param { .. } | Error::NoFile { .. } | Error::NoModel(_) | Error::EngineRefused(_)) {
         say(&format!("[sfnx] {status} invalid request: {}", e.named()));
     }
     let retry: Vec<(&str, String)> = after.iter().map(|s| ("Retry-After", s.to_string())).collect();
@@ -677,6 +726,7 @@ fn stream(
 struct Front {
     svc: Arc<Service>,
     noted: Noted,
+    models: Arc<Models>,
 }
 
 /// The hosted tools already said to be left out: once per tool, not per request.
@@ -1025,7 +1075,7 @@ impl Front {
             "/metrics" => svc.metrics(conn.request.target.contains("requests=all")),
             "/settings" => shared_body(svc.shared()),
             "/status" => svc.status(),
-            "/v1/models" | "/models" => svc.models(),
+            "/v1/models" | "/models" => listed(svc.models(), &self.models),
             "/slots" => svc.slots(),
             "/v1/status" => svc.v1_status(),
             "/api/requests" => match svc.request_records(conn.request.query("id").as_deref().filter(|id| !id.is_empty())) {
@@ -1076,6 +1126,14 @@ impl Front {
         // the connection's own handler tells the client
         ran.or_else(|panic| resume_unwind(panic))
     }
+}
+
+/// GET /v1/models with the other servers' models after the engine's own.
+fn listed(mut own: J, models: &Models) -> J {
+    let others = models.others.iter().map(|u| J::obj([("id", u.model.as_str().into()), ("object", "model".into())]));
+    let data = own.get("data").and_then(J::list).unwrap_or_default().iter().cloned().chain(others).collect();
+    own.set("data", J::List(data));
+    own
 }
 
 /// An uploaded file as the API of the request describes it.
@@ -1266,7 +1324,7 @@ mod tests {
 
     fn access(keys: &[&str], allowed: &[&str]) -> Access {
         let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        Access { keys: own(keys), names: names_of("127.0.0.1", &own(allowed), Vec::new), allowed_hosts: own(allowed), monitor: true }
+        Access { keys: own(keys), names: names_of("127.0.0.1", &own(allowed), Vec::new), allowed_hosts: own(allowed), monitor: true, models: Arc::default() }
     }
 
     /// A server that says which call came through, or fails as the request asks.

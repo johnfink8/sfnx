@@ -13,7 +13,10 @@ import threading
 import time
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 HERE = os.path.dirname(os.path.abspath(__file__))
 failures = []
 
@@ -24,7 +27,7 @@ def picture(name):
 
 
 def chat(messages, max_tokens=120):
-    body = {"model": "x", "messages": messages, "max_tokens": max_tokens, "temperature": 0,
+    body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0 = time.monotonic()

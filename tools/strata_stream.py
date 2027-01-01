@@ -16,6 +16,8 @@ from gguf import GGUFReader
 
 tok_path, bin_path = sys.argv[1], sys.argv[2]
 url = sys.argv[3] if len(sys.argv) > 3 else "http://127.0.0.1:8080/v1/chat/completions"
+with urllib.request.urlopen(url.split("/v1")[0] + "/v1/models", timeout=30) as r:
+    model = json.load(r)["data"][0]["id"]
 max_tokens = int(sys.argv[4]) if len(sys.argv) > 4 else 512
 sampling = sys.argv[5] if len(sys.argv) > 5 else "greedy"
 if sampling not in ("greedy", "served"):
@@ -47,7 +49,7 @@ if not text.startswith(head) or tail not in text:
     raise SystemExit(f"{bin_path}: not make_prompt.py's chat format")
 msg = text[len(head):text.index(tail)]
 body = {
-    "model": "strata",
+    "model": model,
     "messages": [{"role": "user", "content": f"[{random.getrandbits(64):016x}] {msg}"}],
     "max_tokens": max_tokens,
     "stream": True,

@@ -13,7 +13,10 @@ import sys
 import threading
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 N, WORDS, GEN = (int(x) for x in sys.argv[2:5]) if len(sys.argv) > 4 else (6, 9000, 48)
 COPY = len(sys.argv) > 5 and sys.argv[5] == "copy"
 
@@ -28,7 +31,7 @@ def prompt(k):
 
 
 def ask(k, out, errors, key):
-    body = {"model": "x", "max_tokens": GEN, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
+    body = {"model": MODEL, "max_tokens": GEN, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "user", "content": prompt(k)}]}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:

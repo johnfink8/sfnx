@@ -10,6 +10,10 @@ pub enum Error {
     Param { message: String, param: Option<String>, code: Option<String> },
     /// No uploaded file has this id (any more); `at`: the field that names it. A client can upload it again.
     NoFile { id: String, at: Option<String> },
+    /// No model of that name is served here: 404.
+    NoModel(String),
+    /// Another model's server did not answer: 502, or 503 when it could not be reached.
+    Upstream(u16, String),
     /// A body that cannot be read (malformed, too large): its status.
     Body(u16, String),
     /// The engine process ended, or was ended, during the request: 503, and the next request starts it again.
@@ -49,7 +53,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Invalid(m) | Error::Body(_, m) | Error::EngineDied(m) | Error::EngineRefused(m) | Error::SlotLost(m) => f.write_str(m),
+            Error::Invalid(m) | Error::NoModel(m) | Error::Upstream(_, m) | Error::Body(_, m) | Error::EngineDied(m) | Error::EngineRefused(m) | Error::SlotLost(m) => f.write_str(m),
             Error::EngineStarting(m) | Error::Busy(m, _) | Error::EngineStuck(m) | Error::Structured(m) => f.write_str(m),
             Error::Param { message, .. } => f.write_str(message),
             Error::NoFile { id, .. } => write!(f, "no uploaded file {id:?} on this server: it was deleted, has expired or was never uploaded here"),
