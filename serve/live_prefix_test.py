@@ -16,9 +16,12 @@ import time
 import urllib.request
 from pathlib import Path
 
+import served
+
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095"
 if not URL.endswith("/v1/chat/completions"):
     URL = URL.rstrip("/") + "/v1/chat/completions"
+MODEL = served.model(URL)
 LOG = Path(sys.argv[2] if len(sys.argv) > 2 else Path(__file__).with_name("sfnx-live-prefix.log"))
 KEY = os.environ.get('SFNX_API_KEY') or os.environ.get('STRATA_API_KEY', '')
 with open(LOG) as f:
@@ -34,7 +37,7 @@ def text(tag, sentences=300):
 
 def post(prompt, max_tokens):
     body = json.dumps({
-        "model": "x",
+        "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0,

@@ -10,12 +10,15 @@ import sys
 import threading
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 GEN = int(sys.argv[2]) if len(sys.argv) > 2 else 3000
 
 
 def ask(messages, max_tokens):
-    body = {"model": "x", "messages": messages, "max_tokens": max_tokens, "temperature": 0, "reasoning_effort": "none",
+    body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "reasoning_effort": "none",
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(f"{BASE}/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:

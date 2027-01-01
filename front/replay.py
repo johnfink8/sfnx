@@ -82,6 +82,11 @@ def call(base, method, path, body=None):
     return r.status, r.getheader("Content-Type"), raw, first, time.perf_counter() - t
 
 
+def own_model(base):
+    """A server that also passes requests on to others refuses one that names no model."""
+    return json.loads(call(base, "GET", "/health")[2])["model"]
+
+
 def scrub(v):
     if isinstance(v, dict):
         return {k: "*" if k in VOLATILE else scrub(x) for k, x in v.items()}
@@ -115,9 +120,10 @@ def follow_ups(base, tokens, turns=9):
         ms.append({"role": "tool", "tool_call_id": f"c{i:08d}", "content": " ".join(r.choice(words) for _ in range(n))})
         have += int(1.6 * n) + 30
     out, cold, used = [], None, None
+    model = own_model(base)
     for i in range(turns + 1):
         ms.append({"role": "user", "content": f"Step {i}: answer with one word."})
-        body = json.dumps({"messages": ms, "tools": [OPENAI_TOOL], "max_tokens": 12, "stream": True, "stream_options": {"include_usage": True}}).encode()
+        body = json.dumps({"model": model, "messages": ms, "tools": [OPENAI_TOOL], "max_tokens": 12, "stream": True, "stream_options": {"include_usage": True}}).encode()
         status, _, raw, first, total = call(base, "POST", "/v1/chat/completions", body)
         assert status == 200, raw[:300]
         used = [json.loads(x[6:]) for x in raw.decode().split("\n") if x.startswith("data: {") and '"usage": {' in x][-1]["usage"]
@@ -136,9 +142,10 @@ def told(f):
 
 def record(base, path, long):
     got = {"cases": {}, "gets": {}, "follow_ups": []}
+    model = own_model(base)
     for name, (p, body) in cases().items():
         body = {"temperature": 0, **body} if body and "temperature" not in body else body
-        status, kind, raw, _, _ = call(base, "POST", p, body)
+        status, kind, raw, _, _ = call(base, "POST", p, {"model": model, **body})
         got["cases"][name] = {"status": status, "type": kind, "body": parsed(kind, raw)}
     for p in ("/v1/models", "/health", "/props", "/slots", "/nothing", "/v1/responses/resp_1"):
         status, kind, raw, _, _ = call(base, "GET", p)

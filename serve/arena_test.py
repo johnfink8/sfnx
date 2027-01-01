@@ -12,7 +12,10 @@ import threading
 import time
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 N, WORDS, GEN = (int(x) for x in sys.argv[2:5]) if len(sys.argv) > 4 else (6, 150000, 400)
 VOCAB = "server cache kernel tensor socket memory request decode prefill expert layer token batch lane queue".split()
 
@@ -23,7 +26,7 @@ def prompt(k):
 
 
 def ask(messages, max_tokens, out, key):
-    body = {"model": "x", "messages": messages, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
+    body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "stream": True, "stream_options": {"include_usage": True},
             "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}, "temperature": 1.0, "top_p": 0.95}
     req = urllib.request.Request(f"{BASE}/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0, stamps, text, usage = time.time(), [], [], None

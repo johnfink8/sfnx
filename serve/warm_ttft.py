@@ -10,7 +10,10 @@ import sys
 import time
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 PREFIX = int(sys.argv[2]) if len(sys.argv) > 2 else 30000
 TURNS = int(sys.argv[3]) if len(sys.argv) > 3 else 4
 WORDS = ["river", "stone", "lamp", "cloud", "pencil", "garden", "copper", "window", "violin", "harbor", "maple",
@@ -23,7 +26,7 @@ def text(n):
 
 
 def turn(messages):
-    body = {"model": "x", "messages": messages, "max_tokens": 16, "temperature": 0, "stream": True,
+    body = {"model": MODEL, "messages": messages, "max_tokens": 16, "temperature": 0, "stream": True,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     t0 = time.monotonic()

@@ -258,6 +258,25 @@ sudo systemctl start sfnx    # ~80 s to load; the API is on port 8080
 `make install CONFIG=/etc/sfnx/sfnx.json` (or `~/sfnx.json`, any path) makes it the service's. Engine settings,
 and the files they read: [docs/config.md](docs/config.md).
 
+## Other models beside it
+
+An embedding model, a reranker or a small chat model can answer at sFNX's address too, each on a server of its own such
+as llama-server. Name it in the config and restart; there is nothing to rebuild:
+
+```json
+"upstreams": {"embeddinggemma": {"url": "http://127.0.0.1:8097"}}
+```
+
+```bash
+curl http://localhost:8080/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model": "embeddinggemma", "input": "hello"}'
+```
+
+A request goes by the `model` it names: any POST under `/v1/`, its body unchanged, its answer streamed back.
+`/v1/models` lists them all. Alone, sFNX answers to any model name; **with one or more upstreams every request must name a
+model that is there**, and gets a 404 listing them otherwise. sFNX does not start or stop these servers
+([docs/config.md](docs/config.md#other-model-servers)).
+
 ## Layout
 
 | | |

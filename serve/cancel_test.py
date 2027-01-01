@@ -13,14 +13,17 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import served
+
 base = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(base)
 log = Path(sys.argv[2] if len(sys.argv) > 2 else Path(__file__).with_name("sfnx.log"))
 u = urllib.parse.urlparse(base)
 LONG, MAX_CANCELLED, MAX_WAIT_S = 3000, 64, 8.0
 
 
 def body(text, max_tokens, stream=True):
-    return json.dumps({"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
+    return json.dumps({"model": MODEL, "messages": [{"role": "user", "content": text}], "max_tokens": max_tokens,
                        "stream": stream, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}})
 
 

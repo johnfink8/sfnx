@@ -4,7 +4,8 @@ The page the server shows (Chat, Monitor, About): `web/` is compiled into `bin/s
 change to either needs a `make`. `web_sampling.test.mjs` runs the page's own functions in node.
 
 The server is sFNX's HTTP side: OpenAI chat completions and responses, Anthropic messages, tools and strict tools, JSON
-formats, pictures (through `bin/sfnx-vision`; uploaded once and named by id with `/v1/files`) and the conversation cache's keep points. It turns requests into token ids
+formats, pictures (through `bin/sfnx-vision`; uploaded once and named by id with `/v1/files`) and the conversation cache's keep points.
+Requests that name another server's model are passed on to it (`upstreams` in the config). It turns requests into token ids
 for `bin/sfnx` over its line protocol and streams the text back.
 
 ```bash

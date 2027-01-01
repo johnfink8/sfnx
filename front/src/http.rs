@@ -3,9 +3,12 @@ use crate::contract::Cancel;
 use crate::error::{Error, Result};
 use crate::json;
 use crate::monitor::say;
+use crate::upstreams::Upstream;
 use crate::value::J;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::client::conn::http1 as client;
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Response, StatusCode};
@@ -28,6 +31,10 @@ use tokio::time::{Sleep, timeout};
 const DRAIN: Duration = Duration::from_secs(5);
 /// How long a client may neither send what it announced nor take what is sent before its connection ends.
 const QUIET: Duration = Duration::from_secs(300);
+/// How many pieces of another server's answer may wait for the client before no more is read.
+const AHEAD: usize = 64;
+/// How long another model's server may take to accept a connection.
+const REACH: Duration = Duration::from_secs(5);
 /// The template and the schema checker recurse over a request's JSON, which may nest 128 deep.
 pub const STACK: usize = 8 << 20;
 
@@ -91,6 +98,10 @@ struct Wire {
     ended: Condvar,
     /// Told when a hang-up is to be watched for.
     watched: Notify,
+    /// Told when the socket has taken all it was given.
+    flushed: Notify,
+    /// Told when the connection has ended.
+    left: Notify,
 }
 
 impl Wire {
@@ -113,6 +124,7 @@ impl Drop for Ending {
             cancel.set();
         }
         self.wire.ended.notify_all();
+        self.wire.left.notify_one();
     }
 }
 
@@ -193,6 +205,8 @@ impl AsyncWrite for Socket {
         if std::mem::take(&mut seen.output_due) {
             seen.output_left = Some(Instant::now());
         }
+        drop(seen);
+        self.wire.flushed.notify_one();
         Poll::Ready(Ok(()))
     }
 
@@ -335,10 +349,21 @@ impl Conn {
 
     /// The body's fields, sent as multipart/form-data.
     pub fn form(&mut self) -> Result<Vec<Field>> {
+        self.boundary()?;
+        let body = self.body()?;
+        self.fields(body.into())
+    }
+
+    fn boundary(&self) -> Result<String> {
         let boundary = multer::parse_boundary(self.request.header("Content-Type").unwrap_or(""));
-        let boundary = boundary.map_err(|e| Error::Body(415, format!("send the file as multipart/form-data: {e}")))?;
+        boundary.map_err(|e| Error::Body(415, format!("send the file as multipart/form-data: {e}")))
+    }
+
+    /// The fields of `body`, which came as multipart/form-data.
+    pub fn fields(&self, body: Bytes) -> Result<Vec<Field>> {
+        let boundary = self.boundary()?;
         let bad = |e: multer::Error| Error::Body(400, format!("the form could not be read: {e}"));
-        let body = http_body_util::Full::new(Bytes::from(self.body()?)).into_data_stream();
+        let body = http_body_util::Full::new(body).into_data_stream();
         self.runtime.block_on(async {
             let (mut form, mut fields) = (multer::Multipart::new(body, boundary), vec![]);
             while let Some(f) = form.next_field().await.map_err(bad)? {
@@ -350,13 +375,19 @@ impl Conn {
     }
 
     fn begin(&mut self, status: u16, headers: &[(&str, &str)], length: Option<u64>) -> io::Result<()> {
+        let own = headers.iter().map(|(k, v)| {
+            let name = HeaderName::from_bytes(k.as_bytes()).expect("a header of ours");
+            (name, HeaderValue::from_str(v).expect("a header of ours"))
+        });
+        self.begin_with(StatusCode::from_u16(status).expect("a status of ours"), own.collect(), length)
+    }
+
+    fn begin_with(&mut self, status: StatusCode, headers: HeaderMap, length: Option<u64>) -> io::Result<()> {
         self.answered = true;
         let (to, from) = mpsc::unbounded_channel();
-        let mut answer = Response::builder().status(StatusCode::from_u16(status).expect("a status of ours"));
-        for (k, v) in headers {
-            answer = answer.header(*k, *v);
-        }
-        let answer = answer.body(Pieces { from, length, broken: None, wire: self.wire.clone() }).expect("headers of ours");
+        let mut answer = Response::new(Pieces { from, length, broken: None, wire: self.wire.clone() });
+        *answer.status_mut() = status;
+        *answer.headers_mut() = headers;
         self.pieces = Some(to);
         self.answer.take().and_then(|a| a.send(answer).ok()).ok_or_else(gone)
     }
@@ -404,6 +435,81 @@ impl Conn {
         if self.delivered { Ok(()) } else { Err(gone()) }
     }
 
+    /// Sends the request, whose body was read, to another server and its answer back as it comes. A client that leaves
+    /// ends the connection there too, which stops the work.
+    pub fn relay(&mut self, to: &Upstream, target: &str, body: Bytes) -> Result<()> {
+        let (runtime, wire) = (self.runtime.clone(), self.wire.clone());
+        wire.watched.notify_one();
+        runtime.block_on(async {
+            tokio::select! {
+                done = self.pass(to, target, body) => done,
+                () = wire.left.notified() => Err(Error::ClientGone),
+            }
+        })?;
+        self.end().map_err(|_| Error::ClientGone)
+    }
+
+    async fn pass(&mut self, to: &Upstream, target: &str, body: Bytes) -> Result<()> {
+        let told = |what: &str| format!("the server of {:?} (http://{}) {what}", to.model, to.address());
+        let fail = |status, what: &str, e: &dyn std::error::Error| Error::Upstream(status, format!("{}: {}", told(what), causes(e)));
+        let wire = self.wire.clone();
+        let request = self.request_to(to, target, body)?;
+        let stream = timeout(REACH, TcpStream::connect((to.host.as_str(), to.port))).await;
+        let stream = stream.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())).map_err(|e| fail(503, "cannot be reached", &e))?;
+        // an answer may take minutes, so no limit on it; a machine that vanished is noticed
+        let alive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+        stream.set_nodelay(true).and_then(|()| socket2::SockRef::from(&stream).set_tcp_keepalive(&alive)).map_err(|e| fail(503, "cannot be reached", &e))?;
+        let (mut send, line) = client::handshake(TokioIo::new(stream)).await.map_err(|e| fail(502, "gave no answer", &e))?;
+        let talk = async {
+            let answer = send.send_request(request).await.map_err(|e| fail(502, "gave no answer", &e))?;
+            let (head, mut body) = answer.into_parts();
+            // the client's own key has passed here: only the config can put this right
+            if head.status == StatusCode::UNAUTHORIZED {
+                return Err(Error::Upstream(502, told("refused this server's key (401): check its \"api_key\" in the upstreams")));
+            }
+            if head.status == StatusCode::FORBIDDEN {
+                say(&format!("[sfnx] {}", told("answered 403")));
+            }
+            self.begin_with(head.status, kept(&head.headers, &OWN_ANSWER), body.size_hint().exact()).map_err(|_| Error::ClientGone)?;
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.map_err(|e| fail(502, "broke off its answer", &e))?.into_data() {
+                    self.send(data).map_err(|_| Error::ClientGone)?;
+                }
+                while self.sent - wire.seen().flushed >= AHEAD {
+                    wire.flushed.notified().await;
+                }
+            }
+            Ok(())
+        };
+        let (mut talk, mut line) = (pin!(talk), pin!(line));
+        let mut over = false;
+        // the connection's own failure reaches `talk` as the request's or the body's
+        std::future::poll_fn(|cx| {
+            over = over || line.as_mut().poll(cx).is_ready();
+            talk.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    fn request_to(&self, to: &Upstream, target: &str, body: Bytes) -> Result<hyper::Request<http_body_util::Full<Bytes>>> {
+        let bad = |e: &dyn std::fmt::Display| Error::invalid(format!("the request cannot be passed on: {e}"));
+        let mut headers = HeaderMap::new();
+        for (k, v) in &self.request.headers {
+            let v: Vec<u8> = v.chars().map(|c| c as u8).collect(); // each was one byte
+            headers.append(HeaderName::from_bytes(k.as_bytes()).map_err(|e| bad(&e))?, HeaderValue::from_bytes(&v).map_err(|e| bad(&e))?);
+        }
+        let mut headers = kept(&headers, &OWN_REQUEST);
+        headers.insert(header::HOST, HeaderValue::from_str(&to.address()).map_err(|e| bad(&e))?);
+        if let Some(b) = &to.bearer {
+            headers.insert(header::AUTHORIZATION, b.clone());
+        }
+        let mut request = hyper::Request::new(http_body_util::Full::new(body));
+        *request.method_mut() = self.request.method.parse().map_err(|e| bad(&e))?;
+        *request.uri_mut() = target.parse().map_err(|e| bad(&e))?;
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+
     /// Sets `cancel` when the client closes the connection, or its side of it, before it has the whole answer.
     pub fn watch(&self, cancel: &Cancel) {
         let mut seen = self.wire.seen();
@@ -413,6 +519,27 @@ impl Conn {
         seen.cancel = Some(cancel.clone());
         self.wire.watched.notify_one();
     }
+}
+
+/// An error with what caused it: hyper's own words leave that out.
+fn causes(e: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(e), |e| e.source()).map(ToString::to_string).collect::<Vec<_>>().join(": ")
+}
+
+/// What is between the client and this server only: its key, its page's origin.
+const OWN_REQUEST: [&str; 6] = ["host", "authorization", "x-api-key", "cookie", "origin", "expect"];
+/// Which pages may read an answer is this server's to say.
+const OWN_ANSWER: [&str; 2] = ["set-cookie", "access-control-*"];
+/// Of one connection, not of what it carries (RFC 9110, 7.6.1); the length is set anew.
+const HOP: [&str; 9] =
+    ["connection", "keep-alive", "proxy-*", "te", "trailer", "transfer-encoding", "upgrade", "content-length", "http2-settings"];
+
+/// The headers that go on to the other side.
+fn kept(headers: &HeaderMap, own: &[&str]) -> HeaderMap {
+    let named: Vec<String> = headers.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(|n| n.trim().to_lowercase()).collect();
+    let is = |name: &str, of: &str| of.strip_suffix('*').map_or(name == of, |start| name.starts_with(start));
+    let dropped = |name: &str| HOP.iter().chain(own).any(|of| is(name, of)) || named.iter().any(|n| n == name);
+    headers.iter().filter(|(k, _)| !dropped(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 /// Why a body did not come whole.

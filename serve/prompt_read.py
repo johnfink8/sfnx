@@ -8,15 +8,18 @@ import sys
 import time
 import urllib.request
 
+import served
+
 n, n_words = int(sys.argv[1]), int(sys.argv[2])
 base = sys.argv[3] if len(sys.argv) > 3 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(base)
 seed = int(sys.argv[4]) if len(sys.argv) > 4 else int(time.time())
 words = "server cache kernel tensor socket memory request decode prefill expert layer token batch lane queue".split()
 
 for i in range(n):
     rnd = random.Random(seed * 1000 + i)
     text = f"Note {seed}-{i}.\n" + " ".join(rnd.choice(words) for _ in range(n_words)) + "\nSay OK."
-    body = {"model": "x", "messages": [{"role": "user", "content": text}], "max_tokens": 1, "stream": True,
+    body = {"model": MODEL, "messages": [{"role": "user", "content": text}], "max_tokens": 1, "stream": True,
             "stream_options": {"include_usage": True}, "reasoning_effort": "none",
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(f"{base}/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})

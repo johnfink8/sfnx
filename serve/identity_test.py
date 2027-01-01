@@ -10,7 +10,10 @@ import threading
 import time
 import urllib.request
 
+import served
+
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8095/v1"
+MODEL = served.model(BASE)
 N = int(sys.argv[2]) if len(sys.argv) > 2 else 6
 WORDS = int(sys.argv[3]) if len(sys.argv) > 3 else 3000
 rng = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else time.time_ns())
@@ -21,7 +24,7 @@ SECRETS = ["zebracorn", "quillfish", "mangrove", "tessellate", "obsidian", "kumq
 
 
 def chat(messages):
-    body = {"model": "x", "messages": messages, "max_tokens": 24, "temperature": 0,
+    body = {"model": MODEL, "messages": messages, "max_tokens": 24, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=900) as r:

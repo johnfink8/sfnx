@@ -9,11 +9,14 @@ import threading
 import time
 import urllib.request
 
+import served
+
 BASE, PATH = sys.argv[1], sys.argv[2]
+MODEL = served.model(BASE)
 
 
 def stream(messages, max_tokens, times):
-    body = {"model": "x", "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": True,
+    body = {"model": MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0, "stream": True,
             "chat_template_kwargs": {"enable_thinking": False}}
     req = urllib.request.Request(BASE + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=1800) as r:

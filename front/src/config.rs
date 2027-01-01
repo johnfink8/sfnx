@@ -9,6 +9,7 @@ use crate::profile::Profile;
 use crate::service::Settings;
 use crate::template::Template;
 use crate::tokenizer::Tokenizer;
+use crate::upstreams::{self, Upstream};
 use crate::value::J;
 use crate::vision;
 use std::path::{Component, Path, PathBuf};
@@ -74,6 +75,8 @@ pub struct Config {
     pub vision: Option<vision::Spawn>,
     pub picture_cache_bytes: u64,
     pub files: Option<files::Settings>,
+    /// Other models' servers.
+    pub upstreams: Vec<Upstream>,
     pub gpus: Vec<u32>,
     pub requested_slots: usize,
     pub keys: Vec<String>,
@@ -190,7 +193,7 @@ fn read(path: &Path) -> Result<J, String> {
     let name = path.display();
     let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
     let s = String::from_utf8(bytes).map_err(|e| format!("{name} is not UTF-8 text: {e}"))?;
-    let cfg = json::loads(s.strip_prefix('\u{feff}').unwrap_or(&s)).map_err(|e| {
+    let cfg = json::loads_unique(s.strip_prefix('\u{feff}').unwrap_or(&s)).map_err(|e| {
         format!(
             "{name} is not valid JSON: {e}. Check the commas between the entries of \"args\" (each option and each value is its own quoted entry, e.g. \"--ple-io\", \"mmap\",) and that no entry is followed by a comma at the end of a list."
         )
@@ -203,7 +206,7 @@ fn read(path: &Path) -> Result<J, String> {
 
 fn check_keys(cfg: &J, path: &Path) -> Result<(), String> {
     let path = path.display();
-    let known = |k: &str| k == "vision" || k == "files" || KEYS.contains(&k);
+    let known = |k: &str| ["vision", "files", "upstreams"].contains(&k) || KEYS.contains(&k);
     let mut unknown: Vec<String> = cfg.map().unwrap_or_default().iter().filter(|(k, _)| !known(k)).map(|(k, _)| k.clone()).collect();
     unknown.sort();
     for (section, keys, what) in [("vision", &VISION_KEYS[..], "the picture encoder's settings"), ("files", &FILES_KEYS, "where uploaded files are kept")] {
@@ -220,7 +223,20 @@ fn check_keys(cfg: &J, path: &Path) -> Result<(), String> {
     if unknown.is_empty() {
         return Ok(());
     }
-    Err(format!("{path}: unknown config key(s) {}; sFNX reads {}, vision, files (docs/config.md)", unknown.join(", "), KEYS.join(", ")))
+    Err(format!("{path}: unknown config key(s) {}; sFNX reads {}, vision, files, upstreams (docs/config.md)", unknown.join(", "), KEYS.join(", ")))
+}
+
+/// The config's "upstreams" and those of the file $SFNX_UPSTREAMS names, which holds the same object.
+fn upstreams(cfg: &J, own: &str, file: Option<String>) -> Result<Vec<Upstream>, String> {
+    let mut all = upstreams::read(cfg.get("upstreams").unwrap_or(&J::Null))?;
+    if let Some(path) = file {
+        if path.is_empty() {
+            return Err("SFNX_UPSTREAMS is set but empty: name a file, or unset it".into());
+        }
+        all.extend(read(Path::new(&path)).and_then(|j| upstreams::read(&j)).map_err(|e| format!("SFNX_UPSTREAMS: {path}: {e}"))?);
+    }
+    upstreams::check_names(own, &all)?;
+    Ok(all)
 }
 
 /// A key's text; None when it is not there, null or empty.
@@ -861,6 +877,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         requested_slots = slots(&cfg).map_err(stop)?;
     }
     let own = values(&cfg).map_err(config)?;
+    let upstreams = upstreams(&cfg, &own.model_name, env("SFNX_UPSTREAMS")).map_err(config)?;
     numbers(env).map_err(stop)?;
     let allowed_hosts = allowed_hosts(cfg.get("allowed_hosts"), &env("STRATA_ALLOWED_HOSTS").unwrap_or_default()).map_err(config)?;
     let api_monitor = api_monitor(a.api_monitor, &cfg).map_err(config)?;
@@ -885,6 +902,7 @@ fn build(a: Args, env: &dyn Fn(&str) -> Option<String>) -> Result<Config, Refusa
         vision: spawn,
         picture_cache_bytes: own.picture_cache_bytes,
         files,
+        upstreams,
         gpus,
         requested_slots,
         keys,
@@ -932,7 +950,8 @@ fn check_in(path: &Path, root: &Path) -> Result<(), String> {
     }
     let args = engine_args(&cfg)?;
     sampling_defaults(&cfg)?;
-    values(&cfg).map_err(at)?;
+    let own = values(&cfg).map_err(at)?;
+    upstreams(&cfg, &own.model_name, std::env::var("SFNX_UPSTREAMS").ok()).map_err(at)?;
     child_env(&cfg, vec![], &gpu_list(&cfg).map_err(at)?).map_err(at)?;
     string(&cfg, "host").map_err(at)?;
     string(&cfg, "log").map_err(at)?;

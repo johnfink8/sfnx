@@ -10,7 +10,7 @@ import random
 import statistics as st
 
 from PIL import Image, ImageDraw
-from replay import OPENAI_TOOL, call
+from replay import OPENAI_TOOL, call, own_model
 
 
 def screenshot(seed, size):
@@ -36,6 +36,7 @@ def main():
     ap.add_argument("--turns", type=int, default=6)
     ap.add_argument("--size", default="1512x982")
     a = ap.parse_args()
+    model = own_model(a.url)
     size, run = tuple(map(int, a.size.split("x"))), random.SystemRandom().randrange(1 << 30)
     ms = [{"role": "system", "content": f"You are a desktop assistant. Session {run}."}]
     for i in range(a.pictures):
@@ -44,7 +45,7 @@ def main():
 
     def turn(new):
         ms.extend(new)
-        body = json.dumps({"messages": ms, "tools": [OPENAI_TOOL], "max_tokens": 12, "stream": True, "temperature": 0,
+        body = json.dumps({"model": model, "messages": ms, "tools": [OPENAI_TOOL], "max_tokens": 12, "stream": True, "temperature": 0,
                            "stream_options": {"include_usage": True}}).encode()
         status, _, raw, first, total = call(a.url, "POST", "/v1/chat/completions", body)
         assert status == 200, raw[:400]
