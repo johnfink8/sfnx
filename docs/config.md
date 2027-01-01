@@ -76,6 +76,8 @@ curl -F purpose=vision -F file=@shot.png http://localhost:8080/v1/files     # {"
 names no picture (any more) is a 404 in Messages, and in the other two a 400 with the code `file_not_found` that names the
 field: upload the picture again.
 
+### Other model servers
+
 `upstreams` puts other model servers behind this one's address, such as an embedding model on llama-server:
 
 ```json
@@ -99,7 +101,9 @@ field: upload the picture again.
 `SFNX_UPSTREAMS` names a file with the same object (`{"embeddinggemma": {...}}`) for a box whose config is a shipped
 one; its entries are added to the config's.
 
-What a request may hold: a body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
+### What a request may hold
+
+A body of 256 MiB (`STRATA_MAX_BODY_MIB`) with at most 5 million JSON values nested fewer than 128
 deep; pictures as JPEG, PNG, WebP, GIF or BMP; a JSON Schema without `unevaluatedProperties` or `unevaluatedItems`
 on a `$ref` that leads back to itself. Anything else is a 400 or 413 that says so.
 
