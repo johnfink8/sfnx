@@ -927,7 +927,8 @@ float* nano_pick(Up& up, const Tensor& t, size_t n, const std::vector<int>& idx)
 // streams, its residual streams' reads, writes and mixes (the draft block has none)
 void nano_load_block(Up& up, const std::function<const Tensor&(const std::string&)>& T, const CardW& c, const NanoSlices& s, LayerW& w,
                      int slot, nano::Ffn ffn, bool streams, const std::string& at, const char** host_up = nullptr,
-                     const char** host_dn = nullptr, const int* order = nullptr) {
+                     const char** host_dn = nullptr, const int* order = nullptr,
+                     const std::vector<int>* ragged_ff = nullptr) {
     const int g = c.ngh, GH = nano::GH;
     if (streams) {
         std::vector<float> hc(HCW_N, 0.f);   // the parts a block has no FFN or no MoE for are never read
@@ -997,8 +998,101 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
         w.probs_b = up.f32(T("exp_probs_b.bias"), NEXP);
         w.routed_norm = up.f32(T("ffn_routed_norm.weight"), LAT);
         w.lat_up = up.dense(up.rows(T("ffn_latent_up.weight"), s.out_r));
-        w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up, host_up ? order : nullptr);
-        w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn, host_dn ? order : nullptr);
+        if (ragged_ff) {
+            if (host_up || host_dn) throw std::runtime_error("nano: ragged experts need all experts in VRAM");
+            const std::vector<int>& rf = *ragged_ff;
+            if ((int) rf.size() != NEXP) throw std::runtime_error("nano: ragged expert width table is not " + std::to_string(NEXP) + " long");
+            const Tensor& tu = T("ffn_up_exps.weight");
+            const Tensor& td = T("ffn_down_exps.weight");
+            if (tu.type != T_MXFP4 || td.type != T_MXFP4)
+                throw std::runtime_error("nano: ragged experts are not MXFP4");
+            const size_t row_bytes = (size_t) (LAT / 32) * 17;
+            long long sum_ff = 0;
+            std::vector<int> blocks((size_t) NEXP, 0);
+            std::vector<size_t> offs((size_t) NEXP, 0);
+            size_t total_bytes = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const int ff = rf[(size_t) e];
+                if (ff <= 0 || ff > nano::FFE || ff % (32 * NCARD) != 0)
+                    throw std::runtime_error("nano: " + at + "ragged expert " + std::to_string(e) + " width " + std::to_string(ff));
+                const int local_blocks = ff / (32 * NCARD);
+                blocks[(size_t) e] = local_blocks;
+                offs[(size_t) e] = total_bytes;
+                total_bytes += (size_t) local_blocks * (size_t) 32 * row_bytes;
+                sum_ff += ff;
+            }
+            if ((size_t) sum_ff * row_bytes != tu.nbytes || (size_t) sum_ff * row_bytes != td.nbytes)
+                throw std::runtime_error("nano: " + at + "ragged expert tensors do not match their width table");
+            // Up: each expert's selected hidden rows, flattened as [LAT, sum_ff]. The card takes its
+            // contiguous half of every expert's rows.
+            std::vector<uint8_t> hup(total_bytes);
+            long long prefix = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const int ff = rf[(size_t) e];
+                const int local_blocks = blocks[(size_t) e];
+                const int local_els = local_blocks * 32;
+                const size_t src = (size_t) (prefix + (long long) c.dev * local_els) * row_bytes;
+                std::memcpy(hup.data() + offs[(size_t) e], tu.data + src, (size_t) local_els * row_bytes);
+                prefix += ff;
+            }
+#ifdef FNX_MX_BAND
+            for (int e = 0; e < NEXP; ++e)
+                mx::pack_host(hup.data() + offs[(size_t) e], LAT / 32, blocks[(size_t) e]);
+#endif
+            uint8_t* up_dev = up.put<uint8_t>(hup.data(), hup.size());
+            // Down: per expert LAT rows of [ff/32] blocks; the card takes its half of the blocks
+            // from every row. Ragged down experts use a width-independent row-major layout:
+            // all row payload uint4s, then the row scales. Both are coalesced in the decode
+            // and tensor-core readers.
+            std::vector<uint8_t> hdn(total_bytes);
+            prefix = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const int ff = rf[(size_t) e];
+                const int total_blocks = ff / 32;
+                const int local_blocks = blocks[(size_t) e];
+                const size_t src_expert = (size_t) (prefix / 32) * (size_t) LAT * 17;
+                uint8_t* dst = hdn.data() + offs[(size_t) e];
+                uint4* pay = reinterpret_cast<uint4*>(dst);
+                uint8_t* sc = dst + (size_t) 16 * LAT * local_blocks;
+                for (int r = 0; r < LAT; ++r) {
+                    const uint8_t* src = td.data + src_expert + ((size_t) r * total_blocks + (size_t) c.dev * local_blocks) * 17;
+                    for (int b = 0; b < local_blocks; ++b, src += 17) {
+                        const size_t idx = (size_t) r * local_blocks + b;
+                        std::memcpy(&pay[idx], src + 1, 16);
+                        sc[idx] = src[0];
+                    }
+                }
+                prefix += ff;
+            }
+            uint8_t* dn_dev = up.put<uint8_t>(hdn.data(), hdn.size());
+            std::vector<const char*> up_ptrs((size_t) NEXP), dn_ptrs((size_t) NEXP);
+            for (int e = 0; e < NEXP; ++e) {
+                up_ptrs[(size_t) e] = reinterpret_cast<const char*>(up_dev + offs[(size_t) e]);
+                dn_ptrs[(size_t) e] = reinterpret_cast<const char*>(dn_dev + offs[(size_t) e]);
+            }
+            w.ragged = true;
+            w.e_blocks = up.put<int>(blocks.data(), blocks.size() * sizeof(int));
+            w.e_up = DW{};
+            w.e_dn = DW{};
+            w.e_up.type = T_MXFP4;
+            w.e_up.n_in = LAT;
+            w.e_up.n_out = s.ffs;
+            w.e_up.row_bytes = row_bytes;
+            w.e_up.p = up_dev;
+            w.e_up.ep = up.put<const char*>(up_ptrs.data(), up_ptrs.size() * sizeof(const char*));
+            w.e_dn.type = T_MXFP4;
+            w.e_dn.n_in = s.ffs;
+            w.e_dn.n_out = LAT;
+            w.e_dn.row_bytes = (size_t) (s.ffs / 32) * 17;
+            // ragged down weights use the row-major payload+scale layout (not band-packed)
+            w.e_dn.p = dn_dev;
+            w.e_dn.ep = up.put<const char*>(dn_ptrs.data(), dn_ptrs.size() * sizeof(const char*));
+            w.e_up_stride = 0;
+            w.e_dn_stride = 0;
+        } else {
+            w.e_up = up.expert_rows(T("ffn_up_exps.weight"), c.ff0, c.ff1, w.e_up_stride, host_up, host_up ? order : nullptr);
+            w.e_dn = up.expert_cols(T("ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.e_dn_stride, host_dn, host_dn ? order : nullptr);
+        }
         w.sh_up = up.dense(up.rows(T("ffn_up_shexp.weight"), s.fe_r));
         w.sh_dn = up.dense(up.cols(T("ffn_down_shexp.weight"), s.fe_b));
         nano_q8(w.lat_dn, LAT, N, at + "ffn_latent_down");
@@ -1016,7 +1110,7 @@ void nano_load_block(Up& up, const std::function<const Tensor&(const std::string
 // resident: the routed experts VRAM holds (Model::resident; empty: all of them). With some out, every routed expert gets a
 // copy in mapped page-locked RAM and the card an ExpertCache of slots for the resident ones
 void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident,
-                    const std::vector<std::vector<int>>& host_order) {
+                    const std::vector<std::vector<int>>& host_order, const nano::Plan& plan) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c};
     const NanoSlices s = nano_slices(c);
@@ -1034,10 +1128,12 @@ void nano_load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& 
                 throw std::runtime_error("nano: block " + std::to_string(l) + "'s experts have no host order");
             order = host_order[(size_t) l].data();
         }
+        const std::vector<int>* ragged_ff = (l < (int) plan.blocks.size() && plan.blocks[(size_t) l].ragged)
+                                                ? &plan.blocks[(size_t) l].expert_ff : nullptr;
         nano_load_block(up, [&](const std::string& n) -> const Tensor& { return st.t(l, blk + n); }, c, s, c.L[(size_t) l], nano_mqa(l) ? nano_slot(l) : -1,
                         nano_noffn(l) ? nano::Ffn::NONE : nano_dense(l) ? nano::Ffn::DENSE : nano::Ffn::MOE, true,
                         "block " + std::to_string(l) + "'s ", host ? &c.ec_host_gu[(size_t) l * NEXP] : nullptr,
-                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr, order);
+                        host ? &c.ec_host_dn[(size_t) l * NEXP] : nullptr, order, ragged_ff);
         st.done(l);
     }
     if (!resident.empty()) up.expert_cache(resident, c.ec_host_gu, c.ec_host_dn, nullptr);
@@ -1112,6 +1208,14 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         cw.v0 = s.v0, cw.v1 = s.v1;
         if (cw.nq > NANO_NQ_MAX) throw std::runtime_error("nano: card " + std::to_string(c) + " holds " + std::to_string(cw.nq) + " query heads, the attention takes " + std::to_string(NANO_NQ_MAX));
     }
+    if (plan.ragged) {
+        if (const char* ram_s = std::getenv("FNX_EXPERT_RAM_GIB")) {
+            char* end = nullptr;
+            const double gib = std::strtod(ram_s, &end);
+            if (end == ram_s || *end || gib != 0)
+                throw std::runtime_error("nano: a ragged pruned model needs every expert in VRAM; set FNX_EXPERT_RAM_GIB=0");
+        }
+    }
     choose_residency();
     const auto t0 = std::chrono::steady_clock::now();
     Stager st(g, nano_groups(g), NCARD);
@@ -1120,7 +1224,7 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
-                nano_load_card(st, cards[(size_t) c], resident, host_order);
+                nano_load_card(st, cards[(size_t) c], resident, host_order, plan);
             } catch (const std::exception& e) {
                 errs[(size_t) c] = e.what();
                 if (std::strstr(e.what(), "out of memory"))

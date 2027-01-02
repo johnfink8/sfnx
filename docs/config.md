@@ -279,6 +279,13 @@ V100s, start from a copy without the three-card V100 flags (`FNX_NANO_MIX` and i
   checkpoint just before the prompt's last token for rewritten tool calls.
 - `FNX_NANO_DRAFT_BATCH=1` batches draft predictions by depth across lanes, `FNX_NANO_SAMPLE_BATCH=1` extends it to
   sampled lanes, and `FNX_NANO_LANE_GRAPHS=1` captures CUDA graphs for additional lanes.
+- `FNX_NANO_RING_PULL=0|1` (two cards): which way a window's sums cross between the cards: SM stores into the
+  peer's BAR1 (`0`, the push ring) or each card reading the other's buffer (`1`, the pull ring, `k_nano_ring_pull`).
+  Unset, the engine chooses from the start-up peer probe: pull when the slower direction's kernel stores measure
+  under 2 GB/s, push otherwise (prod's cards: push, 5.4–7.7 GB/s; the Intel root-complex box above: pull). Pull
+  does not wait on stores to a peer's BAR1, so it is several times cheaper there for wide windows, and the tokens
+  are identical either way (measured 30.1 → 20.5 ms at 16 rows and 10.2 → 9.3 ms at 4 rows on the slow-store box).
+  A box whose stores run at the link's rate keeps push (default); pull has not been measured on one.
 - `FNX_NANO_STAGE_MIB=N` and `FNX_NANO_STAGE_BUFS=2..4`: the VRAM that prompt passes copy experts in RAM through
   (below), at most N MiB a buffer (at least 8; 0: none). With neither set, three buffers of the size the experts in RAM
   need, or as much as fits beside the context's K/V and `FNX_KV_RESERVE_MIB`. A size set by hand gets two buffers (or as
@@ -420,6 +427,21 @@ On prod's V100s (PCIe Gen3) the probe measures 5.4 to 7.7 GB/s a pair, 68–97 �
 prod's first start on the probe's build (`c486d82`). On a tester's RTX 3090s (Gen4) `tools/p2p_store.cu` measured
 ~47 µs, ~11 GB/s. What the probe proves is that the words arrive, at its own buffers: not the flag-after-data
 ordering the ring also relies on, and not the ring's addresses, so a fault that depends on either can still pass.
+
+**Slow kernel stores into a peer's BAR1 on some root complexes.** One box (a 2018 Xeon W-2145, two V100-32GB cards on
+separate Sky Lake-E root ports, Gen3 x16, `iommu=pt`, identity domains, 32 GiB BAR1, peer access OK, `nvidia-smi topo
+-p2p r` all OK) measured 0.59–0.91 GB/s sustained for SM kernel stores into a peer's memory (1.2 GB/s for the probe's
+512 KiB; `tools/p2p_store` 429–452 µs) while peer **reads** (`ld`/`__ldcg` from the other card's memory) and
+copy-engine `cudaMemcpyPeerAsync` both ran at **~10 GB/s** on the same pairs. Plain and volatile stores, 16-byte
+stores, `st.global.wt`, grids 40–320 all measured the same 0.6–0.9 GB/s; clearing the root ports' ACS redirect /
+upstream-forward bits (and restoring them) changed nothing, so this is the platform's peer-store path, not the code.
+It sits just above the probe's 1 GB/s warning, so the probe reports the slow rate and the engine still runs. The
+push ring waits on those stores, so a wide window costs far more than its bytes: on that box `fnx_run rows` gave
+30.1 ms for 16 rows and 10.2 ms for 4, against 20.5 ms and 9.3 ms with peer reads (`FNX_NANO_RING_PULL=1`; tokens
+the same). On boxes whose stores run at the link's rate (prod's 5.4–7.7 GB/s) the push ring should be the faster of
+the two and the default stays push (not measured on prod's box). To tell a link's store path from its read path on a
+box that measures low, time the probe's stores against `tools/p2p_store`/`cudaMemcpyPeerAsync`: equal readings mean
+the link itself.
 
 Every card's BAR1 must cover all its memory: the ring's stores into a card go through it. The engine reads each card's
 BAR1 from `/sys/bus/pci/devices/<bdf>/resource` (readable by anyone on a standard kernel; one that hides it stops the

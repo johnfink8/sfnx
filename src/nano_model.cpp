@@ -40,6 +40,7 @@ struct Want {
     int64_t ne[4];
     Share share;
     bool draft;   // the draft block's (counted apart from the trunk's bytes)
+    bool ragged = false;   // routed experts with per-expert widths (card_bytes counted separately)
 };
 
 struct Contract {
@@ -112,14 +113,16 @@ const char* const KNOWN_KEYS[] = {
     "ssm.inner_size", "ssm.state_size", "ssm.time_step_rank", "vocab_size",
 };
 
-// the keys every file of the model carries alike, with the engine's values
-void model_keys(const Layout& L, Errs& e) {
-    for (const std::string& k : L.keys) {
-        if (k.compare(0, P.size(), P) != 0) continue;
-        bool known = false;
-        for (const char* n : KNOWN_KEYS) known = known || k == P + n;
-        if (!known) e.add(k + ": a key the engine does not read (it may change the model's math)");
-    }
+    // the keys every file of the model carries alike, with the engine's values
+    void model_keys(const Layout& L, Errs& e) {
+        for (const std::string& k : L.keys) {
+            if (k.compare(0, P.size(), P) != 0) continue;
+            bool known = false;
+            for (const char* n : KNOWN_KEYS) known = known || k == P + n;
+            // per-expert ragged widths for a pruned model: nemochonk.ragged_ff.<layer>
+            if (!known && k.rfind(P + "ragged_ff.", 0) == 0) known = true;
+            if (!known) e.add(k + ": a key the engine does not read (it may change the model's math)");
+        }
     auto a = L.strs.find("general.architecture");
     if (a == L.strs.end() || a->second != "nemochonk")
         e.add("general.architecture is " + (a == L.strs.end() ? std::string("missing") : "'" + a->second + "'") +
@@ -360,6 +363,31 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
             e.add(at + "expert_feed_forward_length " + std::to_string(ffe[i]) + ", want 0 or " + std::to_string(FFE));
         if (ff[i] && ffe[i]) e.add(at + "both a dense FFN and experts");
         all[(size_t) i] = {kv[i] == 1 ? Mixer::MQA : Mixer::GDP, ffe[i] ? Ffn::MOE : ff[i] ? Ffn::DENSE : Ffn::NONE};
+        const std::string rk = P + "ragged_ff." + std::to_string(i);
+        if (auto ra = main.arrays.find(rk); ra != main.arrays.end()) {
+            if (ffe[i] != FFE) {
+                e.add(at + rk + " given, but the block has no routed experts");
+            } else if ((int) ra->second.size() != NEXP) {
+                e.add(at + rk + " has " + std::to_string(ra->second.size()) + " values, want " + std::to_string(NEXP));
+            } else {
+                std::vector<int> widths;
+                widths.reserve((size_t) NEXP);
+                bool any = false;
+                for (int64_t v : ra->second) {
+                    if (v <= 0 || v > FFE || v % (32 * ncard) != 0) {
+                        e.add(at + rk + ": width " + std::to_string(v) + " is not a positive multiple of " +
+                              std::to_string(32 * ncard) + " up to " + std::to_string(FFE));
+                        continue;
+                    }
+                    widths.push_back((int) v);
+                    any = any || v != FFE;
+                }
+                if ((int) widths.size() == NEXP && any) {
+                    all[(size_t) i].ragged = true;
+                    all[(size_t) i].expert_ff = std::move(widths);
+                }
+            }
+        }
     }
     if (nextn == 1 && (all[(size_t) trunk].mixer != Mixer::MQA || all[(size_t) trunk].ffn != Ffn::MOE))
         e.add("block " + std::to_string(trunk) + " (the draft block): want MQA and experts");
@@ -368,6 +396,20 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
 
     Contract c;
     trunk_contract(c, p.blocks);
+    for (size_t i = 0; i < p.blocks.size(); ++i) {
+        const Block& blk = p.blocks[i];
+        if (!blk.ragged) continue;
+        p.ragged = true;
+        long long sum_ff = 0;
+        for (int v : blk.expert_ff) sum_ff += v;
+        const std::string b = "blk." + std::to_string(i) + ".";
+        Want& up = c.w.at(b + "ffn_up_exps.weight");
+        up.ragged = true;
+        up.ne[0] = LAT; up.ne[1] = sum_ff; up.ne[2] = 1; up.ne[3] = 1;
+        Want& dn = c.w.at(b + "ffn_down_exps.weight");
+        dn.ragged = true;
+        dn.ne[0] = 32; dn.ne[1] = (int64_t) (LAT / 32) * sum_ff; dn.ne[2] = 1; dn.ne[3] = 1;
+    }
     if (nextn == 1) {
         if (draft_file) e.add("the main GGUF carries a draft block (nextn_predict_layers 1) and a draft GGUF was given too");
         draft_contract(c, trunk);
@@ -442,7 +484,18 @@ Plan plan(const Layout& main, const Layout* draft_file, int ncard) {
             p.draft_bytes += card_bytes(it->second, want.share, p.cards[0]);
             continue;
         }
+        if (want.ragged) continue;
         for (CardSplit& cs : p.cards) cs.bytes += card_bytes(it->second, want.share, cs);
+    }
+    // ragged expert tensors are flattened concatenations; each card holds an equal slice of every expert
+    for (size_t i = 0; i < p.blocks.size(); ++i) {
+        const Block& blk = p.blocks[i];
+        if (!blk.ragged) continue;
+        long long sum_ff = 0;
+        for (int v : blk.expert_ff) sum_ff += v;
+        const size_t total = (size_t) sum_ff * (size_t) (LAT / 32) * 17 * 2;
+        const size_t per = total / (size_t) ncard;
+        for (CardSplit& cs : p.cards) cs.bytes += per;
     }
     return p;
 }

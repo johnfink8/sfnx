@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,6 +25,24 @@ struct Refused : std::runtime_error {
 
 struct CardBuf;
 struct CardPool;
+
+// Pageable host buffers for saved sequence states (Engine::save_state), recycled by size: a checkpoint written into
+// a mapping that has been faulted once costs the copy alone. Measured through two cards: Nano's 15 MiB a card state
+// took ~22 ms through a fresh aligned_alloc mapping and ~4 ms through reused pages; the pool keeps the rolling
+// checkpoint's buffers in that hot state, bounded so idle memory stays small.
+struct StateBufPool {
+    struct Buf {
+        void* p = nullptr;
+        size_t bytes = 0;
+    };
+    std::mutex lock;
+    std::vector<std::vector<Buf>> free_bufs = std::vector<std::vector<Buf>>(NCARD);
+    size_t retained = 0;               // bytes held in free_bufs
+    size_t cap = (size_t) 256 << 20;   // retained bytes across all cards
+    ~StateBufPool();
+    void* acquire(int card, size_t bytes);
+    void release(int card, void* p, size_t bytes);
+};
 
 // FNX_BATCH_DRAFTS: what a batched window carries besides each lane's next token: nothing (0: one row a lane,
 // Engine::step), the lanes' n-gram lookup drafts (lookup), or those and the draft layer's chain, the draft layer then
@@ -206,6 +225,7 @@ public:
         bool kv = false;
         std::vector<void*> host;      // per card
         std::vector<size_t> bytes;    // per card
+        std::shared_ptr<StateBufPool> pool;   // returned to when this state dies
         size_t total() const;
         SeqState() = default;
         SeqState(const SeqState&) = delete;
@@ -230,6 +250,7 @@ private:
     Model& m_;
     int max_ctx_, pos_ = 0;
     int extra_pages_ = 0;   // the extra lanes' K/V pages (Nano's K/V pool floor)
+    std::shared_ptr<StateBufPool> state_pool_;   // save_state()'s recycled host buffers
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
     Rope rope_;
@@ -458,6 +479,9 @@ private:
     };
     std::vector<NanoStage> stage_;
     bool stage_dirty_ = true;   // a window ran, and so may have planned slots, since the stages' last prepare
+#if FNX_NCARD == 2
+    bool ring_pull_ = false;    // the two cards exchange sums by peer reads (set from the peer probe, nano_engine.cu)
+#endif
     void nano_stages_alloc();
     void nano_stage_prepare();
     void nano_stage_in(int l);

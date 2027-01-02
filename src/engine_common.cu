@@ -51,6 +51,10 @@ constexpr int LAYOUT_BANK = 32;
 // other. Pageable, because page-locked memory is mapped into every card: 2 MiB of each card's VRAM per GiB (64 MiB for
 // 32 GiB, tools/pin_probe), 256 MiB for the 128 GiB cache, about what cards 0 and 1 have left
 constexpr size_t STAGE_BYTES = (size_t) 32 << 20;
+// A state smaller than a whole half still runs in blocks of its own: Nano's 15 MiB a card in one 32 MiB block made the
+// host copy wait for the whole DMA and back with no overlap (restore ~4 ms); 4 MiB blocks let the copy engine and the
+// host share the state copy.
+constexpr size_t STAGE_CHUNK = (size_t) 4 << 20;
 }  // namespace
 
 void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>& key) {
@@ -407,8 +411,43 @@ size_t Engine::SeqState::total() const {
     return t;
 }
 
+StateBufPool::~StateBufPool() {
+    for (std::vector<Buf>& v : free_bufs)
+        for (const Buf& b : v) std::free(b.p);
+}
+
+void* StateBufPool::acquire(int card, size_t bytes) {
+    std::lock_guard<std::mutex> g(lock);
+    std::vector<Buf>& v = free_bufs[(size_t) card];
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i].bytes == bytes) {
+            void* p = v[i].p;
+            v[i] = v.back();
+            v.pop_back();
+            retained -= bytes;
+            return p;
+        }
+    return std::aligned_alloc(4096, bytes);
+}
+
+void StateBufPool::release(int card, void* p, size_t bytes) {
+    if (!p) return;
+    std::lock_guard<std::mutex> g(lock);
+    std::vector<Buf>& v = free_bufs[(size_t) card];
+    if (v.size() < 8 && bytes <= cap && retained <= cap - bytes) {
+        v.push_back(Buf{p, bytes});
+        retained += bytes;
+    } else {
+        std::free(p);
+    }
+}
+
 Engine::SeqState::~SeqState() {
-    for (void* p : host) std::free(p);
+    for (size_t c = 0; c < host.size(); ++c) {
+        if (!host[c]) continue;
+        if (pool) pool->release((int) c, host[c], (bytes[c] + 4095) / 4096 * 4096);
+        else std::free(host[c]);
+    }
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -425,11 +464,12 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
             own_event(b.stage_ev[k]);
         }
     }
-    const size_t nblk = (total + STAGE_BYTES - 1) / STAGE_BYTES;
+    const size_t chunk = std::min(STAGE_BYTES, STAGE_CHUNK);
+    const size_t nblk = (total + chunk - 1) / chunk;
     size_t pi = 0, poff = 0;   // the next piece byte to move
     // the DMAs of block k between the device pieces and half k % 2
     auto dma = [&](size_t k) {
-        const size_t blk = std::min(STAGE_BYTES, total - k * STAGE_BYTES);
+        const size_t blk = std::min(chunk, total - k * chunk);
         char* half = b.stage[k % 2];
         for (size_t done = 0; done < blk;) {
             const size_t take = std::min(blk - done, pieces[pi].second - poff);
@@ -446,9 +486,9 @@ void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces,
         ck(cudaEventRecord(b.stage_ev[k % 2], b.st), "event");
     };
     auto host_part = [&](size_t k) {
-        const size_t blk = std::min(STAGE_BYTES, total - k * STAGE_BYTES);
-        if (to_host) std::memcpy(host + k * STAGE_BYTES, b.stage[k % 2], blk);
-        else std::memcpy(b.stage[k % 2], host + k * STAGE_BYTES, blk);
+        const size_t blk = std::min(chunk, total - k * chunk);
+        if (to_host) std::memcpy(host + k * chunk, b.stage[k % 2], blk);
+        else std::memcpy(b.stage[k % 2], host + k * chunk, blk);
     };
     for (size_t k = 0; k < nblk; ++k) {
         if (to_host) {
@@ -496,6 +536,8 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         if (im.cell + im.n <= pos_) s->images.push_back(Image{im.cell, im.n, im.nx, im.ny, nullptr});
     if (kv) ensure_pages(pos_);
     s->kv = kv;
+    if (!state_pool_) state_pool_ = std::make_shared<StateBufPool>();
+    s->pool = state_pool_;
     s->host.assign(NCARD, nullptr);
     s->bytes.assign(NCARD, 0);
     const unsigned half = (tag_ + 1u) & 1u;
@@ -504,7 +546,7 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
-        s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+        s->host[c] = state_pool_->acquire(c, (n + 4095) / 4096 * 4096);
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");

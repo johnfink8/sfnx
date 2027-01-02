@@ -39,6 +39,8 @@ enum class Ffn : uint8_t { NONE, DENSE, MOE };
 struct Block {
     Mixer mixer;
     Ffn ffn;
+    bool ragged = false;              // routed experts have per-expert widths in expert_ff
+    std::vector<int> expert_ff;       // [NEXP] padded total FF width per expert (when ragged)
 };
 
 // What the contract reads of a file: its metadata and its tensors' types and shapes (never their data). From a GGUF
@@ -74,6 +76,7 @@ enum class Draft : uint8_t { NONE, MAIN, FILE };   // no draft block; the main G
 
 struct Plan {
     std::vector<Block> blocks;         // the trunk
+    bool ragged = false;               // at least one MoE block has per-expert FF widths
     Draft draft = Draft::NONE;
     int draft_block = -1;              // the draft block's number (the trunk's count)
     float eps_rms = 0, eps_ln = 0;     // RMS norms; the indexer's layer norms

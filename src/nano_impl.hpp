@@ -107,6 +107,9 @@ struct CardBuf {
     float* snap_block = nullptr;
     size_t snap_block_bytes = 0;
     R3 r3;
+#if FNX_NCARD == 2
+    bool ring_pull = false;   // sums cross by peer reads, not stores into the peer's BAR1 (Engine::ring_pull_)
+#endif
     int* ctl = nullptr;               // [0] window position, [1] ring tag (as unsigned)
     int* mrope = nullptr;             // never set (no rotary)
     char* stage[2] = {nullptr, nullptr};

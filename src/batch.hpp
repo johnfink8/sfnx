@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "batch_plan.hpp"
+#include "draft_lookup.hpp"
 #include "session.hpp"
 
 namespace fnx {
@@ -29,6 +30,8 @@ struct BatchLane {
     // per draft position, decayed: how often a draft got there and how often it stood, for chains and for lookups
     std::vector<double> tried, stood, lk_tried, lk_stood;
     long offered = 0, accepted = 0;   // drafts over its reply
+    // indexed occurrences of the context's 3-grams: a batch lane's lookup_drafts() without an O(context) scan a window
+    DraftLookup lookup;
     // a reply from its next window on: ctx the conversation so far, the next row's token last; no drafts yet
     void start(int lane, const Sampling& s, const std::mt19937_64& rng, std::vector<int> ctx);
     int rows() const { return 1 + (int) drafts.size(); }

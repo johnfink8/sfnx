@@ -1011,9 +1011,9 @@ void mmvq(const DW& W, size_t w_stride, const Job* jobs, const int* njobs, int n
 namespace {
 template <int T>
 void gemv_f32_t(const float* W, const float* x, float* y, int rows, cudaStream_t s) {
-    // a block per row while that still gives every SM a block or two; a warp per row beyond
-    if (rows <= 160) k_gemv_f32<T, 4><<<rows, 128, 0, s>>>(W, x, y, rows);
-    else k_gemv_f32<T, 1><<<(rows + 7) / 8, 256, 0, s>>>(W, x, y, rows);
+    // a block per row: measured faster than a warp per row at every row count and window (512 rows, T=16: 25.6 against
+    // 62.5 us; 4096 rows, T=16: 123.9 against 377.9 us; same sums)
+    k_gemv_f32<T, 4><<<rows, 128, 0, s>>>(W, x, y, rows);
 }
 }  // namespace
 

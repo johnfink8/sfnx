@@ -186,6 +186,8 @@ struct LayerW {
     DW lat_up;                           // [N][768]
     DW e_up, e_dn;                       // MXFP4: per expert [ffs][768] rows, [768][ffs] rows; expert e at p + e * stride
     size_t e_up_stride = 0, e_dn_stride = 0;
+    bool ragged = false;                 // routed experts have per-expert local widths (e_blocks) and pointer tables
+    const int* e_blocks = nullptr;       // device [NEXP]: each expert's local FF width in 32-value blocks
     DW sh_up, sh_dn;                     // [ffs][N], [N][ffs]
     // dense FFN (its slice [fd0, fd1))
     DW d_up, d_dn;                       // [fds][N], [N][fds]
